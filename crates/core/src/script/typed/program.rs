@@ -5,7 +5,7 @@ use crate::script::eval::{self, Fragment};
 impl Lower<'_> {
     // Qwain converts each summand separately. Subtraction stays numeric
     // inside its summand, and a group ends the outer chain.
-    pub(super) fn text_cast(&mut self, mut first: &Expr) -> Result<Node> {
+    pub(super) fn cast(&mut self, mut first: &Expr, target: &str) -> Result<(Type, Node)> {
         if matches!(first, Expr::Cast(..)) {
             return Err("type.cast".into());
         }
@@ -29,6 +29,9 @@ impl Lower<'_> {
                 };
                 tail.pop();
             }
+            if target == "int" && !matches!(value.ty, Type::Int | Type::Str) {
+                return Err("type.cast".into());
+            }
             if !matches!(value.ty, Type::Str | Type::Bool | Type::Int) {
                 return Err("type.expected_scalar".into());
             }
@@ -38,7 +41,19 @@ impl Lower<'_> {
             };
             first = next;
         }
-        Ok(Node::Text(parts))
+        if target == "str" {
+            return Ok((Type::Str, Node::StrSum(parts)));
+        }
+        if !parts.iter().any(|part| part.ty == Type::Str) {
+            return Ok((Type::Int, Node::IntSum(parts)));
+        }
+        let ty = Type::Result(Box::new(Type::Int), Box::new(Type::BuiltinError("decimal")));
+        let node = if parts.len() == 1 {
+            Node::ParseInt(Box::new(parts.pop().unwrap()))
+        } else {
+            Node::IntSum(parts)
+        };
+        Ok((ty, node))
     }
 
     pub(super) fn template(&mut self, text: &str) -> Result<Node> {
@@ -155,11 +170,8 @@ impl Lower<'_> {
         let (source, from) = self.script.records.iter().nth(id).ok_or("typed.receiver")?;
         let to = &self.script.records[name];
         self.script.validate_spread(source, name, args)?;
-        let values = self.arguments(to, args, false)?;
-        // After validation, different records have disjoint explicit fields.
-        if from.len() + values.len() < to.len() {
-            return Err("typed.record_default".into());
-        }
+        let values = self.arguments(to, args)?;
+        self.require_defaults(name, to, &values, from);
         Ok((
             Type::declared(self.script, name)?,
             Node::Spread(name.into(), Box::new(base), values),

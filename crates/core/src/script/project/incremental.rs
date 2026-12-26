@@ -50,6 +50,8 @@ impl Snapshot {
                 continue;
             }
             if script.aliases != prev.aliases
+                || script.field_contracts != prev.field_contracts
+                || script.implements != prev.implements
                 || script.records != prev.records
                 || script.exported_records != prev.exported_records
                 || script.variants != prev.variants
@@ -63,6 +65,9 @@ impl Snapshot {
                 if f.standard != before.standard
                     || f.exported != before.exported
                     || f.aggregate != before.aggregate
+                    || f.generic_item != before.generic_item
+                    || f.empty_none != before.empty_none
+                    || f.constraint != before.constraint
                     || f.effects != before.effects
                     || f.result != before.result
                     || f.params.len() != before.params.len()
@@ -104,7 +109,7 @@ impl Dependencies {
     // Unlike the VM, lowering visits skipped branches and all defaults.
     // Record the full static closure before reusing a successful type check.
     fn plan(&mut self, root: &TypedFunction<'_>) -> bool {
-        let mut pending = vec![root];
+        let mut pending = vec![root.clone()];
         while let Some(f) = pending.pop() {
             let count = self.calls.len();
             if !self.record(f.module_name(), f.name(), None) {

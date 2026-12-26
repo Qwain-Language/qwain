@@ -66,10 +66,16 @@ pub(super) fn failure(row: &ExampleResult) -> String {
     )
 }
 
-pub(super) fn run(file: &str) -> Result<bool, Box<dyn std::error::Error>> {
+pub(super) fn run(file: &str, typed: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let source = read_source(file)?;
     let result = Script::parse(&source)
-        .and_then(|script| script.test())
+        .and_then(|script| {
+            if typed {
+                script.test_typed_all()
+            } else {
+                script.test()
+            }
+        })
         .and_then(|rows| {
             if rows.is_empty() {
                 Err("example.none".to_owned())

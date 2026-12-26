@@ -1,0 +1,41 @@
+## An unpaired player advances to the next round.
+
+agg size[T](item: T) -> int:
+	examples:
+		[] => 0
+		[7, 7] => 2
+		["Ada", "Lin", "Sam"] => 3
+
+	var n = 0
+	each:
+		n = n + 1
+	return n
+
+fn rounds_needed(players: int) -> int:
+	examples:
+		1 => 0
+		4 => 2
+		5 => 3
+
+	if players <= 1:
+		return 0
+	let winners = players // 2
+	let bye = players % 2
+	return 1 + rounds_needed(winners + bye)
+
+type Draw:
+	players: List[str]
+	entrants: int = size(players)
+	rounds: int = rounds_needed(entrants)
+
+fn schedule(players: List[str]) -> int:
+	examples:
+		[] => 0
+		["Ada", "Lin"] => 1
+		["Ada", "Lin", "Sam", "Jo", "Kai"] => 3
+
+	return Draw(players: players).rounds
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let rounds = schedule(["Ada", "Lin", "Sam", "Jo", "Kai"])
+	return runtime.out.write(rounds -> str)

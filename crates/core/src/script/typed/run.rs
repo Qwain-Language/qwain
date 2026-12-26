@@ -1,9 +1,9 @@
 //! Execution of a checked function over lexical slots.
-use super::{Action, Instruction, Node, Recovery, Type, TypedExpr, TypedFunction};
+use super::{Action, Instruction, Node, Plan, Recovery, Type, TypedExpr, TypedFunction};
 use crate::script::{
-    eval,
+    aggregate_first, eval,
     execute::{separate, truth},
-    with_stack, Fields, Result, Script, Value, Vm, MAX_CALL_DEPTH,
+    option_value, with_stack, Fields, Result, Script, Value, Vm, MAX_CALL_DEPTH,
 };
 use crate::Logic;
 
@@ -49,7 +49,7 @@ impl<'script> TypedFunction<'script> {
         if inputs.len() > 1024 {
             return Err("limit.batch".into());
         }
-        if self.slots[self.result_slot].ty != Type::Bool {
+        if self.slots()[self.result_slot()].ty != Type::Bool {
             return Err("typed.predicate_result".into());
         }
         with_stack(move || {
@@ -66,7 +66,7 @@ impl<'script> TypedFunction<'script> {
     }
 
     fn invoke(&self, args: Vec<Value>, receiver: Option<&mut Value>) -> Result<Value> {
-        let mut budget = Vm::new(self.script, &[], None);
+        let mut budget = Vm::new(self.plan().script, &[], None);
         for value in &args {
             budget.charge(value)?;
         }
@@ -74,12 +74,24 @@ impl<'script> TypedFunction<'script> {
             budget.charge(obj)?;
         }
         self.execute(args.into_iter().map(Some).collect(), &mut budget, receiver)
-            .map_err(|e| format!("{} {e}", budget.location(self.script)))
+            .map_err(|e| format!("{} {e}", budget.location(self.plan().script)))
     }
 
     // Nested calls get fresh slots, but never a new stack, step or memory budget.
     fn execute(
         &self,
+        args: Vec<Option<Value>>,
+        budget: &mut Vm<'script>,
+        receiver: Option<&mut Value>,
+    ) -> Result<Value> {
+        self.plan().execute(&self.graph, args, budget, receiver)
+    }
+}
+
+impl<'script> Plan<'script> {
+    fn execute(
+        &self,
+        graph: &[Plan<'script>],
         args: Vec<Option<Value>>,
         budget: &mut Vm<'script>,
         receiver: Option<&mut Value>,
@@ -95,6 +107,8 @@ impl<'script> TypedFunction<'script> {
         budget.depth += 1;
         let result = Frame {
             plan: self,
+            graph,
+            layout: &self.slots,
             slots: vec![None; self.slots.len()],
             budget,
             changes: vec![],
@@ -109,10 +123,18 @@ impl<'script> TypedFunction<'script> {
     }
 }
 
+enum Exit {
+    Return(Value),
+    Break(Option<Value>),
+    Continue,
+}
+
 // Each lexical binding has its own slot. A nested block can update an outer
 // variable without copying an environment or restoring shadowed names.
 struct Frame<'frame, 'script> {
-    plan: &'frame TypedFunction<'script>,
+    plan: &'frame Plan<'script>,
+    graph: &'frame [Plan<'script>],
+    layout: &'frame [super::Slot],
     slots: Vec<Option<Value>>,
     // Share resource accounting and primitive operations with the script VM.
     // Control flow and expressions execute exclusively from the typed IR.
@@ -120,7 +142,12 @@ struct Frame<'frame, 'script> {
     changes: Fields,
 }
 
-impl Frame<'_, '_> {
+impl<'frame, 'script> Frame<'frame, 'script> {
+    fn target(&self, name: &str) -> Result<&'frame Plan<'script>> {
+        let index = *self.plan.callees.get(name).ok_or("typed.missing_callee")?;
+        Ok(&self.graph[index])
+    }
+
     fn run(&mut self, args: Vec<Option<Value>>, receiver: Option<&mut Value>) -> Result<Value> {
         let plan = self.plan;
         if args.len() > plan.result_slot {
@@ -140,9 +167,37 @@ impl Frame<'_, '_> {
             (None, None) => (),
             _ => return Err("call.receiver".into()),
         }
-        let result = self
-            .block(&plan.body)?
-            .ok_or_else(|| format!("return.missing {}", plan.name))?;
+        let f = &plan.script.functions[plan.name];
+        let mut skip = false;
+        if let Some(slot) = plan.first_slot {
+            let Some(Value::List(items)) = &self.slots[0] else {
+                return Err("type.aggregate_input".into());
+            };
+            plan.script.check_items(f, items.iter())?;
+            if let Some(item) = items.first() {
+                self.budget.charge(item)?;
+            }
+            if let Some(value) = aggregate_first(items, f.empty_none) {
+                self.store(slot, value)?;
+            } else {
+                skip = true;
+            }
+        } else if f.constraint.is_some() {
+            plan.script
+                .check_items(f, self.slots[..plan.result_slot].iter().flatten())?;
+        }
+        let result = if skip {
+            option_value(None)
+        } else {
+            let Some(Exit::Return(value)) = self.block(&plan.body)? else {
+                return Err(format!("return.missing {}", plan.name));
+            };
+            if f.empty_none {
+                option_value(Some(value))
+            } else {
+                value
+            }
+        };
         if !self.changes.is_empty() && matches!(&result, Value::Variant(tag,_) if tag=="Err") {
             return Err("edit.invalid_return".into());
         }
@@ -172,14 +227,14 @@ impl Frame<'_, '_> {
     fn store(&mut self, index: usize, value: Value) -> Result<()> {
         // The IR proves the shape. A narrowed type may still reject a concrete
         // integer, including an element of an aliased list.
-        if let Some(declared) = &self.plan.slots[index].declared {
+        if let Some(declared) = &self.layout[index].declared {
             self.plan.script.ensure(declared, &value)?;
         }
         self.slots[index] = Some(value);
         Ok(())
     }
 
-    fn block(&mut self, block: &[Instruction]) -> Result<Option<Value>> {
+    fn block(&mut self, block: &[Instruction]) -> Result<Option<Exit>> {
         for instruction in block {
             self.budget.line = instruction.line;
             self.budget.tick()?;
@@ -232,7 +287,7 @@ impl Frame<'_, '_> {
                         }
                         failure @ Value::Variant(_, _) => {
                             if matches!(recovery, Recovery::Propagate) {
-                                return Ok(Some(failure));
+                                return Ok(Some(Exit::Return(failure)));
                             }
                             None
                         }
@@ -240,7 +295,9 @@ impl Frame<'_, '_> {
                     };
                     let values = match (values, recovery) {
                         (Some(v), _) => v,
-                        (None, Recovery::Return(e)) => return self.eval(e).map(Some),
+                        (None, Recovery::Return(e)) => {
+                            return self.eval(e).map(Exit::Return).map(Some)
+                        }
                         (None, Recovery::Value(e)) => {
                             separate(slots.len(), *rest, self.eval(e)?).ok_or("pattern.arity")?
                         }
@@ -254,13 +311,53 @@ impl Frame<'_, '_> {
                         let part = self.eval(e)?;
                         self.changes.push((field.clone(), part));
                     }
-                    return Ok(Some(value));
+                    return Ok(Some(Exit::Return(value)));
                 }
                 Action::Unpack(slots, source) => {
                     let (Value::List(items) | Value::Tuple(items)) = self.eval(source)? else {
                         return Err("pattern.arity".into());
                     };
                     self.bind(slots, items)?;
+                }
+                Action::Break(expr) => {
+                    return Ok(Some(Exit::Break(
+                        expr.as_ref().map(|e| self.eval(e)).transpose()?,
+                    )))
+                }
+                Action::Continue => return Ok(Some(Exit::Continue)),
+                Action::While(spec) => {
+                    let limit = crate::script::execute::loop_limit(
+                        spec.limit.as_ref().map(|e| self.eval(e)).transpose()?,
+                    )?;
+                    let mut exhausted = true;
+                    for _ in 0..limit {
+                        self.budget.line = instruction.line;
+                        self.budget.tick()?;
+                        let value = self.eval(&spec.test)?;
+                        let enter = match &spec.pattern {
+                            Some(pat) => self.matches(pat, &value)?,
+                            None => truth(&value)?,
+                        };
+                        if !enter {
+                            break;
+                        }
+                        match self.block(&spec.body)? {
+                            Some(Exit::Break(value)) => {
+                                if let (Some(slot), Some(v)) = (spec.destination, value) {
+                                    self.store(slot, v)?;
+                                }
+                                exhausted = false;
+                                break;
+                            }
+                            None | Some(Exit::Continue) => (),
+                            flow => return Ok(flow),
+                        }
+                    }
+                    if exhausted {
+                        if let Some(flow) = self.block(&spec.otherwise)? {
+                            return Ok(Some(flow));
+                        }
+                    }
                 }
                 Action::Each(input, item, body) => {
                     let Some(Value::List(items)) = self.slots[*input].take() else {
@@ -269,8 +366,10 @@ impl Frame<'_, '_> {
                     for value in items {
                         self.budget.tick()?;
                         self.store(*item, value)?;
-                        if let Some(result) = self.block(body)? {
-                            return Ok(Some(result));
+                        match self.block(body)? {
+                            Some(Exit::Break(None)) => break,
+                            None | Some(Exit::Continue) => (),
+                            flow => return Ok(flow),
                         }
                     }
                 }
@@ -281,12 +380,14 @@ impl Frame<'_, '_> {
                         .collect::<Result<_>>()?;
                     for row in self.budget.zip_rows(inputs)? {
                         self.bind(slots, row)?;
-                        if let Some(value) = self.block(body)? {
-                            return Ok(Some(value));
+                        match self.block(body)? {
+                            Some(Exit::Break(None)) => break,
+                            None | Some(Exit::Continue) => (),
+                            flow => return Ok(flow),
                         }
                     }
                 }
-                Action::Return(expr) => return self.eval(expr).map(Some),
+                Action::Return(expr) => return self.eval(expr).map(Exit::Return).map(Some),
                 Action::If(test, yes, no) => {
                     let branch = if self.condition(test)? { yes } else { no };
                     if let Some(value) = self.block(branch)? {
@@ -411,10 +512,33 @@ impl Frame<'_, '_> {
             }
         }
         self.constructor()?;
+        if values.iter().any(Option::is_none) {
+            let defaults = self.plan.constructors.get(name).ok_or("call.arity")?;
+            values.resize_with(defaults.slots.len(), || None);
+            let mut local = Frame {
+                plan: self.plan,
+                graph: self.graph,
+                layout: &defaults.slots,
+                slots: values,
+                budget: self.budget,
+                changes: vec![],
+            };
+            for i in 0..params.len() {
+                let value = match local.slots[i].take() {
+                    Some(value) => value,
+                    None => local.eval(defaults.values.get(&i).ok_or("call.arity")?)?,
+                };
+                local.store(i, value)?;
+            }
+            values = local.slots;
+        } else {
+            for (p, value) in params.iter().zip(&values) {
+                script.ensure(&p.ty, value.as_ref().ok_or("call.arity")?)?;
+            }
+        }
         let mut fields = Vec::with_capacity(params.len());
         for (param, value) in params.iter().zip(values) {
             let value = value.ok_or("call.arity")?;
-            self.plan.script.ensure(&param.ty, &value)?;
             fields.push((param.name.clone(), value));
         }
         Ok(if variant {
@@ -439,6 +563,30 @@ impl Frame<'_, '_> {
         }
     }
 
+    fn int_sum(&mut self, parts: &[TypedExpr]) -> Result<Value> {
+        let mut sum = 0_i64;
+        let mut fallible = false;
+        for part in parts {
+            let n = match self.eval(part)? {
+                Value::Int(n) => n,
+                Value::Str(raw) => {
+                    fallible = true;
+                    match eval::decimal(&raw) {
+                        Ok(n) => n,
+                        Err(reason) => return Ok(eval::failure(reason)),
+                    }
+                }
+                _ => return Err("type.cast".into()),
+            };
+            sum = sum.checked_add(n).ok_or("runtime.overflow")?;
+        }
+        Ok(if fallible {
+            eval::success(Value::Int(sum))
+        } else {
+            Value::Int(sum)
+        })
+    }
+
     fn eval(&mut self, expr: &TypedExpr) -> Result<Value> {
         if let Some(line) = expr.line {
             self.budget.line = line;
@@ -449,6 +597,13 @@ impl Frame<'_, '_> {
         }
         if let Node::Load(index) = &expr.kind {
             return self.load(*index);
+        }
+        // The source interpreter charges each + before evaluating the first
+        // term. A failed conversion can skip the remaining terms, not this cost.
+        if let Node::IntSum(parts) | Node::StrSum(parts) = &expr.kind {
+            for _ in 1..parts.len() {
+                self.budget.tick()?;
+            }
         }
         self.budget.eval_depth += 1;
         let value = self.node(&expr.kind);
@@ -473,7 +628,7 @@ impl Frame<'_, '_> {
                     .collect::<Result<_>>()?;
                 self.budget.runtime(name, args)
             }
-            Node::Text(parts) => {
+            Node::Text(parts) | Node::StrSum(parts) => {
                 let mut out = String::new();
                 for part in parts {
                     eval::append(&mut out, &eval::scalar_text(self.eval(part)?)?)?;
@@ -530,15 +685,15 @@ impl Frame<'_, '_> {
                 Ok(Value::Range(start, stop, *inclusive))
             }
             Node::Call(name, args) => {
-                let target = self.plan.callees.get(name).ok_or("typed.missing_callee")?;
+                let target = self.target(name)?;
                 let values = self.arguments(target.result_slot, args)?;
-                target.execute(values, self.budget, None)
+                target.execute(self.graph, values, self.budget, None)
             }
             Node::Method(slot, name, args) => {
-                let target = self.plan.callees.get(name).ok_or("typed.missing_callee")?;
+                let target = self.target(name)?;
                 let mut owner = self.load(*slot)?;
                 let values = self.arguments(target.result_slot, args)?;
-                let result = target.execute(values, self.budget, Some(&mut owner))?;
+                let result = target.execute(self.graph, values, self.budget, Some(&mut owner))?;
                 if name.ends_with('!') {
                     self.store(*slot, owner)?;
                 }
@@ -556,15 +711,8 @@ impl Frame<'_, '_> {
             Node::Split(text, sep) => {
                 eval::split_text(vec![(None, self.eval(text)?), (None, self.eval(sep)?)])
             }
-            Node::ParseInt(raw) => {
-                let Value::Str(s) = self.eval(raw)? else {
-                    return Err("type.cast".into());
-                };
-                Ok(match eval::decimal(&s) {
-                    Ok(n) => eval::success(Value::Int(n)),
-                    Err(reason) => eval::failure(reason),
-                })
-            }
+            Node::ParseInt(raw) => self.int_sum(std::slice::from_ref(raw)),
+            Node::IntSum(parts) => self.int_sum(parts),
             Node::Contains(a, b, negate) => Ok(Value::Bool(
                 eval::compare(&self.eval(a)?, "in", &self.eval(b)?)? != *negate,
             )),
@@ -596,7 +744,7 @@ impl Frame<'_, '_> {
                 Ok(Value::Dict(entries))
             }
             Node::Each(name, source) | Node::TryEach(name, source) => {
-                let target = self.plan.callees.get(name).ok_or("typed.missing_callee")?;
+                let target = self.target(name)?;
                 let Value::List(items) = self.eval(source)? else {
                     return Err("type.expected_list".into());
                 };
@@ -607,7 +755,7 @@ impl Frame<'_, '_> {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
                     self.budget.tick()?;
-                    let result = target.execute(vec![Some(item)], self.budget, None)?;
+                    let result = target.execute(self.graph, vec![Some(item)], self.budget, None)?;
                     if attempt {
                         match result {
                             Value::Variant(tag, fields) if tag == "Ok" && fields.len() == 1 => {
@@ -628,6 +776,25 @@ impl Frame<'_, '_> {
                 })
             }
             Node::Record(name, args) => self.construct(name, args, false, None),
+            Node::Present(inner) => {
+                let v = self.eval(inner)?;
+                self.constructor()?;
+                Ok(option_value(Some(v)))
+            }
+            Node::Absent => {
+                self.constructor()?;
+                Ok(option_value(None))
+            }
+            Node::ContractField(base, name) => {
+                let Value::Record(_, fields) = self.eval(base)? else {
+                    return Err("type.expected_record".into());
+                };
+                fields
+                    .into_iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| format!("name.unknown_field {name}"))
+            }
             Node::Field(base, index) => {
                 let Value::Record(_, fields) = self.eval(base)? else {
                     return Err("type.expected_record".into());

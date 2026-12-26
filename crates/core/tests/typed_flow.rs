@@ -13,6 +13,92 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn field_defaults_see_earlier_fields_in_a_fresh_scope() {
+    let src = "type Seed:
+\tn: int
+type Row:
+\tn: int = 2
+\tpoints: int = twice(n)
+\ttotal: int = n + points
+fn twice(n: int) -> int:
+\treturn n * 2
+fn score(n: int) -> int:
+\tlet points = 500
+\tlet a = Row()
+\tlet b = Row(points: n, n: 1)
+\tlet seed = Seed(n: n)
+\tlet c: Row
+\t\t..seed
+\tlet d = Row(..c, n: 0)
+\treturn a.total + b.total + c.total + d.total";
+    same(src, "score", vec![Int(5)], Int(6 + 6 + 15 + 15));
+    let s = Script::parse(src).unwrap();
+    let plan = s.typed("score").unwrap();
+    assert_eq!(plan.callees().next().unwrap().name(), "twice");
+    let ir = plan.to_string();
+    assert!(ir.contains("defaults Row {") && ir.contains("points: int = call twice(#0: %0)"));
+    assert_eq!(plan.call(vec![Int(1)]).unwrap(), Int(6 + 2 + 3 + 3));
+}
+
+#[test]
+fn defaults_are_lazy_and_nested_constructors_do_not_share_fields() {
+    let src = "type Pair:
+\tx: int
+\ty: int = 1 // 0
+\tz: int = Pair(x: 2, y: 1, z: 3).x + x
+fn read(x: int) -> int:
+\treturn Pair(x: x, y: 8).z";
+    same(src, "read", vec![Int(7)], Int(9));
+    let tag = "type Event:
+\tHit(n: int, points: int = n + 3)
+\tMiss
+fn score(n: int) -> Event:
+\treturn Hit(n)";
+    same(
+        tag,
+        "score",
+        vec![Int(4)],
+        Variant("Hit".into(), vec![Int(4), Int(7)]),
+    );
+}
+
+#[test]
+fn a_recursive_field_default_is_bounded_and_can_be_overridden() {
+    let src = "type Row:
+\tn: int = Row().n
+fn safe() -> int:
+\treturn Row(n: 7).n
+fn circular() -> int:
+\treturn Row().n";
+    let script = Script::parse(src).unwrap();
+    assert_eq!(script.call_typed("safe", vec![]).unwrap(), Int(7));
+    let error = script.call("circular", vec![]).unwrap_err();
+    assert!(error.ends_with("limit.expression_depth"), "{error}");
+    assert_eq!(script.call_typed("circular", vec![]).unwrap_err(), error);
+}
+
+#[test]
+fn supplied_arguments_and_range_checks_precede_later_defaults() {
+    for (arguments, expected) in [
+        ("", "type.expected"),
+        ("points: 9223372036854775807 + 1", "runtime.overflow"),
+        ("n: 2", "zero"),
+    ] {
+        let src = format!(
+            "type Row:
+\tn: int in 0..3 = 3
+\tpoints: int = 1 // 0
+fn read() -> int:
+\treturn Row({arguments}).points"
+        );
+        let s = Script::parse(&src).unwrap();
+        let error = s.call("read", vec![]).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert_eq!(s.call_typed("read", vec![]).unwrap_err(), error);
+    }
+}
+
+#[test]
 fn every_embedded_example_uses_both_engines() {
     for (source, count) in [
         (CUP, 28),
@@ -26,15 +112,66 @@ fn every_embedded_example_uses_both_engines() {
         assert!(examples.iter().all(|e| e.passed()));
         assert!(examples.windows(2).all(|pair| pair[0].line < pair[1].line));
     }
-    let unsupported = Script::parse(
+    let increment = Script::parse(
         "fn increment(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\treturn x + 1 -> int",
+    )
+    .unwrap();
+    assert!(increment.test().unwrap()[0].passed());
+    assert!(increment.test_typed_all().unwrap()[0].passed());
+
+    // The example skips a bad conversion. Lowering still checks both branches.
+    let unsupported = Script::parse(
+        "fn bad(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tif x == 1:\n\t\treturn 2\n\treturn true -> int",
     )
     .unwrap();
     assert!(unsupported.test().unwrap()[0].passed());
     assert!(unsupported
         .test_typed_all()
         .unwrap_err()
-        .contains("typed.expression"));
+        .contains("type.cast"));
+}
+
+#[test]
+fn integer_cast_distinguishes_numbers_from_fallible_sums() {
+    for (expr, expected) in [
+        ("10", 10),
+        ("10 + 3 - 1", 12),
+        ("10 - 3 - 2 + 5", 10),
+        ("(1 + 2)", 3),
+    ] {
+        let src = format!("fn total() -> int:\n\treturn {expr} -> int");
+        same(&src, "total", vec![], Int(expected));
+    }
+    for (expr, expected) in [
+        ("10 + '20'", 30),
+        ("'1' + '2'", 3),
+        ("('1' + '2')", 12),
+        ("10 + '20' + (10 + 30 -> str)", 1060),
+        ("'8' + 7 - 3", 12),
+        ("'8' + '-3'", 5),
+        ("'bad' + 1 // 0", -1),
+        ("'01' + 4", -1),
+        ("2 + '9223372036854775808'", -1),
+    ] {
+        let src = format!("fn total() -> int:\n\tlet n = {expr} -> int else -1\n\treturn n");
+        same(&src, "total", vec![], Int(expected));
+    }
+}
+
+#[test]
+fn integer_cast_stops_at_the_first_overflow() {
+    for expr in ["x + 1 -> int", "x + '1' + 1 // 0 -> int else -1"] {
+        let src = format!("fn total(x: int) -> int:\n\tlet n = {expr}\n\treturn n");
+        let script = Script::parse(&src).unwrap();
+        let args = vec![Int(i64::MAX)];
+        for outcome in [
+            script.call("total", args.clone()),
+            script.call_typed("total", args),
+        ] {
+            let err = outcome.unwrap_err();
+            assert!(err.contains("runtime.overflow"), "{err}");
+        }
+    }
 }
 
 #[test]

@@ -219,6 +219,82 @@ fn user_aggregates_run_as_typed_functions_in_main_and_across_imports() {
 }
 
 #[test]
+fn generic_aggregate_binds_its_result_at_each_call_site() {
+    use qwain_core::script::project::Snapshot;
+    let lib = "pub agg copy[T](item: T) -> List[T]:
+\texamples:
+\t\t[] => []
+\t\t[1, 2] => [1, 2]
+\t\t['a'] => ['a']
+\tvar out: List[T] = []
+\teach:
+\t\tout.push!(item)
+\treturn out";
+    let main = "import lib.copy
+type Pair:
+\tn: int
+fn value(x: int) -> int:
+\texamples:
+\t\t5 => 12
+\tlet rows = copy([Pair(n: x)])
+\tlet ns = copy([7])
+\treturn rows[0].n + ns[0]
+fn groups(xs: List[List[str]]) -> List[List[str]]:
+\texamples:
+\t\t[['a'], ['b']] => [['a'], ['b']]
+\treturn each copy in xs
+fn empty() -> List[str]:
+\texamples:
+\t\t() => []
+\treturn copy([])
+fn nested() -> List[List[str]]:
+\texamples:
+\t\t() => [[], ['hi']]
+\treturn each copy in [[], ['hi']]";
+    let project = Snapshot::parse("main.qw", &[("main.qw", main), ("lib.qw", lib)]).unwrap();
+    assert!(project.index().complete());
+    assert_eq!(project.index().impact("lib.copy", None).unwrap().len(), 5);
+    for (name, count) in [("main.qw", 4), ("lib.qw", 3)] {
+        let rows = project.file(name).unwrap().test_typed_all().unwrap();
+        assert_eq!(rows.len(), count);
+        assert!(rows.iter().all(|r| r.passed()));
+    }
+    let plan = project.file("lib.qw").unwrap().typed("copy").unwrap();
+    assert!(plan.to_string().contains("List[T]"));
+    for items in [vec![], vec![Value::Int(7)], vec![Value::Str("a".into())]] {
+        let list = Value::List(items);
+        assert_eq!(plan.call(vec![list.clone()]).unwrap(), list);
+    }
+    let bad = main.replace("return copy([])", "return copy([1])");
+    let s = Script::parse_project("main.qw", &[("main.qw", &bad), ("lib.qw", lib)]).unwrap();
+    assert!(s.typed("empty").unwrap_err().contains("typed.expected Str"));
+}
+
+#[test]
+fn a_type_parameter_is_not_a_wildcard_for_concrete_operations() {
+    let src = "agg size[T](item: T) -> int:
+\tvar n = 0
+\teach:
+\t\tn = n + 1
+\treturn n
+fn count_one(x: int) -> int:
+\treturn size([x])";
+    for invalid in ["size(7)", "size([1, 'a'])", "size(true)"] {
+        let s = Script::parse(&src.replace("size([x])", invalid)).unwrap();
+        assert!(s.typed("count_one").is_err());
+    }
+    let s = Script::parse(&src.replace("n + 1", "n + item")).unwrap();
+    assert!(s.typed("size").unwrap_err().contains("typed.expected Int"));
+    reject(
+        &[
+            ("main.qw", "import lib.f"),
+            ("lib.qw", "pub fn f(x: T) -> T:\n\treturn x"),
+        ],
+        "module.unsupported_type T",
+    );
+}
+
+#[test]
 fn each_consumes_its_input_once_and_can_return_early() {
     let source="agg any_negative(item: int) -> bool:\n\texamples:\n\t\t[] => false\n\t\t[2, -1, 0] => true\n\teach:\n\t\tif item < 0:\n\t\t\treturn true\n\treturn false\n";
     let script = Script::parse(source).unwrap();

@@ -7,6 +7,7 @@ pub(super) fn check(script: &Script) -> Result<()> {
     let empty = Scope {
         script,
         function: None,
+        loop_value: None,
         locals: BTreeMap::new(),
         here: BTreeSet::new(),
     };
@@ -32,8 +33,20 @@ pub(super) fn check(script: &Script) -> Result<()> {
         scope
             .signature(f, owner)
             .map_err(|e| format!("{} {e}", f.line))?;
+        if f.aggregate {
+            let ty = &f.params[0].ty;
+            let first = if f.empty_none {
+                ty.clone()
+            } else {
+                format!("Option[{ty}]")
+            };
+            scope.bind("first", false, Some(&first))?;
+        }
         scope.function = Some(f);
         scope.block(&f.body)?;
+        if f.constraint.is_some() {
+            typed::check_contract_body(script, f)?;
+        }
     }
     Ok(())
 }
@@ -45,6 +58,7 @@ struct Scope<'a> {
     script: &'a Script,
     // Only the function body can access runtime, never defaults, examples or contracts.
     function: Option<&'a Function>,
+    loop_value: Option<bool>,
     locals: BTreeMap<String, (bool, Option<String>)>,
     here: BTreeSet<String>,
 }
@@ -144,6 +158,26 @@ fn variant_arity(tag: &str) -> Option<usize> {
 }
 
 impl Scope<'_> {
+    fn while_loop(&self, spec: &While, value: bool) -> Result<()> {
+        if let Some(limit) = &spec.limit {
+            self.value(limit)?;
+            self.expected(limit, "int")?;
+        }
+        self.value(&spec.test)?;
+        let mut inner = self.nested();
+        inner.loop_value = Some(value);
+        if let Some(pat) = &spec.pattern {
+            inner.pattern(pat, false, None)?;
+        } else {
+            self.expected(&spec.test, "bool")?;
+        }
+        inner.block(&spec.body)?;
+        if value && spec.otherwise.is_empty() {
+            return Err("loop.missing_else".into());
+        }
+        self.nested().block(&spec.otherwise)
+    }
+
     fn nested(&self) -> Self {
         Self {
             here: BTreeSet::new(),
@@ -378,8 +412,20 @@ impl Scope<'_> {
             return positional(args, n);
         }
         let params = self.parameters(name)?;
-        if self.script.functions.get(name).is_some_and(|f| f.aggregate) {
-            return positional(args, 1);
+        if let Some(f) = self.script.functions.get(name).filter(|f| f.aggregate) {
+            positional(args, 1)?;
+            // Even an empty list with a declared element type carries a bound.
+            if let (Some(key), Some(ty)) = (&f.constraint, self.hint(args[0].value())) {
+                if let Some(("List", items)) = types::components(self.script.resolve_alias(ty)) {
+                    if let [item] = items.as_slice() {
+                        let item = self.script.resolve_alias(item);
+                        if item != "T" {
+                            self.script.require_contract(item, key)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
         }
         arguments(
             self,
@@ -596,7 +642,7 @@ impl Scope<'_> {
                 if let Some(Fallback::Value(e) | Fallback::Return(Some(e))) = fallback {
                     self.value(e)?;
                     if let (Some(Fallback::Return(_)), Some(f)) = (fallback, self.function) {
-                        self.expected(e, &f.result)?;
+                        self.expected(e, f.body_result())?;
                     }
                 }
                 if let Some(ty) = ty {
@@ -633,6 +679,12 @@ impl Scope<'_> {
                     for arg in fields {
                         self.value(arg.value()).map_err(|e| arg.located(e))?;
                     }
+                } else if let [Statement {
+                    kind: Stmt::While(spec),
+                    ..
+                }] = init.as_slice()
+                {
+                    self.while_loop(spec, true)?;
                 } else {
                     self.nested().block(init)?;
                 }
@@ -655,7 +707,7 @@ impl Scope<'_> {
             Stmt::Return(value, fields) => {
                 self.value(value)?;
                 if let Some(f) = self.function {
-                    self.expected(value, &f.result)?;
+                    self.expected(value, f.body_result())?;
                 }
                 if !fields.is_empty() {
                     let owner = self
@@ -675,7 +727,24 @@ impl Scope<'_> {
                 self.nested().block(yes)?;
                 self.nested().block(no)?;
             }
-            Stmt::For(names, sources, body) => self.iteration(names, sources)?.block(body)?,
+            Stmt::While(spec) => self.while_loop(spec, false)?,
+            Stmt::Break(expr) => {
+                let needs_value = self.loop_value.ok_or("loop.outside")?;
+                if needs_value != expr.is_some() {
+                    return Err("loop.break_value".into());
+                }
+                if let Some(value) = expr {
+                    self.value(value)?;
+                }
+            }
+            Stmt::Continue => {
+                self.loop_value.ok_or("loop.outside")?;
+            }
+            Stmt::For(names, sources, body) => {
+                let mut inner = self.iteration(names, sources)?;
+                inner.loop_value = Some(false);
+                inner.block(body)?;
+            }
             Stmt::Match(value, arms) => {
                 self.value(value)?;
                 for (pat, guard, body) in arms {
@@ -695,6 +764,7 @@ impl Scope<'_> {
                     .and_then(|f| f.params.first())
                     .ok_or("agg.outside")?;
                 let mut inner = self.nested();
+                inner.loop_value = Some(false);
                 inner.bind(&p.name, false, Some(&p.ty))?;
                 inner.block(body)?;
             }

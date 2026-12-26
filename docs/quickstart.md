@@ -2,7 +2,7 @@
 
 How much should shipping cost on a $50 order? A one-character edit can change the answer and still pass every example. Try the edit with `qwain demo`, then write a program of your own.
 
-These commands use the current source tree. The first public preview (`v0.1.0-preview.1`) predates them. Once you have the executable, you can run the demo and your program offline without a model, Rust or Python.
+These commands use the current source tree. The [aggregate table](#pick-a-winner) distinguishes the current build from preview.4. Once you have the executable, you can run the demo and your program offline without a model, Rust or Python.
 
 ## Get the CLI
 
@@ -25,6 +25,37 @@ export PATH="$PWD/target/release:$PATH"
 If you have a **binary archive**, extract the ZIP on Windows or the tarball on Linux into an empty directory. Use that directory in place of `target/release` above. Run `qwain --version` to check your setup. Release archives include the full source revision in `SOURCE_COMMIT`.
 
 Run trusted programs locally. To pass an argument without granting file access, write `qwain run FILE -- ARG`. The shorthand `qwain run FILE PATH` also grants read access to that path.
+
+## Install a local build
+
+Unpack a verified **preview.5** archive. To install both tools, use the editor kit and make sure the VS Code `code` command is available. Run one command from the unpacked directory.
+
+| Platform | CLI only | CLI and VS Code |
+| --- | --- | --- |
+| Windows PowerShell | `.\qwain.exe install` | `.\qwain.exe install --vscode` |
+| Linux | `./qwain install` | `./qwain install --vscode` |
+
+Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folder to your user Path. Use `--no-path` to skip that change. Open a new terminal. If your Windows account uses an expandable Path, you may need to sign out and back in. On Linux, add `$HOME/.local/bin` to your PATH if needed. Run `qwain --version` and `qwain demo`.
+
+Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
+
+You can also run the binary directly and use **Extensions: Install from VSIX…** followed by **Qwain: Select CLI…**. This works with preview.4 and requires no installation scripts.
+
+To upgrade, move the previous binary aside first. To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
+
+## Which command should I use?
+
+For everyday work, start with `qwain run` and `qwain test`. Run only code you trust, including edits from agents. The CLI has execution limits and file permissions but no sandbox.
+
+| Goal | Command | What it does |
+| --- | --- | --- |
+| Check a file without running its examples or entry point | `qwain check FILE` | Parses declarations and checks names and supported rules. |
+| Run a program | `qwain run FILE` | Runs `main` in the source interpreter. |
+| Check examples | `qwain test FILE` | Runs the examples against their expected results in the source interpreter. |
+| Cross-check examples | `qwain test FILE --typed` | Compares both interpreters, including the receiver after a method call. |
+| Run the typed plan alone | `qwain run FILE --typed` | Checks reachable code and runs `main` once. An unsupported construct can stop the run before the first instruction. |
+
+The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
 ## Who pays for shipping?
 
@@ -67,6 +98,12 @@ Look for `50 >= 50 => true` in the trace. That comparison takes the branch that 
 
 Try `qwain demo` without `--out` to explore other answers in memory. Enter `5` and the proposed rule wins. Enter `3` and both rules fail. In that case the command exits with status 1. If you requested an output directory, it contains `requirements.qw` with the failing example. Enter `q` to cancel without writing anything.
 
+## What can the search miss?
+
+With `shipping`, Qwain can try the literal `50` in the condition. Now imagine the only example is `0 => 0` and the two versions differ inside `if n * n == 49:`. The search tries nearby integers and the literal `49`. It can miss both `7` and `-7`.
+
+The search considers up to 256 probes. `behavior.no_witness` means it found no distinguishing input in that search. The versions can still disagree. Add an example at `7` and test each version directly.
+
 ## Create a program
 
 ```sh
@@ -90,6 +127,10 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 	return runtime.out.write("{message}\n")
 ```
 
+Indent each level with one tab or four spaces. Keep one style throughout the file. The parser accepts up to 32 indentation levels. The VS Code extension uses tabs in new files.
+
+The arrow in `fn greeting(name: str) -> str:` declares the result type. Inside an expression, `42 -> str` converts the number to text. A trailing arrow on an addition applies to its terms, so `1 + 2 -> str` yields `"12"` and `(1 + 2) -> str` yields `"3"`.
+
 Change `greeting("Qwain")` in `main` to `greeting("Ada")` and run the program again. You'll see `Hello, Ada!`. The example still passes because it calls `greeting` with its own input. Now change the greeting itself and run `qwain test` to see the difference.
 
 `qwain new` only creates a fresh directory. In your current directory, `run`, `check`, `test` and `why` look for `main.qw` or `main.qwain`. If both exist, choose one explicitly, for example `qwain run main.qwain`. Use `qwain --help` for the command list or `qwain help run` for one command.
@@ -110,11 +151,53 @@ agg total(value: int) -> int:
 	return sum
 ```
 
-From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module. Use a single item parameter with a concrete type and no default. User-defined generic aggregates and the `else None` shorthand are outside this preview.
+From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module. In preview.4, use a single item parameter with a concrete type and no default.
+
+## Pick a winner
+
+Use preview.5 for these examples. A definition in `std/stats.qw` can describe a planned operation before the CLI can import it.
+
+| Feature | Preview.4 | Preview.5 |
+| --- | --- | --- |
+| User-defined aggregate with one concrete item type | Yes | Yes |
+| User-defined `agg size[T]` in typed mode | No | Yes |
+| `else None` and `first` in aggregates | No | Yes |
+| `import std.stats.count`, `sum`, `product`, `any` or `all` | Yes | Yes |
+| `import std.stats.minimum` or `import std.stats.maximum` | No | Yes |
+| `std.stats.average` or `std.stats.median` returning `bigfrac` | No | No |
+
+Import each function by its full name. For example, `import std.stats.minimum` makes `minimum([9, 3])` return `Some(3)` and `minimum([])` return `None`.
+
+```qwain
+agg champion[T @Scored](participant: T) -> T else None:
+	var best = first
+	each:
+		best = better(best, participant)
+	return best
+```
+
+The [complete program](../examples/podium.qw) defines `Scored`, `Team`, `Player` and `better`. Both record types declare `@Scored` and provide a `score` field. A list of players gives you an `Option[Player]`. On an empty list Qwain returns `None` before it evaluates the body. Otherwise `first` is the first player, `each` visits every player including the first, and Qwain wraps the winner in `Some`. The `>=` in `better` keeps the earlier player on a tie.
+
+Run `qwain test examples/podium.qw --typed`. Then try `qwain test examples/countdown.qw --typed`. In [the search loop](../examples/countdown.qw), `limit` counts entries into the body. A `continue` uses an attempt. A `break` on the last attempt still wins over `else`.
+
+## Count the rounds in a tournament
+
+The [bracket example](../examples/bracket.qw) runs on preview.5. Five players enter a knockout tournament. Two winners and one player with a bye advance to the next round. From there, three players become two, then one. That takes three rounds.
+
+```qwain
+type Draw:
+	players: List[str]
+	entrants: int = size(players)
+	rounds: int = rounds_needed(entrants)
+```
+
+`size[T]` counts items of any one type. Here `T` is `str`. The constructor fills in missing fields in declaration order. The recursive call in `rounds_needed` stops when at most one player remains.
+
+At the repository root, run `qwain run examples/bracket.qw --typed`. Expect `3`. To compare both interpreters on all nine examples, run `qwain test examples/bracket.qw --typed --json`.
 
 ## Check a rule used by several files
 
-In preview.4, `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
+In preview.5, `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
 

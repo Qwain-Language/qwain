@@ -7,6 +7,15 @@ const why = require('../src/why.cjs');
 const cli = process.env.QWAIN_BIN;
 const boundary = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/boundary.qw'), 'utf8');
 
+test('offer only a known per-user install location, never a project executable', () => {
+  const local = { LOCALAPPDATA: 'C:\\Users\\A B\\AppData\\Local', PATH: 'C:\\checkout' };
+  assert.equal(core.installedPath('win32', local), local.LOCALAPPDATA + '\\Qwain\\bin\\qwain.exe');
+  assert.equal(core.installedPath('linux', { HOME: '/home/a b' }), '/home/a b/.local/bin/qwain');
+  assert.equal(core.installedPath('linux', { HOME: '.', PATH: '/tmp' }), undefined);
+  assert.equal(core.installedPath('win32', { LOCALAPPDATA: 'C:folder' }), undefined);
+  assert.equal(core.installedPath('darwin', { HOME: '/tmp' }), undefined);
+});
+
 test('only an absolute user setting can select the CLI', async () => {
   const setting = require('../package.json').contributes.configuration.properties['qwain.cliPath'];
   assert.equal(setting.scope, 'machine');

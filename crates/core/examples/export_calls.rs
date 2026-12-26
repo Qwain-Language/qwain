@@ -116,9 +116,14 @@ fn unused() -> int:
     #[test]
     fn a_failed_plan_never_appears_as_an_unused_leaf() {
         let source = "fn ok() -> int:\n\treturn 1\nfn looped() -> int:\n\treturn looped()";
-        assert!(rows(&Script::parse(source).unwrap())
+        assert_eq!(
+            rows(&Script::parse(source).unwrap()).unwrap(),
+            "looped|looped\nok\n"
+        );
+        let invalid = format!("{source} + false");
+        assert!(rows(&Script::parse(&invalid).unwrap())
             .unwrap_err()
-            .contains("typed.call_cycle"));
+            .contains("typed.expected Int"));
     }
 
     #[test]

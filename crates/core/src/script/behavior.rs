@@ -379,7 +379,14 @@ fn guard_literals(block: &Block, out: &mut Vec<i64>) {
                 guard_literals(yes, out);
                 guard_literals(no, out);
             }
-            Stmt::For(_, _, body) | Stmt::BindBlock(_, _, body) => guard_literals(body, out),
+            Stmt::While(spec) => {
+                collect(&spec.test, out);
+                guard_literals(&spec.body, out);
+                guard_literals(&spec.otherwise, out);
+            }
+            Stmt::For(_, _, body) | Stmt::BindBlock(_, _, body) | Stmt::Each(body) => {
+                guard_literals(body, out)
+            }
             Stmt::Let {
                 value: Expr::If(test, _, _),
                 ..

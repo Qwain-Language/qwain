@@ -57,6 +57,46 @@ fn invoke(dir: &Path, args: &[&str], input: &str, status: i32) -> String {
 }
 
 #[test]
+fn typed_json_compares_both_engines_and_reports_lowering_errors() {
+    let Scratch(ref root) = Scratch::new();
+    let file = root.join("main.qw");
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_qwain"))
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (expected, code) in [(30, 0), (31, 1)] {
+        fs::write(&file, format!(
+            "fn add(s: str) -> int:\n\texamples:\n\t\t'20' => {expected}\n\tlet n = 10 + s -> int else -1\n\treturn n\n"
+        )).unwrap();
+        let reference = run(&["test", "main.qw", "--json"]);
+        assert_eq!(reference.status.code(), Some(code));
+        for args in [
+            &["test", "--typed", "--json"][..],
+            &["test", "main.qw", "--typed", "--json"],
+        ] {
+            let actual = run(args);
+            assert_eq!(actual.status.code(), Some(code), "{actual:?}");
+            assert_eq!(actual.stdout, reference.stdout);
+        }
+    }
+
+    fs::write(file,
+        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif n == 1:\n\t\treturn 1\n\treturn true -> int\n"
+    ).unwrap();
+    assert!(run(&["test", "--json"]).status.success());
+    let err = run(&["test", "--typed", "--json"]);
+    assert_eq!(err.status.code(), Some(2));
+    let report = String::from_utf8(err.stdout).unwrap();
+    assert!(
+        report.contains(r#""schema":"qwain.examples.v1","error":"6 type.cast""#),
+        "{report}"
+    );
+}
+
+#[test]
 fn help_and_version_work_without_a_project() {
     let Scratch(ref root) = Scratch::new();
     for args in [&[][..], &["--help"], &["help"], &["-h"]] {
@@ -241,4 +281,44 @@ fn view_and_program_input_permissions_are_separate() {
         .concat();
         assert!(invoke(root, &cmd, "", 0).starts_with("fn main()"));
     }
+}
+
+#[test]
+fn installer_is_idempotent_and_refuses_to_replace_other_files() {
+    let Scratch(ref root) = Scratch::new();
+    let profile = root.join("Test User");
+    let (key, file) = if cfg!(windows) {
+        ("LOCALAPPDATA", profile.join("Qwain/bin/qwain.exe"))
+    } else {
+        ("HOME", profile.join(".local/bin/qwain"))
+    };
+    let run = |arg: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_qwain"))
+            .current_dir(root)
+            .env(key, &profile)
+            .env("PATH", "")
+            .args(["install", "--no-path"])
+            .args(arg)
+            .output()
+            .unwrap()
+    };
+    // A similarly named VSIX in the current folder cannot be installed.
+    fs::write(root.join("qwain-vscode-0.5.0.vsix"), b"other").unwrap();
+    for invalid in [&["--vscode"], &["--no-path"], &["--force"]] {
+        assert!(!run(invalid).status.success());
+        assert!(!profile.exists());
+    }
+    for _ in 0..2 {
+        let out = run(&[]);
+        assert!(out.status.success(), "{out:?}");
+        assert!(Command::new(&file)
+            .arg("--version")
+            .output()
+            .unwrap()
+            .status
+            .success());
+    }
+    fs::write(&file, b"local edit").unwrap();
+    assert!(!run(&[]).status.success());
+    assert_eq!(fs::read(&file).unwrap(), b"local edit");
 }

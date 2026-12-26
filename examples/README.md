@@ -1,0 +1,58 @@
+# Qwain examples
+
+Run these examples from the root of the preview.5 archive or the repository with `qwain` on your PATH.
+
+| Program | Try changing one rule |
+| --- | --- |
+| [Picking a winner](podium.qw) | Change `>=` to `>` in `better`. Which participant wins a tie? |
+| [A search with a budget](countdown.qw) | For `[75, 42, 95]`, compare one attempt with two. The first score uses an attempt even though the loop skips it. |
+
+```sh
+qwain test examples/podium.qw --typed
+qwain test examples/countdown.qw --typed
+```
+
+## Which callers rely on a default?
+
+The league raises its passing score. [This year's invitation](league/main.qw) depends on the new threshold. [Last year's round](league/cup/round.qwain) passes 70 explicitly. Open `examples/league` and run `qwain project --test --session`. Change the default from 70 to 75, save and press Enter. Four examples run again. Three keep their passing results. [Which three?](../docs/projects.md#check-only-what-changed)
+
+## Which functions call this one?
+
+The [call graph analyzer](impact/main.qw) is written in Qwain. Try it on its own source. If you change [`graph.routes`](impact/graph.qw), which functions should you review?
+
+Start at the repository root with `qwain` on your PATH. A Rust helper writes direct calls to `self.txt`. Qwain follows them backwards. Use a fresh filename for each run.
+
+```sh
+cd examples/impact
+cargo run -q --frozen --example export_calls -- main.qw self.txt graph.qw
+qwain run main.qw --typed --module graph.qw self.txt graph.routes
+```
+
+```text
+graph.routes calls: -
+Review: inspect -> graph.routes
+Review: main -> inspect -> graph.routes
+Unreachable from main: -
+```
+
+Start with `inspect`. It's the only function that calls `graph.routes` directly. Then check what `main` prints.
+
+| Start with | Look for |
+| --- | --- |
+| [A warehouse](warehouse.qw) | Reserving three items changes two fields. The examples check both balances and the receipt. |
+| [Player registration](records.qw) | `Player(..person, +team, +score)` copies a person's details. If `Person` ever gains a `score` field, Qwain flags the conflict at `+score`. |
+| [A tournament](quasimodo/tournament.qwain) | Follow an appeal from a [score sheet](quasimodo/cup.txt) to the [final standings](quasimodo/expected.txt). The reports are in Russian. |
+| [The standard library](../std) | See how Qwain implements an aggregate in [stats.qw](../std/stats.qw). |
+
+<details>
+<summary>Run the warehouse checks and the tournament</summary>
+
+Start at the repository root with `qwain` on your PATH.
+
+```sh
+qwain test examples/warehouse.qw --typed
+cd examples/quasimodo
+qwain run tournament.qwain --typed --allow-read cup.txt -- cup.txt
+```
+
+</details>

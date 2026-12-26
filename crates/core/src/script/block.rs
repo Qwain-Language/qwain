@@ -324,6 +324,18 @@ fn otherwise(lines: &mut &[Line], depth: usize) -> Result<Block> {
 fn statement(line: &Line, children: &[Line], rest: &mut &[Line]) -> Result<Stmt> {
     let text = line.text.as_str();
     let no = line.no;
+    if text == "continue" {
+        flat(line, children)?;
+        return Ok(Stmt::Continue);
+    }
+    if text == "break" || text.starts_with("break ") {
+        flat(line, children)?;
+        let value = text
+            .strip_prefix("break ")
+            .map(|s| expr(s.trim(), no))
+            .transpose()?;
+        return Ok(Stmt::Break(value));
+    }
     if let Some(value) = text.strip_prefix("let ") {
         return binding(line, value.trim(), false, children);
     }
@@ -353,6 +365,33 @@ fn statement(line: &Line, children: &[Line], rest: &mut &[Line]) -> Result<Stmt>
                 block(children)?,
                 otherwise(rest, line.depth)?,
             ));
+        }
+        if let Some(spec) = header.strip_prefix("while ") {
+            let (test, limit) = match cut(spec, " limit ") {
+                Some((test, limit)) => (test, Some(expr(limit, no)?)),
+                None => (spec, None),
+            };
+            let (pattern, test) = match assignment(test) {
+                Some((pat, value)) => (Some(pattern(pat, no, 0)?), value),
+                None => (None, test),
+            };
+            let otherwise = if rest
+                .first()
+                .is_some_and(|r| r.depth == line.depth && r.text.starts_with("else: "))
+            {
+                let (row, inner) = take(rest)?;
+                flat(row, inner)?;
+                inline(row.text[5..].trim(), row.no)?
+            } else {
+                otherwise(rest, line.depth)?
+            };
+            return Ok(Stmt::While(Box::new(While {
+                pattern,
+                test: expr(test, no)?,
+                limit,
+                body: block(children)?,
+                otherwise,
+            })));
         }
         if let Some(spec) = header.strip_prefix("for ") {
             let (keys, sources) = cut(spec, " in ").ok_or_else(|| format!("{no}: syntax.for"))?;

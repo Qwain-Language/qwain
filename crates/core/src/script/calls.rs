@@ -203,9 +203,24 @@ impl<'a> Vm<'a> {
             for v in &items {
                 self.program.ensure(&p.ty, v)?;
             }
+            self.program.check_items(f, items.iter())?;
+            if let Some(item) = items.first() {
+                self.charge(item)?;
+            }
+            if let Some(graph) = self.graph() {
+                let input = env.origins.get(&p.name).cloned().unwrap_or_default();
+                if f.empty_none {
+                    graph.add_control(input.bits);
+                }
+                env.origins.insert("first".into(), input);
+            }
+            if let Some(first) = aggregate_first(&items, f.empty_none) {
+                env.vars.insert("first".into(), first);
+            }
             env.aggregate = Some((p.name.clone(), items));
         } else {
             self.bind(&f.params, args, &mut env, Some(name))?;
+            self.program.check_items(f, env.vars.values())?;
         }
         if let Some(obj) = receiver.as_deref() {
             let owner = name.split_once('.').ok_or("call.receiver")?.0;
@@ -217,8 +232,23 @@ impl<'a> Vm<'a> {
         if self.depth == 1 && self.graph().is_some() {
             self.trace_inputs(f, &mut env)?;
         }
-        let Flow::Return(value, changes) = self.block(&f.body, &mut env)? else {
-            return Err(format!("return.missing {name}"));
+        let (value, changes) = if f.empty_none && !env.vars.contains_key("first") {
+            let none = option_value(None);
+            self.observe(|| WhyAction::Return, &none, None);
+            self.returned();
+            (none, vec![])
+        } else {
+            let Flow::Return(value, changes) = self.block(&f.body, &mut env)? else {
+                return Err(format!("return.missing {name}"));
+            };
+            (
+                if f.empty_none {
+                    option_value(Some(value))
+                } else {
+                    value
+                },
+                changes,
+            )
         };
         let returned_line = self.line;
         self.program.ensure(&f.result, &value)?;

@@ -16,7 +16,7 @@ The server accepts full document updates. It keeps up to 32 open buffers of up t
 
 ## Follow project imports
 
-With the [preview.4 editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.4), append `--project /absolute/path/to/examples/league` to the server command. The directory must contain a saved `qwain.toml`. Append `--entry history` to use the archive. Choose a trusted folder when you start the server. Client requests cannot change this root.
+With the [preview.5 editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.5), append `--project /absolute/path/to/examples/league` to the server command. The directory must contain a saved `qwain.toml`. Append `--entry history` to use the archive. Choose a trusted folder when you start the server. Client requests cannot change this root.
 
 The CLI reads the selected entry and declared modules. Unsaved source buffers override the matching files. Closing a buffer restores the saved version. To refresh after an external edit, have the client send `workspace/didChangeWatchedFiles` for `qwain.toml`, `*.qw` and `*.qwain` changes. The editor sees the full local project regardless of `agent.read`. The server keeps an analysis session for up to two idle minutes. Each update sends a complete snapshot. Core reuses unchanged modules and their index entries. The LSP server never starts a test session.
 

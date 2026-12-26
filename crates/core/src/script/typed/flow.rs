@@ -42,6 +42,30 @@ impl Lower<'_> {
     pub(super) fn expr_as(&mut self, expr: &Expr, ty: &Type) -> Result<TypedExpr> {
         let kind = match (expr, ty) {
             (Expr::Group(inner), _) => return self.expr_as(inner, ty),
+            (
+                Expr::List(items),
+                Type::IntList | Type::IntMatrix | Type::RecordList(_) | Type::List(_),
+            ) => {
+                let element = ty.element()?;
+                Node::List(
+                    items
+                        .iter()
+                        .map(|e| self.expr_as(e, &element))
+                        .collect::<Result<_>>()?,
+                )
+            }
+            (Expr::Name(name), Type::Option(_))
+                if name == "None" && self.resolve(name).is_err() =>
+            {
+                Node::Absent
+            }
+            (Expr::Call(callee, args), Type::Option(inner)) if matches!(&**callee, Expr::Name(n) if n=="Some") =>
+            {
+                let [Arg::Pos(v)] = args.as_slice() else {
+                    return Err("call.arity".into());
+                };
+                Node::Present(Box::new(self.expr_as(v, inner)?))
+            }
             (Expr::Dict, Type::Dict(_)) => Node::Constant(Value::Dict(vec![])),
             (Expr::Call(callee, args), Type::Result(ok, err)) if matches!(&**callee,Expr::Name(n) if n=="Ok" || n=="Err") =>
             {
@@ -59,7 +83,7 @@ impl Lower<'_> {
                 Box::new(self.expr_as(yes, ty)?),
                 Box::new(self.expr_as(no, ty)?),
             ),
-            _ => return self.expr(expr)?.expect(ty.clone()),
+            _ => return self.expr_with(expr, Some(ty))?.expect(ty.clone()),
         };
         Ok(TypedExpr {
             ty: ty.clone(),
@@ -129,7 +153,7 @@ impl Lower<'_> {
         let owner = self.script.records.keys().nth(id).ok_or("typed.receiver")?;
         let qualified = format!("{owner}.{method}");
         let function = self.script.local_function(&qualified)?;
-        let args = self.arguments(&function.params, args, false)?;
+        let args = self.arguments(&function.params, args)?;
         self.dependency(&qualified, &function.params, args.iter().map(|(i, _)| *i));
         Ok((
             Type::declared(self.script, &function.result)?,
@@ -241,7 +265,7 @@ impl Lower<'_> {
                 _ => (binding(p)?, if unpack { ty.element()? } else { ty.clone() }),
             };
             if let Some(annotation) = declared {
-                if Type::declared(self.script, annotation)? != item {
+                if self.annotation(annotation)? != item {
                     return Err("typed.binding".into());
                 }
             }

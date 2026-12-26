@@ -1,0 +1,242 @@
+use qwain_core::script::{
+    Script,
+    Value::{self, *},
+};
+
+const PODIUM: &str = include_str!("../../../examples/podium.qw");
+const COUNTDOWN: &str = include_str!("../../../examples/countdown.qw");
+
+fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
+    let script = Script::parse(source).unwrap();
+    assert_eq!(script.call(name, args.clone()).unwrap(), expected);
+    assert_eq!(script.call_typed(name, args).unwrap(), expected);
+}
+
+fn reject(source: &str, message: &str) {
+    let error = Script::parse(source).unwrap_err();
+    assert!(error.contains(message), "expected {message}, got {error}");
+}
+
+fn both_reject(source: &str, name: &str, args: Vec<Value>, message: &str) {
+    let s = Script::parse(source).unwrap();
+    for error in [s.call(name, args.clone()), s.call_typed(name, args)] {
+        let e = error.unwrap_err();
+        assert!(e.contains(message), "expected {message}, got {e}");
+    }
+}
+
+#[test]
+fn executable_examples_agree_and_keep_the_original_record() {
+    for (source, count) in [(PODIUM, 11), (COUNTDOWN, 12)] {
+        let s = Script::parse(source).unwrap();
+        for rows in [s.test().unwrap(), s.test_typed_all().unwrap()] {
+            assert_eq!(rows.len(), count);
+            assert!(rows.iter().all(|row| row.passed()));
+        }
+    }
+}
+
+#[test]
+fn empty_skips_the_body_and_first_does_not_consume_the_item() {
+    let source = "agg total(n: int) -> int else None:
+\tvar sum = 10 // first
+\teach:
+\t\tsum = sum + n
+\treturn sum";
+    same(
+        source,
+        "total",
+        vec![List(vec![])],
+        Variant("None".into(), vec![]),
+    );
+    same(
+        source,
+        "total",
+        vec![List(vec![Int(2), Int(3)])],
+        Variant("Some".into(), vec![Int(10)]),
+    );
+    reject(
+        "fn f() -> int:\n\treturn first",
+        "name.unknown_variable first",
+    );
+    reject("fn f() -> int else None:\n\treturn 1", "agg.outside");
+}
+
+#[test]
+fn extrema_are_source_definitions_and_option_results_compose() {
+    let src = "import std.stats.minimum
+import std.stats.maximum
+fn span(xs: List[int]) -> Option[int]:
+\tlet low = minimum(xs) else return
+\tlet high = maximum(xs) else return
+\treturn Some(high - low)";
+    same(
+        src,
+        "span",
+        vec![List(vec![])],
+        Variant("None".into(), vec![]),
+    );
+    same(
+        src,
+        "span",
+        vec![List(vec![Int(8), Int(-2), Int(3)])],
+        Variant("Some".into(), vec![Int(10)]),
+    );
+}
+
+#[test]
+fn contract_is_nominal_and_checks_narrowed_fields_and_hidden_names() {
+    reject(
+        &PODIUM.replace(
+            "type Team @Scored:\n\tscore: Score",
+            "type Team @Scored:\n\tscore: int",
+        ),
+        "contract.field Team.score",
+    );
+    reject(
+        &PODIUM.replace("type Player @Scored:", "type Player:"),
+        "contract.required Player @Scored",
+    );
+    reject(
+        &PODIUM.replace("left.score", "left.appeals"),
+        "contract.unknown_field Scored.appeals",
+    );
+    reject(
+        &PODIUM.replace("T @Scored", "T @Missing"),
+        "contract.unknown Missing",
+    );
+    reject(&PODIUM.replace("return best", "return 42"), "typed.");
+}
+
+#[test]
+fn public_entry_points_check_untrusted_records_and_one_type_per_call() {
+    let team = |n| {
+        Record(
+            "Team".into(),
+            vec![("score".into(), Int(n)), ("appeals".into(), Int(1))],
+        )
+    };
+    let player = Record(
+        "Player".into(),
+        vec![
+            ("name".into(), Str("A".into())),
+            ("team".into(), Str("B".into())),
+            ("score".into(), Int(90)),
+        ],
+    );
+    both_reject(
+        PODIUM,
+        "champion",
+        vec![List(vec![team(101)])],
+        "type.expected Team",
+    );
+    both_reject(
+        PODIUM,
+        "champion",
+        vec![List(vec![team(99), player.clone()])],
+        "type.generic_mismatch",
+    );
+    both_reject(
+        PODIUM,
+        "better",
+        vec![team(90), player],
+        "type.generic_mismatch",
+    );
+    both_reject(
+        PODIUM,
+        "champion",
+        vec![List(vec![Int(9)])],
+        "contract.required",
+    );
+}
+
+#[test]
+fn zero_and_last_tick_do_not_read_past_the_end() {
+    let src = "fn read(xs: List[int], ticks: int) -> int:
+\tvar i = 0
+\twhile xs[i] > 0 limit ticks:
+\t\ti = i + 1
+\t\tcontinue
+\telse:
+\t\treturn i
+\treturn -1";
+    same(src, "read", vec![List(vec![]), Int(0)], Int(0));
+    same(src, "read", vec![List(vec![Int(1)]), Int(1)], Int(1));
+    both_reject(
+        src,
+        "read",
+        vec![List(vec![]), Int(-1)],
+        "type.expected int in 0..",
+    );
+}
+
+#[test]
+fn limit_is_evaluated_once_and_inner_break_skips_only_its_else() {
+    let src = "fn count() -> int:
+\tvar ticks = 3
+\tvar n = 0
+\twhile true limit ticks:
+\t\tticks = 0
+\t\twhile true:
+\t\t\tn = n + 1
+\t\t\tbreak
+\t\telse:
+\t\t\treturn -1
+\telse:
+\t\tn = n + 10
+\treturn n";
+    same(src, "count", vec![], Int(13));
+    same(
+        "fn f() -> int:\n\twhile true:\n\t\treturn 9\n\treturn 0",
+        "f",
+        vec![],
+        Int(9),
+    );
+}
+
+#[test]
+fn control_transfer_is_lexical_and_patterns_do_not_escape() {
+    reject("fn f() -> int:\n\tcontinue\n\treturn 0", "loop.outside");
+    reject("fn f() -> int:\n\tbreak\n\treturn 0", "loop.outside");
+    reject(
+        "fn f() -> int:\n\twhile true:\n\t\tbreak 3\n\treturn 0",
+        "loop.break_value",
+    );
+    reject(
+        "fn f() -> int:\n\tlet n: int\n\t\twhile true:\n\t\t\tbreak 3\n\treturn n",
+        "loop.missing_else",
+    );
+    reject(
+        "fn f(xs: List[int]) -> int:\n\twhile Some(let x) = xs.get(0):\n\t\tbreak\n\treturn x",
+        "name.unknown_variable x",
+    );
+}
+
+#[test]
+fn pattern_copies_use_the_same_memory_budget() {
+    let src = "fn f(xs: List[str]) -> int:
+\twhile Some(let val) = xs.get(0) limit 2300:
+\t\tcontinue
+\treturn 0";
+    both_reject(
+        src,
+        "f",
+        vec![List(vec![Str("a".repeat(10_000))])],
+        "limit.memory",
+    );
+}
+
+#[test]
+fn explicit_option_constructors_respect_call_depth() {
+    for value in ["Some(42)", "None"] {
+        let src = format!(
+            "fn f(n: int) -> Option[int]:\n\tif n == 0:\n\t\treturn {value}\n\treturn f(n - 1)"
+        );
+        both_reject(&src, "f", vec![Int(47)], "limit.calls");
+        let s = Script::parse(&src).unwrap();
+        assert_eq!(
+            s.call("f", vec![Int(46)]).unwrap(),
+            s.call_typed("f", vec![Int(46)]).unwrap()
+        );
+    }
+}

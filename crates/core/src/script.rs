@@ -138,6 +138,15 @@ struct Statement {
     kind: Stmt,
 }
 #[derive(Clone, Debug, PartialEq)]
+struct While {
+    pattern: Option<Pattern>,
+    test: Expr,
+    limit: Option<Expr>,
+    body: Block,
+    otherwise: Block,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum Stmt {
     Let {
         mutable: bool,
@@ -151,6 +160,9 @@ enum Stmt {
     Return(Expr, Vec<(String, Expr)>),
     If(Expr, Block, Block),
     For(Vec<String>, Vec<Expr>, Block),
+    While(Box<While>),
+    Break(Option<Expr>),
+    Continue,
     Match(Expr, Vec<(Pattern, Option<Expr>, Block)>),
     Edit(Expr, String, Block, Block),
     Expr(Expr),
@@ -205,8 +217,21 @@ struct Function {
     examples: Vec<Example>,
     body: Block,
     aggregate: bool,
+    generic_item: bool,
+    constraint: Option<String>,
+    empty_none: bool,
     standard: bool,
     exported: bool,
+}
+
+impl Function {
+    fn body_result(&self) -> &str {
+        if self.empty_none {
+            &self.result["Option[".len()..self.result.len() - 1]
+        } else {
+            &self.result
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -225,6 +250,8 @@ pub struct Script {
     module: String,
     imports: BTreeMap<String, Arc<Script>>,
     functions: BTreeMap<String, Arc<Function>>,
+    field_contracts: BTreeMap<String, Vec<Param>>,
+    implements: BTreeMap<String, Vec<String>>,
     aliases: BTreeMap<String, String>,
     records: BTreeMap<String, Vec<Param>>,
     exported_records: std::collections::BTreeSet<String>,
@@ -405,5 +432,21 @@ fn finish_main(result: Value, output: String) -> Result<String> {
         Value::Variant(tag, fields) if tag == "Ok" && fields == [Value::Unit] => Ok(output),
         Value::Variant(tag, fields) if tag == "Err" => Err(format!("main.error {fields:?}")),
         _ => Err("type.main_result".into()),
+    }
+}
+
+fn option_value(item: Option<Value>) -> Value {
+    match item {
+        Some(v) => Value::Variant("Some".into(), vec![v]),
+        None => Value::Variant("None".into(), vec![]),
+    }
+}
+
+fn aggregate_first(items: &[Value], empty_none: bool) -> Option<Value> {
+    let first = items.first().cloned();
+    if empty_none {
+        first
+    } else {
+        Some(option_value(first))
     }
 }

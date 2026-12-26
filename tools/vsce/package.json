@@ -2,6 +2,11 @@
   "name": "qwain-vsix-tools",
   "private": true,
   "description": "Packaging tools for the Qwain VSIX. Never shipped as extension dependencies.",
+  "overrides": {
+    "@vscode/vsce": {
+      "minimatch": "11.0.27"
+    }
+  },
   "devDependencies": {
     "@vscode/vsce": "4.1.1"
   }

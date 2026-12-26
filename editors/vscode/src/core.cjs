@@ -6,6 +6,16 @@ const maxSource = 65536;
 const stale = 'The document changed. Run the command again.';
 const setup = 'Choose a trusted Qwain executable with Qwain: Select CLI…';
 
+// Offer the installer location only. Neither the workspace nor PATH picks a CLI.
+function installedPath(platform = process.platform, env = process.env) {
+  if (platform === 'win32' && /^[a-z]:[\\/]/i.test(env.LOCALAPPDATA || '')) {
+    return path.win32.join(env.LOCALAPPDATA, 'Qwain', 'bin', 'qwain.exe');
+  }
+  if (platform === 'linux' && path.posix.isAbsolute(env.HOME || '')) {
+    return path.posix.join(env.HOME, '.local', 'bin', 'qwain');
+  }
+}
+
 function validPath(file) {
   return typeof file === 'string' && path.isAbsolute(file) &&
     (process.platform !== 'win32' || /^[a-z]:[\\/].+\.exe$/i.test(file));
@@ -512,6 +522,6 @@ function explainError(message) {
   }
 }
 
-module.exports = { request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
+module.exports = { installedPath, request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
   projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, projectHover,
   fieldEdit, originAt, point, symbols, symbolAt, rename };

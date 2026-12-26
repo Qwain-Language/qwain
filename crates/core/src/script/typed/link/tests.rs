@@ -19,16 +19,17 @@ fn lower_reachable_calls_once_including_defaults_and_contracts() {
         plan.callees().map(|p| p.name()).collect::<Vec<_>>(),
         ["a", "b"]
     );
-    assert!(Arc::ptr_eq(
-        &plan.callees["a"].callees["c"],
-        &plan.callees["b"].callees["c"]
-    ));
+    let shared: Vec<_> = plan.callees().map(|p| p.plan().callees["c"]).collect();
+    assert_eq!(shared[0], shared[1]);
+    assert_eq!(plan.graph.len(), 4);
     assert_eq!(plan.call(vec![]).unwrap(), Value::Int(2));
     assert!(plan.to_string().contains("calls b (line 5)"));
-    assert!(script
-        .typed("unused")
-        .unwrap_err()
-        .contains("typed.call_cycle"));
+    let recursive = script.typed("unused").unwrap();
+    assert_eq!(recursive.graph.len(), 1);
+    assert_eq!(recursive.plan().callees["unused"], recursive.index);
+    let weak = std::sync::Arc::downgrade(&recursive.graph);
+    drop(recursive);
+    assert!(weak.upgrade().is_none());
 }
 
 fn reject(source: &str, message: &str) {
@@ -38,9 +39,51 @@ fn reject(source: &str, message: &str) {
 }
 
 #[test]
-fn detect_cycles_even_in_a_default_or_dead_callee() {
-    reject("fn f(n: int) -> int:\n\tif false:\n\t\treturn g(n)\n\treturn n\nfn g(n: int = f(0)) -> int:\n\treturn n", "typed.call_cycle");
+fn link_defaults_and_check_even_dead_recursive_branches() {
+    let source = "fn f(n: int) -> int:\n\tif false:\n\t\treturn g(n)\n\treturn n\nfn g(n: int = f(0)) -> int:\n\treturn n";
+    let script = Script::parse(source).unwrap();
+    let g = script.typed("f").unwrap().callees().next().unwrap();
+    assert_eq!(g.call(vec![]).unwrap(), Value::Int(0));
+    assert_eq!(g.callees().next().unwrap().name(), "f");
+    reject(&source.replace("f(0)", "f(0) + true"), "typed.expected Int");
     reject("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, false]\n\treturn n", "5 typed.expected Int");
+}
+
+#[test]
+fn recursive_calls_have_fresh_slots_and_a_shared_depth_limit() {
+    let src = "fn sum(n: int) -> int where result >= 0:
+\tif n == 0:
+\t\treturn 0
+\tlet rest = sum(n - 1)
+\treturn rest + n
+fn even(n: int) -> bool:
+\tif n == 0:
+\t\treturn true
+\treturn odd(n - 1)
+fn odd(n: int) -> bool:
+\tif n == 0:
+\t\treturn false
+\treturn even(n - 1)";
+    let script = Script::parse(src).unwrap();
+    for (name, expected) in [("sum", Value::Int(15)), ("even", Value::Bool(false))] {
+        let plan = script.typed(name).unwrap();
+        let limit = MAX_CALL_DEPTH as i64;
+        let args = vec![Value::Int(limit - 1)];
+        assert_eq!(
+            plan.call(args.clone()).unwrap(),
+            script.call(name, args).unwrap()
+        );
+        let args = vec![Value::Int(limit)];
+        let error = script.call(name, args.clone()).unwrap_err();
+        assert!(error.ends_with("limit.calls"), "{error}");
+        assert_eq!(plan.call(args).unwrap_err(), error);
+        assert_eq!(plan.call(vec![Value::Int(5)]).unwrap(), expected);
+    }
+    let broken = Script::parse(&src.replace("result >= 0", "result != 3")).unwrap();
+    let inputs = vec![Value::Int(5)];
+    let err = broken.call("sum", inputs.clone()).unwrap_err();
+    assert!(err.contains("contract.failed sum"));
+    assert_eq!(broken.call_typed("sum", inputs).unwrap_err(), err);
 }
 
 #[test]
@@ -53,12 +96,27 @@ fn depth_limit_counts_already_compiled_paths() {
     }
     source += "fn z44(n: int) -> int:\n\treturn a(n)\n";
     let script = Script::parse(&source).unwrap();
-    assert_eq!(script.typed("f").unwrap().call_depth, MAX_CALL_DEPTH);
+    assert_eq!(script.typed("f").unwrap().plan().call_depth, MAX_CALL_DEPTH);
     source = source.replace(
         "fn z44(n: int) -> int:\n\treturn a(n)",
         "fn z44(n: int) -> int:\n\treturn z45(n)\nfn z45(n: int) -> int:\n\treturn a(n)",
     );
     reject(&source, "limit.calls");
+}
+
+#[test]
+fn repeated_type_parameters_share_the_expansion_budget() {
+    let script = Script::parse("fn f() -> int:\n\treturn 1").unwrap();
+    let mut budget = 4;
+    assert_eq!(
+        Type::expand(
+            &script,
+            "(T, T)",
+            Some(&Type::Tuple(vec![Type::Int, Type::Bool])),
+            &mut budget
+        ),
+        Err("limit.type_size".into())
+    );
 }
 
 #[test]

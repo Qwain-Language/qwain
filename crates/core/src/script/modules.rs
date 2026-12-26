@@ -114,25 +114,25 @@ impl Script {
     }
 
     fn check_interface(&self, owner: &Script, symbol: &str) -> Result<()> {
-        let params = if let Some(fields) = owner.records.get(symbol) {
-            fields
+        let (params, generic) = if let Some(fields) = owner.records.get(symbol) {
+            (fields, false)
         } else {
             let f = &owner.functions[symbol];
-            self.check_public_type(owner, &f.result)?;
-            &f.params
+            self.check_public_type(owner, &f.result, f.generic_item)?;
+            (&f.params, f.generic_item)
         };
         for field in params {
-            self.check_public_type(owner, &field.ty)?;
+            self.check_public_type(owner, &field.ty, generic)?;
         }
         Ok(())
     }
 
     // The owner has already validated type syntax and depth. Its module name
     // uniquely identifies a declaration within this closed project snapshot.
-    fn check_public_type(&self, owner: &Script, ty: &str) -> Result<()> {
+    fn check_public_type(&self, owner: &Script, ty: &str, generic: bool) -> Result<()> {
         if let Some((_, parts)) = types::components(ty) {
             for part in parts {
-                self.check_public_type(owner, part)?;
+                self.check_public_type(owner, part, generic)?;
             }
         } else if owner.records.contains_key(ty) {
             let origin = owner.owner(ty);
@@ -146,7 +146,7 @@ impl Script {
             if self.owner(ty).module_name() != origin.module_name() {
                 return Err(format!("import.type_origin {path}"));
             }
-        } else if ty == "T" {
+        } else if ty == "T" && !generic {
             return Err("module.unsupported_type T".into());
         } else if self.aliases.contains_key(ty) || self.records.contains_key(ty) {
             return Err(format!("import.conflict {ty}"));

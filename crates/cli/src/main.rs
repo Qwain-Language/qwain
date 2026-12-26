@@ -5,6 +5,7 @@ mod compare;
 mod diagnose;
 mod examples;
 mod ide;
+mod install;
 mod manifest;
 mod project;
 mod question;
@@ -49,6 +50,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             println!("qwain {}", env!("CARGO_PKG_VERSION"));
             return Ok(true);
         }
+        "install" => return install::run(rest),
         "new" => return start::new_project(rest),
         "demo" => return start::demo(rest),
         "why" => return why::run(rest),
@@ -58,6 +60,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "session" => return session::run(rest),
         _ => {}
     }
+    let json_test =
+        |args: &[String]| cmd == "test" && (args == ["--json"] || args == ["--typed", "--json"]);
     let (file, options) = match rest {
         [flag, ..]
             if matches!(cmd.as_str(), "run" | "check" | "test")
@@ -67,7 +71,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             (manifest::NAME, rest)
         }
         [] if matches!(cmd.as_str(), "run" | "test" | "check") => (start::entry()?, rest),
-        [flag] if flag == "--json" && cmd == "test" => (start::entry()?, rest),
+        flags if json_test(flags) => (start::entry()?, rest),
         [flag] if flag == "--typed" && matches!(cmd.as_str(), "run" | "test") => {
             (start::entry()?, rest)
         }
@@ -91,8 +95,8 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             return project::check(root, cmd, options);
         }
     }
-    if cmd == "test" && options == ["--json"] {
-        return examples::run(file);
+    if json_test(options) {
+        return examples::run(file, options[0] == "--typed");
     }
     if cmd == "ir" || (matches!(cmd.as_str(), "test" | "check") && !options.is_empty()) {
         return script::typed(cmd, file, options);

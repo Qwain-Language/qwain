@@ -7,6 +7,7 @@ use std::path::Path;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) const USAGE: &str = r#"Getting started
+  qwain install [--vscode] [--no-path]  Install for this user from the extracted kit.
   qwain demo [--out NEW_DIR]           Review one change to a checkout rule.
   qwain new DIR [--project]            Add --project to create qwain.toml.
   qwain run [FILE|DIR] [--entry NAME] [--typed]    Use qwain.toml or a main file.
@@ -33,7 +34,7 @@ Execution
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
   qwain check FILE [--module PATH]...
   qwain test FILE [--typed] [--module PATH]... [FUNCTION]
-  qwain test [FILE] --json
+  qwain test [FILE] [--typed] --json
   qwain ir FILE FUNCTION [--module PATH]...
   qwain fmt FILE [--comparisons FUNCTION]
 

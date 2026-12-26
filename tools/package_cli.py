@@ -61,6 +61,24 @@ def verify(binary, version):
         if expected not in output:
             raise SystemExit(f"Unexpected output for {args!r}: {output}")
 
+    with TemporaryDirectory(prefix="qwain home ") as folder:
+        home = Path(folder)
+        key, name = (("LOCALAPPDATA", "Qwain/bin/qwain.exe") if os.name == "nt"
+                     else ("HOME", ".local/bin/qwain"))
+        env = dict(os.environ, PATH="", **{key: folder})
+        subprocess.run([binary, "install", "--no-path"], env=env, cwd=home, timeout=30, check=True)
+        if (home / name).read_bytes() != binary.read_bytes():
+            raise SystemExit("Installed CLI differs from the archive")
+        subprocess.run([home / name, "--version"], env=env, cwd=home, timeout=30, check=True)
+    run("test", "examples/bracket.qw", "--typed", expected="9/9 examples passed")
+    run("test", "examples/podium.qw", "--typed", expected="11/11 examples passed")
+    run("test", "examples/countdown.qw", "--typed", expected="12/12 examples passed")
+    shop = binary.parent / "examples/shop"
+    run("distinguish", "cart.qw", "edit.qw", "shipping", "--out", "ask",
+        cwd=shop, expected="shipping(50) => ?")
+    run("confirm", "cart.qw", "edit.qw", "ask", "0", "--out", "review",
+        cwd=shop, expected="50 => 0")
+    run("test", "review/candidate.qw", "--typed", cwd=shop, expected="3/3 examples passed")
     league = ("project", "examples/league/main.qw", "--module", "examples/league/cup/round.qwain",
               "--module", "examples/league/cup/rules.qw")
     run(*league, "--test", expected="7/7 examples passed")
@@ -121,6 +139,7 @@ def package(out, commit, host, version, binary):
         for path in [binary, ROOT / "LICENSE", ROOT / "NOTICE", ROOT / "TRADEMARKS.md"]:
             shutil.copyfile(path, staging / path.name)
         for path in ("docs/quickstart.md", "docs/why.md", "examples/shop/boundary.qw",
+                     "examples/shop/cart.qw", "examples/countdown.qw", "examples/podium.qw", "examples/bracket.qw",
                      "examples/shop/checkout.qw", "examples/warehouse.qw", "examples/total.qw",
                      "examples/shop/edit.qw", "examples/receipts/main.qw",
                      "examples/receipts/receipts.qw", "docs/projects.md", "examples/league/main.qw",

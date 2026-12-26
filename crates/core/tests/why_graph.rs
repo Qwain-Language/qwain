@@ -240,3 +240,55 @@ fn a_large_postcondition_cannot_exhaust_the_graph_or_publish_invalid_state() {
         .unwrap_err();
     assert!(error.contains("contract.failed Team.revise!"), "{error}");
 }
+
+#[test]
+fn value_break_carries_its_input_through_an_inner_branch() {
+    let code = Script::parse(
+        "fn f(x: int, y: int) -> int:
+\tlet n: int
+\t\twhile y > 0 limit 1:
+\t\t\tif y == 1:
+\t\t\t\tbreak x
+\t\telse: 0
+\treturn n",
+    )
+    .unwrap();
+    let r = code.why_graph("f(42,1)").unwrap();
+    check_edges(&r, None);
+    assert_eq!(r.actual, Value::Int(42));
+    let steps = r.slice(None).unwrap();
+    for key in ["x", "y"] {
+        assert!(steps
+            .iter()
+            .any(|s| s.action == WhyAction::Input(key.into())));
+    }
+    let chosen = steps
+        .iter()
+        .find(|s| s.action == WhyAction::BlockValue)
+        .unwrap();
+    assert!(!chosen.node.as_ref().unwrap().control.is_empty());
+    assert_eq!(chosen.node.as_ref().unwrap().data, vec![1]);
+}
+
+#[test]
+fn aggregate_result_depends_on_input_even_when_empty() {
+    let code = Script::parse(
+        "agg init(n: int) -> int else None:
+\tvar x = first
+\teach:
+\t\tbreak
+\treturn x
+fn f(xs: List[int]) -> Option[int]:
+\treturn init(xs)",
+    )
+    .unwrap();
+    for query in ["f([])", "f([42])"] {
+        let r = code.why_graph(query).unwrap();
+        check_edges(&r, None);
+        assert!(r
+            .slice(None)
+            .unwrap()
+            .iter()
+            .any(|s| s.action == WhyAction::Input("xs".into())));
+    }
+}

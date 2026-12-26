@@ -1,0 +1,44 @@
+fn countdown(start: int in 0.., ticks: int in 0..) -> int:
+	examples:
+		(3, 0) => 3
+		(3, 2) => 1
+		(3, 3) => 0
+		(3, 5) => 0
+		(0, 5) => 0
+
+	var remaining: int = start
+	while remaining > 0 limit ticks:
+		remaining = remaining - 1
+
+	return remaining
+
+fn first_low_within(scores: List[int], attempts: int in 0..) -> Option[int]:
+	examples:
+		([], 3) => None
+		([42], 0) => None
+		([75, 42, 95], 1) => None
+		([75, 42, 95], 2) => Some(42)
+		([50, 0], 2) => Some(0)
+		([50, 95], 3) => None
+
+	var index = 0
+	let low: Option[int]
+		while Some(let score) = scores.get(index) limit attempts:
+			index = index + 1
+			if score >= 50:
+				continue
+			break Some(score)
+		else: None
+
+	return low
+
+# Размышлять о вечном. Дважды.
+fn hamlet() -> str:
+	examples:
+		() => "Быть"
+
+	var answer = "Быть"
+	while true limit 2:
+		answer = if answer == "Быть": "Не быть" else: "Быть"
+
+	return answer

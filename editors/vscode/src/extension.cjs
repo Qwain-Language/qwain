@@ -11,6 +11,11 @@ const key = doc => doc.uri.toString();
 
 function activate(context) {
   const subs = context.subscriptions;
+  const installed = core.installedPath();
+  function canOffer() {
+    try { return installed && fs.lstatSync(installed).isFile(); }
+    catch { return false; }
+  }
   const diagnostics = languages.createDiagnosticCollection('qwain');
   const lenses = new vscode.EventEmitter();
   const states = new Map(), previews = new Map();
@@ -264,6 +269,10 @@ function activate(context) {
       if (!core.validPath(cli()) || state?.setupProblem) {
         add(1, 'Select Qwain CLI…', 'selectCli');
         result[0].command.tooltip = state?.setupProblem || core.setup;
+        if (canOffer() && installed !== cli()) {
+          add(1, 'Use installed Qwain…', 'useInstalled');
+          result[1].command.tooltip = installed;
+        }
         return result;
       }
       if (!state?.index) return [];
@@ -495,12 +504,23 @@ function activate(context) {
     if (target) await visit(state, target.uri, row.item.line);
   });
   register('discardFix', uri => finish(uri, false));
+  async function connect(file) {
+    if (!workspace.isTrusted) return;
+    await core.request(file, 'fn check() -> int:\n\treturn 0\n', 'inspect');
+    if (!workspace.isTrusted) return;
+    await workspace.getConfiguration('qwain').update('cliPath', file, vscode.ConfigurationTarget.Global);
+  }
+  register('useInstalled', async () => {
+    if (!canOffer()) throw new Error(core.setup);
+    const choice = await window.showInformationMessage('Run the installed Qwain CLI?', {
+      modal: true, detail: installed + '\nQwain will send open Qwain buffers to this local executable in trusted workspaces.'
+    }, 'Use Qwain');
+    if (choice === 'Use Qwain' && canOffer()) await connect(installed);
+  });
   register('selectCli', async () => {
     const picked = await window.showOpenDialog({ title: 'Select a trusted Qwain executable', canSelectMany: false });
     if (!picked) return;
-    const file = picked[0].fsPath;
-    await core.request(file, 'fn check() -> int:\n\treturn 0\n', 'inspect');
-    await workspace.getConfiguration('qwain').update('cliPath', file, vscode.ConfigurationTarget.Global);
+    await connect(picked[0].fsPath);
   });
   for (const name of ['test', 'why', 'fix']) {
     register(name, async (uri, version, line) => {

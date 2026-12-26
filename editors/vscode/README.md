@@ -62,8 +62,12 @@ The extension keeps separate local CLI processes for project analysis and explic
 
 ## Connect the CLI
 
-1. Install the local `qwain-vscode-0.4.0.vsix` through **Extensions: Install from VSIX…**.
-2. Use the Qwain executable from the [preview.4 editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.4). If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
+**Preview.5 editor kits** include a matching CLI. From the unpacked folder run `.\qwain.exe install --vscode` in PowerShell or `./qwain install --vscode` on Linux. Open a `.qw` file in a trusted folder, click **Use installed Qwain…** above the first line and check the path before you accept. The extension stores your choice in your user settings.
+
+**For a standalone VSIX**, choose the executable yourself.
+
+1. Install the local `qwain-vscode-0.5.0.vsix` through **Extensions: Install from VSIX…**.
+2. Use the Qwain executable from the [preview.5 editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.5). If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
 The extension ignores workspace overrides for the executable. It sends the current text to that local process over standard input, including unsaved edits. Typing triggers analysis after a short pause. Core can check a missing `+` during that analysis. Running examples, tracing calls and searching for changes that pass examples each require a command. The extension never invokes the program entry point. Keep untrusted projects in Restricted Mode to disable the CLI. It creates no temporary copies of the source on disk.
@@ -85,7 +89,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci
 npm test
-npm run package -- --out qwain-vscode-0.4.0.vsix
+npm run package -- --out qwain-vscode-0.5.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

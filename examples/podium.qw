@@ -1,0 +1,55 @@
+type Score = int in 0..=100
+
+contract Scored:
+	score: Score
+
+type Team @Scored:
+	score: Score
+	appeals: int
+
+type Player @Scored:
+	name: str
+	team: str
+	score: Score
+
+fn better[T @Scored](left: T, right: T) -> T:
+	examples:
+		(Team(score: 87, appeals: 1), Team(score: 92, appeals: 0)) => Team(score: 92, appeals: 0)
+		(Team(score: 92, appeals: 1), Team(score: 92, appeals: 0)) => Team(score: 92, appeals: 1)
+
+	return if left.score >= right.score: left else: right
+
+agg champion[T @Scored](participant: T) -> T else None:
+	examples:
+		[] => None
+		[Team(score: 0, appeals: 1)] => Some(Team(score: 0, appeals: 1))
+		[Team(score: 87, appeals: 1), Team(score: 92, appeals: 0)] => Some(Team(score: 92, appeals: 0))
+		[Team(score: 92, appeals: 1), Team(score: 92, appeals: 0)] => Some(Team(score: 92, appeals: 1))
+
+	var best = first
+
+	each:
+		best = better(best, participant)
+
+	return best
+
+fn champion_name(players: List[Player]) -> Option[str]:
+	examples:
+		[] => None
+		[Player(name: "Анна", team: "Север", score: 89)] => Some("Анна")
+
+	let winner = champion(players) else return None
+	return Some(winner.name)
+
+agg gold_winner[T @Scored](participant: T) -> Option[T]:
+	examples:
+		[] => None
+		[Team(score: 89, appeals: 1)] => None
+		[Team(score: 90, appeals: 1)] => Some(Team(score: 90, appeals: 1))
+
+	var best = first else return None
+
+	each:
+		best = better(best, participant)
+
+	return if best.score >= 90: Some(best) else: None

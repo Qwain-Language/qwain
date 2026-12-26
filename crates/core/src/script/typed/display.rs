@@ -6,6 +6,7 @@ impl Display for Type {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         out.write_str(match self {
             Self::Unit => "Unit",
+            Self::Parameter => "T",
             Self::Tuple(ts) => {
                 return write!(
                     out,
@@ -50,9 +51,15 @@ impl Display for TypedExpr {
         use Node::*;
         match &self.kind {
             Constant(v) => literal(v, out),
-            Tuple(xs) | Text(xs) | Runtime(_, xs) | ListMethod(_, _, xs) => {
+            Tuple(xs)
+            | Text(xs)
+            | StrSum(xs)
+            | IntSum(xs)
+            | Runtime(_, xs)
+            | ListMethod(_, _, xs) => {
                 match &self.kind {
-                    Text(_) => out.write_str("text(")?,
+                    Text(_) | StrSum(_) => out.write_str("text(")?,
+                    IntSum(_) => out.write_str("int_sum(")?,
                     Runtime(name, _) => write!(out, "{name}(")?,
                     ListMethod(i, name, _) => write!(out, "%{i}.{name}(")?,
                     _ => out.write_str("(")?,
@@ -91,6 +98,9 @@ impl Display for TypedExpr {
                 out.write_str(")")
             }
             Load(i) => write!(out, "%{i}"),
+            ContractField(base, name) => write!(out, "{base}.{name}"),
+            Absent => out.write_str("None"),
+            Present(value) => write!(out, "Some({value})"),
             Field(base, index) => write!(out, "{base}.#{index}"),
             Each(name, values) => write!(out, "each {name} in {values}"),
             TryEach(name, source) => write!(out, "try each {name} in {source}"),
@@ -276,6 +286,28 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
                 slots(ids, out)?;
                 writeln!(out, " = unpack {value}")?;
             }
+            Action::Break(Some(value)) => writeln!(out, "break {value}")?,
+            Action::Break(None) => writeln!(out, "break")?,
+            Action::Continue => writeln!(out, "continue")?,
+            Action::While(spec) => {
+                if let Some(slot) = spec.destination {
+                    write!(out, "%{slot} = ")?;
+                }
+                out.write_str("while ")?;
+                if let Some(pat) = &spec.pattern {
+                    write!(out, "{pat:?} = ")?;
+                }
+                write!(out, "{}", spec.test)?;
+                if let Some(limit) = &spec.limit {
+                    write!(out, " limit {limit}")?;
+                }
+                writeln!(out)?;
+                block(&spec.body, out, depth + 2)?;
+                if !spec.otherwise.is_empty() {
+                    writeln!(out, "      {:depth$}else", "")?;
+                    block(&spec.otherwise, out, depth + 2)?;
+                }
+            }
             Action::Each(input, item, body) => {
                 writeln!(out, "each %{item} in %{input}")?;
                 block(body, out, depth + 2)?;
@@ -308,7 +340,7 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
 }
 
 impl Type {
-    fn describe(&self, plan: &TypedFunction<'_>) -> Result<String, fmt::Error> {
+    fn describe(&self, plan: &super::Plan<'_>) -> Result<String, fmt::Error> {
         Ok(match self {
             Self::Record(id) => plan
                 .script
@@ -331,46 +363,63 @@ impl Type {
 
 impl Display for TypedFunction<'_> {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
-        let kind = if self.script.functions[&self.name].aggregate {
+        let plan = self.plan();
+        let kind = if plan.script.functions[plan.name].aggregate {
             "agg"
         } else {
             "fn"
         };
-        writeln!(out, "{:>4}  {kind} {}", self.line, self.name)?;
+        writeln!(out, "{:>4}  {kind} {}", plan.line, plan.name)?;
         for callee in self.callees() {
             write!(out, "      calls ")?;
             if self.module_name() != callee.module_name() {
                 write!(out, "{}.", callee.module_name())?;
             }
-            writeln!(out, "{} (line {})", callee.name, callee.line)?;
+            writeln!(out, "{} (line {})", callee.name(), callee.plan().line)?;
         }
-        for (i, slot) in self.slots.iter().enumerate() {
-            let role = if i < self.result_slot {
+        for (i, slot) in plan.slots.iter().enumerate() {
+            let role = if i < plan.result_slot {
                 "arg"
-            } else if i == self.result_slot {
+            } else if i == plan.result_slot {
                 "out"
-            } else if self.receiver.is_some_and(|r| r.before == i || r.after == i) {
+            } else if plan.receiver.is_some_and(|r| r.before == i || r.after == i) {
                 "obj"
             } else if slot.mutable {
                 "var"
             } else {
                 "let"
             };
-            let ty = slot.ty.describe(self)?;
+            let ty = slot.ty.describe(plan)?;
             write!(out, "      %{i}  {role} {}: {ty}", slot.name)?;
             if let Some(name) = &slot.declared {
                 if name != &ty {
                     write!(out, " as {name}")?;
                 }
             }
-            if let Some(Some(value)) = self.defaults.get(i) {
+            if let Some(Some(value)) = plan.defaults.get(i) {
                 write!(out, " = {value}")?;
             }
             writeln!(out)?;
         }
-        for test in &self.contracts {
+        for test in &plan.contracts {
             writeln!(out, "      where {test}")?;
         }
-        block(&self.body, out, 0)
+        for (name, defaults) in &plan.constructors {
+            writeln!(out, "      defaults {name} {{")?;
+            for (i, slot) in defaults.slots.iter().enumerate() {
+                write!(
+                    out,
+                    "        %{i}  {}: {}",
+                    slot.name,
+                    slot.ty.describe(plan)?
+                )?;
+                if let Some(value) = defaults.values.get(&i) {
+                    write!(out, " = {value}")?;
+                }
+                writeln!(out)?;
+            }
+            writeln!(out, "      }}")?;
+        }
+        block(&plan.body, out, 0)
     }
 }

@@ -123,7 +123,7 @@ impl Script {
                         }
                         calls.insert(
                             format!("{}.{callee}", target.module_name()),
-                            plan.omitted[callee].clone(),
+                            plan.omitted(callee).clone(),
                         );
                     }
                     plan.slots()

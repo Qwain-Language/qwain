@@ -83,7 +83,7 @@ fn fixed() -> int:\n\treturn fee(1, 2, 3)\n";
 
 #[test]
 fn partial_index_never_suggests_that_a_change_is_safe() {
-    let source = "fn fee() -> int:\n\treturn fee()";
+    let source = "fn fee() -> int:\n\treturn fee() + false";
     let snap = Snapshot::parse("main.qw", &[("main.qw", source)]).unwrap();
     assert!(!snap.index().complete());
     assert!(snap
@@ -196,13 +196,55 @@ fn setup_assertions_and_changed_examples_invalidate_independently() {
 }
 
 #[test]
-fn a_new_call_cycle_in_a_skipped_branch_cannot_reuse_a_pass() {
+fn recursive_defaults_are_indexed_and_only_consumers_rerun() {
+    let src = "type Row:
+\tpoints: int = even(4)
+fn even(n: int) -> int:
+\tif n == 0:
+\t\treturn 1
+\treturn odd(n - 1)
+fn odd(n: int) -> int:
+\tif n == 0:
+\t\treturn 0
+\treturn even(n - 1)
+fn read() -> int:
+\texamples:
+\t\t() => 1
+\treturn Row().points
+fn explicit() -> int:
+\texamples:
+\t\t() => 3
+\treturn Row(points: 3).points";
+    let build = |text: &str| Snapshot::parse("main.qw", &[("main.qw", text)]).unwrap();
+    let original = build(src);
+    let index = original.index();
+    assert!(index.complete());
+    let affected = index.impact("main.odd", None).unwrap();
+    assert_eq!(affected.len(), 3);
+    assert_eq!(affected[2].chain, ["main.read", "main.even", "main.odd"]);
+    let mut session = TestSession::default();
+    compare(&mut session, &original, (2, 0, 0));
+    compare(&mut session, &original, (0, 2, 0));
+    compare(
+        &mut session,
+        &build(&src.replace("even(n - 1)", "even(n - 1) + 1")),
+        (1, 1, 1),
+    );
+    compare(&mut session, &original, (1, 1, 0));
+}
+
+#[test]
+fn a_recursive_callee_in_a_skipped_branch_is_rechecked_before_reuse() {
     let src="fn plus(x: int) -> int:\n\treturn x + 1\n\nfn sign(x: int) -> int:\n\texamples:\n\t\t0 => 0\n\tif x > 0:\n\t\treturn plus(x)\n\treturn 0\n";
     let build = |s: &str| Snapshot::parse("entry.qw", &[("entry.qw", s)]).unwrap();
     let mut session = TestSession::default();
     let original = build(src);
     compare(&mut session, &original, (1, 0, 0));
-    let broken = build(&src.replace("x + 1", "plus(x)"));
+    let recursive = build(&src.replace("x + 1", "plus(x)"));
+    let report = session.check(&recursive).unwrap();
+    assert_eq!(report[0].checked, ["sign"]);
+    assert_eq!(report[0].reused.len(), 1);
+    let broken = build(&src.replace("x + 1", "plus(x) + false"));
     assert!(broken.file("entry.qw").unwrap().test_typed_all().is_err());
     assert!(session.check(&broken).is_err());
     compare(&mut session, &original, (0, 1, 0));

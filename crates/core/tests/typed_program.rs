@@ -3,6 +3,16 @@ use qwain_core::script::{Script, Value::*};
 const CUP: &str = include_str!("../../../examples/quasimodo/tournament.qwain");
 
 #[test]
+fn tournament_draw_combines_generic_aggregation_defaults_and_recursion() {
+    let source = Script::parse(include_str!("../../../examples/bracket.qw")).unwrap();
+    assert_eq!(source.run(&[], |_| panic!()).unwrap(), "3");
+    assert_eq!(source.run_typed(&[], |_| panic!()).unwrap(), "3");
+    let rows = source.test_typed_all().unwrap();
+    assert_eq!(rows.len(), 9);
+    assert!(rows.iter().all(|row| row.passed()));
+}
+
+#[test]
 fn the_complete_tournament_uses_the_host_only_for_the_permitted_read() {
     let source = Script::parse(CUP).unwrap();
     let plan = source.typed_entry().unwrap();

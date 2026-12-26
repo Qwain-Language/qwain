@@ -167,12 +167,39 @@ impl Script {
             .records
             .values()
             .chain(self.variants.values().map(|(_, p)| p))
+            .chain(self.field_contracts.values())
         {
             for p in params {
                 self.validate_type(&p.ty)?;
             }
         }
+        for (ty, contracts) in &self.implements {
+            let fields = self.records.get(ty).ok_or("contract.record")?;
+            let mut seen = BTreeSet::new();
+            for key in contracts {
+                if !seen.insert(key) {
+                    return Err(format!("contract.duplicate {key}"));
+                }
+                let required = self
+                    .field_contracts
+                    .get(key)
+                    .ok_or_else(|| format!("contract.unknown {key}"))?;
+                for field in required {
+                    if !fields.iter().any(|p| {
+                        p.name == field.name
+                            && self.same_field_type(&p.ty, &field.ty, &mut BTreeSet::new())
+                    }) {
+                        return Err(format!("contract.field {ty}.{} @{key}", field.name));
+                    }
+                }
+            }
+        }
         for f in self.functions.values() {
+            if let Some(key) = &f.constraint {
+                if !self.field_contracts.contains_key(key) {
+                    return Err(format!("{} contract.unknown {key}", f.line));
+                }
+            }
             if f.aggregate && f.params.len() != 1 {
                 return Err(format!("{} agg.parameter", f.line));
             }
@@ -194,6 +221,42 @@ impl Script {
                 self.validate_type(ty)
                     .map_err(|e| format!("{} {e}", f.line))?;
             }
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_contract(&self, ty: &str, key: &str) -> Result<()> {
+        if self
+            .implements
+            .get(ty)
+            .is_some_and(|keys| keys.iter().any(|k| k == key))
+        {
+            Ok(())
+        } else {
+            Err(format!("contract.required {ty} @{key}"))
+        }
+    }
+
+    // Public entry points and ordinary calls both receive concrete values.
+    // Every occurrence of T in one call must refer to the same record.
+    pub(super) fn check_items<'a>(
+        &self,
+        f: &Function,
+        items: impl Iterator<Item = &'a Value>,
+    ) -> Result<()> {
+        let Some(key) = &f.constraint else {
+            return Ok(());
+        };
+        let mut item_type = None;
+        for v in items {
+            let Value::Record(ty, _) = v else {
+                return Err(format!("contract.required @{key}"));
+            };
+            self.require_contract(ty, key)?;
+            if item_type.replace(ty).is_some_and(|other| other != ty) {
+                return Err("type.generic_mismatch".into());
+            }
+            self.ensure(ty, v)?;
         }
         Ok(())
     }

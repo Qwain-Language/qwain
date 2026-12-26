@@ -174,3 +174,29 @@ fn domain_errors_are_skipped_and_answer_respects_declared_range() {
     let d = left.confirm(&right, &q, 6).unwrap();
     checked(&d.candidate.unwrap().1);
 }
+
+#[test]
+fn while_conditions_contribute_thresholds_to_the_same_search_budget() {
+    let source = "fn fee(n: int) -> int:\n\texamples:\n\t\t80 => 0\n\twhile n >= 50 limit 1:\n\t\treturn 0\n\treturn 5";
+    let left = checked(source);
+    let right = checked(&source.replace(">=", ">"));
+    assert_eq!(
+        left.distinguish(&right, "fee").unwrap().example(),
+        "50 => ?"
+    );
+}
+
+#[test]
+fn a_missed_square_root_is_not_evidence_of_equivalence() {
+    let source = "fn square(n: int) -> int:\n\texamples:\n\t\t0 => 0\n\tif n * n == 49:\n\t\treturn 1\n\treturn 0";
+    let left = checked(source);
+    let right = checked(&source.replace("return 1", "return 2"));
+    assert_eq!(
+        left.distinguish(&right, "square").unwrap_err(),
+        "behavior.no_witness"
+    );
+    assert_ne!(
+        left.call("square", vec![Value::Int(7)]).unwrap(),
+        right.call("square", vec![Value::Int(7)]).unwrap()
+    );
+}

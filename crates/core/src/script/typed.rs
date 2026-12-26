@@ -16,6 +16,8 @@ mod run;
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Type {
     Unit,
+    /// Opaque inside an aggregate. A call binds T to its list's element type.
+    Parameter,
     Int,
     Bool,
     Str,
@@ -63,8 +65,21 @@ pub enum Action {
     Eval(TypedExpr),
     If(TypedExpr, Vec<Instruction>, Vec<Instruction>),
     For(Vec<usize>, Vec<TypedExpr>, Vec<Instruction>),
+    While(Box<Loop>),
+    Break(Option<TypedExpr>),
+    Continue,
     /// Consume an aggregate's input slot once and bind each element in its own scope.
     Each(usize, usize, Vec<Instruction>),
+}
+
+#[derive(Debug)]
+pub struct Loop {
+    pub pattern: Option<Test>,
+    pub test: TypedExpr,
+    pub limit: Option<TypedExpr>,
+    pub body: Vec<Instruction>,
+    pub otherwise: Vec<Instruction>,
+    pub destination: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -118,10 +133,15 @@ pub enum Node {
     Wrap(bool, Box<TypedExpr>),
     Split(Box<TypedExpr>, Box<TypedExpr>),
     ParseInt(Box<TypedExpr>),
+    IntSum(Vec<TypedExpr>),
     Get(Box<TypedExpr>, Box<TypedExpr>),
     Contains(Box<TypedExpr>, Box<TypedExpr>, bool),
     DictFor(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>),
     Field(Box<TypedExpr>, usize),
+    ContractField(Box<TypedExpr>, String),
+    Present(Box<TypedExpr>),
+    Absent,
+    StrSum(Vec<TypedExpr>),
     Each(String, Box<TypedExpr>),
     TryEach(String, Box<TypedExpr>),
     Count(Box<TypedExpr>),
@@ -140,20 +160,37 @@ pub enum Node {
     Match(Box<TypedExpr>, Vec<(Value, TypedExpr)>, Box<TypedExpr>),
 }
 
+/// A handle to one definition in an immutable graph. Edges are indices, so
+/// recursive functions share code without forming ownership cycles.
+#[derive(Clone)]
 pub struct TypedFunction<'a> {
+    graph: Arc<[Plan<'a>]>,
+    index: usize,
+}
+
+struct Plan<'a> {
     script: &'a Script,
-    name: String,
+    name: &'a str,
     line: usize,
     slots: Vec<Slot>,
     defaults: Vec<Option<TypedExpr>>,
+    constructors: BTreeMap<String, FieldDefaults>,
     result_slot: usize,
+    first_slot: Option<usize>,
     receiver: Option<Receiver>,
     body: Vec<Instruction>,
     contracts: Vec<TypedExpr>,
-    callees: BTreeMap<String, Arc<TypedFunction<'a>>>,
+    callees: BTreeMap<String, usize>,
     // Union across all direct calls, including named arguments and each.
-    pub(super) omitted: BTreeMap<String, BTreeSet<String>>,
+    omitted: BTreeMap<String, BTreeSet<String>>,
     call_depth: usize,
+}
+
+#[derive(Debug, Default)]
+struct FieldDefaults {
+    // Field slots come first. Comprehensions may need additional local slots.
+    slots: Vec<Slot>,
+    values: BTreeMap<usize, TypedExpr>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -165,47 +202,68 @@ struct Receiver {
 
 impl std::fmt::Debug for TypedFunction<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let plan = self.plan();
         f.debug_struct("TypedFunction")
-            .field("name", &self.name)
-            .field("line", &self.line)
-            .field("slots", &self.slots)
-            .field("defaults", &self.defaults)
-            .field("result_slot", &self.result_slot)
-            .field("body", &self.body)
-            .field("contracts", &self.contracts)
-            .field("callees", &self.callees.keys())
+            .field("name", &plan.name)
+            .field("line", &plan.line)
+            .field("slots", &plan.slots)
+            .field("defaults", &plan.defaults)
+            .field("result_slot", &plan.result_slot)
+            .field("body", &plan.body)
+            .field("contracts", &plan.contracts)
+            .field("callees", &plan.callees.keys())
             .finish()
     }
 }
 
-impl TypedFunction<'_> {
-    pub fn module_name(&self) -> &str {
-        self.script.module_name()
+impl<'a> TypedFunction<'a> {
+    fn plan(&self) -> &Plan<'a> {
+        &self.graph[self.index]
     }
 
-    pub fn name(&self) -> &str {
-        &self.name
+    pub fn module_name(&self) -> &'a str {
+        self.plan().script.module_name()
+    }
+
+    pub fn name(&self) -> &'a str {
+        self.plan().name
     }
 
     pub fn slots(&self) -> &[Slot] {
-        &self.slots
+        &self.plan().slots
     }
 
     pub fn result_slot(&self) -> usize {
-        self.result_slot
+        self.plan().result_slot
     }
 
     pub fn instructions(&self) -> &[Instruction] {
-        &self.body
+        &self.plan().body
     }
 
     pub fn contracts(&self) -> &[TypedExpr] {
-        &self.contracts
+        &self.plan().contracts
     }
 
-    pub fn callees(&self) -> impl Iterator<Item = &TypedFunction<'_>> {
-        self.callees.values().map(Arc::as_ref)
+    pub(super) fn omitted(&self, name: &str) -> &BTreeSet<String> {
+        &self.plan().omitted[name]
     }
+
+    /// Direct calls in name order. A recursive edge can refer to this function.
+    pub fn callees(&self) -> impl Iterator<Item = Self> + '_ {
+        self.plan().callees.values().map(|&index| Self {
+            graph: Arc::clone(&self.graph),
+            index,
+        })
+    }
+}
+
+// A field contract is a static promise about every possible implementation.
+// Check the body once against the declared fields even on the source path.
+pub(super) fn check_contract_body(script: &Script, f: &Function) -> Result<()> {
+    Lower::function(script, f)
+        .map(|_| ())
+        .map_err(|e| located(f.line, e))
 }
 
 impl Script {
@@ -226,7 +284,7 @@ impl Script {
             .get(name)
             .ok_or_else(|| format!("name.unknown_function {name}"))?;
         if (function.aggregate
-            && (function.params[0].ty == "T"
+            && (function.standard && function.generic_item
                 || function.params[0].default.is_some()
                 || name.contains('.')))
             || !function.effects.is_empty()
@@ -242,7 +300,7 @@ impl Script {
     }
 }
 
-// A concrete aggregate accepts a list at the call site. Only its `each`
+// An aggregate accepts a list at the call site. Only its `each`
 // block binds the item parameter. The synthetic slot cannot shadow source names.
 const AGGREGATE_INPUT: &str = "$items";
 
@@ -271,7 +329,47 @@ fn located(line: usize, error: String) -> String {
 impl Type {
     // Ranges affect runtime membership, not the set of available operations.
     fn declared(script: &Script, name: &str) -> Result<Self> {
+        Self::with_item(script, name, None)
+    }
+
+    fn with_item(script: &Script, name: &str, item: Option<&Type>) -> Result<Self> {
+        // Repeated occurrences of T or tuple aliases can multiply the expanded
+        // type at every nesting level. Bound one expansion by the source limit.
+        let mut remaining = crate::MAX_SOURCE;
+        Self::expand(script, name, item, &mut remaining)
+    }
+
+    fn charge_shape(&self, remaining: &mut usize) -> Result<()> {
+        *remaining = remaining.checked_sub(1).ok_or("limit.type_size")?;
+        match self {
+            Self::List(t) | Self::Dict(t) | Self::Option(t) => t.charge_shape(remaining)?,
+            Self::Result(ok, err) => {
+                ok.charge_shape(remaining)?;
+                err.charge_shape(remaining)?;
+            }
+            Self::Tuple(fields) => {
+                for field in fields {
+                    field.charge_shape(remaining)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn expand(
+        script: &Script,
+        name: &str,
+        item: Option<&Type>,
+        remaining: &mut usize,
+    ) -> Result<Self> {
         let ty = script.resolve_alias(name);
+        if ty == "T" {
+            let item = item.ok_or("typed.unsupported_type T")?;
+            item.charge_shape(remaining)?;
+            return Ok(item.clone());
+        }
+        *remaining = remaining.checked_sub(1).ok_or("limit.type_size")?;
         match ty {
             "Unit" => Ok(Self::Unit),
             "int" => Ok(Self::Int),
@@ -280,15 +378,15 @@ impl Type {
             _ if ty.starts_with("int in ") => Ok(Self::Int),
             _ => {
                 if let Some((kind, parts)) = super::types::components(ty) {
-                    let part = |t| Self::declared(script, t).map(Box::new);
+                    let mut part = |t| Self::expand(script, t, item, remaining).map(Box::new);
                     return match (kind, parts.as_slice()) {
                         ("Tuple", fields) => Ok(Self::Tuple(
                             fields
                                 .iter()
-                                .map(|t| Self::declared(script, t))
+                                .map(|t| Self::expand(script, t, item, remaining))
                                 .collect::<Result<_>>()?,
                         )),
-                        ("List", [t]) => Self::declared(script, t)?.list(),
+                        ("List", [t]) => Self::expand(script, t, item, remaining)?.list(),
                         ("Dict", ["str", t]) => Ok(Self::Dict(part(t)?)),
                         ("Option", [t]) => Ok(Self::Option(part(t)?)),
                         ("Result", [a, b]) => Ok(Self::Result(part(a)?, part(b)?)),
@@ -362,11 +460,15 @@ impl TypedExpr {
 struct Lower<'a> {
     script: &'a Script,
     aggregate_item: Option<String>,
+    type_parameter: Option<Type>,
+    constraint: Option<&'a str>,
+    break_type: Option<Type>,
     result: Type,
     receiver: Option<Receiver>,
     slots: Vec<Slot>,
     scopes: Vec<BTreeMap<String, usize>>,
     dependencies: BTreeMap<String, BTreeSet<String>>,
+    pending_fields: BTreeSet<(String, usize)>,
 }
 
 impl<'a> Lower<'a> {
@@ -382,19 +484,24 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn function(script: &'a Script, f: &Function) -> Result<TypedFunction<'a>> {
+    fn function(script: &'a Script, f: &'a Function) -> Result<Plan<'a>> {
+        let type_parameter = f.generic_item.then_some(Type::Parameter);
         let mut lower = Self {
             script,
             aggregate_item: f.aggregate.then(|| f.params[0].name.clone()),
-            result: Type::declared(script, &f.result)?,
+            result: Type::with_item(script, &f.result, type_parameter.as_ref())?,
+            type_parameter,
+            constraint: f.constraint.as_deref(),
+            break_type: None,
             receiver: None,
             slots: Vec::new(),
             scopes: vec![BTreeMap::new()],
             dependencies: BTreeMap::new(),
+            pending_fields: BTreeSet::new(),
         };
         let mut defaults = Vec::with_capacity(f.params.len());
         for p in f.typed_params().iter() {
-            let ty = Type::declared(script, &p.ty)?;
+            let ty = lower.annotation(&p.ty)?;
             // A default can only refer to earlier parameters.
             defaults.push(
                 p.default
@@ -437,24 +544,44 @@ impl<'a> Lower<'a> {
             lower.scopes[0].insert("self".into(), receiver.before);
         }
 
+        let first_slot = if f.aggregate {
+            let item = lower.annotation(&f.params[0].ty)?;
+            let ty = if f.empty_none {
+                lower.result = lower.annotation(f.body_result())?;
+                item
+            } else {
+                Type::Option(Box::new(item))
+            };
+            Some(lower.bind("first", ty, None, false)?)
+        } else {
+            None
+        };
         let (body, returns) = lower.block(&f.body)?;
         if !returns {
             return Err(format!("typed.missing_return {}", f.name));
         }
-        Ok(TypedFunction {
+        let slots = std::mem::take(&mut lower.slots);
+        let constructors = lower.field_defaults()?;
+        Ok(Plan {
             script,
-            name: f.name.clone(),
+            name: &f.name,
             line: f.line,
-            slots: lower.slots,
+            slots,
+            constructors,
             defaults,
             result_slot,
+            first_slot,
             receiver: lower.receiver,
             body,
             contracts,
             callees: BTreeMap::new(),
             omitted: lower.dependencies,
-            call_depth: 1,
+            call_depth: 0,
         })
+    }
+
+    fn annotation(&self, name: &str) -> Result<Type> {
+        Type::with_item(self.script, name, self.type_parameter.as_ref())
     }
 
     fn bind(
@@ -521,7 +648,7 @@ impl<'a> Lower<'a> {
                 fallback: None,
             } => {
                 let init = if let Some(t) = ty {
-                    self.expr_as(value, &Type::declared(self.script, t)?)?
+                    self.expr_as(value, &self.annotation(t)?)?
                 } else {
                     self.expr(value)?
                 };
@@ -545,14 +672,21 @@ impl<'a> Lower<'a> {
                 Action::Store(slot, init)
             }
             Stmt::BindBlock(name, declared, body) => {
-                let ty = Type::declared(self.script, declared)?;
+                let ty = self.annotation(declared)?;
+                if let [Statement {
+                    kind: Stmt::While(spec),
+                    ..
+                }] = body.as_slice()
+                {
+                    return Ok((self.while_loop(spec, Some((name, declared, ty)))?, false));
+                }
                 let init = match body.as_slice() {
                     [Statement {
                         kind: Stmt::Fields(fields),
                         line,
                     }] => {
                         let (ty, kind) = self
-                            .call(self.script.resolve_alias(declared), fields)
+                            .call(self.script.resolve_alias(declared), fields, None)
                             .map_err(|e| located(*line, e))?;
                         TypedExpr {
                             ty,
@@ -611,6 +745,13 @@ impl<'a> Lower<'a> {
                 let (no, b) = self.nested(no)?;
                 return Ok((Action::If(test, yes, no), a && b));
             }
+            Stmt::While(spec) => self.while_loop(spec, None)?,
+            Stmt::Break(None) => Action::Break(None),
+            Stmt::Break(Some(e)) => {
+                let ty = self.break_type.clone().ok_or("loop.break_value")?;
+                Action::Break(Some(self.expr_as(e, &ty)?))
+            }
+            Stmt::Continue => Action::Continue,
             Stmt::For(names, sources, body) => self.for_loop(names, sources, body)?,
             Stmt::Each(body) => {
                 let item = self.aggregate_item.clone().ok_or("typed.aggregate")?;
@@ -625,6 +766,56 @@ impl<'a> Lower<'a> {
             _ => return Err("typed.statement".into()),
         };
         Ok((action, false))
+    }
+
+    fn while_loop(
+        &mut self,
+        spec: &super::While,
+        binding: Option<(&str, &str, Type)>,
+    ) -> Result<Action> {
+        let limit = spec
+            .limit
+            .as_ref()
+            .map(|e| self.expr_as(e, &Type::Int))
+            .transpose()?;
+        let test = self.expr(&spec.test)?;
+        self.scopes.push(BTreeMap::new());
+        let pattern = spec
+            .pattern
+            .as_ref()
+            .map(|p| self.pattern(&test.ty, p))
+            .transpose()?;
+        if pattern.is_none() && test.ty != Type::Bool {
+            return Err("type.expected_bool".into());
+        }
+        let outer = std::mem::replace(
+            &mut self.break_type,
+            binding.as_ref().map(|(_, _, ty)| ty.clone()),
+        );
+        let (body, _) = self.block(&spec.body)?;
+        self.break_type = outer;
+        self.scopes.pop();
+        let (destination, otherwise) = if let Some((name, declared, ty)) = binding {
+            let init = self.initializer(&spec.otherwise, ty.clone())?;
+            let slot = self.bind(name, ty, Some(declared), false)?;
+            (
+                Some(slot),
+                vec![Instruction {
+                    line: spec.otherwise[0].line,
+                    kind: Action::Store(slot, init),
+                }],
+            )
+        } else {
+            (None, self.nested(&spec.otherwise)?.0)
+        };
+        Ok(Action::While(Box::new(Loop {
+            pattern,
+            test,
+            limit,
+            body,
+            otherwise,
+            destination,
+        })))
     }
 
     fn for_loop(&mut self, names: &[String], sources: &[Expr], body: &Block) -> Result<Action> {
@@ -712,6 +903,10 @@ impl<'a> Lower<'a> {
     }
 
     fn expr(&mut self, e: &Expr) -> Result<TypedExpr> {
+        self.expr_with(e, None)
+    }
+
+    fn expr_with(&mut self, e: &Expr, expected: Option<&Type>) -> Result<TypedExpr> {
         use Type::{Bool, Int, Str};
         let (ty, kind) = match e {
             Expr::Group(inner) => return self.expr(inner),
@@ -736,18 +931,9 @@ impl<'a> Lower<'a> {
             Expr::Str(s) if s.contains(['{', '}']) => (Str, self.template(s)?),
             Expr::Str(s) => (Str, Node::Constant(Value::Str(s.clone()))),
             Expr::Name(n) if self.script.variants.contains_key(n) && self.resolve(n).is_err() => {
-                self.call(n, &[])?
+                self.call(n, &[], None)?
             }
-            Expr::Cast(raw, t) if t == "str" => (Str, self.text_cast(raw)?),
-            Expr::Cast(raw, t)
-                if t == "int"
-                    && !matches!(&**raw, Expr::Binary(_, op, _) if matches!(op.as_str(),"+"|"-")) =>
-            {
-                (
-                    Type::Result(Box::new(Int), Box::new(Type::BuiltinError("decimal"))),
-                    Node::ParseInt(self.checked(raw, Str)?),
-                )
-            }
+            Expr::Cast(raw, t) if matches!(t.as_str(), "int" | "str") => self.cast(raw, t)?,
             Expr::DictFor(names, sources, key, value) => {
                 let (slots, sources) = self.iteration(names, sources)?;
                 let key = self.checked(key, Str)?;
@@ -783,6 +969,18 @@ impl<'a> Lower<'a> {
             }
             Expr::Field(base, name) => {
                 let base = self.expr(base)?;
+                if base.ty == Type::Parameter {
+                    let key = self.constraint.ok_or("typed.field")?;
+                    let field = self.script.field_contracts[key]
+                        .iter()
+                        .find(|f| f.name == *name)
+                        .ok_or_else(|| format!("contract.unknown_field {key}.{name}"))?;
+                    return Ok(TypedExpr {
+                        ty: Type::declared(self.script, &field.ty)?,
+                        kind: Node::ContractField(Box::new(base), name.clone()),
+                        line: None,
+                    });
+                }
                 let Type::Record(id) = base.ty else {
                     return Err("typed.field".into());
                 };
@@ -802,8 +1000,15 @@ impl<'a> Lower<'a> {
                     Node::Field(Box::new(base), index),
                 )
             }
-            Expr::Each(name, source) => self.each(name, source)?,
+            Expr::Each(name, source) => self.each(name, source, expected)?,
             Expr::Call(callee, args) => match (callee.as_ref(), args.as_slice()) {
+                (Expr::Name(name), [Arg::Pos(value)]) if name == "Some" => {
+                    let inner = self.expr(value)?;
+                    (
+                        Type::Option(Box::new(inner.ty.clone())),
+                        Node::Present(Box::new(inner)),
+                    )
+                }
                 (Expr::Name(name), [Arg::Pos(list)])
                     if name == "count"
                         && self
@@ -826,7 +1031,7 @@ impl<'a> Lower<'a> {
                         Node::Split(self.checked(raw, Str)?, self.checked(sep, Str)?),
                     )
                 }
-                (Expr::Name(name), args) => self.call(name, args)?,
+                (Expr::Name(name), args) => self.call(name, args, expected)?,
                 (Expr::Field(base, method), [Arg::Pos(arg)]) if matches!(&**base,Expr::Field(root,service) if matches!(&**root,Expr::Name(n) if n=="runtime") && service!="args") => {
                     self.runtime(base, method, arg)?
                 }
@@ -902,7 +1107,7 @@ impl<'a> Lower<'a> {
                     if !matches!(left.ty, Int | Str) && !matches!(op, Operator::Eq | Operator::Ne) {
                         return Err("typed.comparison".into());
                     }
-                    rest.push((op, self.expr(rhs)?.expect(left.ty.clone())?));
+                    rest.push((op, self.expr_as(rhs, &left.ty)?));
                 }
                 (Bool, Node::Compare(Box::new(left), rest))
             }
@@ -1053,7 +1258,10 @@ mod tests {
             "fn f(x: List[int]) -> str:\n\treturn x -> str",
             "type.expected_scalar",
         );
-        reject("fn f(x: int) -> int:\n\treturn f(x)", "typed.call");
+        reject(
+            "fn f(x: int) -> int:\n\treturn f(x) + false",
+            "typed.expected Int",
+        );
         let script = Script::parse("fn count(xs: List[int]) -> int:\n\treturn 999\nfn f(xs: List[int]) -> int:\n\treturn count(xs)").unwrap();
         let plan = script.typed("f").unwrap();
         assert_eq!(plan.callees().next().unwrap().name(), "count");

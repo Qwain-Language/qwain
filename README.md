@@ -3,26 +3,11 @@
     <source media="(prefers-color-scheme: dark)" srcset="assets/brand/Qwain-on-dark.svg">
     <img alt="Qwain" src="assets/brand/Qwain-on-light.svg" width="246">
   </picture>
-  <br>
-  <em>Quiet by design.</em>
 </p>
 
-<p align="center">
-  <a href="#try-it">Try it</a> &nbsp;·&nbsp;
-  <a href="docs/quickstart.md">First program</a> &nbsp;·&nbsp;
-  <a href="docs/why.md">Why did it cost $5?</a> &nbsp;·&nbsp;
-  <a href="editors/vscode/README.md">VS Code</a> &nbsp;·&nbsp;
-  <a href="editors/lsp/README.md">Language server</a> &nbsp;·&nbsp;
-  <a href="#where-the-agent-fits">Agent edits</a> &nbsp;·&nbsp;
-  <a href="#read-a-program">Programs</a> &nbsp;·&nbsp;
-  <a href="#preview-notes">Preview notes</a>
-</p>
+**Qwain** is an experimental programming language that looks for inputs where two versions of a function disagree and turns your answer into a test.
 
-**Qwain** (pronounced *kwayn*) is an experimental programming language. When an AI agent proposes a change that passes every test, Qwain can look for a case the tests missed. You decide what should happen, and your answer becomes the next test.
-
-## Who pays for shipping?
-
-A shop charges five dollars for shipping and waives the fee on large orders. Two orders double as tests in [cart.qw](examples/shop/cart.qw).
+A shop charges $5 for shipping. An AI agent deletes one character in [cart.qw](examples/shop/cart.qw).
 
 ```text
 fn shipping(total: int) -> int:
@@ -35,73 +20,64 @@ fn shipping(total: int) -> int:
 	return 5
 ```
 
-Here's the [entire patch](examples/shop/edit.qw).
-
 ```diff
 -    if total >= 50:
 +    if total > 50:
 ```
 
-Both versions pass. Would you merge it?
+**Both versions pass. Would you merge it?**
 
-## Try it
+From `examples/shop`, compare the original with [the proposed edit](examples/shop/edit.qw).
 
-[Download preview.4 for Windows or Linux](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.4). Both the CLI archive and the editor kit include [a league with two seasons](docs/projects.md). Raise this year's passing score from 70 to 75. Which of the seven examples need another run? Qwain reruns four and keeps the other three results.
-
-For VS Code or LSP, choose the editor kit. It includes the CLI and the extension. Open `examples/league` and follow `current` from `main.qw` to the rule in `cup/round.qwain`.
-
-To try the shipping example above, start at the repository root with a recent stable Rust toolchain. Cargo builds the CLI on the first run. This review runs offline, without a model.
-
-```sh
-cd examples/shop
-cargo run -q --frozen -- distinguish cart.qw edit.qw shipping --out ask
-```
-
-```text
+```console
+$ qwain distinguish cart.qw edit.qw shipping --out ask
 shipping(50) => ?
 ```
 
-The sign in the window says **“Free shipping on orders of $50 or more.”** Tell Qwain the fee is zero.
+The sign in the window says **“Free shipping on orders of $50 or more.”** The fee is `0`.
 
 ```sh
-cargo run -q --frozen -- confirm cart.qw edit.qw ask 0 --out review
-cargo run -q --frozen -- test review/candidate.qw --typed
+qwain confirm cart.qw edit.qw ask 0 --out review
+```
+
+Qwain keeps `>=` and adds **`50 => 0`** to the examples in `review/candidate.qw`.
+
+## Try it
+
+[Download the preview.5 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.5) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
+
+To install the CLI and VS Code extension together, run one command from the unpacked **editor kit**.
+
+| Windows PowerShell | Linux |
+| --- | --- |
+| `.\qwain.exe install --vscode` | `./qwain install --vscode` |
+
+For the CLI alone, leave off `--vscode`. [Check your PATH and connect the editor](docs/quickstart.md#install-a-local-build). Then open `examples/shop` and run `distinguish` and `confirm` as shown above.
+
+Use a fresh directory for each `--out`. Both input files stay untouched. Check the saved candidate with both interpreters.
+
+```sh
+qwain test review/candidate.qw --typed
 ```
 
 ```text
 3/3 examples passed
 ```
 
-Open `review/candidate.qw`. Qwain kept the original comparison. The store's promise is now part of the function.
+### What if both versions are wrong?
 
-```diff
-     examples:
-         35 => 5
-         80 => 0
-+        50 => 0
-```
-
-<details>
-<summary><strong>What if both versions are wrong?</strong></summary>
-
-Stay in `examples/shop`. Suppose the shop charges three dollars on a $50 order.
+Suppose a $50 order costs **$3** to ship. Neither rule fits. Qwain saves `50 => 3` in `reduced/requirements.qw`, writes no candidate and exits with status 1. Try it with the same question.
 
 ```sh
-cargo run -q --frozen -- confirm cart.qw edit.qw ask 3 --out reduced
+qwain confirm cart.qw edit.qw ask 3 --out reduced
 ```
-
-Expect a nonzero exit. Qwain saves `50 => 3` in `reduced/requirements.qw`. Neither version satisfies that rule, so there's no candidate to merge.
-
-</details>
-
-Each `--out` needs a new directory. Your two input files stay untouched.
 
 ## Where the agent fits
 
 From `examples/shop`, take a snapshot and list the expressions an editor or agent can change.
 
 ```sh
-cargo run -q --frozen -- targets cart.qw --out map
+qwain targets cart.qw --out map
 ```
 
 ```text
@@ -119,67 +95,23 @@ An agent can describe the change in one line.
 Pass those two values to the CLI to recreate the edit.
 
 ```sh
-cargo run -q --frozen -- replace cart.qw e1 "total > 50" --snapshot map --out patch
+qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 ```
 
 `patch/candidate.qw` now matches `edit.qw`. For this snapshot, `e1` has to be a `bool`. Change the source and Qwain will reject the stale edit. Both commands accept `--json`.
 
-## Read a program
+## Explore Qwain
 
-The [call graph analyzer](examples/impact/main.qw) is written in Qwain. Try it on its own source. If you change [`graph.routes`](examples/impact/graph.qw), which functions should you review?
+Write [your first program](docs/quickstart.md) or see [how Qwain explains a shipping charge](docs/why.md). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 
-Start at the repository root. A Rust helper writes direct calls to `self.txt`. Qwain follows them backwards. Use a fresh filename for each run.
+[Browse the example programs](examples/README.md)
 
-```sh
-cd examples/impact
-cargo run -q --frozen --example export_calls -- main.qw self.txt graph.qw
-cargo run -q --frozen -- run main.qw --typed --module graph.qw self.txt graph.routes
-```
+## Preview limits
 
-```text
-graph.routes calls: -
-Review: inspect -> graph.routes
-Review: main -> inspect -> graph.routes
-Unreachable from main: -
-```
+- Start with `qwain run` and `qwain test`. Use `test --typed` to compare results and receiver state across both interpreters. `run --typed` runs only the typed interpreter, which [supports a subset](docs/quickstart.md#which-command-should-i-use).
+- `distinguish` tries up to 256 probes. [A search can miss a real difference](docs/quickstart.md#what-can-the-search-miss). Agents can replace selected single-line expressions. The syntax and JSON formats can change.
 
-Start with `inspect`. It's the only function that calls `graph.routes` directly. Then check what `main` prints.
-
-| Start with | Look for |
-| --- | --- |
-| [A warehouse](examples/warehouse.qw) | Reserving three items changes two fields. The examples check both balances and the receipt. |
-| [Player registration](examples/records.qw) | `Player(..person, +team, +score)` copies a person's details. If `Person` ever gains a `score` field, Qwain flags the conflict at `+score`. |
-| [A tournament](examples/quasimodo/tournament.qwain) | Follow an appeal from a [score sheet](examples/quasimodo/cup.txt) to the [final standings](examples/quasimodo/expected.txt). The reports are in Russian. |
-| [The standard library](std) | See how Qwain implements an aggregate in [stats.qw](std/stats.qw). |
-
-<details>
-<summary>Run the warehouse checks and the tournament</summary>
-
-Start at the repository root.
-
-```sh
-cargo run -q --frozen -- test examples/warehouse.qw --typed
-cd examples/quasimodo
-cargo run -q --frozen -- run tournament.qwain --typed --allow-read cup.txt -- cup.txt
-```
-
-</details>
-
-### Which callers rely on a default?
-
-The league raises its passing score. [This year's invitation](examples/league/main.qw) depends on the new threshold. [Last year's round](examples/league/cup/round.qwain) passes 70 explicitly. Build the current source and open `examples/league`. Run `qwain project --list` to see the two programs in [qwain.toml](examples/league/qwain.toml). Start `qwain project --test --session`. Change the default from 70 to 75, save and press Enter. Four examples run again. Three keep their passing results. [Which three?](docs/projects.md#check-only-what-changed)
-
-## Preview notes
-
-[Qwain Core](crates/core/src/script.rs) and the [CLI](crates/cli/src/main.rs) are written in Rust. This preview was tested with Rust 1.91.1. Run `cargo test --workspace --frozen` from the repository root to check the build.
-
-- `test --typed` compares results and object state across two interpreters. `run --typed` uses the typed interpreter alone. It supports a subset of Qwain.
-- Editing covers selected single-line expressions. The search for a distinguishing input is bounded. It can miss a difference.
-- Run trusted programs locally. Execution limits and file permissions do not provide a sandbox. Syntax and tool formats can change.
-- `qwain run FILE PATH` passes the path to the program and grants read access to that file. Use `qwain run FILE -- ARG` to pass an argument without granting access. For an explicit grant, use `--allow-read PATH`.
-- A focused explanation filters events. JSON can still include the full input, output and receiver state. Check the report before sharing it with an agent.
-
-Found a case Qwain missed? Share the two smallest functions that reproduce it, the command you ran and an input where they disagree. Remove private data first.
+**Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants read access to that file. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. Check JSON reports for private inputs and object state before sharing them.
 
 ## License and credits
 

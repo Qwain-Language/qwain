@@ -207,10 +207,15 @@ fn function(header: &str, line: usize, mut body: &[Line], standard: bool) -> Res
     let (left, result) = block::cut(sig, "->").ok_or("syntax.result_type")?;
     let pos = left.find('(').ok_or("syntax.parameters")?;
     let fname = left[..pos].trim();
-    let fname = if aggregate {
-        fname.strip_suffix("[T]").unwrap_or(fname)
+    let (fname, generic, constraint) = if let Some((base, param)) = fname.split_once('[') {
+        let param = param.strip_suffix(']').ok_or("syntax.generic")?;
+        let bound = match param {
+            "T" if aggregate => None,
+            _ => Some(name(param.strip_prefix("T @").ok_or("syntax.generic")?)?),
+        };
+        (base, true, bound)
     } else {
-        fname
+        (fname, false, None)
     };
     let (owner, simple) = fname
         .split_once('.')
@@ -220,6 +225,14 @@ fn function(header: &str, line: usize, mut body: &[Line], standard: bool) -> Res
     }
     name(simple.strip_suffix('!').unwrap_or(simple))?;
     let params = params(tuple_items(left[pos..].trim())?.into_iter(), line)?;
+    if generic
+        && (owner.is_some()
+            || fname.ends_with('!')
+            || params.is_empty()
+            || params.iter().any(|p| p.ty != "T" || p.default.is_some()))
+    {
+        return Err("syntax.generic".into());
+    }
     let (ret, effects) = if let Some((ret, uses)) = result.split_once(" uses ") {
         let actions = uses
             .trim()
@@ -260,6 +273,11 @@ fn function(header: &str, line: usize, mut body: &[Line], standard: bool) -> Res
     if body.first().is_none_or(|r| r.depth != 1) {
         return Err("syntax.body".into());
     }
+    let (ret, empty_none) = match ret.trim().strip_suffix(" else None") {
+        Some(ty) if aggregate => (format!("Option[{}]", ty.trim()), true),
+        Some(_) => return Err("agg.outside".into()),
+        None => (ret.trim().to_owned(), false),
+    };
     let mut cases = vec![];
     if body[0].text == "examples:" {
         let example_lines = take_nested(&mut body);
@@ -274,8 +292,11 @@ fn function(header: &str, line: usize, mut body: &[Line], standard: bool) -> Res
     Ok(Function {
         line,
         name: fname.into(),
+        generic_item: generic,
+        constraint,
+        empty_none,
         params,
-        result: ret.trim().to_owned(),
+        result: ret,
         effects,
         contracts,
         examples: cases,
@@ -299,7 +320,7 @@ fn declare(
     } else {
         (name(header.strip_suffix(':').ok_or("syntax.type")?)?, None)
     };
-    if script.imports.contains_key(&ty) {
+    if script.imports.contains_key(&ty) || script.field_contracts.contains_key(&ty) {
         return Err(format!("import.conflict {ty}"));
     }
     if script.records.contains_key(&ty)
@@ -387,7 +408,46 @@ pub(super) fn module(
             return Err(format!("{} syntax.indent", row.no));
         }
         let header = row.text.strip_prefix("pub ").unwrap_or(&row.text);
+        if let Some(c) = header.strip_prefix("contract ") {
+            if library || header != row.text {
+                return Err(format!("{} module.unsupported_contract", row.no));
+            }
+            let key = name(c.strip_suffix(':').ok_or("syntax.contract")?)?;
+            let body = &group[1..];
+            if body.is_empty() || body.iter().any(|r| r.depth != 1) {
+                return Err(format!("{} syntax.contract", row.no));
+            }
+            let fields = params(body.iter().map(|r| r.text.as_str()), row.no)?;
+            if fields.iter().any(|p| p.default.is_some()) {
+                return Err(format!("{} contract.field_default", row.no));
+            }
+            if script.records.contains_key(&key)
+                || script.aliases.contains_key(&key)
+                || script.variants.values().any(|(ty, _)| ty == &key)
+                || script.field_contracts.insert(key.clone(), fields).is_some()
+            {
+                return Err(format!("{} name.duplicate_type {key}", row.no));
+            }
+            continue;
+        }
         if let Some(t) = header.strip_prefix("type ") {
+            let plain;
+            let t = if let Some((ty, contracts)) = t.split_once(" @") {
+                if library {
+                    return Err(format!("{} module.unsupported_contract", row.no));
+                }
+                let keys = contracts
+                    .strip_suffix(':')
+                    .ok_or("syntax.type")?
+                    .split(" @")
+                    .map(name)
+                    .collect::<Result<Vec<_>>>()?;
+                script.implements.insert(name(ty)?, keys);
+                plain = format!("{ty}:");
+                &plain
+            } else {
+                t
+            };
             declare(
                 &mut script,
                 t,
@@ -452,6 +512,8 @@ fn standard(path: &str, line: usize) -> Result<Function> {
     const STATS: &str = include_str!("../../../../std/stats.qw");
     let (source, signature) = match path {
         "std.stats.count" => (STATS, "pub agg count["),
+        "std.stats.minimum" => (STATS, "pub agg minimum("),
+        "std.stats.maximum" => (STATS, "pub agg maximum("),
         "std.stats.sum" => (STATS, "pub agg sum("),
         "std.stats.product" => (STATS, "pub agg product("),
         "std.stats.any" => (STATS, "pub agg any("),

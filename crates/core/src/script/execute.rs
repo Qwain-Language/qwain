@@ -5,6 +5,16 @@ use super::*;
 pub(super) enum Flow {
     Next(Value),
     Return(Value, Fields),
+    Continue,
+    Break(Option<Value>),
+}
+
+pub(super) fn loop_limit(value: Option<Value>) -> Result<usize> {
+    match value {
+        None => Ok(usize::MAX),
+        Some(Value::Int(n)) if n >= 0 => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
+        _ => Err("type.expected int in 0..".into()),
+    }
 }
 
 pub(super) fn truth(v: &Value) -> Result<bool> {
@@ -188,7 +198,9 @@ impl Vm<'_> {
         match pat {
             Pattern::Wild => Ok(true),
             Pattern::Bind(k) => {
+                self.charge(v)?;
                 env.define(k, v.clone(), false, None)?;
+                self.remember(env, k);
                 Ok(true)
             }
             Pattern::Literal(e) => Ok(self.eval(e, env)? == *v),
@@ -290,7 +302,10 @@ impl Vm<'_> {
             }
             let flow = self.statement(&statement.kind, env)?;
             if let Some(g) = self.graph() {
-                g.end(matches!(&flow,Flow::Next(v) if *v!=Value::Unit) && index + 1 == block.len());
+                let result =
+                    matches!(&flow,Flow::Next(v) if *v!=Value::Unit) && index + 1 == block.len();
+                // A break can cross several nested blocks before the loop binds its value.
+                g.end(result || matches!(flow, Flow::Break(Some(_))));
             }
             match flow {
                 Flow::Next(v) => last = v,
@@ -456,6 +471,47 @@ impl Vm<'_> {
                 }
                 return Ok(flow);
             }
+            Stmt::Break(value) => {
+                let Some(e) = value else {
+                    return Ok(Flow::Break(None));
+                };
+                let result = self.eval(e, env)?;
+                self.observe_root(|| WhyAction::BlockValue, e, &result);
+                return Ok(Flow::Break(Some(result)));
+            }
+            Stmt::Continue => return Ok(Flow::Continue),
+            Stmt::While(spec) => {
+                let line = self.line;
+                let limit =
+                    loop_limit(spec.limit.as_ref().map(|e| self.eval(e, env)).transpose()?)?;
+                for _ in 0..limit {
+                    self.line = line;
+                    self.tick()?;
+                    let value = self.eval(&spec.test, env)?;
+                    env.push();
+                    let enter = match &spec.pattern {
+                        Some(pattern) => self.matches(pattern, &value, env)?,
+                        None => truth(&value)?,
+                    };
+                    self.observe_root(|| WhyAction::Branch, &spec.test, &Value::Bool(enter));
+                    if !enter {
+                        env.pop();
+                        break;
+                    }
+                    let control = self.graph().map(|g| g.push_control());
+                    let flow = self.block(&spec.body, env)?;
+                    env.pop();
+                    if let (Some(g), Some(old)) = (self.graph(), control) {
+                        g.restore_control(old);
+                    }
+                    match flow {
+                        Flow::Break(value) => return Ok(Flow::Next(value.unwrap_or(Value::Unit))),
+                        Flow::Return(..) => return Ok(flow),
+                        Flow::Next(_) | Flow::Continue => (),
+                    }
+                }
+                return self.nested(&spec.otherwise, env);
+            }
             Stmt::For(names, sources, body) => {
                 let mut out = Vec::new();
                 let rows = self.rows(sources, env)?;
@@ -475,7 +531,8 @@ impl Vm<'_> {
                     let flow = self.block(body, env)?;
                     env.pop();
                     match flow {
-                        Flow::Next(Value::Unit) => (),
+                        Flow::Break(None) => break,
+                        Flow::Continue | Flow::Next(Value::Unit) => (),
                         Flow::Next(v) => out.push(v),
                         _ => return Ok(flow),
                     }
@@ -498,8 +555,10 @@ impl Vm<'_> {
                     }
                     let flow = self.block(body, env)?;
                     env.pop();
-                    if matches!(flow, Flow::Return(..)) {
-                        return Ok(flow);
+                    match flow {
+                        Flow::Break(None) => break,
+                        Flow::Next(_) | Flow::Continue => (),
+                        _ => return Ok(flow),
                     }
                 }
                 if let (Some(g), Some(old)) = (self.graph(), control) {

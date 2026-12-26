@@ -77,6 +77,7 @@ def main():
         shutil.copyfile(binary, stage / binary.name)
         for name in (LSP, BRIDGE, "editors/lsp/README.md", "editors/vscode/README.md",
                      "LICENSE", "NOTICE", "TRADEMARKS.md", "examples/shop/boundary.qw",
+                     "examples/shop/cart.qw", "examples/countdown.qw", "examples/podium.qw", "examples/bracket.qw",
                      "examples/shop/checkout.qw", "examples/shop/edit.qw", "examples/warehouse.qw",
                      "examples/records.qw", "examples/total.qw", "docs/projects.md", "docs/why.md", "examples/league/main.qw",
                      "examples/league/history.qw", "examples/league/qwain.toml",
@@ -100,6 +101,12 @@ def main():
         verify(test / binary.name, cli_version)
         subprocess.run([test / binary.name, "test", "examples/records.qw", "--typed"], cwd=test, check=True)
         check_vsix(test / vsix.name)
+        # With no code launcher on PATH, fail before writing any user files.
+        probe = subprocess.run([test / binary.name, "install", "--vscode", "--no-path"],
+                               env=dict(os.environ, PATH="", HOME=str(tmp), LOCALAPPDATA=str(tmp)),
+                               cwd=tmp, capture_output=True, timeout=30)
+        if probe.returncode != 2 or b"Add the VS Code command" not in probe.stderr:
+            raise ValueError(f"Installer did not recognize the bundled VSIX: {probe!r}")
         # Test the extracted server and CLI without access to the source tree.
         shutil.copyfile(ROOT / "editors/lsp/server.test.cjs", test / "editors/lsp/server.test.cjs")
         subprocess.run(["node", "--test", "editors/lsp/server.test.cjs"], cwd=test, check=True,
