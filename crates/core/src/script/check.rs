@@ -1,0 +1,788 @@
+//! Resolve lexical names, callable signatures and permissions before execution.
+//! Result and argument values are checked separately at the typed VM boundaries.
+use super::*;
+use std::collections::BTreeSet;
+
+pub(super) fn check(script: &Script) -> Result<()> {
+    let empty = Scope {
+        script,
+        function: None,
+        locals: BTreeMap::new(),
+        here: BTreeSet::new(),
+    };
+    for fields in script
+        .records
+        .values()
+        .chain(script.variants.values().map(|(_, p)| p))
+    {
+        empty.clone().params(fields)?;
+    }
+    for f in script.functions.values() {
+        // A linked body and its defaults were checked in their own module.
+        if script.imports.contains_key(&f.name) {
+            continue;
+        }
+        let owner = f.name.split_once('.').map(|(owner, _)| owner);
+        for case in &f.examples {
+            empty
+                .example(case, owner, &f.params)
+                .map_err(|e| format!("{} {e}", case.line))?;
+        }
+        let mut scope = empty.clone();
+        scope
+            .signature(f, owner)
+            .map_err(|e| format!("{} {e}", f.line))?;
+        scope.function = Some(f);
+        scope.block(&f.body)?;
+    }
+    Ok(())
+}
+
+// Keep a receiver hint for declarations and direct record constructors. A loop
+// element or a pattern binding can still require dynamic method dispatch.
+#[derive(Clone)]
+struct Scope<'a> {
+    script: &'a Script,
+    // Only the function body can access runtime, never defaults, examples or contracts.
+    function: Option<&'a Function>,
+    locals: BTreeMap<String, (bool, Option<String>)>,
+    here: BTreeSet<String>,
+}
+
+fn positional(args: &[Arg], count: usize) -> Result<()> {
+    if args.iter().any(|arg| !matches!(arg, Arg::Pos(_))) {
+        return Err("call.unexpected_label".into());
+    }
+    if args.len() != count {
+        return Err("call.arity".into());
+    }
+    Ok(())
+}
+
+fn arity(params: &[Param], count: usize) -> Result<()> {
+    if params
+        .get(count..)
+        .is_none_or(|tail| tail.iter().any(|p| p.default.is_none()))
+    {
+        return Err("call.arity".into());
+    }
+    Ok(())
+}
+
+fn arguments(scope: &Scope<'_>, params: &[Param], args: &[Arg], record: bool) -> Result<()> {
+    let mut supplied = vec![false; params.len()];
+    let mut named = false;
+    let mut spread = false;
+    for (i, arg) in args.iter().enumerate() {
+        let index = match arg {
+            Arg::Spread(_) if !record => return Err("call.spread_target".into()),
+            Arg::Spread(_) if i != 0 => return Err("call.spread_order".into()),
+            Arg::Spread(_) => {
+                spread = true;
+                named = true;
+                continue;
+            }
+            Arg::Pos(_) if named => return Err("call.positional_after_named".into()),
+            Arg::Pos(_) => i,
+            Arg::Named(key, _) => {
+                named = true;
+                params
+                    .iter()
+                    .position(|p| &p.name == key)
+                    .ok_or_else(|| format!("call.unknown_argument {key}"))?
+            }
+        };
+        let slot = supplied.get_mut(index).ok_or("call.arity")?;
+        if *slot {
+            return Err(format!("call.duplicate_argument {}", params[index].name));
+        }
+        *slot = true;
+        if let Arg::Pos(e) | Arg::Named(_, e) = arg {
+            scope.expected(e, &params[index].ty)?;
+        }
+    }
+    // The fields copied from a spread are checked against the actual record.
+    if !spread
+        && params
+            .iter()
+            .zip(supplied)
+            .any(|(p, set)| !set && p.default.is_none())
+    {
+        return Err("call.arity".into());
+    }
+    Ok(())
+}
+
+fn variant_arity(tag: &str) -> Option<usize> {
+    match tag {
+        "Ok" | "Err" | "Some" => Some(1),
+        "None" => Some(0),
+        _ => None,
+    }
+}
+
+impl Scope<'_> {
+    fn nested(&self) -> Self {
+        Self {
+            here: BTreeSet::new(),
+            ..self.clone()
+        }
+    }
+
+    fn params(&mut self, params: &[Param]) -> Result<()> {
+        for p in params {
+            if let Some(default) = &p.default {
+                self.value(default)?;
+                self.expected(default, &p.ty)?;
+            }
+            self.bind(&p.name, false, Some(&p.ty))?;
+        }
+        Ok(())
+    }
+
+    fn signature(&mut self, f: &Function, owner: Option<&str>) -> Result<()> {
+        if f.name != "main" && !f.effects.is_empty() {
+            return Err("effect.runtime_scope".into());
+        }
+        if !f.aggregate {
+            self.params(&f.params)?;
+        }
+        if let Some(owner) = owner {
+            self.bind("self", false, Some(owner))?;
+        }
+        if !f.contracts.is_empty() {
+            let mut contract = self.nested();
+            contract.bind("result", false, Some(&f.result))?;
+            if let Some(owner) = owner {
+                contract.bind("before", false, Some(owner))?;
+                contract.bind("after", false, Some(owner))?;
+            }
+            for test in &f.contracts {
+                contract.value(test)?;
+                contract.expected(test, "bool")?;
+            }
+        }
+        Ok(())
+    }
+
+    fn example(&self, case: &Example, owner: Option<&str>, params: &[Param]) -> Result<()> {
+        if owner.is_some() != case.receiver.is_some() {
+            return Err("example.receiver".into());
+        }
+        if let Some(e) = &case.receiver {
+            self.value(e)?;
+        }
+        self.value(&case.args)?;
+        let mut args = &case.args;
+        while let Expr::Group(e) = args {
+            args = e;
+        }
+        let count = match args {
+            Expr::Tuple(v) => v.len(),
+            _ => 1,
+        };
+        arity(params, count)?;
+        self.value(&case.expected)?;
+        if let Some(owner) = owner {
+            self.fields(owner, &case.changes, false)?;
+        }
+        Ok(())
+    }
+
+    fn fields(&self, owner: &str, fields: &[(String, Expr)], complete: bool) -> Result<()> {
+        let params = self
+            .script
+            .records
+            .get(owner)
+            .ok_or("type.expected_record")?;
+        for (key, value) in fields {
+            let p = params
+                .iter()
+                .find(|p| p.name == *key)
+                .ok_or_else(|| format!("name.unknown_field {key}"))?;
+            self.value(value)?;
+            self.expected(value, &p.ty)?;
+        }
+        if complete
+            && params
+                .iter()
+                .any(|p| p.default.is_none() && !fields.iter().any(|(key, _)| p.name == *key))
+        {
+            return Err("call.arity".into());
+        }
+        Ok(())
+    }
+
+    fn bind(&mut self, name: &str, mutable: bool, ty: Option<&str>) -> Result<()> {
+        if name == "_" {
+            return Ok(());
+        }
+        if !self.here.insert(name.into()) {
+            return Err(format!("name.duplicate_variable {name}"));
+        }
+        self.locals
+            .insert(name.into(), (mutable, ty.map(str::to_owned)));
+        Ok(())
+    }
+
+    fn pattern(&mut self, pat: &Pattern, mutable: bool, ty: Option<&str>) -> Result<()> {
+        match pat {
+            Pattern::Wild => Ok(()),
+            Pattern::Bind(n) | Pattern::Rest(n) => self.bind(n, mutable, ty),
+            Pattern::Literal(e) => self.value(e),
+            Pattern::Variant(tag, fields) => {
+                let expected = variant_arity(tag)
+                    .or_else(|| self.script.variants.get(tag).map(|(_, p)| p.len()))
+                    .ok_or_else(|| format!("name.unknown_variant {tag}"))?;
+                if expected != fields.len() {
+                    return Err(format!("pattern.arity {tag}"));
+                }
+                for field in fields {
+                    self.pattern(field, false, None)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn writable(&self, target: &Expr) -> Result<()> {
+        let Expr::Name(name) = target else {
+            return Err("edit.immutable".into());
+        };
+        if !self.locals.get(name).is_some_and(|(mutable, _)| *mutable) {
+            return Err(format!("edit.immutable {name}"));
+        }
+        Ok(())
+    }
+
+    fn place(&self, target: &Expr) -> Result<()> {
+        self.value(target)?;
+        self.writable(match target {
+            Expr::Field(base, _) | Expr::Index(base, _) => base,
+            _ => target,
+        })
+    }
+
+    // Infer only facts independent of control flow. A range still needs to
+    // check the concrete integer at execution time.
+    fn canonical<'a>(&'a self, ty: &'a str) -> &'a str {
+        let ty = self.script.resolve_alias(ty);
+        if ty.starts_with("int in ") {
+            "int"
+        } else if ty == "IoError" {
+            "str"
+        } else {
+            ty
+        }
+    }
+
+    fn hint<'a>(&'a self, e: &'a Expr) -> Option<&'a str> {
+        use Expr::*;
+        let ty = match e {
+            Int(_) => "int",
+            Str(_) => "str",
+            Bool(_) | Compare(..) => "bool",
+            Unary(op, _) => {
+                if op == "not" {
+                    "bool"
+                } else {
+                    "int"
+                }
+            }
+            Binary(_, op, _) if matches!(op.as_str(), "and" | "or") => "bool",
+            Binary(a, _, b) => {
+                let left = self.hint(a)?;
+                return (self.hint(b) == Some(left)).then_some(left);
+            }
+            Group(e) => return self.hint(e),
+            Name(n) => self.locals.get(n)?.1.as_deref()?,
+            Call(base, _) => {
+                let Name(n) = &**base else { return None };
+                if self.script.records.contains_key(n) {
+                    n
+                } else {
+                    &self.script.functions.get(n)?.result
+                }
+            }
+            Field(base, key) => {
+                &self
+                    .script
+                    .records
+                    .get(self.hint(base)?)?
+                    .iter()
+                    .find(|p| p.name == *key)?
+                    .ty
+            }
+            _ => return None,
+        };
+        Some(self.canonical(ty))
+    }
+
+    fn expected(&self, e: &Expr, ty: &str) -> Result<()> {
+        match e {
+            Expr::Group(inner) => return self.expected(inner, ty),
+            Expr::If(_, yes, no) => {
+                self.expected(yes, ty)?;
+                return self.expected(no, ty);
+            }
+            _ => {}
+        }
+        let expected = self.canonical(ty);
+        let actual = self.hint(e);
+        if matches!(actual, Some("int" | "str" | "bool"))
+            && expected != "T"
+            && actual != Some(expected)
+        {
+            return Err(format!("type.expected {ty}"));
+        }
+        Ok(())
+    }
+
+    fn parameters(&self, name: &str) -> Result<&[Param]> {
+        if name == "main" {
+            return Err("effect.entry_call".into());
+        }
+        if let Some(params) = self.script.records.get(name) {
+            return Ok(params);
+        }
+        if let Some((_, params)) = self.script.variants.get(name) {
+            return Ok(params);
+        }
+        self.script
+            .functions
+            .get(name)
+            .map(|f| f.params.as_slice())
+            .ok_or_else(|| format!("name.unknown_function {name}"))
+    }
+
+    fn direct(&self, name: &str, args: &[Arg]) -> Result<()> {
+        if name == "split" {
+            return positional(args, 2);
+        }
+        if let Some(n) = variant_arity(name) {
+            return positional(args, n);
+        }
+        let params = self.parameters(name)?;
+        if self.script.functions.get(name).is_some_and(|f| f.aggregate) {
+            return positional(args, 1);
+        }
+        arguments(self, params, args, self.script.records.contains_key(name))
+    }
+
+    fn effect(&self, action: &str) -> Result<()> {
+        let main = self
+            .function
+            .filter(|f| f.name == "main")
+            .ok_or("effect.runtime_scope")?;
+        if !action.is_empty() && !main.effects.iter().any(|e| e == action) {
+            return Err(format!("effect.denied {action}"));
+        }
+        Ok(())
+    }
+
+    fn method(&self, base: &Expr, method: &str, args: &[Arg]) -> Result<()> {
+        if let Expr::Field(root, service) = base {
+            if matches!(&**root, Expr::Name(n) if n=="runtime") && service != "args" {
+                self.effect(match (service.as_str(), method) {
+                    ("files", "read_lines") => "files.read",
+                    ("out", "write") => "console.write",
+                    _ => return Err(format!("name.unknown_method {service}.{method}")),
+                })?;
+                return positional(args, 1);
+            }
+        }
+        self.value(base)?;
+        if method.ends_with('!') {
+            self.writable(base)?;
+        }
+        if let Some(owner) = self
+            .hint(base)
+            .filter(|ty| self.script.records.contains_key(*ty))
+        {
+            let name = format!("{owner}.{method}");
+            let f = self
+                .script
+                .functions
+                .get(&name)
+                .ok_or_else(|| format!("name.unknown_method {name}"))?;
+            return arguments(self, &f.params, args, false);
+        }
+        let arity = match method {
+            "sort" | "sort!" => 0,
+            "get" | "push!" => 1,
+            "insert!" => 2,
+            _ => {
+                let mut error = format!("name.unknown_method {method}");
+                for f in self.script.functions.values() {
+                    if f.name.split_once('.').is_some_and(|(_, key)| key == method) {
+                        match arguments(self, &f.params, args, false) {
+                            Ok(()) => return Ok(()),
+                            Err(e) => error = e,
+                        }
+                    }
+                }
+                return Err(error);
+            }
+        };
+        positional(args, arity)
+    }
+
+    fn interpolation(&self, mut text: &str) -> Result<()> {
+        while let Some(i) = text.find(['{', '}']) {
+            text = &text[i..];
+            if text.starts_with("{{") || text.starts_with("}}") {
+                text = &text[2..];
+                continue;
+            }
+            let (field, rest) = text
+                .strip_prefix('{')
+                .and_then(|s| s.split_once('}'))
+                .ok_or("syntax.interpolation")?;
+            let field = expr(field, self.function.map_or(0, |f| f.line))?;
+            let mut base = &field;
+            while let Expr::Field(inner, _) = base {
+                base = inner;
+            }
+            let Expr::Name(name) = base else {
+                return Err("syntax.interpolation".into());
+            };
+            if !self.locals.contains_key(name) {
+                return Err(format!("name.unknown_variable {name}"));
+            }
+            self.value(&field)?;
+            text = rest;
+        }
+        Ok(())
+    }
+
+    fn iteration(&self, names: &[String], sources: &[Expr]) -> Result<Self> {
+        for source in sources {
+            self.value(source)?;
+        }
+        let mut inner = self.nested();
+        for n in names {
+            inner.bind(n, false, None)?;
+        }
+        Ok(inner)
+    }
+
+    fn value(&self, value: &Expr) -> Result<()> {
+        use Expr::*;
+        match value {
+            Int(_) | Bool(_) | Dict => (),
+            Str(s) => self.interpolation(s)?,
+            Name(n) if self.locals.contains_key(n) => (),
+            Name(n) if n.starts_with(|c: char| c.is_ascii_uppercase()) => self.direct(n, &[])?,
+            Name(n) => return Err(format!("name.unknown_variable {n}")),
+            Field(root, field) if matches!(&**root,Name(n) if n=="runtime") && field == "args" => {
+                self.effect("")?
+            }
+            Field(e, key) => {
+                self.value(e)?;
+                if let Some(fields) = self.hint(e).and_then(|ty| self.script.records.get(ty)) {
+                    if !fields.iter().any(|p| p.name == *key) {
+                        return Err(format!("name.unknown_field {key}"));
+                    }
+                }
+            }
+            Unary(op, e) => {
+                self.value(e)?;
+                self.expected(e, if op == "not" { "bool" } else { "int" })?;
+            }
+            Cast(e, _) | Group(e) => self.value(e)?,
+            Binary(a, op, b) if matches!(op.as_str(), "and" | "or") => {
+                for operand in [a, b] {
+                    self.value(operand)?;
+                    self.expected(operand, "bool")?;
+                }
+            }
+            Index(a, b) | Binary(a, _, b) => {
+                self.value(a)?;
+                self.value(b)?;
+            }
+            Compare(first, tail) => {
+                self.value(first)?;
+                for (_, e) in tail {
+                    self.value(e)?;
+                }
+            }
+            Range(start, end, _) => {
+                self.value(start)?;
+                if let Some(e) = end {
+                    self.value(e)?;
+                }
+            }
+            If(test, yes, no) => {
+                self.value(test)?;
+                self.expected(test, "bool")?;
+                self.value(yes)?;
+                self.value(no)?;
+            }
+            List(items) | Tuple(items) => {
+                for e in items {
+                    self.value(e)?;
+                }
+            }
+            Each(name, source) => {
+                self.value(source)?;
+                match variant_arity(name) {
+                    Some(1) => (),
+                    Some(_) => return Err("call.arity".into()),
+                    None => arity(self.parameters(name)?, 1)?,
+                }
+            }
+            DictFor(names, sources, k, v) => {
+                let inner = self.iteration(names, sources)?;
+                inner.value(k)?;
+                inner.value(v)?;
+            }
+            Call(callee, args) => {
+                match &**callee {
+                    Name(n) => self.direct(n, args)?,
+                    Field(base, method) => self.method(base, method, args)?,
+                    _ => return Err("type.callee".into()),
+                }
+                for arg in args {
+                    let (Arg::Pos(v) | Arg::Named(_, v) | Arg::Spread(v)) = arg;
+                    self.value(v)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn block(&mut self, body: &Block) -> Result<()> {
+        for row in body {
+            self.statement(&row.kind).map_err(|e| {
+                if e.starts_with(|c: char| c.is_ascii_digit()) {
+                    e
+                } else {
+                    format!("{} {e}", row.line)
+                }
+            })?;
+        }
+        Ok(())
+    }
+
+    fn statement(&mut self, stmt: &Stmt) -> Result<()> {
+        match stmt {
+            Stmt::Let {
+                mutable,
+                names,
+                ty,
+                value,
+                fallback,
+            } => {
+                self.value(value)?;
+                if let Some(Fallback::Value(e) | Fallback::Return(Some(e))) = fallback {
+                    self.value(e)?;
+                    if let (Some(Fallback::Return(_)), Some(f)) = (fallback, self.function) {
+                        self.expected(e, &f.result)?;
+                    }
+                }
+                if let Some(ty) = ty {
+                    self.script.validate_type(ty)?;
+                    if fallback.is_none() && names.len() == 1 {
+                        self.expected(value, ty)?;
+                    }
+                }
+                let hint = ty.clone().or_else(|| {
+                    if fallback.is_none() && names.len() == 1 && !mutable {
+                        self.hint(value).map(str::to_owned)
+                    } else {
+                        None
+                    }
+                });
+                for pat in names {
+                    self.pattern(pat, *mutable, hint.as_deref())?;
+                }
+            }
+            Stmt::BindBlock(n, ty, init) => {
+                self.script.validate_type(ty)?;
+                if let [Statement {
+                    kind: Stmt::Fields(fields),
+                    ..
+                }] = init.as_slice()
+                {
+                    self.fields(ty, fields, true)?;
+                } else {
+                    self.nested().block(init)?;
+                }
+                self.bind(n, false, Some(ty))?;
+            }
+            Stmt::Assign(place, value) => {
+                self.place(place)?;
+                self.value(value)?;
+            }
+            Stmt::Edit(place, key, yes, no) => {
+                if !matches!(place, Expr::Index(..)) {
+                    return Err("edit.target".into());
+                }
+                self.place(place)?;
+                let mut inner = self.nested();
+                inner.bind(key, true, None)?;
+                inner.block(yes)?;
+                self.nested().block(no)?;
+            }
+            Stmt::Return(value, fields) => {
+                self.value(value)?;
+                if let Some(f) = self.function {
+                    self.expected(value, &f.result)?;
+                }
+                if !fields.is_empty() {
+                    let owner = self
+                        .function
+                        .filter(|f| f.name.ends_with('!'))
+                        .and_then(|f| f.name.split_once('.'))
+                        .ok_or("edit.invalid_return")?
+                        .0;
+                    self.fields(owner, fields, false)?;
+                }
+            }
+            Stmt::Fields(_) => return Err("syntax.fields".into()),
+            Stmt::Expr(e) => self.value(e)?,
+            Stmt::If(test, yes, no) => {
+                self.value(test)?;
+                self.expected(test, "bool")?;
+                self.nested().block(yes)?;
+                self.nested().block(no)?;
+            }
+            Stmt::For(names, sources, body) => self.iteration(names, sources)?.block(body)?,
+            Stmt::Match(value, arms) => {
+                self.value(value)?;
+                for (pat, guard, body) in arms {
+                    let mut inner = self.nested();
+                    inner.pattern(pat, false, None)?;
+                    if let Some(e) = guard {
+                        inner.value(e)?;
+                        inner.expected(e, "bool")?;
+                    }
+                    inner.block(body)?;
+                }
+            }
+            Stmt::Each(body) => {
+                let p = self
+                    .function
+                    .filter(|f| f.aggregate)
+                    .and_then(|f| f.params.first())
+                    .ok_or("agg.outside")?;
+                let mut inner = self.nested();
+                inner.bind(&p.name, false, Some(&p.ty))?;
+                inner.block(body)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rejected(source: &str, code: &str) {
+        let error = Script::parse(source).unwrap_err();
+        assert!(
+            error.contains(code),
+            "{source}\nexpected {code}, got {error}"
+        );
+    }
+
+    #[test]
+    fn unexecuted_calls_still_require_valid_signatures_and_names() {
+        for (call, code) in [
+            ("missing()", "name.unknown_function missing"),
+            ("add()", "call.arity"),
+            ("add(x: 1, n: 2)", "call.unknown_argument n"),
+            ("add(1, x: 2)", "call.duplicate_argument"),
+            ("add(false)", "type.expected int"),
+            ("each missing in []", "name.unknown_function missing"),
+            ("split('abc')", "call.arity"),
+            ("Some(1, 2)", "call.arity"),
+            ("'bad {oops}'", "name.unknown_variable oops"),
+            ("[1].missing()", "name.unknown_method missing"),
+        ] {
+            rejected(
+                &format!(
+                    "fn add(x: int, y: int = 1) -> int:\n\tif false:\n\t\t{call}\n\treturn x + y"
+                ),
+                code,
+            );
+        }
+    }
+
+    #[test]
+    fn simple_return_types_are_checked_before_execution() {
+        rejected("fn f() -> bool:\n\treturn 123", "type.expected bool");
+        rejected("fn f() -> int:\n\treturn 'abc'", "type.expected int");
+        rejected(
+            "fn f() -> int:\n\treturn if true: 1 else: false",
+            "type.expected int",
+        );
+        rejected("fn f(x: int) -> bool:\n\treturn (x)", "type.expected bool");
+        rejected("fn main() -> Unit:\n\treturn 0", "type.expected Unit");
+        Script::parse("type Small = int in 1..=4\nfn f(n: Small) -> int:\n\treturn n").unwrap();
+    }
+
+    #[test]
+    fn declared_receiver_and_record_fields_are_checked_even_in_dead_code() {
+        let head="type Row:\n\tx: int\n\ty: int\nfn Row.read() -> int:\n\treturn self.x\nfn f(row: Row) -> int:\n\tif false:\n";
+        for (body, code) in [
+            ("row.missing()", "name.unknown_method Row.missing"),
+            ("row.read(1)", "call.arity"),
+            ("row.y = 0", "edit.immutable row"),
+            ("let r: Row\n\t\t\tx: 1", "call.arity"),
+            ("let r: Row\n\t\t\tx: 1\n\t\t\tz: 2", "name.unknown_field z"),
+        ] {
+            rejected(&format!("{head}\t\t{body}\n\treturn row.read()"), code);
+        }
+    }
+
+    #[test]
+    fn nested_writes_obey_the_innermost_binding() {
+        for write in ["a = []", "a[0] = 2", "a.push!(2)", "a.sort!()"] {
+            rejected(
+                &format!("fn f() -> int:\n\tlet a = [1]\n\tif false:\n\t\t{write}\n\treturn 0"),
+                "4 edit.immutable a",
+            );
+        }
+        Script::parse(
+            "fn f() -> int:\n\tlet x = 1\n\tif true:\n\t\tvar x = 2\n\t\tx = 3\n\treturn x",
+        )
+        .unwrap();
+        rejected(
+            "fn f() -> int:\n\tif false:\n\t\tlet x = 1\n\treturn x",
+            "name.unknown_variable x",
+        );
+    }
+
+    #[test]
+    fn runtime_requires_the_main_body_and_specific_permissions() {
+        rejected(
+            "fn f() -> int:\n\tif false:\n\t\truntime.args\n\treturn 0",
+            "effect.runtime_scope",
+        );
+        rejected(
+            "fn main() -> Unit uses [files.read]:\n\tif false:\n\t\truntime.out.write('x')",
+            "effect.denied console.write",
+        );
+        rejected(
+            "fn main() -> Unit uses [console.write]:\n\truntime.files.read_lines('x')",
+            "effect.denied files.read",
+        );
+        rejected("fn main() -> Unit:\n\tmain()", "effect.entry_call");
+    }
+
+    #[test]
+    fn defaults_examples_and_contracts_have_distinct_scopes() {
+        rejected(
+            "fn f(x: int = y, y: int = 7) -> int:\n\treturn x",
+            "name.unknown_variable y",
+        );
+        rejected(
+            "fn f(x: int) -> int:\n\texamples:\n\t\t1 => x\n\treturn x",
+            "name.unknown_variable x",
+        );
+        rejected("type Tally:\n\tn: int\nfn Tally.read() -> int where before.n == after.n:\n\treturn after.n","name.unknown_variable after");
+        Script::parse("fn f(x: int, y: int = x) -> int where result == y:\n\texamples:\n\t\t1 => 1\n\treturn y").unwrap();
+    }
+}

@@ -1,0 +1,31 @@
+import std.stats.count
+
+## Reverse every edge. Keep isolated functions in the graph.
+pub fn callers(calls: Dict[str, List[str]]) -> Dict[str, List[str]]:
+	let empty: List[str] = []
+	var incoming = {for name, targets in calls: last name => empty}
+	for name, targets in calls:
+		for target in targets:
+			var sources = incoming[target]
+			sources.push!(name)
+			incoming[target] = sources
+	return incoming
+
+## Breadth first. Each function gets one shortest path back to the start.
+pub fn routes(edges: Dict[str, List[str]], start: str) -> Dict[str, str]:
+	var paths: Dict[str, str] = {}
+	paths[start] = start
+	var frontier = [start]
+
+	for name, targets in edges:
+		var next: List[str] = []
+		for node in frontier:
+			for neighbor in edges[node]:
+				if neighbor not in paths:
+					let suffix = paths[node]
+					paths[neighbor] = "{neighbor} -> {suffix}"
+					next.push!(neighbor)
+		if count(next) == 0:
+			return paths
+		frontier = next
+	return paths

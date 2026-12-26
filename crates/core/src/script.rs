@@ -1,0 +1,347 @@
+//! Source interpreter for the executable script subset. Pure predicate editing
+//! continues to use the small checked representation in the session module.
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+mod behavior;
+mod block;
+mod calls;
+mod check;
+mod choices;
+mod diagnose;
+pub mod editor;
+mod eval;
+mod execute;
+mod expr;
+mod modules;
+mod parse;
+mod predicate;
+mod question;
+mod targets;
+pub mod typed;
+mod types;
+pub use behavior::{BehaviorDecision, BehaviorQuestion, BehaviorSide};
+pub use choices::{Alternative, ComparisonChoices, Probe};
+pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
+use expr::expr;
+pub use modules::MAX_MODULE_FILES;
+pub use predicate::{ComparisonSite, Observation, Predicate};
+pub use question::{ComparisonDecision, ComparisonQuestion};
+pub use targets::{ExpressionTarget, ExpressionTargets};
+
+type Result<T> = std::result::Result<T, String>;
+type Args = Vec<(Option<String>, Value)>;
+type Fields = Vec<(String, Value)>;
+
+// Keep the source interpreter, typed call graph and typed frames in sync.
+const MAX_CALL_DEPTH: usize = 48;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Unit,
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    List(Vec<Value>),
+    Tuple(Vec<Value>),
+    Dict(Fields),
+    Record(String, Fields),
+    Variant(String, Vec<Value>),
+    Range(i64, Option<i64>, bool),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Arg {
+    Pos(Expr),
+    Named(String, Expr),
+    Spread(Expr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Expr {
+    Group(Box<Expr>),
+    Int(i64),
+    Bool(bool),
+    Str(String),
+    Name(String),
+    List(Vec<Expr>),
+    Tuple(Vec<Expr>),
+    Dict,
+    Field(Box<Expr>, String),
+    Index(Box<Expr>, Box<Expr>),
+    Call(Box<Expr>, Vec<Arg>),
+    Unary(String, Box<Expr>),
+    Binary(Box<Expr>, String, Box<Expr>),
+    Compare(Box<Expr>, Vec<(String, Expr)>),
+    Range(Box<Expr>, Option<Box<Expr>>, bool),
+    Cast(Box<Expr>, String),
+    Each(String, Box<Expr>),
+    If(Box<Expr>, Box<Expr>, Box<Expr>),
+    DictFor(Vec<String>, Vec<Expr>, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Clone, Debug)]
+struct Line {
+    no: usize,
+    depth: usize,
+    text: String,
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Pattern {
+    Bind(String),
+    Rest(String),
+    Wild,
+    Literal(Expr),
+    Variant(String, Vec<Pattern>),
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Fallback {
+    Return(Option<Expr>),
+    Value(Expr),
+}
+type Block = Vec<Statement>;
+#[derive(Clone, Debug, PartialEq)]
+struct Statement {
+    line: usize,
+    kind: Stmt,
+}
+#[derive(Clone, Debug, PartialEq)]
+enum Stmt {
+    Let {
+        mutable: bool,
+        names: Vec<Pattern>,
+        ty: Option<String>,
+        value: Expr,
+        fallback: Option<Fallback>,
+    },
+    BindBlock(String, String, Block),
+    Assign(Expr, Expr),
+    Return(Expr, Vec<(String, Expr)>),
+    If(Expr, Block, Block),
+    For(Vec<String>, Vec<Expr>, Block),
+    Match(Expr, Vec<(Pattern, Option<Expr>, Block)>),
+    Edit(Expr, String, Block, Block),
+    Expr(Expr),
+    Fields(Vec<(String, Expr)>),
+    Each(Block),
+}
+
+#[derive(Default)]
+struct Env {
+    vars: BTreeMap<String, Value>,
+    mutable: std::collections::BTreeSet<String>,
+    types: BTreeMap<String, String>,
+    scopes: Vec<BTreeMap<String, Option<Binding>>>,
+    aggregate: Option<(String, Vec<Value>)>,
+}
+
+struct Binding(Value, bool, Option<String>);
+
+type Reader<'a> = dyn FnMut(&str) -> Result<String> + 'a;
+
+struct Vm<'a> {
+    program: &'a Script,
+    steps: usize,
+    bytes_left: usize,
+    depth: usize,
+    eval_depth: usize,
+    line: usize,
+    args: &'a [String],
+    output: String,
+    host: Option<&'a mut Reader<'a>>,
+    in_main: bool,
+}
+
+#[derive(Debug)]
+struct Param {
+    name: String,
+    ty: String,
+    default: Option<Expr>,
+}
+
+#[derive(Debug)]
+struct Function {
+    line: usize,
+    name: String,
+    params: Vec<Param>,
+    result: String,
+    effects: Vec<String>,
+    contracts: Vec<Expr>,
+    examples: Vec<Example>,
+    body: Block,
+    aggregate: bool,
+    standard: bool,
+    exported: bool,
+}
+
+#[derive(Debug)]
+struct Example {
+    line: usize,
+    receiver: Option<Expr>,
+    args: Expr,
+    expected: Expr,
+    changes: Vec<(String, Expr)>,
+}
+
+/// One parsed module with the definitions needed by its imports.
+#[derive(Debug, Default)]
+pub struct Script {
+    source: String,
+    module: String,
+    imports: BTreeMap<String, Arc<Script>>,
+    functions: BTreeMap<String, Arc<Function>>,
+    aliases: BTreeMap<String, String>,
+    records: BTreeMap<String, Vec<Param>>,
+    variants: BTreeMap<String, (String, Vec<Param>)>,
+}
+
+/// Script examples compare both the return value and the entire receiver.
+#[derive(Debug)]
+pub struct ExampleResult {
+    pub function: String,
+    pub line: usize,
+    /// Arguments as written, before optional parameters receive their defaults.
+    pub inputs: Vec<Value>,
+    pub receiver: Option<Value>,
+    pub expected: Value,
+    pub actual: Value,
+    pub expected_receiver: Option<Value>,
+    pub actual_receiver: Option<Value>,
+}
+
+impl ExampleResult {
+    pub fn passed(&self) -> bool {
+        self.expected == self.actual && self.expected_receiver == self.actual_receiver
+    }
+}
+
+fn with_stack<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn_scoped(scope, f)
+            .map_err(|e| e.to_string())?
+            .join()
+            .map_err(|_| "script.worker_failed".to_string())?
+    })
+}
+
+impl Script {
+    pub fn parse(source: &str) -> Result<Self> {
+        if source.len() > crate::MAX_SOURCE {
+            return Err("limit.source".into());
+        }
+        with_stack(|| parse::module(source, "", &mut modules::Project::default()))
+    }
+
+    fn is_local(&self, f: &Function) -> bool {
+        !f.standard && !self.imports.contains_key(&f.name)
+    }
+
+    fn local_functions(&self) -> impl Iterator<Item = &Function> {
+        self.functions
+            .values()
+            .map(Arc::as_ref)
+            .filter(|f| self.is_local(f))
+    }
+
+    /// Local declarations in name order, excluding imports.
+    pub fn local_function_names(&self) -> impl Iterator<Item = &str> {
+        self.local_functions().map(|f| f.name.as_str())
+    }
+
+    pub fn function_count(&self) -> usize {
+        self.local_function_names().count()
+    }
+
+    /// Run all local examples, with no external resources. Imported examples
+    /// are checked when testing the corresponding module separately.
+    pub fn test(&self) -> Result<Vec<ExampleResult>> {
+        self.test_selected(None)
+    }
+
+    /// Execute the selected function or method's examples through both paths.
+    /// A disagreement between interpreters is distinct from a wrong example.
+    pub fn test_typed(&self, name: &str) -> Result<Vec<ExampleResult>> {
+        self.test_selected(Some(&self.typed(name)?))
+    }
+
+    /// Check every local example with both engines. An unsupported function
+    /// with examples fails the run, even if its examples pass in Script.
+    pub fn test_typed_all(&self) -> Result<Vec<ExampleResult>> {
+        let mut rows = vec![];
+        for f in self.local_functions().filter(|f| !f.examples.is_empty()) {
+            rows.extend(self.test_typed(&f.name)?);
+        }
+        rows.sort_by_key(|r| r.line);
+        Ok(rows)
+    }
+
+    fn test_selected(&self, plan: Option<&typed::TypedFunction<'_>>) -> Result<Vec<ExampleResult>> {
+        with_stack(|| {
+            let mut rows = vec![];
+            for f in self.local_functions() {
+                if plan.is_some_and(|p| p.name() != f.name) {
+                    continue;
+                }
+                for case in &f.examples {
+                    let mut vm = Vm::new(self, &[], None);
+                    vm.line = case.line;
+                    let row = vm
+                        .example(f, case)
+                        .map_err(|e| format!("{} {} {e}", vm.location(self), f.name))?;
+                    if let Some(plan) = plan {
+                        let mut receiver = row.receiver.clone();
+                        let typed = match &mut receiver {
+                            Some(value) => plan.call_method(value, row.inputs.clone())?,
+                            None => plan.call(row.inputs.clone())?,
+                        };
+                        if typed != row.actual || receiver != row.actual_receiver {
+                            return Err(format!("{} typed.disagreement {}", case.line, f.name));
+                        }
+                    }
+                    rows.push(row);
+                }
+            }
+            rows.sort_by_key(|r| r.line);
+            Ok(rows)
+        })
+    }
+
+    /// Invoke a function without granting filesystem or console access.
+    pub fn call(&self, name: &str, args: Vec<Value>) -> Result<Value> {
+        with_stack(|| {
+            let mut vm = Vm::new(self, &[], None);
+            for value in &args {
+                vm.charge(value)?;
+            }
+            vm.call(name, args.into_iter().map(|v| (None, v)).collect(), None)
+                .map_err(|e| format!("{} {e}", vm.location(self)))
+        })
+    }
+
+    /// The caller decides which reads are allowed. Output is returned to the
+    /// caller, never written by the interpreter.
+    pub fn run(
+        &self,
+        args: &[String],
+        mut reader: impl FnMut(&str) -> Result<String> + Send,
+    ) -> Result<String> {
+        with_stack(move || {
+            let mut vm = Vm::new(self, args, Some(&mut reader));
+            let result = vm
+                .call("main", vec![], None)
+                .map_err(|e| format!("{} {e}", vm.location(self)))?;
+            finish_main(result, vm.output)
+        })
+    }
+}
+
+fn finish_main(result: Value, output: String) -> Result<String> {
+    match result {
+        Value::Unit => Ok(output),
+        Value::Variant(tag, fields) if tag == "Ok" && fields == [Value::Unit] => Ok(output),
+        Value::Variant(tag, fields) if tag == "Err" => Err(format!("main.error {fields:?}")),
+        _ => Err("type.main_result".into()),
+    }
+}

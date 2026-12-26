@@ -1,0 +1,1163 @@
+//! Execution of a checked function over lexical slots.
+use super::{Action, Instruction, Node, Recovery, Type, TypedExpr, TypedFunction};
+use crate::script::{
+    eval,
+    execute::{separate, truth},
+    with_stack, Fields, Result, Script, Value, Vm, MAX_CALL_DEPTH,
+};
+use crate::Logic;
+
+impl Script {
+    /// Lower and execute one function. Unsupported code is an error.
+    /// Retain the result of Script::typed to run the same function repeatedly.
+    pub fn call_typed(&self, name: &str, args: Vec<Value>) -> Result<Value> {
+        self.typed(name)?.call(args)
+    }
+
+    /// Build the complete main call graph before accepting any host operation.
+    pub fn run_typed(
+        &self,
+        args: &[String],
+        mut reader: impl FnMut(&str) -> Result<String> + Send,
+    ) -> Result<String> {
+        with_stack(move || {
+            let plan = super::link::compile(self, "main")?;
+            let mut vm = Vm::new(self, args, Some(&mut reader));
+            vm.in_main = true;
+            let value = plan
+                .execute(vec![], &mut vm, None)
+                .map_err(|e| format!("{} {e}", vm.location(self)))?;
+            super::super::finish_main(value, vm.output)
+        })
+    }
+}
+
+impl<'script> TypedFunction<'script> {
+    /// Every call gets fresh locals, budgets and an empty set of host capabilities.
+    pub fn call(&self, args: Vec<Value>) -> Result<Value> {
+        with_stack(move || self.invoke(args, None))
+    }
+
+    /// Commit the new receiver only after all type and contract checks pass.
+    pub fn call_method(&self, receiver: &mut Value, args: Vec<Value>) -> Result<Value> {
+        with_stack(move || self.invoke(args, Some(receiver)))
+    }
+
+    /// Execute up to 1024 inputs on one worker. Results follow input order.
+    /// The first error discards the batch and identifies the one-based input.
+    pub fn call_predicate_batch(&self, inputs: Vec<Vec<Value>>) -> Result<Vec<bool>> {
+        if inputs.len() > 1024 {
+            return Err("limit.batch".into());
+        }
+        if self.slots[self.result_slot].ty != Type::Bool {
+            return Err("typed.predicate_result".into());
+        }
+        with_stack(move || {
+            inputs
+                .into_iter()
+                .enumerate()
+                .map(|(index, args)| {
+                    self.invoke(args, None)
+                        .and_then(|value| truth(&value))
+                        .map_err(|e| format!("batch.input {} {e}", index + 1))
+                })
+                .collect()
+        })
+    }
+
+    fn invoke(&self, args: Vec<Value>, receiver: Option<&mut Value>) -> Result<Value> {
+        let mut budget = Vm::new(self.script, &[], None);
+        for value in &args {
+            budget.charge(value)?;
+        }
+        if let Some(obj) = receiver.as_deref() {
+            budget.charge(obj)?;
+        }
+        self.execute(args.into_iter().map(Some).collect(), &mut budget, receiver)
+            .map_err(|e| format!("{} {e}", budget.location(self.script)))
+    }
+
+    // Nested calls get fresh slots, but never a new stack, step or memory budget.
+    fn execute(
+        &self,
+        args: Vec<Option<Value>>,
+        budget: &mut Vm<'script>,
+        receiver: Option<&mut Value>,
+    ) -> Result<Value> {
+        budget.tick()?;
+        if budget.depth >= MAX_CALL_DEPTH {
+            return Err("limit.calls".into());
+        }
+        let caller_line = budget.line;
+        let caller = budget.program;
+        budget.program = self.script;
+        budget.line = self.line;
+        budget.depth += 1;
+        let result = Frame {
+            plan: self,
+            slots: vec![None; self.slots.len()],
+            budget,
+            changes: vec![],
+        }
+        .run(args, receiver);
+        budget.depth -= 1;
+        if result.is_ok() {
+            budget.program = caller;
+            budget.line = caller_line;
+        }
+        result
+    }
+}
+
+// Each lexical binding has its own slot. A nested block can update an outer
+// variable without copying an environment or restoring shadowed names.
+struct Frame<'frame, 'script> {
+    plan: &'frame TypedFunction<'script>,
+    slots: Vec<Option<Value>>,
+    // Share resource accounting and primitive operations with the script VM.
+    // Control flow and expressions execute exclusively from the typed IR.
+    budget: &'frame mut Vm<'script>,
+    changes: Fields,
+}
+
+impl Frame<'_, '_> {
+    fn run(&mut self, args: Vec<Option<Value>>, receiver: Option<&mut Value>) -> Result<Value> {
+        let plan = self.plan;
+        if args.len() > plan.result_slot {
+            return Err("call.arity".into());
+        }
+        let mut args = args.into_iter();
+        for (index, default) in plan.defaults.iter().enumerate() {
+            let value = match args.next().flatten() {
+                Some(input) => input,
+                None => self.eval(default.as_ref().ok_or("call.arity")?)?,
+            };
+            self.store(index, value)?;
+        }
+
+        match (plan.receiver, receiver.as_deref()) {
+            (Some(slots), Some(obj)) => self.store(slots.before, obj.clone())?,
+            (None, None) => (),
+            _ => return Err("call.receiver".into()),
+        }
+        let result = self
+            .block(&plan.body)?
+            .ok_or_else(|| format!("return.missing {}", plan.name))?;
+        if !self.changes.is_empty() && matches!(&result, Value::Variant(tag,_) if tag=="Err") {
+            return Err("edit.invalid_return".into());
+        }
+        self.store(plan.result_slot, result)?;
+        if let (Some(slots), Some(obj)) = (plan.receiver, receiver.as_deref()) {
+            let mut after = obj.clone();
+            self.budget
+                .patch_fields(&mut after, std::mem::take(&mut self.changes))?;
+            self.store(slots.after, after)?;
+        }
+        for condition in &plan.contracts {
+            self.budget.line = plan.line;
+            if !self.condition(condition)? {
+                return Err(format!("contract.failed {}", plan.name));
+            }
+        }
+        if let (Some(slots), Some(obj)) = (plan.receiver, receiver) {
+            *obj = self.slots[slots.after]
+                .take()
+                .ok_or("typed.uninitialized")?;
+        }
+        self.slots[plan.result_slot]
+            .take()
+            .ok_or_else(|| "return.missing".into())
+    }
+
+    fn store(&mut self, index: usize, value: Value) -> Result<()> {
+        // The IR proves the shape. A narrowed type may still reject a concrete
+        // integer, including an element of an aliased list.
+        if let Some(declared) = &self.plan.slots[index].declared {
+            self.plan.script.ensure(declared, &value)?;
+        }
+        self.slots[index] = Some(value);
+        Ok(())
+    }
+
+    fn block(&mut self, block: &[Instruction]) -> Result<Option<Value>> {
+        for instruction in block {
+            self.budget.line = instruction.line;
+            self.budget.tick()?;
+            match &instruction.kind {
+                Action::Switch(subject, arms) => {
+                    let branch = self.select(subject, arms)?;
+                    if let Some(value) = self.block(branch)? {
+                        return Ok(Some(value));
+                    }
+                }
+                Action::Store(index, expr) => {
+                    let value = self.eval(expr)?;
+                    self.store(*index, value)?;
+                }
+                Action::Eval(expr) => {
+                    self.eval(expr)?;
+                }
+                Action::Write(slot, key, value) => {
+                    let value = self.eval(value)?;
+                    let key = self.eval(key)?;
+                    self.update(*slot, key, value)?;
+                }
+                Action::Edit(slot, key, local, body, missing) => {
+                    let map = self.load(*slot)?;
+                    let key = self.eval(key)?;
+                    let flow = if let Some(item) = eval::lookup(&map, &key)? {
+                        self.store(*local, item)?;
+                        let flow = self.block(body)?;
+                        let updated = self.slots[*local].take().ok_or("edit.missing")?;
+                        self.update(*slot, key, updated)?;
+                        flow
+                    } else {
+                        self.block(missing)?
+                    };
+                    if flow.is_some() {
+                        return Ok(flow);
+                    }
+                }
+                Action::Guard(slots, rest, init, recovery) => {
+                    let raw = self.eval(init)?;
+                    let values = match raw {
+                        Value::Variant(tag, mut fields)
+                            if matches!(tag.as_str(), "Ok" | "Some") =>
+                        {
+                            separate(
+                                slots.len(),
+                                *rest,
+                                fields.pop().ok_or("type.expected_result")?,
+                            )
+                        }
+                        failure @ Value::Variant(_, _) => {
+                            if matches!(recovery, Recovery::Propagate) {
+                                return Ok(Some(failure));
+                            }
+                            None
+                        }
+                        value => separate(slots.len(), *rest, value),
+                    };
+                    let values = match (values, recovery) {
+                        (Some(v), _) => v,
+                        (None, Recovery::Return(e)) => return self.eval(e).map(Some),
+                        (None, Recovery::Value(e)) => {
+                            separate(slots.len(), *rest, self.eval(e)?).ok_or("pattern.arity")?
+                        }
+                        _ => return Err("typed.propagation".into()),
+                    };
+                    self.bind(slots, values)?;
+                }
+                Action::Update(expr, changes) => {
+                    let value = self.eval(expr)?;
+                    for (field, e) in changes {
+                        let part = self.eval(e)?;
+                        self.changes.push((field.clone(), part));
+                    }
+                    return Ok(Some(value));
+                }
+                Action::Unpack(slots, source) => {
+                    let (Value::List(items) | Value::Tuple(items)) = self.eval(source)? else {
+                        return Err("pattern.arity".into());
+                    };
+                    self.bind(slots, items)?;
+                }
+                Action::For(slots, sources, body) => {
+                    let inputs = sources
+                        .iter()
+                        .map(|s| self.eval(s))
+                        .collect::<Result<_>>()?;
+                    for row in self.budget.zip_rows(inputs)? {
+                        self.bind(slots, row)?;
+                        if let Some(value) = self.block(body)? {
+                            return Ok(Some(value));
+                        }
+                    }
+                }
+                Action::Return(expr) => return self.eval(expr).map(Some),
+                Action::If(test, yes, no) => {
+                    let branch = if self.condition(test)? { yes } else { no };
+                    if let Some(value) = self.block(branch)? {
+                        return Ok(Some(value));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn select<'a, T>(&mut self, subject: &TypedExpr, arms: &'a [super::Arm<T>]) -> Result<&'a T> {
+        let value = self.eval(subject)?;
+        for arm in arms {
+            if self.matches(&arm.pattern, &value)?
+                && match &arm.guard {
+                    Some(g) => self.condition(g)?,
+                    None => true,
+                }
+            {
+                return Ok(&arm.body);
+            }
+        }
+        Err("match.no_arm".into())
+    }
+
+    fn matches(&mut self, pattern: &super::Test, v: &Value) -> Result<bool> {
+        use super::Test;
+        match pattern {
+            Test::Any => Ok(true),
+            Test::Bind(i) => {
+                self.budget.charge(v)?;
+                self.store(*i, v.clone())?;
+                Ok(true)
+            }
+            Test::Variant(name, patterns) => {
+                let Value::Variant(tag, values) = v else {
+                    return Ok(false);
+                };
+                if name != tag || patterns.len() != values.len() {
+                    return Ok(false);
+                }
+                for (p, v) in patterns.iter().zip(values) {
+                    if !self.matches(p, v)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    fn load(&mut self, index: usize) -> Result<Value> {
+        let value = self.slots[index].as_ref().ok_or("typed.uninitialized")?;
+        self.budget.charge(value)?;
+        Ok(value.clone())
+    }
+
+    fn update(&mut self, index: usize, key: Value, value: Value) -> Result<()> {
+        let mut target = self.load(index)?;
+        Vm::update_item(&mut target, key, value)?;
+        self.store(index, target)
+    }
+
+    fn bind(&mut self, slots: &[usize], values: Vec<Value>) -> Result<()> {
+        if slots.len() != values.len() {
+            return Err("pattern.arity".into());
+        }
+        for (index, value) in slots.iter().zip(values) {
+            self.store(*index, value)?;
+        }
+        Ok(())
+    }
+
+    // Evaluate arguments in source order. Slots reflect declaration order, so
+    // skipped parameters can evaluate their defaults in the callee's frame.
+    fn arguments(
+        &mut self,
+        size: usize,
+        args: &[(usize, TypedExpr)],
+    ) -> Result<Vec<Option<Value>>> {
+        let mut values = vec![None; size];
+        for (index, expr) in args {
+            let slot = values.get_mut(*index).ok_or("call.arity")?;
+            if slot.replace(self.eval(expr)?).is_some() {
+                return Err("call.duplicate_argument".into());
+            }
+        }
+        Ok(values)
+    }
+
+    fn constructor(&mut self) -> Result<()> {
+        self.budget.tick()?;
+        if self.budget.depth >= MAX_CALL_DEPTH {
+            return Err("limit.calls".into());
+        }
+        Ok(())
+    }
+
+    fn construct(
+        &mut self,
+        name: &str,
+        args: &[(usize, TypedExpr)],
+        variant: bool,
+        spread: Option<&TypedExpr>,
+    ) -> Result<Value> {
+        let script = self.plan.script;
+        let params = if variant {
+            &script.variants.get(name).ok_or("type.expected_variant")?.1
+        } else {
+            script.records.get(name).ok_or("type.expected_record")?
+        };
+        let copied = spread.map(|base| self.eval(base)).transpose()?;
+        let mut values = self.arguments(params.len(), args)?;
+        if let Some(Value::Record(_, fields)) = copied {
+            for (field, v) in fields {
+                let i = params
+                    .iter()
+                    .position(|p| p.name == field)
+                    .ok_or("name.unknown_field")?;
+                values[i].get_or_insert(v);
+            }
+        }
+        self.constructor()?;
+        let mut fields = Vec::with_capacity(params.len());
+        for (param, value) in params.iter().zip(values) {
+            let value = value.ok_or("call.arity")?;
+            self.plan.script.ensure(&param.ty, &value)?;
+            fields.push((param.name.clone(), value));
+        }
+        Ok(if variant {
+            Value::Variant(name.into(), fields.into_iter().map(|(_, v)| v).collect())
+        } else {
+            Value::Record(name.into(), fields)
+        })
+    }
+
+    fn condition(&mut self, expr: &TypedExpr) -> Result<bool> {
+        truth(&self.eval(expr)?)
+    }
+
+    fn arithmetic(&mut self, a: &TypedExpr, op: &str, b: &TypedExpr) -> Result<Value> {
+        match (self.eval(a)?, self.eval(b)?) {
+            (Value::Int(left), Value::Int(right)) => eval::numeric(left, op, right),
+            (Value::Str(mut left), Value::Str(right)) if op == "+" => {
+                eval::append(&mut left, &right)?;
+                Ok(Value::Str(left))
+            }
+            _ => Err("type.arithmetic".into()),
+        }
+    }
+
+    fn eval(&mut self, expr: &TypedExpr) -> Result<Value> {
+        if let Some(line) = expr.line {
+            self.budget.line = line;
+        }
+        self.budget.tick()?;
+        if self.budget.eval_depth >= 128 {
+            return Err("limit.expression_depth".into());
+        }
+        if let Node::Load(index) = &expr.kind {
+            return self.load(*index);
+        }
+        self.budget.eval_depth += 1;
+        let value = self.node(&expr.kind);
+        self.budget.eval_depth -= 1;
+        let value = value?;
+        self.budget.charge(&value)?;
+        Ok(value)
+    }
+
+    fn node(&mut self, node: &Node) -> Result<Value> {
+        match node {
+            Node::Spread(name, base, args) => self.construct(name, args, false, Some(base)),
+            Node::Tuple(items) => items
+                .iter()
+                .map(|item| self.eval(item))
+                .collect::<Result<Vec<_>>>()
+                .map(Value::Tuple),
+            Node::Runtime(name, args) => {
+                let args = args
+                    .iter()
+                    .map(|arg| Ok((None, self.eval(arg)?)))
+                    .collect::<Result<_>>()?;
+                self.budget.runtime(name, args)
+            }
+            Node::Text(parts) => {
+                let mut out = String::new();
+                for part in parts {
+                    eval::append(&mut out, &eval::scalar_text(self.eval(part)?)?)?;
+                }
+                Ok(Value::Str(out))
+            }
+            Node::ListMethod(slot, method, args) => {
+                let Value::List(mut list) = self.load(*slot)? else {
+                    return Err("type.expected_list".into());
+                };
+                let args = args
+                    .iter()
+                    .map(|arg| Ok((None, self.eval(arg)?)))
+                    .collect::<Result<_>>()?;
+                let result = eval::list_method(&mut list, method, args)?;
+                self.store(*slot, Value::List(list))?;
+                Ok(result)
+            }
+            Node::Sequence(prefix, last) => {
+                if self.block(prefix)?.is_some() {
+                    return Err("typed.initializer_prefix".into());
+                }
+                self.eval(last)
+            }
+            Node::Collect(slots, sources, item) => {
+                let inputs = sources
+                    .iter()
+                    .map(|s| self.eval(s))
+                    .collect::<Result<_>>()?;
+                let mut out = vec![];
+                for row in self.budget.zip_rows(inputs)? {
+                    self.bind(slots, row)?;
+                    out.push(self.eval(item)?);
+                }
+                Ok(Value::List(out))
+            }
+            Node::Select(subject, arms) => {
+                let branch = self.select(subject, arms)?;
+                self.eval(branch)
+            }
+            Node::Constant(value) => Ok(value.clone()),
+            Node::Load(_) => unreachable!("loads are budgeted before cloning"),
+            Node::List(items) => items
+                .iter()
+                .map(|item| self.eval(item))
+                .collect::<Result<_>>()
+                .map(Value::List),
+            Node::Range(first, end, inclusive) => {
+                let start = eval::as_int(self.eval(first)?)?;
+                let stop = end
+                    .as_ref()
+                    .map(|e| eval::as_int(self.eval(e)?))
+                    .transpose()?;
+                Ok(Value::Range(start, stop, *inclusive))
+            }
+            Node::Call(name, args) => {
+                let target = self.plan.callees.get(name).ok_or("typed.missing_callee")?;
+                let values = self.arguments(target.result_slot, args)?;
+                target.execute(values, self.budget, None)
+            }
+            Node::Method(slot, name, args) => {
+                let target = self.plan.callees.get(name).ok_or("typed.missing_callee")?;
+                let mut owner = self.load(*slot)?;
+                let values = self.arguments(target.result_slot, args)?;
+                let result = target.execute(values, self.budget, Some(&mut owner))?;
+                if name.ends_with('!') {
+                    self.store(*slot, owner)?;
+                }
+                Ok(result)
+            }
+            Node::Wrap(success, inner) => {
+                let v = self.eval(inner)?;
+                self.constructor()?;
+                Ok(Value::Variant(
+                    if *success { "Ok" } else { "Err" }.into(),
+                    vec![v],
+                ))
+            }
+            Node::Variant(name, args) => self.construct(name, args, true, None),
+            Node::Split(text, sep) => {
+                eval::split_text(vec![(None, self.eval(text)?), (None, self.eval(sep)?)])
+            }
+            Node::ParseInt(raw) => {
+                let Value::Str(s) = self.eval(raw)? else {
+                    return Err("type.cast".into());
+                };
+                Ok(match eval::decimal(&s) {
+                    Ok(n) => eval::success(Value::Int(n)),
+                    Err(reason) => eval::failure(reason),
+                })
+            }
+            Node::Contains(a, b, negate) => Ok(Value::Bool(
+                eval::compare(&self.eval(a)?, "in", &self.eval(b)?)? != *negate,
+            )),
+            Node::Get(base, key) => Ok(match eval::lookup(&self.eval(base)?, &self.eval(key)?)? {
+                Some(v) => Value::Variant("Some".into(), vec![v]),
+                None => Value::Variant("None".into(), vec![]),
+            }),
+            Node::DictFor(slots, sources, key, value) => {
+                let inputs = sources
+                    .iter()
+                    .map(|s| self.eval(s))
+                    .collect::<Result<_>>()?;
+                let mut entries = Fields::new();
+                let mut indices = std::collections::BTreeMap::<String, usize>::new();
+                for row in self.budget.zip_rows(inputs)? {
+                    self.budget.tick()?;
+                    self.bind(slots, row)?;
+                    let Value::Str(k) = self.eval(key)? else {
+                        return Err("type.expected_str".into());
+                    };
+                    let value = self.eval(value)?;
+                    if let Some(&i) = indices.get(&k) {
+                        entries[i].1 = value;
+                    } else {
+                        indices.insert(k.clone(), entries.len());
+                        entries.push((k, value));
+                    }
+                }
+                Ok(Value::Dict(entries))
+            }
+            Node::Each(name, source) | Node::TryEach(name, source) => {
+                let target = self.plan.callees.get(name).ok_or("typed.missing_callee")?;
+                let Value::List(items) = self.eval(source)? else {
+                    return Err("type.expected_list".into());
+                };
+                if items.len() > 65_536 {
+                    return Err("limit.collection".into());
+                }
+                let attempt = matches!(node, Node::TryEach(..));
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    self.budget.tick()?;
+                    let result = target.execute(vec![Some(item)], self.budget, None)?;
+                    if attempt {
+                        match result {
+                            Value::Variant(tag, fields) if tag == "Ok" && fields.len() == 1 => {
+                                out.extend(fields)
+                            }
+                            err @ Value::Variant(_, _) => return Ok(err),
+                            _ => return Err("type.expected_result".into()),
+                        }
+                    } else {
+                        out.push(result);
+                    }
+                }
+                let values = Value::List(out);
+                Ok(if attempt {
+                    eval::success(values)
+                } else {
+                    values
+                })
+            }
+            Node::Record(name, args) => self.construct(name, args, false, None),
+            Node::Field(base, index) => {
+                let Value::Record(_, fields) = self.eval(base)? else {
+                    return Err("type.expected_record".into());
+                };
+                fields
+                    .into_iter()
+                    .nth(*index)
+                    .map(|(_, v)| v)
+                    .ok_or_else(|| "name.unknown_field".into())
+            }
+            Node::Count(source) => {
+                let Value::List(items) = self.eval(source)? else {
+                    return Err("type.aggregate_input".into());
+                };
+                Ok(Value::Int(items.len() as i64))
+            }
+            Node::Sort(source) => {
+                let Value::List(mut items) = self.eval(source)? else {
+                    return Err("type.sort".into());
+                };
+                eval::list_method(&mut items, "sort", vec![])
+            }
+            Node::Index(source, index) => {
+                let list = self.eval(source)?;
+                let key = self.eval(index)?;
+                eval::lookup(&list, &key)?.ok_or_else(|| "bounds.index".into())
+            }
+            Node::Negate(v) => eval::numeric(0, "-", eval::as_int(self.eval(v)?)?),
+            Node::Not(v) => Ok(Value::Bool(!self.condition(v)?)),
+            Node::Add(a, b) => self.arithmetic(a, "+", b),
+            Node::Subtract(a, b) => self.arithmetic(a, "-", b),
+            Node::Multiply(a, b) => self.arithmetic(a, "*", b),
+            Node::Divide(a, b) => self.arithmetic(a, "//", b),
+            Node::Remainder(a, b) => self.arithmetic(a, "%", b),
+            Node::Logic(Logic::And, a, b) => {
+                Ok(Value::Bool(self.condition(a)? && self.condition(b)?))
+            }
+            Node::Logic(Logic::Or, a, b) => {
+                Ok(Value::Bool(self.condition(a)? || self.condition(b)?))
+            }
+            Node::Compare(first, rest) => {
+                let mut left = self.eval(first)?;
+                for (op, other) in rest {
+                    let right = self.eval(other)?;
+                    if !eval::compare(&left, op.spelling(), &right)? {
+                        return Ok(Value::Bool(false));
+                    }
+                    left = right;
+                }
+                Ok(Value::Bool(true))
+            }
+            Node::If(test, yes, no) => {
+                let branch = if self.condition(test)? { yes } else { no };
+                self.eval(branch)
+            }
+            Node::Match(input, arms, fallback) => {
+                let key = self.eval(input)?;
+                for (pattern, branch) in arms {
+                    if *pattern == key {
+                        return self.eval(branch);
+                    }
+                }
+                self.eval(fallback)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Value::{Bool, Int, List, Str};
+
+    const CUP: &str = include_str!("../../../../../examples/quasimodo/tournament.qwain");
+
+    fn ints(items: &[i64]) -> Value {
+        List(items.iter().copied().map(Int).collect())
+    }
+
+    fn same(script: &Script, name: &str, args: Vec<Value>) -> Result<Value> {
+        let expected = script.call(name, args.clone());
+        let actual = script.call_typed(name, args);
+        assert_eq!(actual, expected, "{name}");
+        actual
+    }
+
+    #[test]
+    fn tournament_examples_use_the_typed_body_and_the_same_contracts() {
+        let script = Script::parse(CUP).unwrap();
+        let examples = script.test().unwrap();
+        for (name, count) in [("median", 2), ("medal", 3), ("leads", 4), ("fits", 5)] {
+            let plan = script.typed(name).unwrap();
+            let mut tested = 0;
+            for case in examples.iter().filter(|case| case.function == name) {
+                let result = plan.call(case.inputs.clone()).unwrap();
+                assert_eq!(result, case.actual, "line {}", case.line);
+                assert_eq!(result, case.expected);
+                tested += 1;
+            }
+            assert_eq!(tested, count);
+        }
+        assert_eq!(
+            same(&script, "medal", vec![Int(2)]).unwrap(),
+            Str("серебро".into())
+        );
+        for (marks, error) in [
+            (&[21, 100, -1][..], "type.expected Ballot"),
+            (&[21, 101, 2][..], "type.expected Ballot"),
+            (&[21, 10][..], "contract.failed median"),
+            (&[21][..], "bounds.index"),
+        ] {
+            assert!(same(&script, "median", vec![ints(marks)])
+                .unwrap_err()
+                .contains(error));
+        }
+    }
+
+    #[test]
+    fn league_links_forward_calls_and_returns_structures() {
+        let source = include_str!("../../../../../examples/league.qw");
+        let s = Script::parse(source).unwrap();
+        let examples = s.test_typed("summarize").unwrap();
+        assert_eq!(examples.len(), 4);
+        assert!(examples.iter().all(|row| row.passed()));
+        let Value::Record(name, fields) = &examples[2].actual else {
+            panic!()
+        };
+        assert_eq!(name, "Summary");
+        assert_eq!(
+            fields,
+            &[("qualified".into(), Int(2)), ("best".into(), Int(83))]
+        );
+    }
+
+    #[test]
+    fn insertion_point_zips_an_open_range_with_a_board_and_breaks_ties() {
+        let s = Script::parse(CUP).unwrap();
+        let standing = |team: &str, total: i64, peak: i64| {
+            Value::Record(
+                "Standing".into(),
+                vec![
+                    ("team".into(), Str(team.into())),
+                    ("total".into(), Int(total)),
+                    ("peak".into(), Int(peak)),
+                ],
+            )
+        };
+        let board = List(vec![
+            standing("Стриж", 187, 94),
+            standing("Маяк", 183, 94),
+            standing("Волна", 183, 92),
+        ]);
+        let position =
+            |board, total, peak| same(&s, "insertion_point", vec![board, Int(total), Int(peak)]);
+        for (total, peak, expected) in [
+            (188, 95, 0),
+            (183, 95, 1),
+            (183, 94, 2),
+            (183, 92, 3),
+            (179, 100, 3),
+        ] {
+            assert_eq!(position(board.clone(), total, peak).unwrap(), Int(expected));
+        }
+        assert_eq!(position(List(vec![]), 97, 88).unwrap(), Int(0));
+        let invalid = List(vec![standing("Парус", 184, 101)]);
+        assert!(position(invalid, 180, 90)
+            .unwrap_err()
+            .contains("type.expected Board"));
+        assert!(position(board, 180, 101)
+            .unwrap_err()
+            .contains("type.expected Score"));
+    }
+
+    #[test]
+    fn tally_maps_median_then_unpacks_and_reorders_fields() {
+        let s = Script::parse(CUP).unwrap();
+        let tally = |card| same(&s, "tally", vec![List(card)]);
+        let valid = vec![ints(&[0, 1, 0]), ints(&[30, 40, 35]), ints(&[95, 90, 93])];
+        let expected = Value::Record(
+            "Tally".into(),
+            vec![("total".into(), Int(128)), ("peak".into(), Int(93))],
+        );
+        assert_eq!(tally(valid).unwrap(), expected);
+        assert!(tally(vec![ints(&[4, 8, 1]); 2])
+            .unwrap_err()
+            .contains("pattern.arity"));
+        assert!(tally(vec![ints(&[4, 8]); 3])
+            .unwrap_err()
+            .contains("contract.failed median"));
+        assert!(tally(vec![ints(&[101, 82, 61]); 3])
+            .unwrap_err()
+            .contains("type.expected Card"));
+    }
+
+    #[test]
+    fn each_rebinds_defaults_and_constructs_new_records_for_every_element() {
+        let s = Script::parse(
+            "type Entry:\n\
+             \tn: int\n\
+             \tnext: int\n\
+             fn pairs(values: List[int]) -> List[Entry]:\n\
+             \treturn each pair in values\n\
+             fn pair(n: int, next: int = n + 1) -> Entry:\n\
+             \treturn Entry(.next, .n)",
+        )
+        .unwrap();
+        let entry = |n| {
+            Value::Record(
+                "Entry".into(),
+                vec![("n".into(), Int(n)), ("next".into(), Int(n + 1))],
+            )
+        };
+        assert_eq!(
+            same(&s, "pairs", vec![ints(&[2, 8])]).unwrap(),
+            List(vec![entry(2), entry(8)])
+        );
+        assert_eq!(same(&s, "pairs", vec![ints(&[])]).unwrap(), List(vec![]));
+        assert_eq!(
+            same(&s, "pairs", vec![ints(&[1, i64::MAX])]).unwrap_err(),
+            "6 runtime.overflow"
+        );
+    }
+
+    #[test]
+    fn nested_loops_walk_a_snapshot_and_can_return_from_the_inner_body() {
+        let s = Script::parse(
+            "fn positive(grid: List[List[int]]) -> int:\n\
+             \tvar rows = grid\n\
+             \tfor row in rows:\n\
+             \t\trows = [[1]]\n\
+             \t\tfor mark in row:\n\
+             \t\t\tif mark > 0:\n\
+             \t\t\t\treturn mark\n\
+             \treturn 0",
+        )
+        .unwrap();
+        let grid = List(vec![
+            ints(&[]),
+            ints(&[-5, 0]),
+            ints(&[-1, 73]),
+            ints(&[82]),
+        ]);
+        assert_eq!(same(&s, "positive", vec![grid]).unwrap(), Int(73));
+        assert_eq!(same(&s, "positive", vec![List(vec![])]).unwrap(), Int(0));
+    }
+
+    #[test]
+    fn nested_calls_evaluate_argument_expressions_in_source_order_and_defaults_in_callee() {
+        let s = Script::parse(
+            "fn outer(n: int) -> int:\n\
+             \treturn combine(c: n + 4, a: n + 1)\n\
+             fn combine(a: int, b: int = a + 1, c: int = b) -> int where result > 0:\n\
+             \treturn a * 100 + b * 10 + c\n\
+             fn order(xs: List[int]) -> int:\n\
+             \treturn combine(c: xs[0], a: 1 // 0)\n\
+             fn parent(n: int) -> int:\n\
+             \treturn outer(n) // 0",
+        )
+        .unwrap();
+        assert_eq!(same(&s, "outer", vec![Int(2)]).unwrap(), Int(346));
+        assert_eq!(
+            same(&s, "outer", vec![Int(-4)]).unwrap_err(),
+            "3 contract.failed combine"
+        );
+        assert_eq!(
+            same(&s, "order", vec![ints(&[])]).unwrap_err(),
+            "6 bounds.index"
+        );
+        assert_eq!(
+            same(&s, "parent", vec![Int(2)]).unwrap_err(),
+            "8 runtime.division_by_zero"
+        );
+    }
+
+    #[test]
+    fn record_arguments_bind_in_declaration_order_and_validate_even_unused_fields() {
+        let s = Script::parse(
+            "type Place = int in 1..=3\n\
+             type Row:\n\
+             \tplace: Place\n\
+             \ttotal: int\n\
+             fn rank(place: int) -> int:\n\
+             \tlet r = Row(total: 54, .place)\n\
+             \treturn r.total + r.place\n\
+             fn points(place: int) -> int:\n\
+             \treturn Row(total: 54, .place).total",
+        )
+        .unwrap();
+        assert_eq!(same(&s, "rank", vec![Int(2)]).unwrap(), Int(56));
+        assert_eq!(
+            same(&s, "points", vec![Int(4)]).unwrap_err(),
+            "9 type.expected Place"
+        );
+    }
+
+    #[test]
+    fn loops_stop_at_shortest_source_and_keep_integer_boundaries() {
+        let s = Script::parse(
+            "fn checksum(xs: List[int], last: int) -> int:\n\
+             \tvar result_sum = 0\n\
+             \tfor i, x in 1..=last, xs:\n\
+             \t\tlet contribution = i * x\n\
+             \t\tresult_sum = result_sum + contribution\n\
+             \treturn result_sum\n\
+             fn upper(n: int) -> int:\n\
+             \tfor i in 0..n:\n\
+             \t\treturn i\n\
+             \treturn -1\n\
+             fn offset(xs: List[int], start: int) -> int:\n\
+             \tfor i, x in start.., xs:\n\
+             \t\treturn i\n\
+             \treturn -1",
+        )
+        .unwrap();
+        for (n, expected) in [(0, 0), (1, 3), (2, 13), (3, 34), (i64::MAX, 34)] {
+            let args = vec![ints(&[3, 5, 7]), Int(n)];
+            assert_eq!(same(&s, "checksum", args).unwrap(), Int(expected));
+        }
+        assert_eq!(same(&s, "upper", vec![Int(0)]).unwrap(), Int(-1));
+        assert_eq!(same(&s, "upper", vec![Int(1)]).unwrap(), Int(0));
+        assert!(same(&s, "upper", vec![Int(65_537)])
+            .unwrap_err()
+            .contains("limit.collection"));
+        assert_eq!(
+            same(&s, "offset", vec![ints(&[1]), Int(i64::MAX)]).unwrap(),
+            Int(i64::MAX)
+        );
+        assert!(same(&s, "offset", vec![ints(&[1, 2]), Int(i64::MAX)])
+            .unwrap_err()
+            .contains("range.integer"));
+    }
+
+    #[test]
+    fn a_nested_call_cannot_reset_resource_limits() {
+        let s = Script::parse(
+            "fn outer(x: int) -> int:\n\treturn inc(x)\n\
+             fn inc(x: int) -> int:\n\treturn x + 1",
+        )
+        .unwrap();
+        let plan = s.typed("outer").unwrap();
+        for error in ["limit.calls", "limit.steps", "limit.memory"] {
+            let mut budget = Vm::new(&s, &[], None);
+            match error {
+                "limit.calls" => budget.depth = 47,
+                "limit.steps" => budget.steps = 5,
+                _ => budget.bytes_left = std::mem::size_of::<Value>(),
+            }
+            let depth = budget.depth;
+            assert_eq!(
+                plan.execute(vec![Some(Int(1))], &mut budget, None)
+                    .unwrap_err(),
+                error
+            );
+            assert_eq!((budget.depth, budget.eval_depth), (depth, 0));
+        }
+        assert_eq!(plan.call(vec![Int(1)]).unwrap(), Int(2));
+    }
+
+    #[test]
+    fn assignments_and_shadowed_names_survive_nested_branches() {
+        let script = Script::parse(
+            "import std.stats.count\n\
+             fn rank(xs: List[int], base: int = 3) -> int:\n\
+             \tif count(xs) == 0:\n\
+             \t\treturn base\n\
+             \tlet ordered = xs.sort()\n\
+             \tvar score = base\n\
+             \tif ordered[0] > score:\n\
+             \t\tlet base = ordered[0]\n\
+             \t\tscore = base\n\
+             \telse:\n\
+             \t\tscore = -1\n\
+             \treturn score + base",
+        )
+        .unwrap();
+        let plan = script.typed("rank").unwrap();
+        for (items, expected) in [(&[][..], 3), (&[7, 5][..], 8), (&[-2, 9][..], 2)] {
+            let args = vec![ints(items)];
+            assert_eq!(plan.call(args.clone()).unwrap(), Int(expected));
+            assert_eq!(script.call("rank", args).unwrap(), Int(expected));
+        }
+    }
+
+    #[test]
+    fn indexing_and_arithmetic_are_lazy_in_unselected_paths() {
+        let script = Script::parse(
+            "fn head(xs: List[int], n: int) -> bool:\n\
+             \treturn n == 0 or (n > 0 and 1 < n < xs[0])\n\
+             fn select(x: int) -> int:\n\
+             \treturn if x == 0: 42 else: 8 // x",
+        )
+        .unwrap();
+        for (n, expected) in [(0, true), (-1, false), (1, false)] {
+            assert_eq!(
+                same(&script, "head", vec![ints(&[]), Int(n)]).unwrap(),
+                Bool(expected)
+            );
+        }
+        assert!(same(&script, "head", vec![ints(&[]), Int(2)])
+            .unwrap_err()
+            .contains("bounds.index"));
+        assert_eq!(same(&script, "select", vec![Int(0)]).unwrap(), Int(42));
+    }
+
+    #[test]
+    fn defaults_local_writes_return_ranges_and_result_contracts_are_checked() {
+        let script = Script::parse(
+            "type Score = int in 0..=100\n\
+             fn add(x: Score, y: int = x + 1) -> Score where result > x:\n\
+             \tvar next: Score = x\n\
+             \tnext = y\n\
+             \treturn next + 1",
+        )
+        .unwrap();
+        assert_eq!(same(&script, "add", vec![Int(5)]).unwrap(), Int(7));
+        for (args, reason) in [
+            (vec![], "call.arity"),
+            (vec![Int(1), Int(2), Int(3)], "call.arity"),
+            (vec![Int(101)], "type.expected Score"),
+            (vec![Int(0), Int(-1)], "type.expected Score"),
+            (vec![Int(99)], "type.expected Score"),
+            (vec![Int(2), Int(1)], "contract.failed add"),
+        ] {
+            assert!(same(&script, "add", args).unwrap_err().contains(reason));
+        }
+    }
+
+    #[test]
+    fn arithmetic_has_checked_boundaries_and_euclidean_remainders() {
+        let script = Script::parse(
+            "fn scale(n: int) -> int:\n\treturn -n * 2 - 1\n\
+             fn quotient(x: int, y: int) -> int:\n\treturn x // y\n\
+             fn residue(x: int, y: int) -> int:\n\treturn x % y",
+        )
+        .unwrap();
+        assert_eq!(same(&script, "scale", vec![Int(3)]).unwrap(), Int(-7));
+        for n in [i64::MAX, i64::MIN] {
+            assert!(same(&script, "scale", vec![Int(n)])
+                .unwrap_err()
+                .contains("runtime.overflow"));
+        }
+        assert_eq!(
+            same(&script, "quotient", vec![Int(-7), Int(3)]).unwrap(),
+            Int(-3)
+        );
+        assert_eq!(
+            same(&script, "residue", vec![Int(-7), Int(3)]).unwrap(),
+            Int(2)
+        );
+        assert_eq!(
+            same(&script, "residue", vec![Int(i64::MIN), Int(-1)]).unwrap(),
+            Int(0)
+        );
+        assert!(same(&script, "quotient", vec![Int(1), Int(0)])
+            .unwrap_err()
+            .contains("runtime.division_by_zero"));
+    }
+
+    #[test]
+    fn match_evaluates_only_the_chosen_value_and_reports_its_source_line() {
+        let script = Script::parse(
+            "fn pick(n: int, xs: List[int]) -> int:\n\
+             \tlet chosen: int\n\
+             \t\tmatch n:\n\
+             \t\t\t0 => xs[0]\n\
+             \t\t\t1 => 22\n\
+             \t\t\telse => n // 0\n\
+             \treturn chosen",
+        )
+        .unwrap();
+        let pick = |n| same(&script, "pick", vec![Int(n), ints(&[])]);
+        assert_eq!(pick(1).unwrap(), Int(22));
+        assert_eq!(pick(0).unwrap_err(), "4 bounds.index");
+        assert_eq!(pick(2).unwrap_err(), "6 runtime.division_by_zero");
+    }
+
+    #[test]
+    fn a_batch_preserves_order_and_evaluates_defaults_for_each_input() {
+        let script = Script::parse(CUP).unwrap();
+        let fits = script.typed("fits").unwrap();
+        let inputs = [vec![Int(3), Int(2)], vec![Int(3), Int(2), Int(4)]];
+        let batch = inputs.iter().cycle().take(1024).cloned().collect();
+        let answers = fits.call_predicate_batch(batch).unwrap();
+        assert_eq!(answers.len(), 1024);
+        for (i, answer) in answers.into_iter().enumerate() {
+            assert_eq!(answer, i % 2 == 1);
+        }
+        assert!(fits.call_predicate_batch(vec![]).unwrap().is_empty());
+        assert_eq!(
+            fits.call_predicate_batch(vec![vec![]; 1025]).unwrap_err(),
+            "limit.batch"
+        );
+        assert_eq!(
+            script
+                .typed("medal")
+                .unwrap()
+                .call_predicate_batch(vec![])
+                .unwrap_err(),
+            "typed.predicate_result"
+        );
+    }
+
+    #[test]
+    fn a_batch_error_identifies_the_first_invalid_input_without_leaking_state() {
+        let script =
+            Script::parse("fn first(xs: List[int]) -> bool:\n\treturn xs[0] == 1").unwrap();
+        let first = script.typed("first").unwrap();
+        let inputs = vec![vec![ints(&[1])], vec![ints(&[])], vec![]];
+        assert_eq!(
+            first.call_predicate_batch(inputs).unwrap_err(),
+            "batch.input 2 2 bounds.index"
+        );
+        assert_eq!(
+            first.call_predicate_batch(vec![vec![ints(&[2])]]).unwrap(),
+            vec![false]
+        );
+    }
+
+    #[test]
+    fn sorting_does_not_change_the_source_and_calls_keep_the_vm_limits() {
+        let script = Script::parse(
+            "fn ordered(xs: List[int]) -> bool:\n\
+             \treturn xs.sort() == [1, 2] and xs[0] == 2\n\
+             fn join_text(x: str, y: str) -> str:\n\
+             \treturn if x < y: x + y else: y + x",
+        )
+        .unwrap();
+        assert_eq!(
+            same(&script, "ordered", vec![ints(&[2, 1])]).unwrap(),
+            Bool(true)
+        );
+        assert_eq!(
+            same(&script, "join_text", vec![Str("Б".into()), Str("А".into())]).unwrap(),
+            Str("АБ".into())
+        );
+        assert_eq!(
+            same(&script, "ordered", vec![List(vec![Int(0); 65_537])]).unwrap_err(),
+            "limit.collection"
+        );
+        let long = Str("x".repeat(1 << 20));
+        assert!(same(&script, "join_text", vec![long, Str("z".into())])
+            .unwrap_err()
+            .contains("limit.text"));
+    }
+}

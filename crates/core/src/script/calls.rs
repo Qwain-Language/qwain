@@ -1,0 +1,271 @@
+//! Function frames, contracts, host calls and isolated executable examples.
+use super::*;
+use execute::{truth, Flow};
+
+impl<'a> Vm<'a> {
+    pub(super) fn new(
+        program: &'a Script,
+        args: &'a [String],
+        host: Option<&'a mut Reader<'a>>,
+    ) -> Self {
+        Self {
+            program,
+            args,
+            host,
+            output: String::new(),
+            in_main: false,
+            steps: 2_000_000,
+            bytes_left: 64 * 1024 * 1024,
+            depth: 0,
+            eval_depth: 0,
+            line: 1,
+        }
+    }
+
+    pub(super) fn tick(&mut self) -> Result<()> {
+        self.steps = self.steps.checked_sub(1).ok_or("limit.steps")?;
+        Ok(())
+    }
+
+    pub(super) fn location(&self, root: &Script) -> String {
+        if self.program.module_name() == root.module_name() {
+            self.line.to_string()
+        } else {
+            format!("{}:{}", self.program.module_name(), self.line)
+        }
+    }
+
+    pub(super) fn returns_result(&self, name: &str) -> bool {
+        self.program
+            .functions
+            .get(name)
+            .is_some_and(|f| self.program.resolve_alias(&f.result).starts_with("Result["))
+    }
+
+    pub(super) fn runtime(&mut self, name: &str, args: Args) -> Result<Value> {
+        if !self.in_main || self.depth != 1 || self.host.is_none() {
+            return Err("effect.runtime_scope".into());
+        }
+        let main = self.program.functions.get("main").ok_or("name.no_main")?;
+        let permits = |effect: &str| main.effects.iter().any(|e| e == effect);
+        match (name, args.as_slice()) {
+            ("runtime.args", []) => Ok(Value::List(
+                self.args.iter().cloned().map(Value::Str).collect(),
+            )),
+            ("runtime.files.read_lines", [(None, Value::Str(path))]) if permits("files.read") => {
+                let read = self.host.as_mut().ok_or("effect.files.read")?;
+                let text = match read(path) {
+                    Ok(data) => data,
+                    Err(message) => {
+                        return Ok(Value::Variant("Err".into(), vec![Value::Str(message)]))
+                    }
+                };
+                if text.len() > 1_048_576 || text.lines().count() > 65_536 {
+                    return Err("limit.input".into());
+                }
+                let rows = text.lines().map(|s| Value::Str(s.into())).collect();
+                Ok(Value::Variant("Ok".into(), vec![Value::List(rows)]))
+            }
+            ("runtime.out.write", [(None, Value::Str(text))]) if permits("console.write") => {
+                if self.output.len() + text.len() > 1_048_576 {
+                    return Err("limit.output".into());
+                }
+                self.output.push_str(text);
+                Ok(Value::Variant("Ok".into(), vec![Value::Unit]))
+            }
+            _ => Err(format!("effect.denied {name}")),
+        }
+    }
+
+    fn bind(&mut self, params: &[Param], args: Args, env: &mut Env) -> Result<Fields> {
+        let mut slots = vec![None; params.len()];
+        for (i, (key, val)) in args.into_iter().enumerate() {
+            let index = match key {
+                Some(key) => params
+                    .iter()
+                    .position(|p| p.name == key)
+                    .ok_or_else(|| format!("call.unknown_argument {key}"))?,
+                None => i,
+            };
+            let slot = slots.get_mut(index).ok_or("call.arity")?;
+            if slot.replace(val).is_some() {
+                return Err("call.duplicate_argument".into());
+            }
+        }
+        let mut fields = Vec::new();
+        for (p, value) in params.iter().zip(slots) {
+            let v = match value {
+                Some(v) => v,
+                None => self.eval(p.default.as_ref().ok_or("call.arity")?, env)?,
+            };
+            self.program.ensure(&p.ty, &v)?;
+            env.vars.insert(p.name.clone(), v.clone());
+            fields.push((p.name.clone(), v));
+        }
+        Ok(fields)
+    }
+
+    pub(super) fn call(
+        &mut self,
+        name: &str,
+        args: Args,
+        receiver: Option<&mut Value>,
+    ) -> Result<Value> {
+        self.tick()?;
+        if self.depth >= MAX_CALL_DEPTH {
+            return Err("limit.calls".into());
+        }
+        let mut env = Env::default();
+        if matches!(name, "Ok" | "Err" | "Some" | "None") {
+            if args.len() != usize::from(name != "None")
+                || args.iter().any(|(key, _)| key.is_some())
+            {
+                return Err("call.arity".into());
+            }
+            return Ok(Value::Variant(
+                name.into(),
+                args.into_iter().map(|(_, v)| v).collect(),
+            ));
+        }
+        if let Some(params) = self.program.records.get(name) {
+            return Ok(Value::Record(
+                name.into(),
+                self.bind(params, args, &mut env)?,
+            ));
+        }
+        if let Some((_, params)) = self.program.variants.get(name) {
+            let fields = self.bind(params, args, &mut env)?;
+            return Ok(Value::Variant(
+                name.into(),
+                fields.into_iter().map(|(_, v)| v).collect(),
+            ));
+        }
+        let caller = self.program;
+        self.program = caller.owner(name);
+        let f = self
+            .program
+            .functions
+            .get(name)
+            .ok_or_else(|| format!("name.unknown_function {name}"))?;
+        let line = self.line;
+        let outer = self.in_main;
+        self.in_main = name == "main" && self.depth == 0 && self.host.is_some();
+        self.line = f.line;
+        self.depth += 1;
+        if f.aggregate {
+            let mut values = args.into_iter();
+            let Some((None, Value::List(items))) = values.next() else {
+                return Err("type.aggregate_input".into());
+            };
+            if values.next().is_some() {
+                return Err("call.arity".into());
+            }
+            let p = &f.params[0];
+            for v in &items {
+                self.program.ensure(&p.ty, v)?;
+            }
+            env.aggregate = Some((p.name.clone(), items));
+        } else {
+            self.bind(&f.params, args, &mut env)?;
+        }
+        if let Some(obj) = receiver.as_deref() {
+            let owner = name.split_once('.').ok_or("call.receiver")?.0;
+            self.program.ensure(owner, obj)?;
+            env.vars.insert("self".into(), obj.clone());
+        } else if name.contains('.') {
+            return Err("call.receiver".into());
+        }
+        let Flow::Return(value, changes) = self.block(&f.body, &mut env)? else {
+            return Err(format!("return.missing {name}"));
+        };
+        self.program.ensure(&f.result, &value)?;
+        env.vars.insert("result".into(), value.clone());
+        if let Some(obj) = receiver {
+            if !changes.is_empty()
+                && (!name.ends_with('!') || matches!(&value,Value::Variant(tag,_) if tag=="Err"))
+            {
+                return Err("edit.invalid_return".into());
+            }
+            let mut after = obj.clone();
+            self.patch_fields(&mut after, changes)?;
+            env.vars.insert("before".into(), obj.clone());
+            env.vars.insert("after".into(), after.clone());
+            self.contracts(f, &mut env)?;
+            *obj = after;
+        } else {
+            if !changes.is_empty() {
+                return Err("edit.no_receiver".into());
+            }
+            self.contracts(f, &mut env)?;
+        }
+        self.program = caller;
+        self.in_main = outer;
+        self.depth -= 1;
+        self.line = line;
+        Ok(value)
+    }
+
+    fn contracts(&mut self, f: &Function, env: &mut Env) -> Result<()> {
+        for test in &f.contracts {
+            self.line = f.line;
+            if !truth(&self.eval(test, env)?)? {
+                return Err(format!("contract.failed {}", f.name));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn patch_fields(&self, target: &mut Value, changes: Fields) -> Result<()> {
+        let Value::Record(ty, fields) = target else {
+            return Err("type.expected_record".into());
+        };
+        let ty = ty.clone();
+        for (key, value) in changes {
+            let (_, v) = fields
+                .iter_mut()
+                .find(|(k, _)| k == &key)
+                .ok_or_else(|| format!("name.unknown_field {key}"))?;
+            *v = value;
+        }
+        self.program.ensure(&ty, target)
+    }
+
+    pub(super) fn example(&mut self, f: &Function, ex: &Example) -> Result<ExampleResult> {
+        let mut env = Env::default();
+        let mut receiver = ex
+            .receiver
+            .as_ref()
+            .map(|e| self.eval(e, &mut env))
+            .transpose()?;
+        let before = receiver.clone();
+        let mut expected_receiver = receiver.clone();
+        // In the input column, () denotes an empty argument list even
+        // though evaluating the same expression as a return value gives Unit.
+        let mut input = &ex.args;
+        while let Expr::Group(e) = input {
+            input = e;
+        }
+        let params = match self.eval(&ex.args, &mut env)? {
+            Value::Unit if matches!(input, Expr::Tuple(items) if items.is_empty()) => vec![],
+            Value::Tuple(args) => args,
+            v => vec![v],
+        };
+        let args = params.iter().cloned().map(|v| (None, v)).collect();
+        let expected = self.eval(&ex.expected, &mut env)?;
+        if let Some(before) = &mut expected_receiver {
+            let fields = self.eval_fields(&ex.changes, &mut env)?;
+            self.patch_fields(before, fields)?;
+        }
+        let actual = self.call(&f.name, args, receiver.as_mut())?;
+        Ok(ExampleResult {
+            line: ex.line,
+            function: f.name.clone(),
+            inputs: params,
+            receiver: before,
+            expected,
+            actual,
+            expected_receiver,
+            actual_receiver: receiver,
+        })
+    }
+}

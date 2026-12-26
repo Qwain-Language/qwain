@@ -1,0 +1,360 @@
+## Кубок «Три огня»
+
+import std.stats.count
+import std.text.join
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+	let path = runtime.args.get(0) else "cup.txt"
+	let lines = runtime.files.read_lines(path) else return
+	return runtime.out.write(tournament(lines))
+
+fn tournament(lines: List[str]) -> str:
+	let inbox = register(lines)
+	let opening = standings(inbox.teams)
+
+	let revised, decisions = resolve(inbox.teams, inbox.appeals)
+	let final = standings(revised)
+
+	var report = "Кубок «Три огня»\n"
+	report = report + section("Приём заявок", inbox.notes)
+	report = report + section("Предварительный зачёт", table(opening))
+	report = report + section("Апелляции", decisions)
+	report = report + section("Итоговый зачёт", table(final))
+	return report + section("Смена мест", movements(opening, final))
+
+
+## В полной карточке три тура. В бюллетене тура три оценки.
+
+type Score = int in 0..=100
+type Ballot = List[Score]
+type Card = List[Ballot]
+
+type Team:
+	card: Card
+	attempts: int in 0..
+
+type Teams = Dict[str, Team]
+
+type Appeal:
+	line: int
+	team: str
+	start: int
+	replacement: List[Ballot]
+
+type Inbox:
+	teams: Teams
+	appeals: List[Appeal]
+	notes: str
+
+type Entry:
+	Sheet(team: str, card: Card)
+	Request(team: str, start: int, replacement: List[Ballot])
+
+type InputError:
+	BadLayout
+	MissingTeam
+	UnknownAction
+	WrongRounds
+	WrongJudges
+	BadScore(raw: str)
+	BadStart(raw: str)
+
+
+## Секретарь проверяет всю запись до изменения реестра.
+
+fn parse_score(raw: str) -> Result[Score, InputError]:
+	examples:
+		"0" => Ok(0)
+		"100" => Ok(100)
+		"101" => Err(BadScore("101"))
+		"" => Err(BadScore(""))
+
+	let value = raw -> int else return Err(BadScore(raw))
+	if value not in 0..=100:
+		return Err(BadScore(raw))
+	return Ok(value)
+
+fn parse_ballot(raw: str) -> Result[Ballot, InputError]:
+	examples:
+		"94,99,93" => Ok([94, 99, 93])
+		"94,99" => Err(WrongJudges)
+		"94,,93" => Err(BadScore(""))
+
+	let marks = split(raw, ",") else return Err(BadLayout)
+	if count(marks) != 3:
+		return Err(WrongJudges)
+
+	let ballot = each parse_score in marks else return
+	return Ok(ballot)
+
+fn parse_rounds(rounds: List[str]) -> Result[List[Ballot], InputError]:
+	let ballots = each parse_ballot in rounds else return
+	return Ok(ballots)
+
+fn parse_entry(line: str) -> Result[Entry, InputError]:
+	examples:
+		"лист||1,2,3" => Err(MissingTeam)
+		"лист|Риф|1,2,3" => Err(WrongRounds)
+		"спор|Риф|0|1,2,3" => Err(BadStart("0"))
+		"спор|Риф|3|9,8,7" => Ok(Request("Риф", 3, [[9, 8, 7]]))
+
+	let fields = split(line, "|") else return Err(BadLayout)
+	let action, team, ..payload = fields else return Err(BadLayout)
+	if team == "":
+		return Err(MissingTeam)
+
+	if action == "лист":
+		if count(payload) != 3:
+			return Err(WrongRounds)
+		let card = parse_rounds(payload) else return
+		return Ok(Sheet(team, card))
+
+	if action == "спор":
+		let raw, ..rounds = payload else return Err(BadLayout)
+		let start = raw -> int else return Err(BadStart(raw))
+		if start not in 1..=3:
+			return Err(BadStart(raw))
+		if count(rounds) not in 1..=3:
+			return Err(WrongRounds)
+		let replacement = parse_rounds(rounds) else return
+		return Ok(Request(team, start, replacement))
+
+	return Err(UnknownAction)
+
+fn problem(error: InputError) -> str:
+	let description: str
+		match error:
+			BadLayout => "нарушен формат записи"
+			MissingTeam => "пропущено название команды"
+			UnknownAction => "неизвестное действие"
+			WrongRounds => "неверное число туров"
+			WrongJudges => "нужны три оценки за тур"
+			BadScore(.raw) if raw == "" => "пропущена оценка"
+			BadScore(.raw) => "недопустимая оценка «{raw}»"
+			BadStart(.raw) => "неверный номер тура «{raw}»"
+	return description
+
+
+## Первый корректный лист задаёт место команды в очереди при полном равенстве.
+## Апелляции ждут закрытия приёма, даже если пришли раньше листа.
+
+fn register(lines: List[str]) -> Inbox:
+	var teams: Teams = {}
+	var appeals: List[Appeal] = []
+	var notes = ""
+
+	for number, line in 1.., lines:
+		match parse_entry(line):
+			Err(let error):
+				let reason = problem(error)
+				notes = notes + "{number}. {reason}\n"
+
+			Ok(Sheet(.team, .card)):
+				if team in teams:
+					let reason: str
+						teams[team].card == card => "повтор листа"
+						else => "расхождение с первым листом"
+					notes = notes + "{number}. {team} — {reason}\n"
+				else:
+					teams[team] = Team(.card, attempts: 1)
+
+			Ok(Request(.team, .start, .replacement)):
+				let appeal = Appeal(line: number, .team, .start, .replacement)
+				appeals.push!(appeal)
+
+	return Inbox(.teams, .appeals, .notes)
+
+
+## В каждом туре берём среднюю по порядку оценку. В зачёт идут два лучших тура.
+
+type Tally:
+	total: int
+	peak: Score
+
+fn median(ballot: Ballot) -> Score where count(ballot) == 3:
+	examples:
+		[94, 99, 93] => 94
+		[100, 0, 0] => 0
+
+	let ordered = ballot.sort()
+	return ordered[1]
+
+fn tally(card: Card) -> Tally where count(card) == 3:
+	examples:
+		[[0, 1, 0], [30, 40, 35], [95, 90, 93]] => Tally(total: 128, peak: 93)
+
+	let medians = each median in card
+	let _, second, peak = medians.sort()
+	return Tally(total: second + peak, .peak)
+
+type Standing:
+	team: str
+	total: int
+	peak: Score
+
+type Board = List[Standing]
+
+fn leads(total: int, peak: int, other_total: int, other_peak: int) -> bool:
+	examples:
+		(187, 94, 183, 99) => true
+		(183, 94, 183, 92) => true
+		(183, 92, 183, 92) => false
+		(179, 95, 183, 92) => false
+
+	return total > other_total or (total == other_total and peak > other_peak)
+
+fn insertion_point(board: Board, total: int, peak: Score) -> int:
+	for position, rival in 0.., board:
+		if leads(total:, peak:, other_total: rival.total, other_peak: rival.peak):
+			return position
+	return count(board)
+
+fn standings(teams: Teams) -> Board:
+	var board: Board = []
+	for name, team in teams:
+		let score = tally(team.card)
+		let row = Standing(..score, team: name)
+		let position = insertion_point(board, row.total, row.peak)
+		board.insert!(position, row)
+	return board
+
+
+## Комиссия заменяет подряд идущие туры. На табло номера начинаются с единицы.
+
+type Revision:
+	old_total: int
+	new_total: int
+	old_peak: Score
+	new_peak: Score
+
+type Refusal:
+	Spent
+	OutsideCard
+	NoGain
+
+fn fits(start: int, rounds: int, capacity: int = 3) -> bool:
+	examples:
+		(1, 3) => true
+		(2, 2) => true
+		(3, 2) => false
+		(0, 1) => false
+		(3, 2, 4) => true
+
+	return 1 <= start <= capacity and 1 <= rounds <= capacity - start + 1
+
+fn Team.revise!(
+	start: int,
+	replacement: List[Ballot],
+) -> Result[Revision, Refusal] where (
+	after.attempts <= before.attempts,
+	tally(after.card).total >= tally(before.card).total,
+):
+	examples:
+		Team(card: [[8, 9, 10], [4, 5, 6], [1, 2, 3]], attempts: 1):
+			(3, [[2, 3, 4]]) => Err(NoGain)
+			(2, [[7, 8, 9], [9, 10, 11]]) => Ok(Revision(
+				old_total: 14,
+				new_total: 19,
+				old_peak: 9,
+				new_peak: 10,
+			))
+				card: [[8, 9, 10], [7, 8, 9], [9, 10, 11]]
+				attempts: 0
+
+	if self.attempts == 0:
+		return Err(Spent)
+	let rounds = count(replacement)
+	if not fits(start, rounds, capacity: count(self.card)):
+		return Err(OutsideCard)
+
+	let opening = tally(self.card)
+	let begin = start - 1
+	let end = begin + rounds
+	var revised = self.card
+	revised[begin..end] = replacement
+
+	let closing = tally(revised)
+	if closing.total <= opening.total:
+		return Err(NoGain)
+
+	let change: Revision
+		old_total: opening.total
+		new_total: closing.total
+		old_peak: opening.peak
+		new_peak: closing.peak
+
+	return Ok(change)
+		card: revised
+		attempts: self.attempts - 1
+
+fn decision_text(decision: Result[Revision, Refusal]) -> str:
+	let text: str
+		match decision:
+			Err(Spent) => "попытка уже использована"
+			Err(OutsideCard) => "замена выходит за границы карточки"
+			Err(NoGain) => "сумма не выросла, попытка сохранена"
+			Ok(let change):
+				let total = "{change.old_total} → {change.new_total}"
+				let peak = "{change.old_peak} → {change.new_peak}"
+				"принято, сумма {total}, лучший тур {peak}"
+	return text
+
+fn resolve(original: Teams, appeals: List[Appeal]) -> (Teams, str):
+	var teams = original
+	var log = ""
+	for appeal in appeals:
+		let prefix = "{appeal.line}. {appeal.team} — "
+		edit teams[appeal.team] as team:
+			let decision = team.revise!(appeal.start, appeal.replacement)
+			log = log + prefix + decision_text(decision) + "\n"
+		else:
+			log = log + prefix + "команда не зарегистрирована\n"
+	return teams, log
+
+
+## Итоговый протокол
+
+fn section(title: str, body: str) -> str:
+	let content = if body == "": "—\n" else: body
+	return "\n{title}\n{content}"
+
+fn medal(place: int) -> str:
+	examples:
+		1 => "золото"
+		3 => "бронза"
+		4 => "без медали"
+
+	let award: str
+		match place:
+			1 => "золото"
+			2 => "серебро"
+			3 => "бронза"
+			else => "без медали"
+	return award
+
+fn table(board: Board) -> str:
+	let lines: List[str]
+		for place, row in 1.., board:
+			let points = "{row.total} (лучший тур {row.peak})"
+			let award = medal(place)
+			"{place}. {row.team} — {points} · {award}\n"
+	return join(lines, "")
+
+fn positions(board: Board) -> Dict[str, int]:
+	return {for place, row in 1.., board: last row.team => place}
+
+fn movements(opening: Board, final: Board) -> str:
+	let previous = positions(opening)
+	let current = positions(final)
+	var text = ""
+
+	for team, place in current:
+		match previous.get(team):
+			None:
+				text = text + "{team} — новая команда\n"
+			Some(let old):
+				if old != place:
+					let former = medal(old)
+					let award = medal(place)
+					text = text + "{team} — {old} → {place} · {former} → {award}\n"
+	return text

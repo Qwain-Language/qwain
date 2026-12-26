@@ -1,0 +1,252 @@
+//! Context-sensitive values, checked error exits and lexical mutation targets.
+use super::*;
+use crate::script::Fallback;
+
+impl Lower<'_> {
+    // Both statement and value matches use the same exhaustiveness check.
+    // Each tag owns a distinct set of lexical slots for its payload.
+    pub(super) fn cases<T>(
+        &mut self,
+        ty: &Type,
+        arms: &[(Pattern, Option<Expr>, Block)],
+        mut lower: impl FnMut(&mut Self, &Block) -> Result<T>,
+    ) -> Result<Vec<Arm<T>>> {
+        let mut cases = Vec::new();
+        for (pat, guard, body) in arms {
+            self.scopes.push(BTreeMap::new());
+            let pattern = self.pattern(ty, pat)?;
+            let guard = guard
+                .as_ref()
+                .map(|g| self.expr_as(g, &Type::Bool))
+                .transpose()?;
+            let body = lower(self, body)?;
+            self.scopes.pop();
+            cases.push(Arm {
+                pattern,
+                guard,
+                body,
+            });
+        }
+        let guaranteed = cases
+            .iter()
+            .filter(|a| a.guard.is_none())
+            .map(|a| &a.pattern)
+            .collect::<Vec<_>>();
+        let missing = self.missing(ty, &guaranteed)?;
+        if !missing.is_empty() {
+            return Err(format!("typed.match_missing {}", missing.join(", ")));
+        }
+        Ok(cases)
+    }
+
+    pub(super) fn expr_as(&mut self, expr: &Expr, ty: &Type) -> Result<TypedExpr> {
+        let kind = match (expr, ty) {
+            (Expr::Group(inner), _) => return self.expr_as(inner, ty),
+            (Expr::Dict, Type::Dict(_)) => Node::Constant(Value::Dict(vec![])),
+            (Expr::Call(callee, args), Type::Result(ok, err)) if matches!(&**callee,Expr::Name(n) if n=="Ok" || n=="Err") =>
+            {
+                let [Arg::Pos(v)] = args.as_slice() else {
+                    return Err("call.arity".into());
+                };
+                let success = matches!(&**callee,Expr::Name(n) if n=="Ok");
+                Node::Wrap(
+                    success,
+                    Box::new(self.expr_as(v, if success { ok } else { err })?),
+                )
+            }
+            (Expr::If(test, yes, no), _) => Node::If(
+                self.checked(test, Type::Bool)?,
+                Box::new(self.expr_as(yes, ty)?),
+                Box::new(self.expr_as(no, ty)?),
+            ),
+            _ => return self.expr(expr)?.expect(ty.clone()),
+        };
+        Ok(TypedExpr {
+            ty: ty.clone(),
+            kind,
+            line: None,
+        })
+    }
+
+    pub(super) fn returning(&mut self, e: &Expr, fields: &[(String, Expr)]) -> Result<Action> {
+        let out = self.expr_as(e, &self.result.clone())?;
+        if fields.is_empty() {
+            return Ok(Action::Return(out));
+        }
+        let receiver = self.receiver.ok_or("edit.no_receiver")?;
+        if !receiver.mutable || matches!(out.kind, Node::Wrap(false, _)) {
+            return Err("edit.invalid_return".into());
+        }
+        let owner = self.slots[receiver.before]
+            .declared
+            .as_ref()
+            .ok_or("typed.receiver")?;
+        let params = self
+            .script
+            .records
+            .get(owner)
+            .ok_or("type.expected_record")?;
+        let mut changes = Vec::new();
+        let mut seen = BTreeSet::new();
+        for (key, value) in fields {
+            if !seen.insert(key) {
+                return Err("edit.duplicate_field".into());
+            }
+            let p = params
+                .iter()
+                .find(|p| p.name == *key)
+                .ok_or_else(|| format!("name.unknown_field {key}"))?;
+            let ty = Type::declared(self.script, &p.ty)?;
+            changes.push((key.clone(), self.expr_as(value, &ty)?));
+        }
+        Ok(Action::Update(out, changes))
+    }
+
+    pub(super) fn variable(&self, base: &Expr, mutable: bool) -> Result<usize> {
+        let Expr::Name(name) = base else {
+            return Err("edit.target".into());
+        };
+        let slot = self.resolve(name)?;
+        if mutable && !self.slots[slot].mutable {
+            return Err(format!("edit.immutable {name}"));
+        }
+        Ok(slot)
+    }
+
+    pub(super) fn method(
+        &mut self,
+        base: &Expr,
+        method: &str,
+        args: &[Arg],
+    ) -> Result<(Type, Node)> {
+        let slot = self.variable(base, method.ends_with('!'))?;
+        if self.slots[slot].ty.element().is_ok() {
+            return self.list_method(slot, method, args);
+        }
+        let Type::Record(id) = self.slots[slot].ty else {
+            return Err("typed.call".into());
+        };
+        let owner = self.script.records.keys().nth(id).ok_or("typed.receiver")?;
+        let qualified = format!("{owner}.{method}");
+        let function = self.script.local_function(&qualified)?;
+        let args = self.arguments(&function.params, args, false)?;
+        self.dependencies.insert(qualified.clone());
+        Ok((
+            Type::declared(self.script, &function.result)?,
+            Node::Method(slot, qualified, args),
+        ))
+    }
+
+    pub(super) fn index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
+        let key = self.expr(key)?;
+        let item = match (base, &key.ty) {
+            (Type::Dict(t), Type::Str) => *t.clone(),
+            (Type::Dict(_), _) => return Err("typed.expected Str".into()),
+            (_, Type::Range) => {
+                base.element()?;
+                base.clone()
+            }
+            (_, Type::Int) => base.element()?,
+            _ => return Err(format!("typed.expected Int got {:?}", key.ty)),
+        };
+        Ok((key, item))
+    }
+
+    pub(super) fn write(&mut self, base: &Expr, key: &Expr, value: &Expr) -> Result<Action> {
+        let slot = self.variable(base, true)?;
+        let (key, ty) = self.index(&self.slots[slot].ty.clone(), key)?;
+        Ok(Action::Write(slot, key, self.expr_as(value, &ty)?))
+    }
+
+    // One dictionary contributes a key and a value to each zipped row.
+    pub(super) fn iteration(
+        &mut self,
+        names: &[String],
+        inputs: &[Expr],
+    ) -> Result<(Vec<usize>, Vec<TypedExpr>)> {
+        let sources = inputs
+            .iter()
+            .map(|e| self.expr(e))
+            .collect::<Result<Vec<_>>>()?;
+        let mut types = vec![];
+        for source in &sources {
+            match &source.ty {
+                Type::Range => types.push(Type::Int),
+                Type::Dict(t) => types.extend([Type::Str, *t.clone()]),
+                t => types.push(t.element()?),
+            }
+        }
+        if types.len() != names.len() || names.is_empty() {
+            return Err("typed.loop_arity".into());
+        }
+        if sources
+            .iter()
+            .all(|e| matches!(e.kind, Node::Range(_, None, _)))
+        {
+            return Err("loop.unbounded".into());
+        }
+        self.scopes.push(BTreeMap::new());
+        let slots = names
+            .iter()
+            .zip(types)
+            .map(|(n, t)| self.bind(n, t, None, false))
+            .collect::<Result<_>>()?;
+        Ok((slots, sources))
+    }
+
+    pub(super) fn guard(
+        &mut self,
+        mutable: bool,
+        names: &[Pattern],
+        declared: Option<&str>,
+        value: &Expr,
+        fallback: &Fallback,
+    ) -> Result<Action> {
+        let mut init = self.expr(value)?;
+        // Only a direct each with an else clause short-circuits on Err.
+        if matches!(value, Expr::Each(..)) {
+            if let (Type::List(item), Node::Each(_, _)) = (&init.ty, &init.kind) {
+                if let Type::Result(ok, error) = &**item {
+                    init.ty = Type::Result(Box::new(ok.clone().list()?), error.clone());
+                    let Node::Each(name, source) = init.kind else {
+                        unreachable!()
+                    };
+                    init.kind = Node::TryEach(name, source);
+                }
+            }
+        }
+        let rest = names.iter().position(|p| matches!(p, Pattern::Rest(_)));
+        let unpack = names.len() != 1 || rest.is_some();
+        let ty = match &init.ty {
+            Type::Result(ok, _) | Type::Option(ok) => &**ok,
+            ty if unpack => ty,
+            _ => return Err("typed.fallback".into()),
+        };
+        let recovery = match fallback {
+            Fallback::Return(None) => {
+                match (&init.ty, &self.result) {
+                    (Type::Result(_, a), Type::Result(_, b)) if a == b && !unpack => (),
+                    (Type::Option(_), Type::Option(_)) if !unpack => (),
+                    _ => return Err("typed.propagation".into()),
+                }
+                Recovery::Propagate
+            }
+            Fallback::Return(Some(e)) => Recovery::Return(self.expr_as(e, &self.result.clone())?),
+            Fallback::Value(e) => Recovery::Value(self.expr_as(e, ty)?),
+        };
+        let mut slots = vec![];
+        for p in names {
+            let (name, item) = match p {
+                Pattern::Rest(n) => (n.as_str(), ty.clone()),
+                _ => (binding(p)?, if unpack { ty.element()? } else { ty.clone() }),
+            };
+            if let Some(annotation) = declared {
+                if Type::declared(self.script, annotation)? != item {
+                    return Err("typed.binding".into());
+                }
+            }
+            slots.push(self.bind(name, item, declared, mutable)?);
+        }
+        Ok(Action::Guard(slots, rest, init, recovery))
+    }
+}

@@ -1,0 +1,19 @@
+fn valid_score(score: int) -> bool:
+	examples:
+		-1 => false
+		0 => true
+		99 => true
+		100 => true
+		101 => false
+
+	return ?valid
+
+fn valid_ballot(a: int, b: int, c: int) -> bool:
+	examples:
+		(0, 0, 0) => true
+		(94, 100, 93) => true
+		(-1, 80, 90) => false
+		(90, 101, 80) => false
+		(90, 80, 101) => false
+
+	return valid_score(a) and valid_score(b) and valid_score(c)

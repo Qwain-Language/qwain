@@ -1,0 +1,22 @@
+## В зачёт идут два лучших тура. Если команда сыграла один, он идёт в зачёт целиком.
+import std.stats.count
+
+type Score = int in 0..=100
+
+fn best_two(scores: List[Score]) -> int where 0 <= result <= 200:
+	examples:
+		[] => 0
+		[73] => 73
+		[18, 94, 89] => 183
+		[100, 0, 100, 12] => 200
+		[3, 5, 2, 8, 1] => 13
+
+	let rounds = count(scores)
+	if rounds == 0:
+		return 0
+
+	let ordered = scores.sort()
+	var total = ordered[rounds - 1]
+	if rounds >= 2:
+		total = total + ordered[rounds - 2]
+	return total

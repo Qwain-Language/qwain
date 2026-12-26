@@ -1,0 +1,428 @@
+//! Physical lines become indentation-sensitive statements after joining open
+//! brackets. Keep the first physical line for each diagnostic.
+use super::*;
+use block::split;
+
+pub(super) fn lines(source: &str) -> Result<Vec<Line>> {
+    let mut out = vec![];
+    let mut stack = Vec::new();
+    let mut current = Line {
+        no: 0,
+        depth: 0,
+        text: String::new(),
+    };
+    let mut tabs = None;
+    for (index, raw) in source.lines().enumerate() {
+        let no = index + 1;
+        let mut quote = None;
+        let mut escape = false;
+        let mut end = raw.len();
+        let start = stack.is_empty();
+        for (i, c) in raw.char_indices() {
+            if let Some(q) = quote {
+                if escape {
+                    escape = false;
+                } else if c == '\\' {
+                    escape = true;
+                } else if c == q {
+                    quote = None;
+                }
+                continue;
+            }
+            match c {
+                '#' => {
+                    end = i;
+                    break;
+                }
+                '"' | '\'' => quote = Some(c),
+                '(' => stack.push(')'),
+                '[' => stack.push(']'),
+                '{' => stack.push('}'),
+                ')' | ']' | '}' if stack.pop() != Some(c) => {
+                    return Err(format!("{no} syntax.bracket"))
+                }
+                _ => {}
+            }
+            if stack.len() > 48 {
+                return Err(format!("{no} limit.nesting"));
+            }
+        }
+        if quote.is_some() {
+            return Err(format!("{no} syntax.string"));
+        }
+        let raw = raw[..end].trim_end();
+        if raw.is_empty() {
+            continue;
+        }
+        let text = raw.trim_start_matches([' ', '\t']);
+        if start {
+            let prefix = &raw[..raw.len() - text.len()];
+            let tab = prefix.starts_with('\t');
+            let unit = if tab { "\t" } else { "    " };
+            let depth = prefix.len() / unit.len();
+            if depth > 32
+                || prefix != unit.repeat(depth)
+                || (!prefix.is_empty() && *tabs.get_or_insert(tab) != tab)
+            {
+                return Err(format!("{no} syntax.indent"));
+            }
+            current = Line {
+                no,
+                depth,
+                text: text.to_owned(),
+            };
+        } else {
+            current.text.push(' ');
+            current.text.push_str(text);
+        }
+        if stack.is_empty() {
+            out.push(Line {
+                no: current.no,
+                depth: current.depth,
+                text: std::mem::take(&mut current.text),
+            });
+        }
+    }
+    if !stack.is_empty() {
+        return Err(format!("{} syntax.bracket", current.no));
+    }
+    Ok(out)
+}
+
+fn name(s: &str) -> Result<String> {
+    if crate::syntax::is_name(s) {
+        Ok(s.to_owned())
+    } else {
+        Err(format!("syntax.name {s}"))
+    }
+}
+
+fn params<'a>(parts: impl Iterator<Item = &'a str>, line: usize) -> Result<Vec<Param>> {
+    let mut params: Vec<Param> = vec![];
+    for part in parts {
+        let (key, rest) = part.split_once(':').ok_or("syntax.parameter")?;
+        let key = name(key.trim())?;
+        if params.iter().any(|p| p.name == key) {
+            return Err(format!("name.duplicate_parameter {key}"));
+        }
+        let (ty, default) = if let Some((ty, value)) = block::assignment(rest) {
+            (ty, Some(expr(value, line)?))
+        } else {
+            (rest, None)
+        };
+        if ty.trim().is_empty() {
+            return Err("syntax.type".into());
+        }
+        params.push(Param {
+            name: key,
+            ty: ty.trim().into(),
+            default,
+        });
+    }
+    Ok(params)
+}
+
+fn tuple_items(s: &str) -> Result<Vec<&str>> {
+    let inner = s
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .ok_or("syntax.tuple")?;
+    let mut parts = split(inner, ",");
+    if parts.last() == Some(&"") {
+        parts.pop();
+    }
+    Ok(parts)
+}
+
+fn take_nested<'a>(rows: &mut &'a [Line]) -> &'a [Line] {
+    let n = 1 + rows[1..]
+        .iter()
+        .take_while(|r| r.depth > rows[0].depth)
+        .count();
+    let (here, next) = rows.split_at(n);
+    *rows = next;
+    here
+}
+
+fn examples(mut rows: &[Line], receiver: Option<&Expr>) -> Result<Vec<Example>> {
+    let mut out = vec![];
+    while !rows.is_empty() {
+        let group = take_nested(&mut rows);
+        let head = &group[0];
+        let line = head.no;
+        if head.depth != 2 + usize::from(receiver.is_some()) {
+            return Err(format!("{line} syntax.example_indent"));
+        }
+        if let Some(text) = head.text.strip_suffix(':') {
+            if receiver.is_some() || group.len() == 1 {
+                return Err(format!("{line} syntax.receiver"));
+            }
+            let initial = expr(text.trim(), line)?;
+            out.extend(examples(&group[1..], Some(&initial))?);
+        } else {
+            let parts = split(&head.text, "=>");
+            let [input, expected] = parts.as_slice() else {
+                return Err(format!("{line} syntax.example"));
+            };
+            let changes = if group.len() > 1 {
+                if receiver.is_none() {
+                    return Err(format!("{line} example.no_receiver"));
+                }
+                block::fields(&group[1..])?
+            } else {
+                vec![]
+            };
+            out.push(Example {
+                line,
+                receiver: receiver.cloned(),
+                args: expr(input, line)?,
+                expected: expr(expected, line)?,
+                changes,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn function(header: &str, line: usize, mut body: &[Line], standard: bool) -> Result<Function> {
+    let (sig, aggregate) = if let Some(sig) = header.strip_prefix("agg ") {
+        (sig, true)
+    } else {
+        (
+            header.strip_prefix("fn ").ok_or("syntax.declaration")?,
+            false,
+        )
+    };
+    let sig = sig.strip_suffix(':').ok_or("syntax.colon")?;
+    let (left, result) = block::cut(sig, "->").ok_or("syntax.result_type")?;
+    let pos = left.find('(').ok_or("syntax.parameters")?;
+    let fname = left[..pos].trim();
+    let fname = if aggregate {
+        fname.strip_suffix("[T]").unwrap_or(fname)
+    } else {
+        fname
+    };
+    let (owner, simple) = fname
+        .split_once('.')
+        .map_or((None, fname), |(o, n)| (Some(o), n));
+    if let Some(o) = owner {
+        name(o)?;
+    }
+    name(simple.strip_suffix('!').unwrap_or(simple))?;
+    let params = params(tuple_items(left[pos..].trim())?.into_iter(), line)?;
+    let (ret, effects) = if let Some((ret, uses)) = result.split_once(" uses ") {
+        let actions = uses
+            .trim()
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .ok_or("syntax.uses")?;
+        let mut effects = vec![];
+        for effect in split(actions, ",") {
+            if !matches!(effect, "files.read" | "console.write") {
+                return Err(format!("effect.unknown {effect}"));
+            }
+            effects.push(effect.into());
+        }
+        (ret, effects)
+    } else {
+        (result, vec![])
+    };
+    let (ret, contracts) = if let Some((ret, condition)) = ret.split_once(" where ") {
+        let condition = condition.trim();
+        let checks = if condition.starts_with('(') && condition.ends_with(')') {
+            tuple_items(condition)?
+        } else {
+            vec![condition]
+        };
+        if checks.is_empty() {
+            return Err("syntax.where".into());
+        }
+        (
+            ret,
+            checks
+                .into_iter()
+                .map(|s| expr(s, line))
+                .collect::<Result<Vec<_>>>()?,
+        )
+    } else {
+        (ret, vec![])
+    };
+    if body.first().is_none_or(|r| r.depth != 1) {
+        return Err("syntax.body".into());
+    }
+    let mut cases = vec![];
+    if body[0].text == "examples:" {
+        let example_lines = take_nested(&mut body);
+        cases = examples(&example_lines[1..], None)?;
+        if cases.is_empty() {
+            return Err("example.empty".into());
+        }
+    }
+    if body.first().is_none_or(|r| r.depth != 1) {
+        return Err("syntax.body".into());
+    }
+    Ok(Function {
+        line,
+        name: fname.into(),
+        params,
+        result: ret.trim().to_owned(),
+        effects,
+        contracts,
+        examples: cases,
+        body: block::block(body)?,
+        aggregate,
+        standard,
+        exported: false,
+    })
+}
+
+fn declare(script: &mut Script, header: &str, line: usize, body: &[Line]) -> Result<()> {
+    let (ty, alias) = if let Some((n, rhs)) = header.split_once('=') {
+        (name(n.trim())?, Some(rhs.trim()))
+    } else {
+        (name(header.strip_suffix(':').ok_or("syntax.type")?)?, None)
+    };
+    if script.records.contains_key(&ty)
+        || script.aliases.contains_key(&ty)
+        || script.variants.values().any(|(t, _)| *t == ty)
+    {
+        return Err(format!("name.duplicate_type {ty}"));
+    }
+    if let Some(alias) = alias {
+        if !body.is_empty() || alias.is_empty() {
+            return Err("syntax.alias".into());
+        }
+        script.aliases.insert(ty, alias.into());
+    } else {
+        if body.is_empty() || body.iter().any(|r| r.depth != 1) {
+            return Err("syntax.type_body".into());
+        }
+        if split(&body[0].text, ":").len() == 2 {
+            let members = params(body.iter().map(|r| r.text.as_str()), line)?;
+            script.records.insert(ty, members);
+        } else {
+            for row in body {
+                let (tag, fields) = if let Some(i) = row.text.find('(') {
+                    (
+                        name(row.text[..i].trim())?,
+                        params(tuple_items(&row.text[i..])?.into_iter(), row.no)?,
+                    )
+                } else {
+                    (name(&row.text)?, vec![])
+                };
+                if script
+                    .variants
+                    .insert(tag.clone(), (ty.clone(), fields))
+                    .is_some()
+                {
+                    return Err(format!("name.duplicate_variant {tag}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn module(
+    source: &str,
+    module: &str,
+    project: &mut modules::Project<'_>,
+) -> Result<Script> {
+    let mut script = Script {
+        source: source.to_owned(),
+        module: module.to_owned(),
+        ..Script::default()
+    };
+    let library = project.library();
+    for (ty, tag) in [
+        ("ConvertError", "InvalidInteger"),
+        ("ConvertError", "TooLong"),
+        ("ConvertError", "OutOfRange"),
+        ("TextError", "EmptySeparator"),
+    ] {
+        script
+            .variants
+            .insert(tag.to_string(), (ty.to_string(), vec![]));
+    }
+    let input = lines(source)?;
+    let mut rows = input.as_slice();
+    while !rows.is_empty() {
+        let group = take_nested(&mut rows);
+        let row = &group[0];
+        if row.depth != 0 {
+            return Err(format!("{} syntax.indent", row.no));
+        }
+        let header = row.text.strip_prefix("pub ").unwrap_or(&row.text);
+        if let Some(t) = header.strip_prefix("type ") {
+            if library {
+                return Err(format!("{} module.unsupported_type", row.no));
+            }
+            declare(&mut script, t, row.no, &group[1..]).map_err(|e| format!("{} {e}", row.no))?;
+            continue;
+        }
+        let f = if let Some(path) = header.strip_prefix("import ") {
+            if group.len() != 1 || header != row.text {
+                return Err(format!("{} syntax.import", row.no));
+            }
+            if path.starts_with("std.") {
+                Arc::new(standard(path, row.no)?)
+            } else {
+                let (owner, f) = project
+                    .import(path)
+                    .map_err(|e| format!("{} {e}", row.no))?;
+                script.imports.insert(f.name.clone(), owner);
+                f
+            }
+        } else {
+            let mut f = function(header, row.no, &group[1..], false)
+                .map_err(|e| format!("{} {e}", row.no))?;
+            if library
+                && (f.aggregate
+                    || f.name.contains('.')
+                    || f.name.ends_with('!')
+                    || matches!(
+                        f.name.as_str(),
+                        "main" | "split" | "Some" | "None" | "Ok" | "Err"
+                    ))
+            {
+                return Err(format!("{} module.unsupported_function {}", row.no, f.name));
+            }
+            f.exported = header != row.text;
+            Arc::new(f)
+        };
+        let key = f.name.clone();
+        if script.functions.insert(key.clone(), f).is_some() {
+            return Err(format!("{} name.duplicate_function {key}", row.no));
+        }
+    }
+    if script.functions.is_empty() {
+        return Err("syntax.empty".into());
+    }
+    for key in script.imports.keys() {
+        if script.records.contains_key(key)
+            || script.variants.contains_key(key)
+            || script.aliases.contains_key(key)
+        {
+            return Err(format!("import.conflict {key}"));
+        }
+    }
+    script.validate_types()?;
+    check::check(&script)?;
+    Ok(script)
+}
+
+// Compile the actual standard definitions. No per-program native substitutes.
+fn standard(path: &str, line: usize) -> Result<Function> {
+    let (source, signature) = match path {
+        "std.stats.count" => (include_str!("../../../../std/stats.qw"), "pub agg count["),
+        "std.text.join" => (include_str!("../../../../std/text.qw"), "pub fn join("),
+        _ => return Err(format!("{line} import.unknown {path}")),
+    };
+    let imported = lines(source)?;
+    let pos = imported
+        .iter()
+        .position(|l| l.depth == 0 && l.text.starts_with(signature))
+        .ok_or("import.missing")?;
+    let group = take_nested(&mut &imported[pos..]);
+    function(&group[0].text[4..], group[0].no, &group[1..], true)
+}

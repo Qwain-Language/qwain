@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+/experiments/target/
+/target/
+*.qws
+/examples/shop/ask/
+/examples/shop/review/
+/examples/shop/reduced/
+/examples/shop/map/
+/examples/shop/patch/
+/examples/impact/self.txt

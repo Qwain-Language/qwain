@@ -1,0 +1,6 @@
+fn passed(score: int) -> bool:
+	examples:
+		49 => false
+		65 => true
+
+	return score >= ?cutoff

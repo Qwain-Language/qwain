@@ -1,0 +1,91 @@
+import std.stats.count
+import std.text.join
+import graph.callers
+import graph.routes
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+	let path = runtime.args.get(0) else return Err("Missing call graph")
+	let changed = runtime.args.get(1) else return Err("Missing function")
+	let entry = runtime.args.get(2) else "main"
+	let lines = runtime.files.read_lines(path) else return
+	let impact = inspect(lines, changed, entry) else return
+	return runtime.out.write(render(impact, changed, entry))
+
+type Graph = Dict[str, List[str]]
+
+type Impact:
+	calls: List[str]
+	review: List[str]
+	unreachable: List[str]
+
+## Each row names one function followed by its direct dependencies.
+fn read_calls(lines: List[str]) -> Result[Graph, str]:
+	examples:
+		["main|missing"] => Err("Unknown call: main -> missing")
+		["main", "main"] => Err("Duplicate function: main")
+		[""] => Err("Empty name")
+
+	var calls: Graph = {}
+	for line in lines:
+		let fields = split(line, "|") else return Err("Invalid row")
+		let name, ..targets = fields else return Err("Invalid row")
+		if name == "":
+			return Err("Empty name")
+		if name in calls:
+			return Err("Duplicate function: {name}")
+		calls[name] = targets
+
+	for name, targets in calls:
+		for target in targets:
+			if target not in calls:
+				return Err("Unknown call: {name} -> {target}")
+	return Ok(calls)
+
+fn inspect(lines: List[str], changed: str, entry: str) -> Result[Impact, str]:
+	examples:
+		(["main|cost", "cost|tax", "tax", "debug"], "cost", "main") => Ok(Impact(
+			calls: ["tax"], review: ["main -> cost"], unreachable: ["debug"],
+		))
+		(["a|b", "b|a"], "b", "a") => Ok(Impact(
+			calls: ["a"], review: ["a -> b"], unreachable: [],
+		))
+		(["a|b|c", "b|d", "c|d", "d"], "d", "a") => Ok(Impact(
+			calls: [], review: ["b -> d", "c -> d", "a -> b -> d"], unreachable: [],
+		))
+		(["main", "old|dead", "dead"], "dead", "main") => Ok(Impact(
+			calls: [], review: ["old -> dead"], unreachable: ["old", "dead"],
+		))
+		(["main"], "main", "main") => Ok(Impact(calls: [], review: [], unreachable: []))
+		(["main"], "absent", "main") => Err("Unknown function: absent")
+		(["run"], "run", "main") => Err("Unknown entry: main")
+
+	let calls = read_calls(lines) else return
+	if changed not in calls:
+		return Err("Unknown function: {changed}")
+	if entry not in calls:
+		return Err("Unknown entry: {entry}")
+
+	let live = routes(calls, entry)
+	var unreachable: List[str] = []
+	for name, targets in calls:
+		if name not in live:
+			unreachable.push!(name)
+
+	var review: List[str] = []
+	for name, path in routes(callers(calls), changed):
+		if name != changed:
+			review.push!(path)
+	return Ok(Impact(calls: calls[changed], .review, .unreachable))
+
+fn render(impact: Impact, changed: str, entry: str) -> str:
+	let dependencies = names(impact.calls)
+	var report = "{changed} calls: {dependencies}\n"
+	for path in impact.review:
+		report = report + "Review: {path}\n"
+	let missing = names(impact.unreachable)
+	return report + "Unreachable from {entry}: {missing}\n"
+
+fn names(items: List[str]) -> str:
+	if count(items) == 0:
+		return "-"
+	return join(items, ", ")

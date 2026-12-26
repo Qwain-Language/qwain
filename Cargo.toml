@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/core", "crates/cli"]
+exclude = ["experiments"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+authors = ["@skvipers"]
+license = "Apache-2.0"
+repository = "https://github.com/Qwain-Language/qwain"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

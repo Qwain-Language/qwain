@@ -1,0 +1,1022 @@
+//! Lower checked local functions and methods to typed expressions and slots.
+//! The snapshot is borrowed so a plan and its runtime type checks cannot drift.
+use super::{
+    with_stack, Arg, Block, Expr, Function, Pattern, Result, Script, Statement, Stmt, Value,
+};
+use crate::{Logic, Operator};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+mod display;
+mod flow;
+mod link;
+mod program;
+mod run;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Type {
+    Unit,
+    Int,
+    Bool,
+    Str,
+    IntList,
+    IntMatrix,
+    /// Nominal record identifiers index the borrowed script's ordered declarations.
+    Record(usize),
+    RecordList(usize),
+    Tuple(Vec<Type>),
+    List(Box<Type>),
+    Dict(Box<Type>),
+    Result(Box<Type>, Box<Type>),
+    Option(Box<Type>),
+    Enum(String),
+    // Built-in conversion failures must be handled or mapped explicitly.
+    BuiltinError(&'static str),
+    Range,
+}
+
+#[derive(Debug)]
+pub struct Slot {
+    pub name: String,
+    pub ty: Type,
+    /// Keep range constraints and aliases at declared boundaries.
+    pub declared: Option<String>,
+    pub mutable: bool,
+}
+
+#[derive(Debug)]
+pub struct Instruction {
+    pub line: usize,
+    pub kind: Action,
+}
+
+#[derive(Debug)]
+pub enum Action {
+    Switch(TypedExpr, Vec<Arm<Vec<Instruction>>>),
+    Store(usize, TypedExpr),
+    Write(usize, TypedExpr, TypedExpr),
+    Edit(usize, TypedExpr, usize, Vec<Instruction>, Vec<Instruction>),
+    Guard(Vec<usize>, Option<usize>, TypedExpr, Recovery),
+    Unpack(Vec<usize>, TypedExpr),
+    Return(TypedExpr),
+    Update(TypedExpr, Vec<(String, TypedExpr)>),
+    Eval(TypedExpr),
+    If(TypedExpr, Vec<Instruction>, Vec<Instruction>),
+    For(Vec<usize>, Vec<TypedExpr>, Vec<Instruction>),
+}
+
+#[derive(Debug)]
+pub struct Arm<T> {
+    pub pattern: Test,
+    pub guard: Option<TypedExpr>,
+    pub body: T,
+}
+
+#[derive(Debug)]
+pub enum Test {
+    Any,
+    Bind(usize),
+    Variant(String, Vec<Test>),
+}
+
+#[derive(Debug)]
+pub enum Recovery {
+    Propagate,
+    Return(TypedExpr),
+    Value(TypedExpr),
+}
+
+#[derive(Debug)]
+pub struct TypedExpr {
+    pub ty: Type,
+    pub kind: Node,
+    /// Multi-line initializers override the enclosing instruction's source line.
+    pub line: Option<usize>,
+}
+
+#[derive(Debug)]
+pub enum Node {
+    Select(Box<TypedExpr>, Vec<Arm<TypedExpr>>),
+    Tuple(Vec<TypedExpr>),
+    Text(Vec<TypedExpr>),
+    Sequence(Vec<Instruction>, Box<TypedExpr>),
+    Collect(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>),
+    ListMethod(usize, String, Vec<TypedExpr>),
+    Spread(String, Box<TypedExpr>, Vec<(usize, TypedExpr)>),
+    Runtime(&'static str, Vec<TypedExpr>),
+    Constant(Value),
+    Load(usize),
+    List(Vec<TypedExpr>),
+    Range(Box<TypedExpr>, Option<Box<TypedExpr>>, bool),
+    /// Source order is preserved. Each argument carries its declaration index.
+    Call(String, Vec<(usize, TypedExpr)>),
+    Method(usize, String, Vec<(usize, TypedExpr)>),
+    Record(String, Vec<(usize, TypedExpr)>),
+    Variant(String, Vec<(usize, TypedExpr)>),
+    Wrap(bool, Box<TypedExpr>),
+    Split(Box<TypedExpr>, Box<TypedExpr>),
+    ParseInt(Box<TypedExpr>),
+    Get(Box<TypedExpr>, Box<TypedExpr>),
+    Contains(Box<TypedExpr>, Box<TypedExpr>, bool),
+    DictFor(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>),
+    Field(Box<TypedExpr>, usize),
+    Each(String, Box<TypedExpr>),
+    TryEach(String, Box<TypedExpr>),
+    Count(Box<TypedExpr>),
+    Sort(Box<TypedExpr>),
+    Index(Box<TypedExpr>, Box<TypedExpr>),
+    Negate(Box<TypedExpr>),
+    Not(Box<TypedExpr>),
+    Add(Box<TypedExpr>, Box<TypedExpr>),
+    Subtract(Box<TypedExpr>, Box<TypedExpr>),
+    Multiply(Box<TypedExpr>, Box<TypedExpr>),
+    Divide(Box<TypedExpr>, Box<TypedExpr>),
+    Remainder(Box<TypedExpr>, Box<TypedExpr>),
+    Logic(Logic, Box<TypedExpr>, Box<TypedExpr>),
+    Compare(Box<TypedExpr>, Vec<(Operator, TypedExpr)>),
+    If(Box<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>),
+    Match(Box<TypedExpr>, Vec<(Value, TypedExpr)>, Box<TypedExpr>),
+}
+
+pub struct TypedFunction<'a> {
+    script: &'a Script,
+    name: String,
+    line: usize,
+    slots: Vec<Slot>,
+    defaults: Vec<Option<TypedExpr>>,
+    result_slot: usize,
+    receiver: Option<Receiver>,
+    body: Vec<Instruction>,
+    contracts: Vec<TypedExpr>,
+    callees: BTreeMap<String, Arc<TypedFunction<'a>>>,
+    call_depth: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Receiver {
+    before: usize,
+    after: usize,
+    mutable: bool,
+}
+
+impl std::fmt::Debug for TypedFunction<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TypedFunction")
+            .field("name", &self.name)
+            .field("line", &self.line)
+            .field("slots", &self.slots)
+            .field("defaults", &self.defaults)
+            .field("result_slot", &self.result_slot)
+            .field("body", &self.body)
+            .field("contracts", &self.contracts)
+            .field("callees", &self.callees.keys())
+            .finish()
+    }
+}
+
+impl TypedFunction<'_> {
+    pub fn module_name(&self) -> &str {
+        self.script.module_name()
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    pub fn result_slot(&self) -> usize {
+        self.result_slot
+    }
+
+    pub fn instructions(&self) -> &[Instruction] {
+        &self.body
+    }
+
+    pub fn contracts(&self) -> &[TypedExpr] {
+        &self.contracts
+    }
+
+    pub fn callees(&self) -> impl Iterator<Item = &TypedFunction<'_>> {
+        self.callees.values().map(Arc::as_ref)
+    }
+}
+
+impl Script {
+    /// Lower the selected function or method and all of its reachable callees.
+    /// Unrelated declarations may use the rest of the script language.
+    pub fn typed(&self, name: &str) -> Result<TypedFunction<'_>> {
+        self.local_function(name)?;
+        with_stack(|| link::compile(self, name))
+    }
+
+    pub fn typed_entry(&self) -> Result<TypedFunction<'_>> {
+        with_stack(|| link::compile(self, "main"))
+    }
+
+    fn local_function(&self, name: &str) -> Result<&Function> {
+        let function = self
+            .functions
+            .get(name)
+            .ok_or_else(|| format!("name.unknown_function {name}"))?;
+        if function.aggregate
+            || !function.effects.is_empty()
+            || matches!(name, "main" | "split")
+            || (name.ends_with('!') && !name.contains('.'))
+            || matches!(name, "Ok" | "Err" | "Some" | "None")
+            || self.records.contains_key(name)
+            || self.variants.contains_key(name)
+        {
+            return Err(format!("{} typed.signature {name}", function.line));
+        }
+        Ok(function)
+    }
+}
+
+fn located(line: usize, error: String) -> String {
+    if error.starts_with(|c: char| c.is_ascii_digit()) {
+        error
+    } else {
+        format!("{line} {error}")
+    }
+}
+
+impl Type {
+    // Ranges affect runtime membership, not the set of available operations.
+    fn declared(script: &Script, name: &str) -> Result<Self> {
+        let ty = script.resolve_alias(name);
+        match ty {
+            "Unit" => Ok(Self::Unit),
+            "int" => Ok(Self::Int),
+            "bool" => Ok(Self::Bool),
+            "str" | "IoError" => Ok(Self::Str),
+            _ if ty.starts_with("int in ") => Ok(Self::Int),
+            _ => {
+                if let Some((kind, parts)) = super::types::components(ty) {
+                    let part = |t| Self::declared(script, t).map(Box::new);
+                    return match (kind, parts.as_slice()) {
+                        ("Tuple", fields) => Ok(Self::Tuple(
+                            fields
+                                .iter()
+                                .map(|t| Self::declared(script, t))
+                                .collect::<Result<_>>()?,
+                        )),
+                        ("List", [t]) => Self::declared(script, t)?.list(),
+                        ("Dict", ["str", t]) => Ok(Self::Dict(part(t)?)),
+                        ("Option", [t]) => Ok(Self::Option(part(t)?)),
+                        ("Result", [a, b]) => Ok(Self::Result(part(a)?, part(b)?)),
+                        _ => Err(format!("typed.unsupported_type {name}")),
+                    };
+                }
+                if script.variants.values().any(|(owner, _)| owner == ty) {
+                    return Ok(Self::Enum(ty.into()));
+                }
+                script
+                    .records
+                    .keys()
+                    .position(|key| key == ty)
+                    .map(Self::Record)
+                    .ok_or_else(|| format!("typed.unsupported_type {name}"))
+            }
+        }
+    }
+
+    fn list(self) -> Result<Self> {
+        match self {
+            Type::Int => Ok(Type::IntList),
+            Type::IntList => Ok(Type::IntMatrix),
+            Type::Record(id) => Ok(Type::RecordList(id)),
+            _ => Ok(Type::List(Box::new(self))),
+        }
+    }
+
+    fn element(&self) -> Result<Self> {
+        match self {
+            Type::IntList => Ok(Type::Int),
+            Type::IntMatrix => Ok(Type::IntList),
+            Type::RecordList(id) => Ok(Type::Record(*id)),
+            Type::List(t) => Ok(*t.clone()),
+            _ => Err(format!("typed.expected_list {self}")),
+        }
+    }
+}
+
+impl TypedExpr {
+    fn expect(mut self, ty: Type) -> Result<Self> {
+        if matches!(&self.kind, Node::List(items) if items.is_empty()) && ty.element().is_ok() {
+            self.ty = ty.clone();
+        }
+        if self.ty != ty {
+            return Err(format!("typed.expected {ty:?} got {:?}", self.ty));
+        }
+        Ok(self)
+    }
+
+    fn conditional(test: Self, yes: Self, no: Self) -> Result<Self> {
+        let ty = if matches!(&yes.kind, Node::List(items) if items.is_empty()) {
+            no.ty.clone()
+        } else {
+            yes.ty.clone()
+        };
+        Ok(Self {
+            ty: ty.clone(),
+            line: None,
+            kind: Node::If(
+                Box::new(test.expect(Type::Bool)?),
+                Box::new(yes.expect(ty.clone())?),
+                Box::new(no.expect(ty)?),
+            ),
+        })
+    }
+}
+
+/// Lexical names only exist during lowering. Each declaration gets one slot,
+/// even if an inner block shadows a variable or a variable is never read.
+struct Lower<'a> {
+    script: &'a Script,
+    result: Type,
+    receiver: Option<Receiver>,
+    slots: Vec<Slot>,
+    scopes: Vec<BTreeMap<String, usize>>,
+    dependencies: BTreeSet<String>,
+}
+
+impl<'a> Lower<'a> {
+    fn function(script: &'a Script, f: &Function) -> Result<(TypedFunction<'a>, BTreeSet<String>)> {
+        let mut lower = Self {
+            script,
+            result: Type::declared(script, &f.result)?,
+            receiver: None,
+            slots: Vec::new(),
+            scopes: vec![BTreeMap::new()],
+            dependencies: BTreeSet::new(),
+        };
+        let mut defaults = Vec::with_capacity(f.params.len());
+        for p in &f.params {
+            let ty = Type::declared(script, &p.ty)?;
+            // A default can only refer to earlier parameters.
+            defaults.push(
+                p.default
+                    .as_ref()
+                    .map(|e| lower.expr_as(e, &ty))
+                    .transpose()?,
+            );
+            lower.bind(&p.name, ty, Some(&p.ty), false)?;
+        }
+
+        // Arguments come first, even for methods. The receiver follows the
+        // result slot and is never part of the caller's positional arguments.
+        lower.scopes.push(BTreeMap::new());
+        let result_slot = lower.bind("result", lower.result.clone(), Some(&f.result), false)?;
+        if let Some((owner, _)) = f.name.split_once('.') {
+            let ty = Type::declared(script, owner)?;
+            if !matches!(ty, Type::Record(_)) {
+                return Err("typed.receiver".into());
+            }
+            let before = lower.bind("self", ty.clone(), Some(owner), false)?;
+            let after = lower.bind("after", ty, Some(owner), false)?;
+            lower
+                .scopes
+                .last_mut()
+                .unwrap()
+                .insert("before".into(), before);
+            lower.receiver = Some(Receiver {
+                before,
+                after,
+                mutable: f.name.ends_with('!'),
+            });
+        }
+        let contracts = f
+            .contracts
+            .iter()
+            .map(|e| lower.expr(e)?.expect(Type::Bool))
+            .collect::<Result<_>>()?;
+        lower.scopes.pop();
+        if let Some(receiver) = lower.receiver {
+            lower.scopes[0].insert("self".into(), receiver.before);
+        }
+
+        let (body, returns) = lower.block(&f.body)?;
+        if !returns {
+            return Err(format!("typed.missing_return {}", f.name));
+        }
+        Ok((
+            TypedFunction {
+                script,
+                name: f.name.clone(),
+                line: f.line,
+                slots: lower.slots,
+                defaults,
+                result_slot,
+                receiver: lower.receiver,
+                body,
+                contracts,
+                callees: BTreeMap::new(),
+                call_depth: 1,
+            },
+            lower.dependencies,
+        ))
+    }
+
+    fn bind(
+        &mut self,
+        name: &str,
+        ty: Type,
+        declared: Option<&str>,
+        mutable: bool,
+    ) -> Result<usize> {
+        let index = self.slots.len();
+        let scope = self.scopes.last_mut().expect("function scope");
+        if name != "_" && scope.insert(name.to_owned(), index).is_some() {
+            return Err(format!("name.duplicate_variable {name}"));
+        }
+        self.slots.push(Slot {
+            name: name.into(),
+            ty,
+            declared: declared.map(str::to_owned),
+            mutable,
+        });
+        Ok(index)
+    }
+
+    fn resolve(&self, name: &str) -> Result<usize> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name).copied())
+            .ok_or_else(|| format!("name.unknown_variable {name}"))
+    }
+
+    fn nested(&mut self, body: &Block) -> Result<(Vec<Instruction>, bool)> {
+        self.scopes.push(BTreeMap::new());
+        let result = self.block(body);
+        self.scopes.pop();
+        result
+    }
+
+    fn block(&mut self, body: &Block) -> Result<(Vec<Instruction>, bool)> {
+        let mut code = Vec::with_capacity(body.len());
+        let mut returns = false;
+        for row in body {
+            // Always lower both branches and even unreachable statements.
+            // Return coverage and static type errors are separate concerns.
+            let (kind, exits) = self
+                .statement(&row.kind)
+                .map_err(|e| located(row.line, e))?;
+            returns |= exits;
+            code.push(Instruction {
+                line: row.line,
+                kind,
+            });
+        }
+        Ok((code, returns))
+    }
+
+    fn statement(&mut self, stmt: &Stmt) -> Result<(Action, bool)> {
+        let action = match stmt {
+            Stmt::Let {
+                mutable,
+                names,
+                ty,
+                value,
+                fallback: None,
+            } => {
+                let init = if let Some(t) = ty {
+                    self.expr_as(value, &Type::declared(self.script, t)?)?
+                } else {
+                    self.expr(value)?
+                };
+                if names.len() > 1 {
+                    if ty.is_some() {
+                        return Err("typed.unpack_annotation".into());
+                    }
+                    let types = match &init.ty {
+                        Type::Tuple(fields) if fields.len() == names.len() => fields.clone(),
+                        Type::Tuple(_) => return Err("pattern.arity".into()),
+                        t => vec![t.element()?; names.len()],
+                    };
+                    let mut slots = Vec::with_capacity(names.len());
+                    for (pattern, item) in names.iter().zip(types) {
+                        slots.push(self.bind(binding(pattern)?, item, None, *mutable)?);
+                    }
+                    return Ok((Action::Unpack(slots, init), false));
+                }
+                let name = binding(names.first().ok_or("typed.binding")?)?;
+                let slot = self.bind(name, init.ty.clone(), ty.as_deref(), *mutable)?;
+                Action::Store(slot, init)
+            }
+            Stmt::BindBlock(name, declared, body) => {
+                let ty = Type::declared(self.script, declared)?;
+                let init = match body.as_slice() {
+                    [Statement {
+                        kind: Stmt::Fields(fields),
+                        line,
+                    }] => {
+                        let args = fields
+                            .iter()
+                            .map(|(key, value)| Arg::Named(key.clone(), value.clone()))
+                            .collect::<Vec<_>>();
+                        let (ty, kind) =
+                            self.call(declared, &args).map_err(|e| located(*line, e))?;
+                        TypedExpr {
+                            ty,
+                            kind,
+                            line: Some(*line),
+                        }
+                    }
+                    _ => self.initializer(body, ty.clone())?,
+                };
+                let slot = self.bind(name, ty, Some(declared), false)?;
+                Action::Store(slot, init)
+            }
+            Stmt::Assign(Expr::Name(name), value) => {
+                let slot = self.resolve(name)?;
+                if !self.slots[slot].mutable {
+                    return Err(format!("edit.immutable {name}"));
+                }
+                Action::Store(slot, self.expr_as(value, &self.slots[slot].ty.clone())?)
+            }
+            Stmt::Let {
+                mutable,
+                names,
+                ty,
+                value,
+                fallback: Some(fallback),
+            } => self.guard(*mutable, names, ty.as_deref(), value, fallback)?,
+            Stmt::Return(value, changes) => return Ok((self.returning(value, changes)?, true)),
+            Stmt::Expr(e) => Action::Eval(self.expr(e)?),
+            Stmt::Assign(Expr::Index(base, key), value) => self.write(base, key, value)?,
+            Stmt::Edit(Expr::Index(base, key), name, body, missing) => {
+                let slot = self.variable(base, true)?;
+                let Type::Dict(item) = self.slots[slot].ty.clone() else {
+                    return Err("type.expected_dict".into());
+                };
+                let key = self.expr_as(key, &Type::Str)?;
+                self.scopes.push(BTreeMap::new());
+                let local = self.bind(name, *item, None, true)?;
+                let (body, a) = self.block(body)?;
+                self.scopes.pop();
+                let (missing, b) = self.nested(missing)?;
+                return Ok((Action::Edit(slot, key, local, body, missing), a && b));
+            }
+            Stmt::Match(subject, arms) => {
+                let subject = self.expr(subject)?;
+                let mut returns = true;
+                let cases = self.cases(&subject.ty, arms, |this, body| {
+                    let (code, exits) = this.block(body)?;
+                    returns &= exits;
+                    Ok(code)
+                })?;
+                return Ok((Action::Switch(subject, cases), returns));
+            }
+            Stmt::If(test, yes, no) => {
+                let test = self.expr(test)?.expect(Type::Bool)?;
+                let (yes, a) = self.nested(yes)?;
+                let (no, b) = self.nested(no)?;
+                return Ok((Action::If(test, yes, no), a && b));
+            }
+            Stmt::For(names, sources, body) => {
+                let (slots, sources) = self.iteration(names, sources)?;
+                let (body, _) = self.block(body)?;
+                self.scopes.pop();
+                Action::For(slots, sources, body)
+            }
+            _ => return Err("typed.statement".into()),
+        };
+        Ok((action, false))
+    }
+
+    fn initializer(&mut self, body: &Block, ty: Type) -> Result<TypedExpr> {
+        let (row, prefix) = body.split_last().ok_or("typed.initializer")?;
+        if !prefix.is_empty() {
+            return self.sequence(prefix, row, ty);
+        }
+        let mut expr = self
+            .init_value(&row.kind, ty)
+            .map_err(|error| located(row.line, error))?;
+        expr.line = Some(row.line);
+        Ok(expr)
+    }
+
+    fn init_value(&mut self, stmt: &Stmt, ty: Type) -> Result<TypedExpr> {
+        match stmt {
+            Stmt::Expr(e) => self.expr_as(e, &ty),
+            Stmt::For(names, sources, body) => {
+                let (slots, sources) = self.iteration(names, sources)?;
+                let item = ty.element()?;
+                if item == Type::Unit {
+                    return Err("typed.collect_unit".into());
+                }
+                let value = self.initializer(body, item)?;
+                self.scopes.pop();
+                Ok(TypedExpr {
+                    ty,
+                    kind: Node::Collect(slots, sources, Box::new(value)),
+                    line: None,
+                })
+            }
+            Stmt::If(test, yes, no) => TypedExpr::conditional(
+                self.expr(test)?,
+                self.initializer(yes, ty.clone())?,
+                self.initializer(no, ty)?,
+            ),
+            Stmt::Match(subject, arms) => {
+                let subject = self.expr(subject)?;
+                if matches!(
+                    subject.ty,
+                    Type::Result(..) | Type::Option(_) | Type::Enum(_)
+                ) {
+                    let cases =
+                        self.cases(&subject.ty, arms, |this, b| this.initializer(b, ty.clone()))?;
+                    return Ok(TypedExpr {
+                        ty,
+                        line: None,
+                        kind: Node::Select(Box::new(subject), cases),
+                    });
+                }
+                let Some(((Pattern::Wild, None, fallback), branches)) = arms.split_last() else {
+                    return Err("typed.match_else".into());
+                };
+                let fallback = self.initializer(fallback, ty.clone())?;
+                let mut cases = Vec::with_capacity(branches.len());
+                for branch in branches {
+                    let (Pattern::Literal(key), None, body) = branch else {
+                        return Err("typed.match_pattern".into());
+                    };
+                    let Node::Constant(key) = self.expr(key)?.expect(subject.ty.clone())?.kind
+                    else {
+                        return Err("typed.match_pattern".into());
+                    };
+                    cases.push((key, self.initializer(body, ty.clone())?));
+                }
+                Ok(TypedExpr {
+                    ty,
+                    line: None,
+                    kind: Node::Match(Box::new(subject), cases, Box::new(fallback)),
+                })
+            }
+            _ => Err("typed.initializer".into()),
+        }
+    }
+
+    fn checked(&mut self, expr: &Expr, ty: Type) -> Result<Box<TypedExpr>> {
+        self.expr_as(expr, &ty).map(Box::new)
+    }
+
+    fn expr(&mut self, e: &Expr) -> Result<TypedExpr> {
+        use Type::{Bool, Int, Str};
+        let (ty, kind) = match e {
+            Expr::Group(inner) => return self.expr(inner),
+            Expr::Int(n) => (Int, Node::Constant(Value::Int(*n))),
+            Expr::Tuple(items) if items.is_empty() => (Type::Unit, Node::Constant(Value::Unit)),
+            Expr::Bool(b) => (Bool, Node::Constant(Value::Bool(*b))),
+            Expr::Tuple(items) => {
+                let values = items
+                    .iter()
+                    .map(|e| self.expr(e))
+                    .collect::<Result<Vec<_>>>()?;
+                (
+                    Type::Tuple(values.iter().map(|v| v.ty.clone()).collect()),
+                    Node::Tuple(values),
+                )
+            }
+            Expr::Field(root, field)
+                if matches!(&**root, Expr::Name(n) if n=="runtime") && field == "args" =>
+            {
+                (Str.list()?, Node::Runtime("runtime.args", vec![]))
+            }
+            Expr::Str(s) if s.contains(['{', '}']) => (Str, self.template(s)?),
+            Expr::Str(s) => (Str, Node::Constant(Value::Str(s.clone()))),
+            Expr::Name(n) if self.script.variants.contains_key(n) && self.resolve(n).is_err() => {
+                self.call(n, &[])?
+            }
+            Expr::Cast(raw, t)
+                if t == "int"
+                    && !matches!(&**raw, Expr::Binary(_, op, _) if matches!(op.as_str(),"+"|"-")) =>
+            {
+                (
+                    Type::Result(Box::new(Int), Box::new(Type::BuiltinError("decimal"))),
+                    Node::ParseInt(self.checked(raw, Str)?),
+                )
+            }
+            Expr::DictFor(names, sources, key, value) => {
+                let (slots, sources) = self.iteration(names, sources)?;
+                let key = self.checked(key, Str)?;
+                let value = self.expr(value)?;
+                self.scopes.pop();
+                (
+                    Type::Dict(Box::new(value.ty.clone())),
+                    Node::DictFor(slots, sources, key, Box::new(value)),
+                )
+            }
+            Expr::Name(n) => {
+                let slot = self.resolve(n)?;
+                (self.slots[slot].ty.clone(), Node::Load(slot))
+            }
+            Expr::List(items) => {
+                let mut values = Vec::with_capacity(items.len());
+                let mut item_ty = Int;
+                for item in items {
+                    let elem = self.expr(item)?;
+                    if values.is_empty() {
+                        item_ty = elem.ty.clone();
+                    }
+                    values.push(elem.expect(item_ty.clone())?);
+                }
+                (item_ty.list()?, Node::List(values))
+            }
+            Expr::Range(start, end, inclusive) => {
+                let end = end.as_deref().map(|e| self.checked(e, Int)).transpose()?;
+                (
+                    Type::Range,
+                    Node::Range(self.checked(start, Int)?, end, *inclusive),
+                )
+            }
+            Expr::Field(base, name) => {
+                let base = self.expr(base)?;
+                let Type::Record(id) = base.ty else {
+                    return Err("typed.field".into());
+                };
+                let fields = self
+                    .script
+                    .records
+                    .values()
+                    .nth(id)
+                    .ok_or("typed.unknown_record")?;
+                let (index, field) = fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, field)| field.name == *name)
+                    .ok_or_else(|| format!("name.unknown_field {name}"))?;
+                (
+                    Type::declared(self.script, &field.ty)?,
+                    Node::Field(Box::new(base), index),
+                )
+            }
+            Expr::Each(name, source) => self.each(name, source)?,
+            Expr::Call(callee, args) => match (callee.as_ref(), args.as_slice()) {
+                (Expr::Name(name), [Arg::Pos(list)])
+                    if name == "count"
+                        && self
+                            .script
+                            .functions
+                            .get(name)
+                            .is_some_and(|f| f.standard && f.aggregate)
+                        && !self.script.records.contains_key(name)
+                        && !self.script.variants.contains_key(name) =>
+                {
+                    let list = self.expr(list)?;
+                    list.ty.element()?;
+                    (Int, Node::Count(Box::new(list)))
+                }
+                (Expr::Name(name), [Arg::Pos(raw), Arg::Pos(sep)]) if name == "split" => {
+                    let ty =
+                        Type::Result(Box::new(Str.list()?), Box::new(Type::BuiltinError("split")));
+                    (
+                        ty,
+                        Node::Split(self.checked(raw, Str)?, self.checked(sep, Str)?),
+                    )
+                }
+                (Expr::Name(name), args) => self.call(name, args)?,
+                (Expr::Field(base, method), [Arg::Pos(arg)]) if matches!(&**base,Expr::Field(root,service) if matches!(&**root,Expr::Name(n) if n=="runtime") && service!="args") => {
+                    self.runtime(base, method, arg)?
+                }
+                (Expr::Field(base, method), [Arg::Pos(key)]) if method == "get" => {
+                    let base = self.expr(base)?;
+                    let (key, ty) = self.index(&base.ty, key)?;
+                    (
+                        Type::Option(Box::new(ty)),
+                        Node::Get(Box::new(base), Box::new(key)),
+                    )
+                }
+                (Expr::Field(list, method), []) if method == "sort" => {
+                    let source = self.expr(list)?;
+                    if !matches!(source.ty, Type::Record(_)) {
+                        if !matches!(source.ty.element()?, Int | Str) {
+                            return Err("type.sort".into());
+                        }
+                        (source.ty.clone(), Node::Sort(Box::new(source)))
+                    } else {
+                        self.method(list, method, args)?
+                    }
+                }
+                (Expr::Field(base, method), args) => self.method(base, method, args)?,
+                _ => return Err("typed.call".into()),
+            },
+            Expr::Index(list, index) => {
+                let list = self.expr(list)?;
+                let (key, ty) = self.index(&list.ty, index)?;
+                (ty, Node::Index(Box::new(list), Box::new(key)))
+            }
+            Expr::Unary(op, inner) if op == "-" => (Int, Node::Negate(self.checked(inner, Int)?)),
+            Expr::Unary(op, inner) if op == "not" => (Bool, Node::Not(self.checked(inner, Bool)?)),
+            Expr::Binary(left, op, right) => {
+                let left = self.expr(left)?;
+                let ty = left.ty.clone();
+                let a = Box::new(left);
+                let b = self.checked(right, ty.clone())?;
+                let kind = match (op.as_str(), &ty) {
+                    ("+", Int | Str) => Node::Add(a, b),
+                    ("-", Int) => Node::Subtract(a, b),
+                    ("*", Int) => Node::Multiply(a, b),
+                    ("//", Int) => Node::Divide(a, b),
+                    ("%", Int) => Node::Remainder(a, b),
+                    ("and", Bool) => Node::Logic(Logic::And, a, b),
+                    ("or", Bool) => Node::Logic(Logic::Or, a, b),
+                    _ => return Err(format!("typed.operator {op} {ty:?}")),
+                };
+                (ty, kind)
+            }
+            Expr::Compare(first, tail)
+                if tail.len() == 1 && matches!(tail[0].0.as_str(), "in" | "not in") =>
+            {
+                let right = self.expr(&tail[0].1)?;
+                let ty = match &right.ty {
+                    Type::Dict(_) => Str,
+                    Type::Range => Int,
+                    t => t.element()?,
+                };
+                (
+                    Bool,
+                    Node::Contains(
+                        self.checked(first, ty)?,
+                        Box::new(right),
+                        tail[0].0 == "not in",
+                    ),
+                )
+            }
+            Expr::Compare(first, tail) => {
+                let left = self.expr(first)?;
+                let mut rest = Vec::with_capacity(tail.len());
+                for (symbol, rhs) in tail {
+                    let op = Operator::parse(symbol).ok_or("typed.comparison")?;
+                    if !matches!(left.ty, Int | Str) && !matches!(op, Operator::Eq | Operator::Ne) {
+                        return Err("typed.comparison".into());
+                    }
+                    rest.push((op, self.expr(rhs)?.expect(left.ty.clone())?));
+                }
+                (Bool, Node::Compare(Box::new(left), rest))
+            }
+            Expr::If(test, yes, no) => {
+                return TypedExpr::conditional(self.expr(test)?, self.expr(yes)?, self.expr(no)?)
+            }
+            Expr::Dict => return Err("typed.dict_annotation".into()),
+            Expr::Cast(..) | Expr::Unary(..) => return Err("typed.expression".into()),
+        };
+        Ok(TypedExpr {
+            ty,
+            kind,
+            line: None,
+        })
+    }
+}
+
+fn binding(pattern: &Pattern) -> Result<&str> {
+    match pattern {
+        Pattern::Bind(n) => Ok(n),
+        Pattern::Wild => Ok("_"),
+        _ => Err("typed.binding".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reject(source: &str, reason: &str) {
+        let script = Script::parse(source).unwrap();
+        let err = script.typed("f").unwrap_err();
+        assert!(
+            err.contains(reason),
+            "{source}\nexpected {reason}, got {err}"
+        );
+    }
+
+    #[test]
+    fn rejects_inconsistent_types_even_on_unvisited_paths() {
+        for (src, reason) in [
+            (
+                "fn f() -> bool:\n\treturn true or 0 < 'x'",
+                "2 typed.expected Int",
+            ),
+            (
+                "fn f() -> bool:\n\treturn false and [0] < [1]",
+                "2 typed.comparison",
+            ),
+            (
+                "fn f() -> int:\n\tvar n = 0\n\tif false:\n\t\tn = 'x'\n\treturn n",
+                "4 typed.expected Int",
+            ),
+            (
+                "fn f(a: List[int]) -> int:\n\tif false:\n\t\treturn a['x']\n\treturn 2",
+                "3 typed.expected Int",
+            ),
+            (
+                "fn f() -> int:\n\treturn 1\n\tlet a = [1, false]",
+                "3 typed.expected Int",
+            ),
+            (
+                "fn f(a: List[int]) -> int:\n\treturn a.sort()",
+                "2 typed.expected Int",
+            ),
+            (
+                "fn f() -> int:\n\tlet a = true + true\n\treturn 0",
+                "2 typed.operator",
+            ),
+            (
+                "fn f(x: List[int] = [1, true]) -> int:\n\treturn x[0]",
+                "1 typed.expected Int",
+            ),
+            (
+                "fn f(x: int) -> int where result == false:\n\treturn x",
+                "1 typed.expected Int",
+            ),
+        ] {
+            reject(src, reason);
+        }
+    }
+
+    #[test]
+    fn rejects_partial_returns_and_inconsistent_arms() {
+        reject(
+            "fn f(n: int) -> int:\n\tif n > 0:\n\t\treturn n",
+            "typed.missing_return",
+        );
+        reject("fn f(n: int) -> str:\n\tlet y: str\n\t\tmatch n:\n\t\t\t0 => 2\n\t\t\telse => 'x'\n\treturn y", "4 typed.expected Str");
+        reject(
+            "fn f(n: int) -> str:\n\tlet y: str\n\t\tmatch n:\n\t\t\t0 => 'x'\n\treturn y",
+            "typed.match_else",
+        );
+        reject(
+            "fn f() -> int:\n\tlet y: int\n\t\ttrue => 1\n\t\telse => 'x'\n\treturn y",
+            "4 typed.expected Int",
+        );
+        let s =
+            Script::parse("fn f(n: int) -> int:\n\tif n > 0:\n\t\treturn 1\n\telse:\n\t\treturn 0")
+                .unwrap();
+        assert!(matches!(
+            s.typed("f").unwrap().instructions()[0].kind,
+            Action::If(..)
+        ));
+    }
+
+    #[test]
+    fn locals_get_distinct_slots_and_keep_their_declared_types() {
+        let s = Script::parse(
+            "type Score = int in 0..=100\nfn f(x: Score) -> int where result >= 0:\n\tvar n = x\n\tif x == 0:\n\t\tlet n: Score = x\n\t\treturn n\n\tn = n + 1\n\treturn n",
+        ).unwrap();
+        let ir = s.typed("f").unwrap();
+        assert_eq!(ir.result_slot(), 1);
+        assert_eq!(ir.slots().len(), 4);
+        assert_eq!(ir.slots()[0].declared.as_deref(), Some("Score"));
+        assert_eq!(ir.slots()[2].ty, Type::Int);
+        assert!(ir.slots()[2].mutable);
+        assert!(!ir.slots()[3].mutable);
+        assert_eq!(ir.slots()[3].declared.as_deref(), Some("Score"));
+        let Action::If(_, yes, _) = &ir.instructions()[1].kind else {
+            panic!()
+        };
+        assert!(matches!(
+            yes[1].kind,
+            Action::Return(TypedExpr {
+                kind: Node::Load(3),
+                ..
+            })
+        ));
+        assert!(matches!(ir.instructions()[2].kind, Action::Store(2, _)));
+        assert!(matches!(
+            ir.instructions()[3].kind,
+            Action::Return(TypedExpr {
+                kind: Node::Load(2),
+                ..
+            })
+        ));
+        assert_eq!(ir.contracts().len(), 1);
+    }
+
+    #[test]
+    fn unsupported_code_never_claims_an_ir_or_a_builtin() {
+        reject(
+            "fn f(xs: Dict[int, str]) -> int:\n\treturn 0",
+            "typed.unsupported_type",
+        );
+        reject(
+            "fn f(x: int) -> str:\n\treturn x -> str",
+            "typed.expression",
+        );
+        reject("fn f(x: int) -> int:\n\treturn f(x)", "typed.call");
+        let script = Script::parse("fn count(xs: List[int]) -> int:\n\treturn 999\nfn f(xs: List[int]) -> int:\n\treturn count(xs)").unwrap();
+        let plan = script.typed("f").unwrap();
+        assert_eq!(plan.callees().next().unwrap().name(), "count");
+        assert_eq!(
+            plan.call(vec![Value::List(vec![])]).unwrap(),
+            Value::Int(999)
+        );
+        let s = Script::parse("import std.stats.count\nfn main() -> Unit:\n\treturn ()").unwrap();
+        for name in ["main", "count", "absent"] {
+            assert!(s.typed(name).is_err());
+        }
+    }
+}

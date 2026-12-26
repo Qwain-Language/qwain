@@ -1,0 +1,16 @@
+## Разделитель стоит между соседними элементами, включая пустые строки.
+
+pub fn join(parts: List[str], separator: str) -> str:
+	examples:
+		([], ", ") => ""
+		(["Анна"], ", ") => "Анна"
+		(["Анна", "Мира", "Лев"], ", ") => "Анна, Мира, Лев"
+		(["", "центр", ""], "|") => "|центр|"
+		(["А\n", "Б\n"], "") => "А\nБ\n"
+
+	var text = ""
+	for index, part in 0.., parts:
+		if index > 0:
+			text = text + separator
+		text = text + part
+	return text

@@ -1,0 +1,11 @@
+import tournament.score.report
+
+fn announce(score: int) -> str:
+	examples:
+		70 => "Анна — прошла отбор"
+		69 => "Анна — ниже порога"
+
+	return report("Анна", score:)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	return runtime.out.write(announce(70))

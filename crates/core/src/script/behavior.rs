@@ -1,0 +1,476 @@
+//! Distinguish two implementations which already pass the same examples.
+//! Ask for one number, without exposing either candidate's vote.
+use super::{
+    with_stack, Block, ExampleResult, Expr, Function, Param, Result, Script, Stmt, Value, Vm,
+};
+
+const PROBE_LIMIT: usize = 256;
+const WIDTH_LIMIT: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Input {
+    args: Vec<Value>,
+    receiver: Option<Value>,
+}
+
+pub struct BehaviorQuestion {
+    snapshots: [String; 2],
+    function: String,
+    input: Input,
+    field: Option<String>,
+    example: String,
+    votes: [i64; 2],
+}
+
+// Formatting the question for a client must not leak votes or source text.
+impl std::fmt::Debug for BehaviorQuestion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BehaviorQuestion")
+            .field("function", &self.function)
+            .field("field", &self.field)
+            .field("example", &self.example)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BehaviorQuestion {
+    pub fn function(&self) -> &str {
+        &self.function
+    }
+    pub fn args(&self) -> &[Value] {
+        &self.input.args
+    }
+    pub fn receiver(&self) -> Option<&Value> {
+        self.input.receiver.as_ref()
+    }
+    /// None means that the unknown is the return value.
+    pub fn field(&self) -> Option<&str> {
+        self.field.as_deref()
+    }
+    /// Complete example with one hole, including any agreed state changes.
+    pub fn example(&self) -> &str {
+        &self.example
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BehaviorSide {
+    Left,
+    Right,
+}
+
+#[derive(Debug)]
+pub struct BehaviorDecision {
+    /// Left source with the answer inserted, even when both versions fail.
+    pub requirements: String,
+    pub example: String,
+    pub candidate: Option<(BehaviorSide, String)>,
+}
+
+struct Observation {
+    result: Value,
+    receiver: Option<Value>,
+}
+
+impl Script {
+    /// Search near the existing examples, varying one argument or field.
+    pub fn distinguish(&self, other: &Self, name: &str) -> Result<BehaviorQuestion> {
+        let f = self.behavior_function(name)?;
+        let g = other.behavior_function(name)?;
+        let signature = |s: &Script, f: &Function| {
+            let params = |ps: &[Param]| {
+                ps.iter()
+                    .map(|p| {
+                        (
+                            p.name.clone(),
+                            s.resolve_alias(&p.ty).to_owned(),
+                            p.default.is_some(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            (
+                params(&f.params),
+                s.resolve_alias(&f.result).to_owned(),
+                name.split_once('.')
+                    .map(|(owner, _)| params(&s.records[owner])),
+            )
+        };
+        if signature(self, f) != signature(other, g) {
+            return Err("behavior.signature".into());
+        }
+        let rows = self.test()?;
+        let right = other.test()?;
+        if rows.len() != right.len()
+            || rows
+                .iter()
+                .zip(&right)
+                .any(|(a, b)| !same_requirement(a, b))
+        {
+            return Err("behavior.examples_changed".into());
+        }
+        if rows.iter().chain(&right).any(|r| !r.passed()) {
+            return Err("behavior.failing_example".into());
+        }
+        let seeds: Vec<_> = rows
+            .into_iter()
+            .filter(|r| r.function == name)
+            .map(|r| Input {
+                args: r.inputs,
+                receiver: r.receiver,
+            })
+            .collect();
+        with_stack(|| {
+            let mut left = Budget::new(self);
+            let mut right = Budget::new(other);
+            let mut ambiguous = false;
+            let mut seen = Vec::new();
+            // Exhaust the original local search first. Literal probes share
+            // the same limit and VM budgets, even for long sequences of tests.
+            let mut guards = Vec::new();
+            guard_literals(&f.body, &mut guards);
+            guard_literals(&g.body, &mut guards);
+            let probes = std::iter::once(None)
+                .chain(guards.into_iter().map(Some))
+                .flat_map(|boundary| seeds.iter().flat_map(move |seed| seed.neighbors(boundary)));
+            for input in probes.take(PROBE_LIMIT) {
+                if seeds.contains(&input) || seen.contains(&input) {
+                    continue;
+                }
+                seen.push(input.clone());
+                let Some(a) = left.run(name, &input)? else {
+                    continue;
+                };
+                let Some(b) = right.run(name, &input)? else {
+                    continue;
+                };
+                if a.result == b.result && a.receiver == b.receiver {
+                    continue;
+                }
+                if let Some((field, votes)) = single_difference(&a, &b) {
+                    let example = input.render(&a, field.as_deref());
+                    return Ok(BehaviorQuestion {
+                        snapshots: [self.source.clone(), other.source.clone()],
+                        function: name.into(),
+                        input,
+                        field,
+                        example,
+                        votes,
+                    });
+                }
+                ambiguous = true;
+            }
+            Err(if ambiguous {
+                "behavior.ambiguous"
+            } else {
+                "behavior.no_witness"
+            }
+            .into())
+        })
+    }
+
+    /// Rebuild both sources with the confirmed requirement. Never assume
+    /// either choice was correct, even if both previously passed their tests.
+    pub fn confirm(
+        &self,
+        other: &Self,
+        question: &BehaviorQuestion,
+        answer: i64,
+    ) -> Result<BehaviorDecision> {
+        if self.source != question.snapshots[0] || other.source != question.snapshots[1] {
+            return Err("question.stale_revision".into());
+        }
+        let name = question.function();
+        let ty = match question.field() {
+            None => &self.functions[name].result,
+            Some(field) => {
+                let owner = name.split_once('.').ok_or("behavior.field")?.0;
+                &self.records[owner]
+                    .iter()
+                    .find(|p| p.name == field)
+                    .ok_or("behavior.field")?
+                    .ty
+            }
+        };
+        self.ensure(ty, &Value::Int(answer))?;
+        let example = question.example.replace('?', &answer.to_string());
+        let requirements = self.insert_example(name, &example)?;
+        let alternative = other.insert_example(name, &example)?;
+        let mut candidate = None;
+        for ((side, source), vote) in [
+            (BehaviorSide::Left, &requirements),
+            (BehaviorSide::Right, &alternative),
+        ]
+        .into_iter()
+        .zip(question.votes)
+        {
+            let revised = Script::parse(source)?;
+            let rows = revised.test()?;
+            let added = rows
+                .iter()
+                .rfind(|row| row.function == name)
+                .ok_or("behavior.missing_example")?;
+            if revised.functions[name].examples.len() != self.functions[name].examples.len() + 1
+                || added.inputs != question.input.args
+                || added.receiver != question.input.receiver
+                || added.passed() != (answer == vote)
+                || rows.iter().any(|r| !r.passed() && r.line != added.line)
+            {
+                return Err("question.survivors_changed".into());
+            }
+            if added.passed() {
+                candidate = Some((side, source.clone()));
+            }
+        }
+        Ok(BehaviorDecision {
+            requirements,
+            example,
+            candidate,
+        })
+    }
+
+    fn behavior_function(&self, name: &str) -> Result<&Function> {
+        let f = self.functions.get(name).ok_or("question.function")?;
+        if !self.is_local(f) || f.aggregate || name == "main" || !f.effects.is_empty() {
+            return Err("behavior.unsupported".into());
+        }
+        if f.examples.is_empty() {
+            return Err("example.none".into());
+        }
+        let fields = if let Some((owner, _)) = name.split_once('.') {
+            self.records
+                .get(owner)
+                .ok_or("behavior.receiver")?
+                .as_slice()
+        } else {
+            &[]
+        };
+        let scalar = |ty: &str| matches!(ty, "int" | "bool") || ty.starts_with("int in ");
+        let result = self.resolve_alias(&f.result);
+        if !scalar(result)
+            || (fields.is_empty() && result == "bool")
+            || f.params
+                .iter()
+                .chain(fields)
+                .any(|p| !scalar(self.resolve_alias(&p.ty)))
+        {
+            return Err("behavior.unsupported_type".into());
+        }
+        if f.params.len() + fields.len() > WIDTH_LIMIT {
+            return Err("behavior.width".into());
+        }
+        Ok(f)
+    }
+}
+
+fn same_requirement(a: &ExampleResult, b: &ExampleResult) -> bool {
+    a.function == b.function
+        && a.inputs == b.inputs
+        && a.receiver == b.receiver
+        && a.expected == b.expected
+        && a.expected_receiver == b.expected_receiver
+}
+
+// A failure may leave a partially evaluated frame. Reuse just the remaining
+// step and memory allowance, across all probes on one side of the search.
+struct Budget<'a> {
+    script: &'a Script,
+    steps: usize,
+    bytes: usize,
+}
+
+impl<'a> Budget<'a> {
+    fn new(script: &'a Script) -> Self {
+        let vm = Vm::new(script, &[], None);
+        Self {
+            script,
+            steps: vm.steps,
+            bytes: vm.bytes_left,
+        }
+    }
+
+    fn run(&mut self, name: &str, input: &Input) -> Result<Option<Observation>> {
+        let mut vm = Vm::new(self.script, &[], None);
+        vm.steps = self.steps;
+        vm.bytes_left = self.bytes;
+        let mut receiver = input.receiver.clone();
+        let result = vm.call(
+            name,
+            input.args.iter().cloned().map(|v| (None, v)).collect(),
+            receiver.as_mut(),
+        );
+        self.steps = vm.steps;
+        self.bytes = vm.bytes_left;
+        match result {
+            Ok(result) => Ok(Some(Observation { result, receiver })),
+            Err(e) if e.starts_with("limit.") => Err(e),
+            // Outside the declared range, failed contract, division by zero, etc.
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+fn single_difference(a: &Observation, b: &Observation) -> Option<(Option<String>, [i64; 2])> {
+    let mut diff = None;
+    let mut update = |name: Option<&str>, x: &Value, y: &Value| {
+        if x != y {
+            let (Value::Int(x), Value::Int(y)) = (x, y) else {
+                return None;
+            };
+            if diff.is_some() {
+                return None;
+            }
+            diff = Some((name.map(str::to_owned), [*x, *y]));
+        }
+        Some(())
+    };
+    update(None, &a.result, &b.result)?;
+    if let (Some(Value::Record(_, left)), Some(Value::Record(_, right))) =
+        (&a.receiver, &b.receiver)
+    {
+        for ((name, x), (_, y)) in left.iter().zip(right) {
+            update(Some(name), x, y)?;
+        }
+    }
+    diff
+}
+
+fn literal(v: &Value) -> String {
+    match v {
+        Value::Int(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        _ => unreachable!("checked scalar signature"),
+    }
+}
+
+// Read the parsed condition, not numbers from comments, test answers or the
+// alternate branch's result. Signed constants are already i64 in the AST.
+fn guard_literals(block: &Block, out: &mut Vec<i64>) {
+    fn collect(e: &Expr, out: &mut Vec<i64>) {
+        if out.len() >= WIDTH_LIMIT {
+            return;
+        }
+        match e {
+            Expr::Int(n) if !out.contains(n) => out.push(*n),
+            Expr::Group(e) | Expr::Unary(_, e) => collect(e, out),
+            Expr::Binary(a, _, b) => {
+                collect(a, out);
+                collect(b, out);
+            }
+            Expr::Compare(a, rest) => {
+                collect(a, out);
+                for (_, e) in rest {
+                    collect(e, out);
+                }
+            }
+            Expr::Range(a, b, _) => {
+                collect(a, out);
+                if let Some(b) = b {
+                    collect(b, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    for statement in block {
+        match &statement.kind {
+            Stmt::If(test, yes, no) => {
+                collect(test, out);
+                guard_literals(yes, out);
+                guard_literals(no, out);
+            }
+            Stmt::For(_, _, body) | Stmt::BindBlock(_, _, body) => guard_literals(body, out),
+            Stmt::Let {
+                value: Expr::If(test, _, _),
+                ..
+            }
+            | Stmt::Return(Expr::If(test, _, _), _) => collect(test, out),
+            _ => {}
+        }
+    }
+}
+
+impl Input {
+    fn neighbors(&self, boundary: Option<i64>) -> Vec<Self> {
+        let fields = match &self.receiver {
+            Some(Value::Record(_, fields)) => fields.as_slice(),
+            _ => &[],
+        };
+        let mut inputs = vec![];
+        for (i, v) in self
+            .args
+            .iter()
+            .chain(fields.iter().map(|(_, v)| v))
+            .enumerate()
+        {
+            let mut push = |value| {
+                if *v == value {
+                    return;
+                }
+                let mut next = self.clone();
+                if let Some(arg) = next.args.get_mut(i) {
+                    *arg = value;
+                } else if let Some(Value::Record(_, fields)) = &mut next.receiver {
+                    fields[i - self.args.len()].1 = value;
+                }
+                inputs.push(next);
+            };
+            if let Some(n) = boundary {
+                if matches!(v, Value::Int(_)) {
+                    push(Value::Int(n));
+                }
+                continue;
+            }
+            match v {
+                Value::Bool(b) => push(Value::Bool(!b)),
+                Value::Int(n) => {
+                    for value in [Some(1), Some(0), n.checked_sub(1), n.checked_add(1)]
+                        .into_iter()
+                        .flatten()
+                    {
+                        push(Value::Int(value));
+                    }
+                }
+                _ => unreachable!("checked scalar signature"),
+            }
+        }
+        inputs
+    }
+
+    fn render(&self, outcome: &Observation, field: Option<&str>) -> String {
+        let args = match self.args.as_slice() {
+            [one] => literal(one),
+            many => format!(
+                "({})",
+                many.iter().map(literal).collect::<Vec<_>>().join(", ")
+            ),
+        };
+        let mut text = String::new();
+        if let (Some(Value::Record(owner, before)), Some(Value::Record(_, after))) =
+            (&self.receiver, &outcome.receiver)
+        {
+            let fields = before
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", literal(v)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            text.push_str(&format!("{owner}({fields}):\n\t"));
+            let expected = if field.is_none() {
+                "?".into()
+            } else {
+                literal(&outcome.result)
+            };
+            text.push_str(&format!("{args} => {expected}"));
+            for ((k, v), (_, updated)) in before.iter().zip(after) {
+                if field == Some(k) {
+                    text.push_str(&format!("\n\t\t{k}: ?"));
+                } else if v != updated {
+                    text.push_str(&format!("\n\t\t{k}: {}", literal(updated)));
+                }
+            }
+        } else {
+            text.push_str(&format!("{args} => ?"));
+        }
+        text
+    }
+}

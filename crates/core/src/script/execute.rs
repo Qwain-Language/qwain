@@ -1,0 +1,462 @@
+//! Lexical scopes and control flow. Return carries a tentative receiver patch,
+//! which the caller publishes only after checking the method's contract.
+use super::*;
+
+pub(super) enum Flow {
+    Next(Value),
+    Return(Value, Fields),
+}
+
+pub(super) fn truth(v: &Value) -> Result<bool> {
+    match v {
+        Value::Bool(b) => Ok(*b),
+        _ => Err("type.expected_bool".into()),
+    }
+}
+
+impl Env {
+    fn push(&mut self) {
+        self.scopes.push(BTreeMap::new());
+    }
+    fn define(&mut self, key: &str, v: Value, mutable: bool, ty: Option<&str>) -> Result<()> {
+        if key == "_" {
+            return Ok(());
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            if scope.contains_key(key) {
+                return Err(format!("name.duplicate_variable {key}"));
+            }
+            let prior = self
+                .vars
+                .remove(key)
+                .map(|v| Binding(v, self.mutable.remove(key), self.types.remove(key)));
+            scope.insert(key.into(), prior);
+        } else if self.vars.contains_key(key) {
+            return Err(format!("name.duplicate_variable {key}"));
+        }
+        if mutable {
+            self.mutable.insert(key.into());
+        }
+        if let Some(t) = ty {
+            self.types.insert(key.into(), t.into());
+        }
+        self.vars.insert(key.into(), v);
+        Ok(())
+    }
+    fn pop(&mut self) {
+        for (key, prior) in self.scopes.pop().expect("paired lexical scope") {
+            self.mutable.remove(&key);
+            self.types.remove(&key);
+            self.vars.remove(&key);
+            if let Some(Binding(v, m, t)) = prior {
+                if m {
+                    self.mutable.insert(key.clone());
+                }
+                if let Some(t) = t {
+                    self.types.insert(key.clone(), t);
+                }
+                self.vars.insert(key, v);
+            }
+        }
+    }
+}
+
+fn unpack(patterns: &[Pattern], v: Value) -> Option<Vec<Value>> {
+    separate(
+        patterns.len(),
+        patterns.iter().position(|p| matches!(p, Pattern::Rest(_))),
+        v,
+    )
+}
+
+pub(super) fn separate(size: usize, rest: Option<usize>, v: Value) -> Option<Vec<Value>> {
+    if size == 1 && rest.is_none() {
+        return Some(vec![v]);
+    }
+    let mut parts = match v {
+        Value::Tuple(v) | Value::List(v) => v,
+        _ => return None,
+    };
+    if let Some(i) = rest {
+        let n = parts.len().checked_sub(size - 1)?;
+        let rest = parts.drain(i..i + n).collect();
+        parts.insert(i, Value::List(rest));
+    }
+    (size == parts.len()).then_some(parts)
+}
+
+impl Vm<'_> {
+    pub(super) fn set(&self, name: &str, value: Value, env: &mut Env) -> Result<()> {
+        if !env.mutable.contains(name) {
+            return Err(format!("edit.immutable {name}"));
+        }
+        if let Some(ty) = env.types.get(name) {
+            self.program.ensure(ty, &value)?;
+        }
+        let old = env.vars.get_mut(name).ok_or("name.unknown_variable")?;
+        if std::mem::discriminant(old) != std::mem::discriminant(&value) {
+            return Err("type.assignment".into());
+        }
+        *old = value;
+        Ok(())
+    }
+
+    pub(super) fn rows(&mut self, sources: &[Expr], env: &mut Env) -> Result<Vec<Vec<Value>>> {
+        let mut items = Vec::with_capacity(sources.len());
+        for e in sources {
+            let item = self.eval(e, env)?;
+            // Report the first bad source before evaluating a later one.
+            if !matches!(item, Value::List(_) | Value::Dict(_) | Value::Range(..)) {
+                return Err("type.iterable".into());
+            }
+            items.push(item);
+        }
+        self.zip_rows(items)
+    }
+
+    /// The script VM and the typed runner evaluate their own loop sources.
+    /// This primitive only sees values, and shares range, zip and budget rules.
+    pub(super) fn zip_rows(&mut self, items: Vec<Value>) -> Result<Vec<Vec<Value>>> {
+        let mut count = i128::MAX;
+        for item in &items {
+            let n = match item {
+                Value::List(xs) => xs.len() as i128,
+                Value::Dict(xs) => xs.len() as i128,
+                Value::Range(start, Some(end), incl) => {
+                    (i128::from(*end) - i128::from(*start) + i128::from(*incl)).max(0)
+                }
+                Value::Range(_, None, _) => i128::MAX,
+                _ => return Err("type.iterable".into()),
+            };
+            count = count.min(n);
+        }
+        if count == i128::MAX {
+            return Err("loop.unbounded".into());
+        }
+        if count > 65_536 {
+            return Err("limit.collection".into());
+        }
+        let count = count as usize;
+        let width = items.len() + items.iter().filter(|v| matches!(v, Value::Dict(_))).count();
+        let storage = count
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(std::mem::size_of::<Value>()))
+            .ok_or("limit.memory")?;
+        self.bytes_left = self.bytes_left.checked_sub(storage).ok_or("limit.memory")?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            self.tick()?;
+            let mut row = Vec::with_capacity(width);
+            for source in &items {
+                match source {
+                    Value::List(xs) => row.push(xs[i].clone()),
+                    Value::Dict(fields) => {
+                        row.push(Value::Str(fields[i].0.clone()));
+                        row.push(fields[i].1.clone());
+                    }
+                    Value::Range(start, _, _) => row.push(Value::Int(
+                        start.checked_add(i as i64).ok_or("range.integer")?,
+                    )),
+                    _ => unreachable!(),
+                }
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    pub(super) fn eval_fields(
+        &mut self,
+        fields: &[(String, Expr)],
+        env: &mut Env,
+    ) -> Result<Fields> {
+        fields
+            .iter()
+            .map(|(key, e)| Ok((key.clone(), self.eval(e, env)?)))
+            .collect()
+    }
+
+    fn matches(&mut self, pat: &Pattern, v: &Value, env: &mut Env) -> Result<bool> {
+        match pat {
+            Pattern::Wild => Ok(true),
+            Pattern::Bind(k) => {
+                env.define(k, v.clone(), false, None)?;
+                Ok(true)
+            }
+            Pattern::Literal(e) => Ok(self.eval(e, env)? == *v),
+            Pattern::Variant(tag, patterns) => {
+                let Value::Variant(actual, fields) = v else {
+                    return Ok(false);
+                };
+                if actual != tag || fields.len() != patterns.len() {
+                    return Ok(false);
+                }
+                for (p, x) in patterns.iter().zip(fields) {
+                    if !self.matches(p, x, env)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            Pattern::Rest(_) => Err("pattern.rest".into()),
+        }
+    }
+
+    fn assign(&mut self, lhs: &Expr, value: Value, env: &mut Env) -> Result<()> {
+        if let Expr::Name(k) = lhs {
+            return self.set(k, value, env);
+        }
+        let (base, key) = match lhs {
+            Expr::Index(base, key) => (base, self.eval(key, env)?),
+            Expr::Field(base, key) => (base, Value::Str(key.clone())),
+            _ => return Err("edit.target".into()),
+        };
+        self.assign_at(base, key, value, env)
+    }
+
+    fn assign_at(&mut self, base: &Expr, key: Value, value: Value, env: &mut Env) -> Result<()> {
+        let Expr::Name(name) = base else {
+            return Err("edit.target".into());
+        };
+        let mut target = self.eval(base, env)?;
+        Self::update_item(&mut target, key, value)?;
+        self.set(name, target, env)
+    }
+
+    pub(super) fn update_item(target: &mut Value, key: Value, value: Value) -> Result<()> {
+        match (target, key) {
+            (Value::Dict(xs), Value::Str(k)) => {
+                if let Some((_, v)) = xs.iter_mut().find(|(key, _)| *key == k) {
+                    *v = value;
+                } else if xs.len() < 65_536 {
+                    xs.push((k, value));
+                } else {
+                    return Err("limit.collection".into());
+                }
+            }
+            (Value::Record(_, fields), Value::Str(k)) => {
+                let (_, v) = fields
+                    .iter_mut()
+                    .find(|(key, _)| *key == k)
+                    .ok_or("name.unknown_field")?;
+                *v = value;
+            }
+            (Value::List(xs), Value::Int(i)) => {
+                let index = usize::try_from(i).map_err(|_| "bounds.index")?;
+                *xs.get_mut(index).ok_or("bounds.index")? = value;
+            }
+            (Value::List(xs), Value::Range(lo, hi, incl)) => {
+                let Value::List(replacement) = value else {
+                    return Err("type.expected_list".into());
+                };
+                let start = usize::try_from(lo).map_err(|_| "bounds.slice")?;
+                let end = match hi {
+                    Some(n) => usize::try_from(n)
+                        .ok()
+                        .and_then(|i| i.checked_add(usize::from(incl)))
+                        .ok_or("bounds.slice")?,
+                    None => xs.len(),
+                };
+                if start > xs.len() || end > xs.len() {
+                    return Err("bounds.slice".into());
+                }
+                let end = end.max(start);
+                if end - start != replacement.len() {
+                    return Err("slice.length".into());
+                }
+                xs.splice(start..end, replacement);
+            }
+            _ => return Err("type.assignment".into()),
+        }
+        Ok(())
+    }
+
+    pub(super) fn block(&mut self, block: &Block, env: &mut Env) -> Result<Flow> {
+        let mut last = Value::Unit;
+        for statement in block {
+            self.line = statement.line;
+            self.tick()?;
+            match self.statement(&statement.kind, env)? {
+                Flow::Next(v) => last = v,
+                flow => return Ok(flow),
+            }
+        }
+        Ok(Flow::Next(last))
+    }
+
+    fn nested(&mut self, block: &Block, env: &mut Env) -> Result<Flow> {
+        env.push();
+        let flow = self.block(block, env)?;
+        env.pop();
+        Ok(flow)
+    }
+
+    fn statement(&mut self, stmt: &Stmt, env: &mut Env) -> Result<Flow> {
+        match stmt {
+            Stmt::Expr(e) => return Ok(Flow::Next(self.eval(e, env)?)),
+            Stmt::Return(e, changes) => {
+                return Ok(Flow::Return(
+                    self.eval(e, env)?,
+                    self.eval_fields(changes, env)?,
+                ))
+            }
+            Stmt::Assign(lhs, rhs) => {
+                let value = self.eval(rhs, env)?;
+                self.assign(lhs, value, env)?;
+            }
+            Stmt::Let {
+                mutable,
+                names,
+                ty,
+                value,
+                fallback,
+            } => {
+                let raw = match (value, fallback) {
+                    (Expr::Each(name, source), Some(_)) => self.each(name, source, env, true)?,
+                    _ => self.eval(value, env)?,
+                };
+                let separated = match (&raw, fallback) {
+                    (Value::Variant(tag, args), Some(_))
+                        if matches!(tag.as_str(), "Ok" | "Some") && args.len() == 1 =>
+                    {
+                        unpack(names, args[0].clone())
+                    }
+                    (Value::Variant(tag, _), Some(_)) if matches!(tag.as_str(), "Err" | "None") => {
+                        None
+                    }
+                    _ => unpack(names, raw.clone()),
+                };
+                let bindings = match separated {
+                    Some(v) => v,
+                    None => match fallback {
+                        Some(Fallback::Return(ret)) => {
+                            return Ok(Flow::Return(
+                                match ret {
+                                    Some(e) => self.eval(e, env)?,
+                                    None => raw,
+                                },
+                                vec![],
+                            ))
+                        }
+                        Some(Fallback::Value(e)) => {
+                            unpack(names, self.eval(e, env)?).ok_or("pattern.arity")?
+                        }
+                        None => return Err("pattern.arity".into()),
+                    },
+                };
+                for (name, v) in names.iter().zip(bindings) {
+                    if let Some(t) = ty {
+                        self.program.ensure(t, &v)?;
+                    }
+                    match name {
+                        Pattern::Bind(k) | Pattern::Rest(k) => {
+                            env.define(k, v, *mutable, ty.as_deref())?
+                        }
+                        Pattern::Wild => (),
+                        _ => return Err("pattern.binding".into()),
+                    }
+                }
+            }
+            Stmt::BindBlock(name, ty, block) => {
+                let v = if let [Statement {
+                    kind: Stmt::Fields(fields),
+                    ..
+                }] = block.as_slice()
+                {
+                    let args = self
+                        .eval_fields(fields, env)?
+                        .into_iter()
+                        .map(|(k, v)| (Some(k), v))
+                        .collect();
+                    self.call(ty, args, None)?
+                } else {
+                    match self.nested(block, env)? {
+                        Flow::Next(v) => v,
+                        flow => return Ok(flow),
+                    }
+                };
+                self.program.ensure(ty, &v)?;
+                env.define(name, v, false, Some(ty))?;
+            }
+            Stmt::Fields(_) => return Err("syntax.fields".into()),
+            Stmt::If(test, yes, no) => {
+                let flag = truth(&self.eval(test, env)?)?;
+                return self.nested(if flag { yes } else { no }, env);
+            }
+            Stmt::For(names, sources, body) => {
+                let mut out = Vec::new();
+                for row in self.rows(sources, env)? {
+                    if names.len() != row.len() {
+                        return Err("pattern.arity".into());
+                    }
+                    env.push();
+                    for (key, v) in names.iter().zip(row) {
+                        env.define(key, v, false, None)?;
+                    }
+                    let flow = self.block(body, env)?;
+                    env.pop();
+                    match flow {
+                        Flow::Next(Value::Unit) => (),
+                        Flow::Next(v) => out.push(v),
+                        _ => return Ok(flow),
+                    }
+                }
+                return Ok(Flow::Next(Value::List(out)));
+            }
+            Stmt::Each(body) => {
+                let (name, items) = env.aggregate.take().ok_or("agg.outside")?;
+                for v in items {
+                    self.tick()?;
+                    env.push();
+                    env.define(&name, v, false, None)?;
+                    let flow = self.block(body, env)?;
+                    env.pop();
+                    if matches!(flow, Flow::Return(..)) {
+                        return Ok(flow);
+                    }
+                }
+            }
+            Stmt::Match(e, arms) => {
+                let v = self.eval(e, env)?;
+                for (pat, guard, body) in arms {
+                    env.push();
+                    if self.matches(pat, &v, env)?
+                        && match guard {
+                            Some(e) => truth(&self.eval(e, env)?)?,
+                            None => true,
+                        }
+                    {
+                        let flow = self.block(body, env)?;
+                        env.pop();
+                        return Ok(flow);
+                    }
+                    env.pop();
+                }
+                return Err("match.no_arm".into());
+            }
+            Stmt::Edit(target, local, body, otherwise) => {
+                let Expr::Index(base, key) = target else {
+                    return Err("edit.target".into());
+                };
+                let Value::Dict(entries) = self.eval(base, env)? else {
+                    return Err("type.expected_dict".into());
+                };
+                let Value::Str(k) = self.eval(key, env)? else {
+                    return Err("type.expected_str".into());
+                };
+                let Some((_, item)) = entries.into_iter().find(|(x, _)| *x == k) else {
+                    return self.nested(otherwise, env);
+                };
+                env.push();
+                env.define(local, item, true, None)?;
+                let flow = self.block(body, env)?;
+                let updated = env.vars.get(local).ok_or("edit.missing")?.clone();
+                env.pop();
+                // The key may contain braces from external input. Never parse data as code.
+                self.assign_at(base, Value::Str(k), updated, env)?;
+                return Ok(flow);
+            }
+        }
+        Ok(Flow::Next(Value::Unit))
+    }
+}

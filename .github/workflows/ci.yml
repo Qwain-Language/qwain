@@ -1,0 +1,27 @@
+name: Check Qwain Core
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  preview:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustc --version
+      - run: cargo fmt --all -- --check
+      - run: cargo test --workspace --frozen
+      - run: cargo test --frozen -p qwain-core --example score_repairs
+      - run: cargo test --frozen -p qwain-core --example export_calls
+      - run: cargo run --quiet --frozen -- test examples/impact/main.qw --typed --module examples/impact/graph.qw
+      - run: cargo run --quiet --frozen -- distinguish examples/shop/cart.qw examples/shop/edit.qw shipping --out target/ask
+      - run: cargo run --quiet --frozen -- confirm examples/shop/cart.qw examples/shop/edit.qw target/ask 0 --out target/review
+      - run: cargo run --quiet --frozen -- test target/review/candidate.qw --typed
+      - run: cargo run --quiet --frozen -- test examples/quasimodo/tournament.qwain --typed
+      - run: cargo run --quiet --frozen -- test examples/warehouse.qw --typed
+      - run: cargo run --quiet --frozen -- test examples/quasimodo/repairs.qw --typed

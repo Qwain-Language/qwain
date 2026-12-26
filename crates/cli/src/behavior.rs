@@ -1,0 +1,158 @@
+//! Two-snapshot questions about a result or one changed field.
+use super::{
+    answer::quoted,
+    diagnose::join,
+    examples::json,
+    question::{read_record, require_current, save},
+    read_source, USAGE,
+};
+use qwain_core::script::{BehaviorDecision, BehaviorQuestion, BehaviorSide, Script};
+use std::path::Path;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn question_json(q: &BehaviorQuestion) -> String {
+    format!(
+        concat!(
+            r#"{{"schema":"qwain.behavior-question.v1","scope":"example","function":{},"args":[{}],"#,
+            r#""receiver":{},"field":{},"example":{}}}"#,
+            "\n"
+        ),
+        quoted(q.function()),
+        join(q.args(), json),
+        q.receiver().map_or_else(|| "null".into(), json),
+        q.field().map_or_else(|| "null".into(), quoted),
+        quoted(q.example())
+    )
+}
+
+fn show(q: &BehaviorQuestion) {
+    if q.receiver().is_some() {
+        println!("Confirm the entire example by filling in the missing number.");
+        println!("{}\n{}", q.function(), q.example());
+    } else {
+        println!(
+            "{}({}) => ?",
+            q.function(),
+            q.args().iter().map(json).collect::<Vec<_>>().join(", ")
+        );
+    }
+}
+
+fn save_decision(
+    out: &Path,
+    question: &BehaviorQuestion,
+    answer: i64,
+    result: &BehaviorDecision,
+) -> Result<String> {
+    let mut files = vec![("requirements.qw".into(), result.requirements.as_str())];
+    let (selected, candidate) = if let Some((side, source)) = &result.candidate {
+        files.push(("candidate.qw".into(), source));
+        let which = match side {
+            BehaviorSide::Left => r#""left""#,
+            BehaviorSide::Right => r#""right""#,
+        };
+        (which, r#""candidate.qw""#)
+    } else {
+        ("null", "null")
+    };
+    let record = format!(
+        concat!(
+            r#"{{"schema":"qwain.behavior-decision.v1","function":{},"field":{},"answer":{},"#,
+            r#""example":{},"survivors":{},"selected":{},"candidate":{}}}"#,
+            "\n"
+        ),
+        quoted(question.function()),
+        question.field().map_or_else(|| "null".into(), quoted),
+        answer,
+        quoted(&result.example),
+        usize::from(result.candidate.is_some()),
+        selected,
+        candidate
+    );
+    files.push(("decision.json".into(), &record));
+    save(out, files)?;
+    Ok(record)
+}
+
+pub(super) fn run(cmd: &str, left: &str, args: &[String]) -> Result<bool> {
+    let (args, as_json) = match args {
+        [rest @ .., flag] if flag == "--json" => (rest, true),
+        _ => (args, false),
+    };
+    let [right, rest @ .., flag, dir] = args else {
+        return Err(USAGE.into());
+    };
+    if flag != "--out" || dir.starts_with("--") {
+        return Err(USAGE.into());
+    }
+    let out = Path::new(dir);
+    let a = read_source(left)?;
+    let b = read_source(right)?;
+    let check = || -> Result<()> {
+        require_current(left, &a)?;
+        require_current(right, &b)
+    };
+    match (cmd, rest) {
+        ("distinguish", [name]) => {
+            let question = Script::parse(&a)?.distinguish(&Script::parse(&b)?, name)?;
+            let record = question_json(&question);
+            check()?;
+            save(
+                out,
+                vec![
+                    ("left.qw".into(), &a),
+                    ("right.qw".into(), &b),
+                    ("question.json".into(), &record),
+                ],
+            )?;
+            if as_json {
+                print!("{record}");
+            } else {
+                show(&question);
+            }
+            Ok(true)
+        }
+        ("confirm", [pending, value]) => {
+            let answer: i64 = value.parse().map_err(|_| "behavior.expected_integer")?;
+            let saved = Path::new(pending);
+            if !saved.symlink_metadata()?.is_dir() {
+                return Err("question.invalid_record".into());
+            }
+            if read_record(&saved.join("left.qw"))? != a
+                || read_record(&saved.join("right.qw"))? != b
+            {
+                return Err("question.stale_revision".into());
+            }
+            let record = read_record(&saved.join("question.json"))?;
+            // The name is only a lookup hint. Recompute the entire canonical question.
+            let name = record
+                .split_once(r#""function":""#)
+                .and_then(|(_, tail)| tail.split_once('"'))
+                .map(|(name, _)| name)
+                .ok_or("question.invalid_record")?;
+            let (left, right) = (Script::parse(&a)?, Script::parse(&b)?);
+            let question = left
+                .distinguish(&right, name)
+                .map_err(|_| "question.invalid_record")?;
+            if record != question_json(&question) {
+                return Err("question.invalid_record".into());
+            }
+            let result = left.confirm(&right, &question, answer)?;
+            check()?;
+            let decision = save_decision(out, &question, answer, &result)?;
+            if as_json {
+                print!("{decision}");
+            } else {
+                println!("example.added {}\n{}", question.function(), result.example);
+                println!(
+                    "survivors: {}  saved {}",
+                    usize::from(result.candidate.is_some()),
+                    out.display()
+                );
+            }
+            Ok(result.candidate.is_some())
+        }
+        _ => Err(USAGE.into()),
+    }
+}

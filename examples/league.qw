@@ -1,0 +1,32 @@
+## В финал проходят участники, сыгравшие хотя бы два тура и набравшие проходной балл.
+
+type Team:
+	points: int
+	rounds: int
+
+type Summary:
+	qualified: int
+	best: int
+
+fn summarize(teams: List[Team], cutoff: int = 60) -> Summary:
+	examples:
+		[] => Summary(qualified: 0, best: 0)
+		[Team(points: 94, rounds: 1)] => Summary(qualified: 0, best: 0)
+		[
+			Team(points: 60, rounds: 2),
+			Team(points: 99, rounds: 1),
+			Team(points: 83, rounds: 3)
+		] => Summary(qualified: 2, best: 83)
+		([Team(points: 65, rounds: 2)], 70) => Summary(qualified: 0, best: 0)
+
+	var qualified = 0
+	var best = 0
+	for team in teams:
+		if qualifies(team, cutoff: cutoff):
+			qualified = qualified + 1
+			if team.points > best:
+				best = team.points
+	return Summary(.qualified, .best)
+
+fn qualifies(team: Team, cutoff: int) -> bool:
+	return team.rounds >= 2 and team.points >= cutoff

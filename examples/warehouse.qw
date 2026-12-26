@@ -1,0 +1,63 @@
+## При резервировании товар переходит из свободного остатка в бронь.
+
+type Stock:
+	free: int in 0..
+	held: int in 0..
+
+type Failure:
+	UnknownItem
+	InvalidAmount
+	InsufficientStock
+
+type Receipt:
+	held: int
+	total: int
+
+fn Stock.reserve!(amount: int) -> Result[int, Failure] where (
+	after.held >= before.held,
+	before.free - after.free == after.held - before.held,
+):
+	examples:
+		Stock(free: 10, held: 2):
+			3 => Ok(5)
+				free: 7
+				held: 5
+			10 => Ok(12)
+				free: 0
+				held: 12
+			0 => Err(InvalidAmount)
+			11 => Err(InsufficientStock)
+
+	if amount <= 0:
+		return Err(InvalidAmount)
+	if amount > self.free:
+		return Err(InsufficientStock)
+
+	let reserved = self.held + amount
+	return Ok(reserved)
+		free: self.free - amount
+		held: reserved
+
+## В квитанции указываем бронь по товару и общую бронь по складу.
+
+fn reserve(product: str, amount: int) -> Result[Receipt, Failure]:
+	examples:
+		("чай", 3) => Ok(Receipt(held: 5, total: 8))
+		("кофе", 4) => Ok(Receipt(held: 7, total: 9))
+		("чай", 11) => Err(InsufficientStock)
+		("кофе", 0) => Err(InvalidAmount)
+		("какао", 1) => Err(UnknownItem)
+
+	var items: Dict[str, Stock] = {}
+	items["чай"] = Stock(free: 10, held: 2)
+	items["кофе"] = Stock(free: 4, held: 3)
+
+	edit items[product] as stock:
+		let _ = stock.reserve!(amount) else return
+	else:
+		return Err(UnknownItem)
+
+	var total = 0
+	for name, item in items:
+		total = total + item.held
+	return Ok(Receipt(held: items[product].held, .total))

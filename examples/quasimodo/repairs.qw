@@ -1,0 +1,129 @@
+## Twelve isolated examples for the repair experiment.
+import std.stats.count
+
+fn at_place(scores: List[int], place: int) -> int:
+	examples:
+		([94, 90, 85], 1) => 94
+		([87, 67, 55], 3) => 55
+
+	return scores[place - 1]
+
+fn middle_of_three(marks: List[int]) -> int:
+	examples:
+		[13, 1, 7] => 7
+		[8, 8, 11] => 8
+
+	let ordered = marks.sort()
+	return ordered[1]
+
+fn from_end(scores: List[int], offset: int) -> int:
+	examples:
+		([8, 3, 5, 7], 1) => 7
+		([2, 4, 6], 2) => 4
+
+	let size = count(scores)
+	return scores[size - offset]
+
+fn invoice(price: int, quantity: int, discount: int) -> int:
+	examples:
+		(12, 3, 4) => 32
+		(8, 1, 0) => 8
+
+	return price * quantity - discount
+
+fn pages(items: int, size: int) -> int:
+	examples:
+		(23, 10) => 3
+		(30, 10) => 3
+
+	return (items + size - 1) // size
+
+fn elapsed(start_hour: int, start_minute: int, end_hour: int, end_minute: int) -> int:
+	examples:
+		(9, 45, 10, 15) => 30
+		(12, 5, 12, 35) => 30
+
+	let hours = end_hour - start_hour
+	return hours * 60 + end_minute - start_minute
+
+fn entry(active: bool, blocked: bool) -> int:
+	examples:
+		(true, false) => 1
+		(false, false) => 0
+		(true, true) => 0
+
+	if active and not blocked:
+		return 1
+	return 0
+
+fn shipping(total: int, member: bool) -> int:
+	examples:
+		(30, false) => 5
+		(20, true) => 0
+		(50, false) => 0
+
+	if member or total >= 50:
+		return 0
+	return 5
+
+fn overtime(hour: int, weekend: bool) -> int:
+	examples:
+		(12, false) => 1
+		(19, false) => 2
+		(12, true) => 2
+
+	if weekend or (hour < 9 or hour >= 18):
+		return 2
+	return 1
+
+type Wallet:
+	balance: int
+	purchases: int
+
+fn Wallet.spend!(cost: int) -> bool:
+	examples:
+		Wallet(balance: 12, purchases: 2):
+			5 => true
+				balance: 7
+				purchases: 3
+			15 => false
+
+	if cost > self.balance:
+		return false
+	return true
+		balance: self.balance - cost
+		purchases: self.purchases + 1
+
+type Counter:
+	total: int
+	events: int
+
+fn Counter.add!(points: int) -> int:
+	examples:
+		Counter(total: 7, events: 3):
+			5 => 12
+				total: 12
+				events: 4
+
+	let updated = self.total + points
+	return updated
+		total: updated
+		events: self.events + 1
+
+type Stock:
+	free: int
+	held: int
+
+fn Stock.reserve!(amount: int) -> bool:
+	examples:
+		Stock(free: 10, held: 2):
+			3 => true
+				free: 7
+				held: 5
+			12 => false
+
+	if amount > self.free:
+		return false
+	return true
+		free: self.free - amount
+		held: self.held + amount

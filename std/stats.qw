@@ -1,0 +1,108 @@
+## Статистика по всей коллекции или по каждому ключу.
+
+pub agg count[T](item: T) -> int:
+	examples:
+		[7, 7, 1] => 3
+		["Север"] => 1
+
+	var amount = 0
+	each:
+		amount = amount + 1
+	return amount
+
+pub agg sum(value: int) -> int:
+	examples:
+		[] => 0
+		[3, -5, 1] => -1
+
+	var total = 0
+	each:
+		total = total + value
+	return total
+
+pub agg product(value: int) -> int:
+	examples:
+		[] => 1
+		[3, -5, 2] => -30
+		[0, 7] => 0
+
+	var total = 1
+	each:
+		total = total * value
+	return total
+
+pub agg minimum(value: int) -> int else None:
+	examples:
+		[] => None
+		[0] => Some(0)
+		[-8, -3] => Some(-8)
+
+	var best = first
+	each:
+		if value < best:
+			best = value
+	return best
+
+pub agg maximum(value: int) -> int else None:
+	examples:
+		[] => None
+		[0] => Some(0)
+		[-8, -3] => Some(-3)
+
+	var best = first
+	each:
+		if value > best:
+			best = value
+	return best
+
+pub agg any(value: bool) -> bool:
+	examples:
+		[] => false
+		[false, true] => true
+		[false, false] => false
+
+	var found = false
+	each:
+		found = found or value
+	return found
+
+pub agg all(value: bool) -> bool:
+	examples:
+		[] => true
+		[true, false] => false
+		[true, true] => true
+
+	var passed = true
+	each:
+		passed = passed and value
+	return passed
+
+## Для двух следующих агрегаторов проверяем вариант с точной дробью bigfrac.
+
+pub agg average(value: int) -> bigfrac else None:
+	examples:
+		[] => None
+		[2, 3] => Some((5 / 2) -> bigfrac)
+
+	var total = 0 -> bigint
+	var size = 0 -> bigint
+	each:
+		total = total + (value -> bigint)
+		size = size + (1 -> bigint)
+	return total / size
+
+pub agg median(value: int) -> bigfrac else None:
+	examples:
+		[] => None
+		[9, 1, 5] => Some((5 / 1) -> bigfrac)
+		[9, 2, 1, 5] => Some((7 / 2) -> bigfrac)
+
+	var values: List[int] = []
+	each:
+		values.push!(value)
+
+	values.sort!()
+	let size = count(values)
+	let left = values[(size - 1) // 2] -> bigint
+	let right = values[size // 2] -> bigint
+	return (left + right) / (2 -> bigint)

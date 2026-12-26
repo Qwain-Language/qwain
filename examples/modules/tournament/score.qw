@@ -1,0 +1,12 @@
+fn status(score: int, passing: int) -> str:
+	if score >= passing:
+		return "прошла отбор"
+	return "ниже порога"
+
+pub fn report(name: str, score: int, passing: int = 70) -> str:
+	examples:
+		("Анна", 70) => "Анна — прошла отбор"
+		("Анна", 70, 75) => "Анна — ниже порога"
+
+	let result = status(score, passing)
+	return "{name} — {result}"
