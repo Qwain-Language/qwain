@@ -215,6 +215,12 @@ function frame({ entry, members }) {
   return encode(members.get(entry)) + Array.from(members.values(), m => m.uri === entry ? '' : encode(m)).join('');
 }
 
+function signatureOf(fn) {
+  const params = fn.params.map(([name, type]) => name + ': ' + type).join(', ');
+  const header = fn.name + '(' + params + ') -> ' + fn.result;
+  return fn.aggregate ? 'agg ' + header + '\n' + fn.name + '(List[' + fn.params[0][1] + ']) -> ' + fn.result : header;
+}
+
 function linkProject(group, report) {
   const byPath = new Map(Array.from(group.members.values(), m => [m.path, m]));
   const modules = new Map(), indices = new Map();
@@ -231,8 +237,7 @@ function linkProject(group, report) {
       s.imported = index.imports.some(i => i.name === s.name);
       if (s.imported) continue;
       const fn = index.functions.find(f => f.name === s.name);
-      const signature = fn ? s.name + '(' + fn.params.map(([n,t]) => n + ': ' + t).join(', ') +
-        ') -> ' + fn.result : 'type ' + s.name;
+      const signature = fn ? signatureOf(fn) : 'type ' + s.name;
       s.linked = { ...s, uses: [...s.uses], fn, label: signature + '\n' + index.path + ':' + s.owner };
       globals.set(s.name, s.linked);
     }
@@ -454,7 +459,7 @@ function typeAt(index, line, text, start, word) {
   if (/(?:^|[(,])\s*\+\s*$/.test(before) && /^\s*:/.test(text.slice(start + word.length))) return;
   const fn = index.functions.find(f => f.line === line || f.name === word && /^\s*\(/.test(text.slice(start + word.length)));
   if (fn && (fn.name === word || fn.line === line && fn.name.split('.').pop().replace(/!$/, '') === word)) {
-    return fn.name + '(' + fn.params.map(([n, t]) => n + ': ' + t).join(', ') + ') -> ' + fn.result;
+    return signatureOf(fn);
   }
   const scope = index.functions.filter(f => f.line <= line).pop();
   if (!scope || scope.line !== line && !/^[ \t]/.test(text)) return;

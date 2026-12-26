@@ -418,8 +418,7 @@ pub(super) fn module(
             let mut f = function(header, row.no, &group[1..], false)
                 .map_err(|e| format!("{} {e}", row.no))?;
             if library
-                && (f.aggregate
-                    || f.name.contains('.')
+                && (f.name.contains('.')
                     || f.name.ends_with('!')
                     || matches!(
                         f.name.as_str(),

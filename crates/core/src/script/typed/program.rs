@@ -3,6 +3,44 @@ use super::*;
 use crate::script::eval::{self, Fragment};
 
 impl Lower<'_> {
+    // Qwain converts each summand separately. Subtraction stays numeric
+    // inside its summand, and a group ends the outer chain.
+    pub(super) fn text_cast(&mut self, mut first: &Expr) -> Result<Node> {
+        if matches!(first, Expr::Cast(..)) {
+            return Err("type.cast".into());
+        }
+        let mut tail = vec![];
+        while let Expr::Binary(left, op, right) = first {
+            if !matches!(op.as_str(), "+" | "-") {
+                break;
+            }
+            tail.push((op.as_str(), right.as_ref()));
+            first = left;
+        }
+        let mut parts = vec![];
+        loop {
+            let mut value = self.expr(first)?;
+            while let Some(("-", right)) = tail.last() {
+                let left = Box::new(value.expect(Type::Int)?);
+                value = TypedExpr {
+                    ty: Type::Int,
+                    kind: Node::Subtract(left, self.checked(right, Type::Int)?),
+                    line: None,
+                };
+                tail.pop();
+            }
+            if !matches!(value.ty, Type::Str | Type::Bool | Type::Int) {
+                return Err("type.expected_scalar".into());
+            }
+            parts.push(value);
+            let Some((_, next)) = tail.pop() else {
+                break;
+            };
+            first = next;
+        }
+        Ok(Node::Text(parts))
+    }
+
     pub(super) fn template(&mut self, text: &str) -> Result<Node> {
         let mut parts = vec![];
         eval::template(text, 0, |part| {

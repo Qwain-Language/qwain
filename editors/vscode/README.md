@@ -41,6 +41,8 @@ Now put the cursor on `team` in `+team`. **Go to Definition** takes you to the p
 
 In single-file mode, **Find All References** and **Rename Symbol** stay within the open document. Rename requires a fully typed document and an unambiguous local, private function or private function parameter. The extension asks Core to check the edited text before it returns any changes. Rename can be unavailable for shadowed names, named arguments or methods.
 
+Open `examples/total.qw` and hover over `total`. The declaration names one integer, while a call takes a list of integers. Run the three examples to see how the aggregate handles an empty list and negative values.
+
 ## Trace a change across files
 
 Open the editor kit’s `examples/league` directory as a trusted workspace folder. [Connect the matching CLI](#connect-the-cli). The saved `qwain.toml` at the folder root lists two programs and their shared modules.

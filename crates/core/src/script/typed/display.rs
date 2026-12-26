@@ -276,6 +276,10 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
                 slots(ids, out)?;
                 writeln!(out, " = unpack {value}")?;
             }
+            Action::Each(input, item, body) => {
+                writeln!(out, "each %{item} in %{input}")?;
+                block(body, out, depth + 2)?;
+            }
             Action::For(ids, sources, body) => {
                 out.write_str("for ")?;
                 slots(ids, out)?;
@@ -327,7 +331,12 @@ impl Type {
 
 impl Display for TypedFunction<'_> {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
-        writeln!(out, "{:>4}  fn {}", self.line, self.name)?;
+        let kind = if self.script.functions[&self.name].aggregate {
+            "agg"
+        } else {
+            "fn"
+        };
+        writeln!(out, "{:>4}  {kind} {}", self.line, self.name)?;
         for callee in self.callees() {
             write!(out, "      calls ")?;
             if self.module_name() != callee.module_name() {

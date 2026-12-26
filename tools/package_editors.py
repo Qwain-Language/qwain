@@ -78,7 +78,7 @@ def main():
         for name in (LSP, BRIDGE, "editors/lsp/README.md", "editors/vscode/README.md",
                      "LICENSE", "NOTICE", "TRADEMARKS.md", "examples/shop/boundary.qw",
                      "examples/shop/checkout.qw", "examples/shop/edit.qw", "examples/warehouse.qw",
-                     "examples/records.qw", "docs/projects.md", "docs/why.md", "examples/league/main.qw",
+                     "examples/records.qw", "examples/total.qw", "docs/projects.md", "docs/why.md", "examples/league/main.qw",
                      "examples/league/history.qw", "examples/league/qwain.toml",
                      "examples/league/cup/round.qwain", "examples/league/cup/rules.qw"):
             dest = stage / name

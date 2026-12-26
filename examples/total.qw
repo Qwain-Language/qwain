@@ -1,0 +1,14 @@
+agg total(value: int) -> int:
+	examples:
+		[] => 0
+		[7, -2] => 5
+		[1, 2, 3, 4, 5, 6, 7, 8, 9] => 45
+
+	var sum = 0
+	each:
+		sum = sum + value
+	return sum
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let answer = total([1, 2, 3, 4, 5, 6, 7, 8, 9])
+	return runtime.out.write(answer -> str)

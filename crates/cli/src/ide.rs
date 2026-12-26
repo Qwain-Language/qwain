@@ -71,6 +71,11 @@ pub(super) fn inspect(
                 String::new()
             }
         };
+        let aggregate = if f.aggregate {
+            r#","aggregate":true"#
+        } else {
+            ""
+        };
         let links = if project {
             let calls = join(&f.calls, |(to, omitted)| {
                 format!(
@@ -95,7 +100,7 @@ pub(super) fn inspect(
             String::new()
         };
         format!(
-            r#"{{"name":{},"line":{},"params":[{}],"result":{},"slots":[{}],"examples":[{}]{links}}}"#,
+            r#"{{"name":{},"line":{},"params":[{}],"result":{},"slots":[{}],"examples":[{}]{aggregate}{links}}}"#,
             quoted(decl.name),
             decl.line,
             params,

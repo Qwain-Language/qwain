@@ -98,6 +98,20 @@ Change `greeting("Qwain")` in `main` to `greeting("Ada")` and run the program ag
 
 What happens if checkout still charges $5 after you promised free shipping on a $50 order? [Follow the failed example](why.md) from the comparison to the return value. The CLI archive includes both versions of the rule.
 
+## Add up a list
+
+In [total.qw](../examples/total.qw), `total` takes a list. Inside `each`, `value` is one integer from that list. An empty list skips the loop, leaving `sum` at zero.
+
+```qwain
+agg total(value: int) -> int:
+	var sum = 0
+	each:
+		sum = sum + value
+	return sum
+```
+
+From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module. Use a single item parameter with a concrete type and no default. User-defined generic aggregates and the `else None` shorthand are outside this preview.
+
 ## Check a rule used by several files
 
 With the preview.4 development build, `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.

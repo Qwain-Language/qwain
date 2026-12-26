@@ -262,6 +262,18 @@ impl Frame<'_, '_> {
                     };
                     self.bind(slots, items)?;
                 }
+                Action::Each(input, item, body) => {
+                    let Some(Value::List(items)) = self.slots[*input].take() else {
+                        return Err("agg.outside".into());
+                    };
+                    for value in items {
+                        self.budget.tick()?;
+                        self.store(*item, value)?;
+                        if let Some(result) = self.block(body)? {
+                            return Ok(Some(result));
+                        }
+                    }
+                }
                 Action::For(slots, sources, body) => {
                     let inputs = sources
                         .iter()

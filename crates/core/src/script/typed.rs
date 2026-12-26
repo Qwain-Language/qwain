@@ -63,6 +63,8 @@ pub enum Action {
     Eval(TypedExpr),
     If(TypedExpr, Vec<Instruction>, Vec<Instruction>),
     For(Vec<usize>, Vec<TypedExpr>, Vec<Instruction>),
+    /// Consume an aggregate's input slot once and bind each element in its own scope.
+    Each(usize, usize, Vec<Instruction>),
 }
 
 #[derive(Debug)]
@@ -223,7 +225,10 @@ impl Script {
             .functions
             .get(name)
             .ok_or_else(|| format!("name.unknown_function {name}"))?;
-        if (function.aggregate && (!function.standard || function.params[0].ty == "T"))
+        if (function.aggregate
+            && (function.params[0].ty == "T"
+                || function.params[0].default.is_some()
+                || name.contains('.')))
             || !function.effects.is_empty()
             || matches!(name, "main" | "split")
             || (name.ends_with('!') && !name.contains('.'))
@@ -608,8 +613,14 @@ impl<'a> Lower<'a> {
             }
             Stmt::For(names, sources, body) => self.for_loop(names, sources, body)?,
             Stmt::Each(body) => {
-                let item = self.aggregate_item.take().ok_or("typed.aggregate")?;
-                self.for_loop(&[item], &[Expr::Name(AGGREGATE_INPUT.into())], body)?
+                let item = self.aggregate_item.clone().ok_or("typed.aggregate")?;
+                let input = self.resolve(AGGREGATE_INPUT)?;
+                let ty = self.slots[input].ty.element()?;
+                self.scopes.push(BTreeMap::new());
+                let slot = self.bind(&item, ty, None, false)?;
+                let (body, _) = self.block(body)?;
+                self.scopes.pop();
+                Action::Each(input, slot, body)
             }
             _ => return Err("typed.statement".into()),
         };
@@ -727,6 +738,7 @@ impl<'a> Lower<'a> {
             Expr::Name(n) if self.script.variants.contains_key(n) && self.resolve(n).is_err() => {
                 self.call(n, &[])?
             }
+            Expr::Cast(raw, t) if t == "str" => (Str, self.text_cast(raw)?),
             Expr::Cast(raw, t)
                 if t == "int"
                     && !matches!(&**raw, Expr::Binary(_, op, _) if matches!(op.as_str(),"+"|"-")) =>
@@ -1038,8 +1050,8 @@ mod tests {
             "typed.unsupported_type",
         );
         reject(
-            "fn f(x: int) -> str:\n\treturn x -> str",
-            "typed.expression",
+            "fn f(x: List[int]) -> str:\n\treturn x -> str",
+            "type.expected_scalar",
         );
         reject("fn f(x: int) -> int:\n\treturn f(x)", "typed.call");
         let script = Script::parse("fn count(xs: List[int]) -> int:\n\treturn 999\nfn f(xs: List[int]) -> int:\n\treturn count(xs)").unwrap();

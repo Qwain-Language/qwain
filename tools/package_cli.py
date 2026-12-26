@@ -69,6 +69,9 @@ def verify(binary, version):
     run("project", "examples/league", "--agent", expected='"schema":"qwain.agent.v1"')
     run(*league, "--impact", "cup.rules.qualifies", "--default", "passing",
         expected="main.invitation -> cup.round.current -> cup.rules.qualifies")
+    run("run", "examples/total.qw", expected="45")
+    run("run", "examples/total.qw", "--typed", expected="45")
+    run("test", "examples/total.qw", "--typed", expected="3/3 examples passed")
     run("--version", expected=f"qwain {version}")
     run("new", "hello", expected="main.qw")
     project = binary.parent / "hello"
@@ -118,7 +121,7 @@ def package(out, commit, host, version, binary):
         for path in [binary, ROOT / "LICENSE", ROOT / "NOTICE", ROOT / "TRADEMARKS.md"]:
             shutil.copyfile(path, staging / path.name)
         for path in ("docs/quickstart.md", "docs/why.md", "examples/shop/boundary.qw",
-                     "examples/shop/checkout.qw", "examples/warehouse.qw",
+                     "examples/shop/checkout.qw", "examples/warehouse.qw", "examples/total.qw",
                      "examples/shop/edit.qw", "examples/receipts/main.qw",
                      "examples/receipts/receipts.qw", "docs/projects.md", "examples/league/main.qw",
                      "examples/league/history.qw", "examples/league/qwain.toml",

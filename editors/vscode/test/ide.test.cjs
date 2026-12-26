@@ -232,3 +232,12 @@ test('project sessions keep analysis and explicit execution separate', { skip: !
   session.dispose();
   assert.equal((await session.tests.send(cli, snapshot())).executed, 7);
 });
+
+
+test('aggregate hover distinguishes an item from the list accepted at a call', { skip: !cli }, async () => {
+  const text = fs.readFileSync(path.resolve(__dirname, '../../../examples/total.qw'), 'utf8');
+  const index = await core.request(cli, text, 'inspect');
+  assert.equal(index.functions[0].aggregate, true);
+  assert.equal(core.typeAt(index, 1, 'agg total(value: int) -> int:', 4, 'total'),
+    'agg total(value: int) -> int\ntotal(List[int]) -> int');
+});

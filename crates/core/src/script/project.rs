@@ -85,6 +85,7 @@ pub struct FunctionInfo<'a> {
     pub declaration: Declaration<'a>,
     pub id: String,
     pub public: bool,
+    pub aggregate: bool,
     pub defaults: Vec<&'a str>,
     pub slots: Result<Vec<(String, String)>>,
     /// Each direct local or imported callee and the parameters omitted by at least one call.
@@ -139,6 +140,7 @@ impl Script {
                     declaration,
                     id: format!("{}.{name}", self.module_name()),
                     public: f.exported,
+                    aggregate: f.aggregate,
                     defaults: f
                         .params
                         .iter()

@@ -26,9 +26,10 @@ fn every_embedded_example_uses_both_engines() {
         assert!(examples.iter().all(|e| e.passed()));
         assert!(examples.windows(2).all(|pair| pair[0].line < pair[1].line));
     }
-    let unsupported =
-        Script::parse("fn title(x: int) -> str:\n\texamples:\n\t\t1 => '1'\n\treturn x -> str")
-            .unwrap();
+    let unsupported = Script::parse(
+        "fn increment(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\treturn x + 1 -> int",
+    )
+    .unwrap();
     assert!(unsupported.test().unwrap()[0].passed());
     assert!(unsupported
         .test_typed_all()
@@ -292,5 +293,24 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
             Err(error) => error,
         };
         assert!(e.contains(expected), "expected {expected}, got {e}");
+    }
+}
+
+#[test]
+fn explicit_string_conversion_keeps_groups_and_numeric_subtraction() {
+    for (expr, expected) in [
+        ("1 + 2 -> str", "12"),
+        ("(1 + 2) -> str", "3"),
+        ("42 + 'abc' -> str", "42abc"),
+        ("true + 10 - 3 + 'x' -> str", "true7x"),
+        ("(1 + 2 -> str) + 3 -> str", "123"),
+        ("9223372036854775807 + 1 -> str", "92233720368547758071"),
+    ] {
+        same(
+            &format!("fn f() -> str:\n\treturn {expr}"),
+            "f",
+            vec![],
+            Str(expected.into()),
+        );
     }
 }

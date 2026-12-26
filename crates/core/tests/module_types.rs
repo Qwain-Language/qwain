@@ -183,3 +183,65 @@ fn concrete_standard_aggregates_run_their_original_each_blocks() {
         assert_eq!(app.call_typed(name, args).unwrap_err(), error);
     }
 }
+
+#[test]
+fn user_aggregates_run_as_typed_functions_in_main_and_across_imports() {
+    use qwain_core::script::project::{Snapshot, TestSession};
+    let text = include_str!("../../../examples/total.qw");
+    let app = Script::parse(text).unwrap();
+    assert_eq!(app.run(&[], |_| panic!()).unwrap(), "45");
+    assert_eq!(app.run_typed(&[], |_| panic!()).unwrap(), "45");
+    let rows = app.test_typed_all().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|r| r.passed()));
+    let lib = format!("pub {}", text.split("fn main").next().unwrap());
+    let main="import stats.total\nfn overall(xs: List[int]) -> str:\n\texamples:\n\t\t[10, 35] => \"45\"\n\treturn total(xs) -> str\n";
+    let build = |source: &str| {
+        Snapshot::parse("main.qw", &[("main.qw", main), ("stats.qw", source)]).unwrap()
+    };
+    let before = build(&lib);
+    assert!(before.index().complete());
+    assert_eq!(before.index().impact("stats.total", None).unwrap().len(), 2);
+    let mut session = TestSession::default();
+    let first = session.check(&before).unwrap();
+    assert_eq!(first.iter().map(|r| r.passed.len()).sum::<usize>(), 4);
+    let next = build(&lib.replace("sum + value", "sum - value"));
+    let changed = session.check(&next).unwrap();
+    assert!(changed.iter().all(|r| r.reused.is_empty()));
+    assert_eq!(changed.iter().map(|r| r.failures.len()).sum::<usize>(), 3);
+    let args = vec![Value::List(vec![Value::Int(i64::MAX), Value::Int(1)])];
+    let overflow = app.call("total", args.clone()).unwrap_err();
+    assert!(overflow.contains("overflow"));
+    assert_eq!(app.call_typed("total", args).unwrap_err(), overflow);
+    assert!(app
+        .call_typed("total", vec![Value::List(vec![Value::Bool(true)])])
+        .is_err());
+}
+
+#[test]
+fn each_consumes_its_input_once_and_can_return_early() {
+    let source="agg any_negative(item: int) -> bool:\n\texamples:\n\t\t[] => false\n\t\t[2, -1, 0] => true\n\teach:\n\t\tif item < 0:\n\t\t\treturn true\n\treturn false\n";
+    let script = Script::parse(source).unwrap();
+    assert!(script.test_typed_all().unwrap().iter().all(|r| r.passed()));
+    let twice = Script::parse(&source.replace(
+        "\treturn false\n",
+        "\teach:\n\t\tif item < 0:\n\t\t\treturn true\n\treturn false\n",
+    ))
+    .unwrap();
+    let args = vec![Value::List(vec![Value::Int(2)])];
+    let err = twice.call("any_negative", args.clone()).unwrap_err();
+    assert!(err.contains("agg.outside"));
+    assert_eq!(twice.call_typed("any_negative", args).unwrap_err(), err);
+}
+
+#[test]
+fn record_and_boolean_aggregates_accept_lists_and_check_contracts() {
+    let script=Script::parse("type Row:\n\tvalue: int\nagg score(row: Row) -> int where result >= 0:\n\texamples:\n\t\t[] => 0\n\t\t[Row(value: 40), Row(value: 5)] => 45\n\tvar n = 0\n\teach:\n\t\tn = n + row.value\n\treturn n\nagg yes(flag: bool) -> int:\n\texamples:\n\t\t[true, false, true] => 2\n\tvar n = 0\n\teach:\n\t\tif flag:\n\t\t\tn = n + 1\n\treturn n\n").unwrap();
+    assert!(script.test_typed_all().unwrap().iter().all(|r| r.passed()));
+    let input = vec![Value::List(vec![Value::Record(
+        "Row".into(),
+        vec![("value".into(), Value::Int(-1))],
+    )])];
+    let err = script.call("score", input.clone()).unwrap_err();
+    assert_eq!(script.call_typed("score", input).unwrap_err(), err);
+}
