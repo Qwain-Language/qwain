@@ -46,7 +46,7 @@ Both versions pass. Would you merge it?
 
 ## Try it
 
-For a prebuilt CLI, download [preview.2 for Windows or Linux](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.2). Build the current checkout to try file-wide ranking with `why --rank`.
+[Download preview.3 for Windows or Linux](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.3). Choose the editor kit for VS Code or LSP. It includes the CLI, the extension and a [player registration example](examples/records.qw). Hover over `..person` in `debut` to see where each field comes from. For terminal use alone, choose the smaller CLI archive.
 
 Start at the repository root with a recent stable Rust toolchain. Cargo builds the CLI on the first run. This review runs offline, without a model.
 
