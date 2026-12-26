@@ -98,6 +98,12 @@ Change `greeting("Qwain")` in `main` to `greeting("Ada")` and run the program ag
 
 What happens if checkout still charges $5 after you promised free shipping on a $50 order? [Follow the failed example](why.md) from the comparison to the return value. The CLI archive includes both versions of the rule.
 
+## Check a rule used by several files
+
+With the preview.4 development build, `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
+
+For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
+
 ## Build a binary archive
 
 From the repository root on x86-64 Windows (MSVC) or Linux (GNU), run the packaging script with Python 3 and Cargo.

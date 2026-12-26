@@ -78,7 +78,7 @@ Press Enter to decline. Answer `y` to save a copy under `fee-review/candidate.qw
 qwain why examples/receipts/main.qw 'print_line([30,45,30])' --module examples/receipts/receipts.qw
 ```
 
-Watch the running total reach 30, 75 and 105. The [checkout](../examples/receipts/receipts.qw) puts that total in a `Receipt`. [The caller](../examples/receipts/main.qw) checks whether the cart is empty before formatting the line. Supply each local module explicitly. Multi-file traces show the module, function and line. Edits currently work on single files only.
+Watch the running total reach 30, 75 and 105. The [checkout](../examples/receipts/receipts.qw) puts that total in a `Receipt`. [The caller](../examples/receipts/main.qw) checks whether the cart is empty before formatting the line. In this example, supply each local module explicitly. In [a project folder](projects.md), try `qwain why 'outcome(70)' --entry history` from `examples/league`. Multi-file traces show the module, function and line. Edits currently work on single files only.
 
 ## Read the evidence in an editor
 
@@ -150,7 +150,7 @@ If the run exceeds 128 events, graph queries return `why.incomplete_trace`. Coll
 
 ## Editor requests
 
-The [VS Code extension](../editors/vscode/README.md) starts a fresh local CLI process for each request. Send the UTF-8 buffer on stdin and close the stream. No filename or permission flags are accepted. Lines start at 1. Byte offsets start at 0 and refer to the exact input, including CRLF. Replies use one JSON object on stdout.
+The [VS Code extension](../editors/vscode/README.md) uses a fresh local CLI process for each single-file request. [Project sessions](projects.md#keep-a-local-session-open) can reuse previous checks. For one document, send the UTF-8 buffer on stdin and close the stream. These commands accept no filename or permission flags. For imported functions, send [a complete project snapshot](projects.md#send-unsaved-files). Lines start at 1. Byte offsets start at 0 and refer to the exact input, including CRLF. Replies use one JSON object on stdout.
 
 | Request | Reply |
 | --- | --- |

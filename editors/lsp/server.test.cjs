@@ -16,9 +16,9 @@ function frame(packet) {
   const body = Buffer.from(JSON.stringify(packet));
   return Buffer.concat([Buffer.from('Content-Length: ' + body.length + '\r\n\r\n'), body]);
 }
-function host(t) {
+function host(t, extra = []) {
   assert.ok(process.env.QWAIN_BIN, 'Set QWAIN_BIN to the absolute path of a local CLI');
-  const child = spawn(process.execPath, [path.join(__dirname, 'server.cjs'), '--cli', process.env.QWAIN_BIN], { windowsHide: true });
+  const child = spawn(process.execPath, [path.join(__dirname, 'server.cjs'), '--cli', process.env.QWAIN_BIN, ...extra], { windowsHide: true });
   const exit = once(child, 'exit');
   t.after(() => { if (child.exitCode === null) child.kill(); });
   const output = child.stdout[Symbol.asyncIterator]();
@@ -173,4 +173,78 @@ test('invalid length closes the server without starting a CLI', { timeout: 5000 
   const { child, exit } = host(t);
   child.stdin.write('Content-Length: 1048577\r\n\r\n');
   assert.equal((await exit)[0], 1);
+});
+
+test('project lookup follows imports, cancels stale work and forgets closed buffers', { timeout: 10000 }, async t => {
+  const { write, next, stop } = host(t);
+  const entry = 'file:///league/main.qw', lib = 'file:///league/cup/fee.qwain';
+  const create = (uri, text) => rpc('textDocument/didOpen', { textDocument: { languageId: 'qwain', uri, version: 1, text } });
+  const point = (uri, line, character) => ({ textDocument: { uri }, position: { line, character } });
+  const source = '# 🚀\r\nimport cup.fee.price\r\nfn bill(n: int) -> int:\r\n\treturn price(n)\r\n';
+  const module = 'pub fn price(n: int) -> int:\n\treturn n\n';
+  const go = n => rpc('textDocument/definition', point(entry, 3, 10), n);
+  write(rpc('initialize', { initializationOptions: { qwainEntry: entry } }, 1));
+  assert.equal((await next()).id, 1);
+  write(create(entry, source), create(lib, module));
+  for (let i=0; i<2; ++i) assert.deepEqual((await next()).params.diagnostics, []);
+  write(go(2));
+  assert.deepEqual((await next()).result, { uri: lib, range: { start: { line: 0, character: 7 }, end: { line: 0, character: 12 } } });
+  write(rpc('textDocument/references', { ...point(lib, 0, 9), context: { includeDeclaration: false } }, 3));
+  assert.deepEqual((await next()).result.map(r => [r.uri,r.range.start.line]), [[entry,1],[entry,3]]);
+  write(rpc('textDocument/hover', point(entry, 1, 16), 4));
+  assert.match((await next()).result.contents.value, /price\(n: int\) -> int\ncup\/fee.qwain:1/);
+  write(rpc('textDocument/prepareRename', point(entry, 3, 10), 5));
+  assert.equal((await next()).result, null);
+  const edit = (version,text) => rpc('textDocument/didChange', { textDocument: { uri: lib, version }, contentChanges: [{ text }] });
+  write(edit(2, '# changed\n' + module), go(6), edit(3, '# first\n# second\n' + module));
+  assert.equal((await next()).error.code, -32801);
+  for (let i=0; i<2; ++i) assert.deepEqual((await next()).params.diagnostics, []);
+  write(go(7));
+  assert.equal((await next()).result.range.start.line, 2);
+  write(rpc('textDocument/didClose', { textDocument: { uri: lib } }));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  assert.equal((await next()).params.diagnostics[0].code, 'import.unknown');
+  write(go(8));
+  assert.equal((await next()).result, null);
+  await stop();
+});
+
+test('explicit manifest resolves closed files and invalidates on a disk event', { timeout: 12000 }, async t => {
+  const fs = require('node:fs');
+  const { pathToFileURL } = require('node:url');
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'qwain folder-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const main = path.join(root, 'src', 'main.qw'), rules = path.join(root, 'rules.qw');
+  fs.mkdirSync(path.dirname(main));
+  fs.writeFileSync(path.join(root, 'qwain.toml'), "[project]\nentry = 'other.qw'\nmodules = ['rules.qw']\n[entries]\napp = 'src/main.qw'\n");
+  const source = 'import rules.price\nfn bill() -> int:\n\treturn price(7)';
+  const lib = 'pub fn price(n: int) -> int:\n\treturn n\n';
+  fs.writeFileSync(main, 'invalid on disk');
+  fs.writeFileSync(rules, lib);
+  const entry = pathToFileURL(main).href, target = pathToFileURL(rules).href;
+  const { write, next, start, stop } = host(t, ['--project', root, '--entry', 'app']);
+  const go = id => rpc('textDocument/definition', {
+    textDocument: { uri: entry }, position: { line: 2, character: 9 }
+  }, id);
+  const put = (uri, text) => rpc('textDocument/didOpen', { textDocument: { uri, text, version: 1, languageId: 'qwain' } });
+  await start();
+  write(put(entry, source));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  write(go(2));
+  assert.deepEqual((await next()).result, { uri: target,
+    range: { start: { line: 0, character: 7 }, end: { line: 0, character: 12 } } });
+  fs.writeFileSync(rules, '# new\n' + lib);
+  write(rpc('workspace/didChangeWatchedFiles', { changes: [{ uri: target, type: 2 }] }));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  write(go(3));
+  assert.equal((await next()).result.range.start.line, 1);
+  write(put(target, '# a\n# b\n' + lib));
+  for (let i=0; i<2; ++i) assert.deepEqual((await next()).params.diagnostics, []);
+  write(go(4));
+  assert.equal((await next()).result.range.start.line, 2);
+  write(rpc('textDocument/didClose', { textDocument: { uri: target } }));
+  for (let i=0; i<2; ++i) assert.deepEqual((await next()).params.diagnostics, []);
+  write(go(5));
+  assert.equal((await next()).result.range.start.line, 1);
+  await stop();
 });

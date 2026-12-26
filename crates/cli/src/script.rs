@@ -1,14 +1,42 @@
 //! Host for the script interpreter. Paths from a program are never used
 //! directly to open files. Only an argument supplied by the user can be read.
+use super::manifest;
 use qwain_core::script::{Script, MAX_MODULE_FILES};
 use std::io::{Read, Write};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-// Only paths on the command line enter this snapshot. No directory traversal
+// Only explicit paths or named manifest members enter this snapshot. No directory traversal
 // or import-directed file probing. Program input permissions remain separate.
-pub(super) fn load<'a>(file: &str, mut options: &'a [String]) -> Result<(Script, &'a [String])> {
+pub(super) fn load<'a>(file: &str, options: &'a [String]) -> Result<(Script, &'a [String])> {
+    let (files, options) = if let Some(root) = manifest::root(file) {
+        let (name, remaining) = manifest::select(options)?;
+        if remaining.first().is_some_and(|s| s == "--module") {
+            return Err("manifest.closed_modules".into());
+        }
+        (manifest::Project::open(root)?.sources(name)?, remaining)
+    } else if options.first().is_some_and(|s| s == "--module") {
+        sources(file, options)?
+    } else {
+        let program =
+            Script::parse(&super::read_source(file)?).map_err(|e| format!("{file}:{e}"))?;
+        return Ok((program, options));
+    };
+    let snapshot: Vec<_> = files
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let program =
+        Script::parse_project(snapshot[0].0, &snapshot).map_err(|e| format!("{file}:{e}"))?;
+    Ok((program, options))
+}
+
+pub(super) type Sources = Vec<(String, String)>;
+pub(super) fn sources<'a>(
+    file: &str,
+    mut options: &'a [String],
+) -> Result<(Sources, &'a [String])> {
     let mut paths = vec![file];
     while let [flag, rest @ ..] = options {
         if flag != "--module" {
@@ -22,11 +50,6 @@ pub(super) fn load<'a>(file: &str, mut options: &'a [String]) -> Result<(Script,
         }
         paths.push(path);
         options = rest;
-    }
-    if paths.len() == 1 {
-        let program =
-            Script::parse(&super::read_source(file)?).map_err(|e| format!("{file}:{e}"))?;
-        return Ok((program, options));
     }
     let entry = Path::new(file).canonicalize()?;
     let root = entry.parent().ok_or("module.root")?;
@@ -53,13 +76,7 @@ pub(super) fn load<'a>(file: &str, mut options: &'a [String]) -> Result<(Script,
         let source = super::read_source(full.to_str().ok_or("module.path")?)?;
         files.push((name, source));
     }
-    let snapshot: Vec<_> = files
-        .iter()
-        .map(|(p, s)| (p.as_str(), s.as_str()))
-        .collect();
-    let program =
-        Script::parse_project(snapshot[0].0, &snapshot).map_err(|e| format!("{file}:{e}"))?;
-    Ok((program, options))
+    Ok((files, options))
 }
 
 pub(super) fn check(source: &str, file: &str, test: bool) -> Result<bool> {
@@ -139,11 +156,13 @@ fn report(file: &str, rows: Vec<qwain_core::script::ExampleResult>) -> Result<bo
 }
 
 pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
-    let (typed, options) = match options {
-        [flag, rest @ ..] if flag == "--typed" => (true, rest),
-        _ => (false, options),
-    };
-    let (program, options) = load(file, options)?;
+    let use_manifest = manifest::root(file).is_some();
+    let mut typed = options.first().is_some_and(|s| s == "--typed");
+    let (program, mut options) = load(file, &options[usize::from(typed)..])?;
+    if use_manifest && !typed && options.first().is_some_and(|s| s == "--typed") {
+        typed = true;
+        options = &options[1..];
+    }
     let (permit, args) = match options {
         [flag, path, rest @ ..] if flag == "--allow-read" => {
             let args = match rest {
@@ -155,6 +174,7 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
         [flag] if flag == "--allow-read" => return Err(super::USAGE.into()),
         [flag, rest @ ..] if flag == "--" => (None, rest),
         [flag, ..] if flag.starts_with("--") => return Err(super::USAGE.into()),
+        _ if use_manifest => (None, options),
         _ => (options.first(), options),
     };
     let reader = |requested: &str| {

@@ -1,0 +1,21 @@
+import cup.rules.Player
+import cup.round.current
+import cup.round.previous
+
+fn invitation(score: int) -> str:
+	examples:
+		70 => "Welcome"
+		69 => "Try again"
+
+	if current(Player(score:)):
+		return "Welcome"
+	return "Try again"
+
+fn archive(score: int) -> bool:
+	examples:
+		70 => true
+
+	return previous(Player(score:))
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	return runtime.out.write(invitation(70))

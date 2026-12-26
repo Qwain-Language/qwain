@@ -25,7 +25,7 @@ function failure(row) {
 const escape = s => String(s).replaceAll('&', '&amp;').replaceAll('<', '&lt;')
   .replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 
-function render(report) {
+function render(report, modules) {
   const nonce = randomBytes(18).toString('base64');
   const code = v => escape(value(v));
   const call = report.function + '(' + report.inputs.map(value).join(', ') + ')';
@@ -38,8 +38,9 @@ function render(report) {
     const expr = s.expression || s.name || s.function;
     const deps = [['value', s.data], ['branch', s.control]].filter(([, ids]) => ids.length)
       .map(([label, ids]) => label + ' from ' + ids.map(n => `<a href="#s${n}">#${n}</a>`).join(', ')).join(' · ');
-    const location = s.module ? escape(s.module) + ' L' + s.line :
-      `<button data-index="${i}" title="Go to source">L${s.line}</button>`;
+    const label = (s.module ? escape(s.module) + ' ' : '') + 'L' + s.line;
+    const location = s.module && !modules?.has(s.module) ? label :
+      `<button data-index="${i}" title="Go to source">${label}</button>`;
     return `<li id="s${s.id}"><span class="id">${s.id}</span>
       <header>${location} ${escape(s.function)} · ${escape(s.action)}</header>
       <code>${escape(expr)} ${calculation ? ' · ' + calculation : ''} → <b>${code(s.value)}</b></code>
@@ -64,7 +65,7 @@ function render(report) {
   </style></head><body>
   <strong class="${escape(report.status)}">Qwain · Why? / ${escape(report.status)}</strong>
   <h1>${escape(call)} → ${code(report.actual)}</h1>${expected}${state}
-  ${report.status === 'failed' ? '<button class="fix" data-index="-1">Preview fix…</button>' : ''}
+  ${report.status === 'failed' && !modules ? '<button class="fix" data-index="-1">Preview fix…</button>' : ''}
   <ol>${steps}</ol>
   <script nonce="${nonce}">
     const api = acquireVsCodeApi();

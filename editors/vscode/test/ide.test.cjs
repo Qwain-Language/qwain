@@ -140,3 +140,95 @@ test('the unsaved snapshot drives lenses, examples, Why and one checked edit', {
   assert.deepEqual((await core.request(cli, candidate, 'test')).passed, [4, 5, 6]);
   await assert.rejects(run('why', 1), e => e.core && /example.unknown/.test(e.message));
 });
+
+test('project navigation, examples and Why share the same unsaved input', { skip: !cli }, async () => {
+  const members = ['main.qw', 'cup/round.qwain', 'cup/rules.qw'].map(name => ({
+    uri: 'file:///demo/' + name,
+    text: fs.readFileSync(path.resolve(__dirname, '../../../examples/league', name), 'utf8')
+      .replace(/\r?\n/g, '\r\n')
+  }));
+  const [main, round, rules] = members;
+  rules.text = '# 🚀 Новый порог\r\n' + rules.text.replace('= 70)', '= 75)');
+  const project = core.openProject(main.uri, [...members, { uri: 'file:///demo2/spare.qw', text: 'unused' }]);
+  assert.equal(project.members.size, 3);
+  const [app, stage, policy] = await Promise.all(members.map(m => core.inspectProject(cli, project, m.uri)));
+  const call = core.symbolAt(stage, round.text, { line: 7, character: 9 });
+  assert.equal(call.canRename, false);
+  assert.equal(call.symbol.uses[0].uri, rules.uri);
+  assert.deepEqual(call.symbol.uses[0].range.start, { line: 4, character: 7 });
+  assert.equal(call.symbol.uses.length, 4);
+  const type = core.symbolAt(app, main.text, { line: 0, character: 19 });
+  assert.equal(type.symbol.uses[0].uri, rules.uri);
+  assert.equal(type.symbol.uses[0].range.start.line, 1);
+  assert.deepEqual(new Set(type.symbol.uses.map(use => use.uri)), new Set(members.map(m => m.uri)));
+  const impact = await core.projectRun(cli, policy, 'impact', { id: call.symbol.fn.id, param: 'passing' });
+  assert.deepEqual(impact.impact.map(row => row.chain[0]), ['cup.rules.qualifies', 'cup.round.current', 'main.invitation', 'main.main']);
+  assert.deepEqual((await core.projectRun(cli, app, 'test')).failures.map(e => e.line), [7]);
+  const trace = await core.projectRun(cli, app, 'why', 7);
+  assert.ok(trace.steps.some(s => s.module === 'cup.rules'));
+  assert.match(why.render(trace, app.project.modules), /Go to source">cup.rules L/);
+  const local = core.symbolAt(app, main.text, { line: 4, character: 15 });
+  assert.equal(local.canRename, true);
+  assert.deepEqual((await core.rename(cli, main.text, app, local, 'points')).map(e => e.newText), ['points', 'score: points']);
+  await assert.rejects(core.projectRun(cli, app, 'fixes'), /single-file/);
+});
+
+test('project origins cannot refer to other folders, schemes or invalid names', () => {
+  const entry = 'file:///work/src/main.qw';
+  for (const uri of ['file:///work/src2/b.qw', 'file:///work/src/../b.qw', 'file://host/work/src/b.qw',
+    'file:///work/src/b.qw?x', 'file:///work/src/%0Ab.qw', 'untitled:b.qw', 'file:///work/src/b.txt']) {
+    assert.equal(core.projectPath(entry, uri), undefined);
+  }
+  assert.equal(core.projectPath(entry, 'file:///work/src/x/lib.qwain'), 'x/lib.qwain');
+});
+
+test('manifest overlays only named buffers and reports the selected entry', { skip: !cli }, async () => {
+  const dir = path.resolve(__dirname, '../../../examples/league');
+  const uriFor = name => require('node:url').pathToFileURL(path.join(dir, name)).href;
+  const entry = uriFor('main.qw');
+  const unrelated = { uri: uriFor('scratch.qw'), text: 'fn spare() -> int:\n\treturn 0' };
+  const doc = name => ({ uri: uriFor(name), text: fs.readFileSync(path.join(dir, name), 'utf8') });
+  const rules = doc('cup/rules.qw');
+  rules.text = rules.text.replace('= 70)', '= 75)');
+  const group = core.diskProject(dir, 'default', uriFor, [doc('main.qw'), rules, unrelated]);
+  const index = await core.inspectProject(cli, group, entry);
+  assert.deepEqual(group.entries.map(e => e.name), ['default', 'history']);
+  assert.equal(group.members.has(unrelated.uri), false);
+  assert.equal(group.members.has(uriFor('history.qw')), false);
+  assert.deepEqual((await core.projectRun(cli, index, 'test')).failures.map(e => e.line), [7]);
+  const spare = await core.inspectProject(cli, group, unrelated.uri);
+  assert.equal(spare.functions[0].name, 'spare');
+  assert.equal(spare.project, undefined);
+  const history = core.diskProject(dir, 'history', uriFor, [doc('history.qw'), rules]);
+  const old = await core.inspectProject(cli, history, uriFor('history.qw'));
+  assert.equal((await core.projectRun(cli, old, 'test')).failures.length, 0);
+});
+
+
+test('project sessions keep analysis and explicit execution separate', { skip: !cli }, async t => {
+  const session = core.projectSession();
+  t.after(() => session.dispose());
+  const dir = path.resolve(__dirname, '../../../examples/league');
+  const uri = name => require('node:url').pathToFileURL(path.join(dir, name)).href;
+  const docs = ['main.qw', 'cup/round.qwain', 'cup/rules.qw'].map(name =>
+    ({ uri: uri(name), text: fs.readFileSync(path.join(dir, name), 'utf8') }));
+  const snapshot = () => core.openProject(docs[0].uri, docs);
+  const a = snapshot();
+  const first = await session.index.send(cli, a);
+  assert.deepEqual(first.reused, []);
+  assert.equal(first.passed, undefined);
+  assert.equal((await session.tests.send(cli, a)).executed, 7);
+  assert.equal((await session.tests.send(cli, a)).executed, 0);
+  docs[0].text += '\n# второй проход';
+  assert.deepEqual((await session.index.send(cli, snapshot())).reused, ['cup/round.qwain', 'cup/rules.qw']);
+  docs[2].text = docs[2].text.replace('= 70)', '= 75)');
+  const b = snapshot();
+  const after = await session.tests.send(cli, b);
+  assert.deepEqual([after.passed, after.executed, after.reused], [4, 4, 3]);
+  const pending = session.index.send(cli, b);
+  b.controller.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  assert.deepEqual((await session.index.send(cli, snapshot())).reused, []);
+  session.dispose();
+  assert.equal((await session.tests.send(cli, snapshot())).executed, 7);
+});

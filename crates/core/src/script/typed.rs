@@ -149,6 +149,8 @@ pub struct TypedFunction<'a> {
     body: Vec<Instruction>,
     contracts: Vec<TypedExpr>,
     callees: BTreeMap<String, Arc<TypedFunction<'a>>>,
+    // Union across all direct calls, including named arguments and each.
+    pub(super) omitted: BTreeMap<String, BTreeSet<String>>,
     call_depth: usize,
 }
 
@@ -359,11 +361,23 @@ struct Lower<'a> {
     receiver: Option<Receiver>,
     slots: Vec<Slot>,
     scopes: Vec<BTreeMap<String, usize>>,
-    dependencies: BTreeSet<String>,
+    dependencies: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl<'a> Lower<'a> {
-    fn function(script: &'a Script, f: &Function) -> Result<(TypedFunction<'a>, BTreeSet<String>)> {
+    fn dependency(&mut self, name: &str, params: &[Param], supplied: impl Iterator<Item = usize>) {
+        let omitted = self.dependencies.entry(name.to_owned()).or_default();
+        if params.iter().any(|p| p.default.is_some()) {
+            let given: BTreeSet<_> = supplied.collect();
+            for (i, p) in params.iter().enumerate() {
+                if p.default.is_some() && !given.contains(&i) {
+                    omitted.insert(p.name.clone());
+                }
+            }
+        }
+    }
+
+    fn function(script: &'a Script, f: &Function) -> Result<TypedFunction<'a>> {
         let mut lower = Self {
             script,
             aggregate_item: f.aggregate.then(|| f.params[0].name.clone()),
@@ -371,7 +385,7 @@ impl<'a> Lower<'a> {
             receiver: None,
             slots: Vec::new(),
             scopes: vec![BTreeMap::new()],
-            dependencies: BTreeSet::new(),
+            dependencies: BTreeMap::new(),
         };
         let mut defaults = Vec::with_capacity(f.params.len());
         for p in f.typed_params().iter() {
@@ -422,22 +436,20 @@ impl<'a> Lower<'a> {
         if !returns {
             return Err(format!("typed.missing_return {}", f.name));
         }
-        Ok((
-            TypedFunction {
-                script,
-                name: f.name.clone(),
-                line: f.line,
-                slots: lower.slots,
-                defaults,
-                result_slot,
-                receiver: lower.receiver,
-                body,
-                contracts,
-                callees: BTreeMap::new(),
-                call_depth: 1,
-            },
-            lower.dependencies,
-        ))
+        Ok(TypedFunction {
+            script,
+            name: f.name.clone(),
+            line: f.line,
+            slots: lower.slots,
+            defaults,
+            result_slot,
+            receiver: lower.receiver,
+            body,
+            contracts,
+            callees: BTreeMap::new(),
+            omitted: lower.dependencies,
+            call_depth: 1,
+        })
     }
 
     fn bind(

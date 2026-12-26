@@ -39,17 +39,34 @@ Delete the plus in `+score: 0`. Open **Quick Fix** on `score` and preview the ad
 
 Now put the cursor on `team` in `+team`. **Go to Definition** takes you to the parameter. Rename it to `club` with **F2**. The constructor now reads `+team: club`. The public field is still called `team`.
 
-**Find All References** and **Rename Symbol** work within the open document. Rename requires a fully typed document and an unambiguous local, private function or private function parameter. The extension asks Core to check the edited text before it returns any changes. Rename can be unavailable for shadowed names, named arguments or methods.
+In single-file mode, **Find All References** and **Rename Symbol** stay within the open document. Rename requires a fully typed document and an unambiguous local, private function or private function parameter. The extension asks Core to check the edited text before it returns any changes. Rename can be unavailable for shadowed names, named arguments or methods.
+
+## Trace a change across files
+
+Open the editor kit’s `examples/league` directory as a trusted workspace folder. [Connect the matching CLI](#connect-the-cli). The saved `qwain.toml` at the folder root lists two programs and their shared modules.
+
+1. Open `main.qw`. Leave the two imported files closed.
+2. Follow `current` to its definition. In that function, hover over `qualifies` to see its signature and source. **Find All References** includes the import and calls in the other file.
+3. On `qualifies` run **Qwain: Show Project Impact**. Choose **Change default for passing**. The previous round passes its own threshold, so it drops out of the list.
+4. In `rules.qw` change 70 to 75 in the signature. Leave the file unsaved. Run the first example in `invitation` and use **Why?** to follow the failing condition into `rules.qw`. Undo the change and run it again.
+
+Choose **Qwain: Select Project Entry…** to switch between `default` and `history`. The local CLI reads the selected entry and all declared modules. Unsaved source buffers take precedence until you close them. Save changes to the manifest to reload the file list. Changes to closed modules also refresh the index. The extension uses the full local project, including files outside `agent.read`.
+
+Choose **Qwain: Return to Single Files** to leave project mode. To work without a manifest, open the relevant files and choose **Qwain: Use Active File as Project Entry** on the entry file. This manual mode uses only open buffers under its directory. Closing an imported file removes it from the next analysis.
+
+Rename stays local and rechecks the project. Public declarations, cross-file rename and automatic fix previews are unavailable in project mode. **Run all examples** runs the current file. For the whole project choose **Qwain: Run Project Examples**. Run it once before changing the threshold, then again with your unsaved edit. Four examples run again and three keep their previous passing results. Pick a failure from the list to visit its source. Use `qwain project --test` for a fresh check of the saved project.
+
+The extension keeps separate local CLI processes for project analysis and explicit test runs. A session closes after two minutes of inactivity. Cancelling an active request discards its process. The next request starts from the complete current set of sources.
 
 ## Connect the CLI
 
-1. Install the local `qwain-vscode-0.3.0.vsix` through **Extensions: Install from VSIX…**.
-2. Use the Qwain executable from the same build. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows). The public preview.2 CLI lacks the editor protocol.
+1. Install the local `qwain-vscode-0.4.0.vsix` through **Extensions: Install from VSIX…**.
+2. Use the Qwain executable from the same build. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows). Project mode needs the preview.4 development CLI.
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
-The extension ignores workspace overrides for the executable. It sends the current text to that local process over standard input, including unsaved edits. Typing triggers analysis after a short pause. Core can check a missing `+` during that analysis. Running examples, tracing calls and searching for changes that pass examples each require a command. The extension never invokes the program entry point or requests access to user files. It creates no temporary copies of the source on disk.
+The extension ignores workspace overrides for the executable. It sends the current text to that local process over standard input, including unsaved edits. Typing triggers analysis after a short pause. Core can check a missing `+` during that analysis. Running examples, tracing calls and searching for changes that pass examples each require a command. The extension never invokes the program entry point. Keep untrusted projects in Restricted Mode to disable the CLI. It creates no temporary copies of the source on disk.
 
-The preview handles one UTF-8 document up to 64 KiB with built-in standard modules. Imports from other project files require the regular CLI. Type hints cover function signatures and unambiguous local names where Core can lower the function. Graphs are limited to 128 events. Fix search considers at most 64 examples and 24 trials. A failed search leaves the document alone.
+The preview accepts up to 32 UTF-8 documents of 64 KiB each in project mode. Single-file mode supports built-in standard modules. Type hints cover function signatures and unambiguous local names where Core can lower the function. Graphs are limited to 128 events. Fix search considers at most 64 examples and 24 trials. A failed search leaves the document alone.
 
 ## Write code without a CLI
 
@@ -66,9 +83,9 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci
 npm test
-npm run package -- --out qwain-vscode-0.3.0.vsix
+npm run package -- --out qwain-vscode-0.4.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.
 
-The optional extension-host test in `test/host.cjs` changes the test profile's CLI setting. Run it with an isolated user data directory, an empty extensions directory and a fresh log path in `QWAIN_TEST_LOG`. It checks an unsaved document, the Why panel, both diff decisions, undo and rejection of an outdated edit.
+The optional extension-host test in `test/host.cjs` changes the test profile's CLI setting. Run it with an isolated user data directory, an empty extensions directory and a fresh log path in `QWAIN_TEST_LOG`. It checks an unsaved document, the Why panel, both diff decisions, undo and rejection of an outdated edit. It also checks cross-file navigation and an unsaved change to a dependency.

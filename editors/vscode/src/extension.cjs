@@ -1,6 +1,7 @@
 'use strict';
 const vscode = require('vscode');
 const core = require('./core.cjs');
+const fs = require('node:fs');
 const why = require('./why.cjs');
 const { workspace, window, languages, commands, Uri, Range } = vscode;
 const selector = ['file', 'untitled'].map(scheme => ({ scheme, language: 'qwain' }));
@@ -14,7 +15,10 @@ function activate(context) {
   const lenses = new vscode.EventEmitter();
   const states = new Map(), previews = new Map();
   const actions = new Set();
-  let panel, previewId = 0;
+  const folders = new Map(), selections = new Map();
+  const manual = core.projectSession();
+  subs.push(manual);
+  let panel, previewId = 0, entry, group;
   function clear(doc) {
     const state = states.get(key(doc));
     clearTimeout(state?.timer);
@@ -25,6 +29,8 @@ function activate(context) {
     if (panel?.doc === doc) panel.view.dispose();
   }
   subs.push(diagnostics, lenses, { dispose() {
+    group?.controller.abort();
+    for (const g of folders.values()) { g.controller.abort(); g.session.dispose(); }
     for (const state of [...states.values()]) clear(state.doc);
     previews.clear();
   }});
@@ -58,7 +64,8 @@ function activate(context) {
   async function inspect(state) {
     if (!state.current()) return;
     try {
-      const index = await core.request(cli(), state.source, 'inspect', undefined, state.controller.signal);
+      const index = state.group ? await core.inspectProject(cli(), state.group, key(state.doc), state.controller.signal) :
+        await core.request(cli(), state.source, 'inspect', undefined, state.controller.signal);
       state.addition = core.fieldEdit(state.source, index.fieldFix);
       state.index = index;
       state.problems = index.diagnostics;
@@ -74,26 +81,101 @@ function activate(context) {
     }
     publish(state);
   }
-  function schedule(doc) {
+  function schedule(doc, project) {
     clear(doc);
     if (!eligible(doc) || !workspace.isTrusted || !core.validPath(cli())) return;
-    const state = { ...core.snapshot(doc), controller: new AbortController(), problems: [], results: new Map() };
+    const state = { ...core.snapshot(doc), controller: new AbortController(), problems: [], results: new Map(),
+      group: project };
     states.set(key(doc), state);
-    state.timer = setTimeout(() => inspect(state), 320);
+    state.timer = setTimeout(() => analyze(state), 320);
+    lenses.fire();
+  }
+  function analyze(state) {
+    clearTimeout(state.timer);
+    return state.analysis ??= inspect(state);
+  }
+  const folderFor = uri => uri.scheme === 'file' ? workspace.getWorkspaceFolder(uri) : undefined;
+  const buffers = docs => docs.map(doc => ({ uri: key(doc), text: doc.getText() }));
+  function tracked(folder) {
+    if (!folder || !workspace.isTrusted || !core.validPath(cli()) || selections.get(key(folder)) === null) return false;
+    try {
+      return !!fs.lstatSync(Uri.joinPath(folder.uri, 'qwain.toml').fsPath, { throwIfNoEntry: false });
+    } catch { return false; }
+  }
+  function inFolder(folder, uri) {
+    return folder && folderFor(uri)?.uri.toString() === key(folder) &&
+      core.projectPath(Uri.joinPath(folder.uri, 'qwain.toml').toString(), uri.toString());
+  }
+  function rebuild(folder) {
+    const id = key(folder);
+    const previous = folders.get(id);
+    previous?.controller.abort();
+    folders.delete(id);
+    const docs = workspace.textDocuments.filter(d => eligible(d) && !group?.members.has(key(d)) && inFolder(folder, d.uri));
+    let next;
+    if (docs.length && tracked(folder)) {
+      next = core.diskProject(folder.uri.fsPath, selections.get(id),
+        path => Uri.joinPath(folder.uri, path).toString(), buffers(docs));
+      next.session = previous?.session || core.projectSession();
+      folders.set(id, next);
+    } else previous?.session.dispose();
+    for (const doc of docs) schedule(doc, next);
     lenses.fire();
   }
   function restart() {
-    workspace.textDocuments.filter(eligible).forEach(schedule);
+    group?.controller.abort();
+    if (!entry || entry !== group?.entry || !workspace.isTrusted || !core.validPath(cli())) manual.dispose();
+    group = undefined;
+    for (const g of folders.values()) { g.controller.abort(); g.session.dispose(); }
+    folders.clear();
+    const docs = workspace.textDocuments.filter(eligible);
+    if (entry && workspace.isTrusted && core.validPath(cli()) && docs.some(d => key(d) === entry)) {
+      group = core.openProject(entry, buffers(docs.filter(d => core.projectPath(entry, key(d)))));
+      group.session = manual;
+    }
+    for (const folder of workspace.workspaceFolders || []) {
+      if (folder.uri.scheme === 'file') rebuild(folder);
+    }
+    for (const doc of docs) {
+      if (group?.members.has(key(doc))) schedule(doc, group);
+      else if (!inFolder(folderFor(doc.uri), doc.uri)) schedule(doc);
+    }
     lenses.fire();
   }
-  subs.push(workspace.onDidOpenTextDocument(doc => { if (eligible(doc)) schedule(doc); }),
-    workspace.onDidChangeTextDocument(e => { if (eligible(e.document) && e.contentChanges.length) schedule(e.document); }),
+  function refresh(doc) {
+    if (core.projectPath(entry, key(doc))) return restart();
+    const folder = folderFor(doc.uri);
+    if (inFolder(folder, doc.uri) && (folders.has(key(folder)) || tracked(folder))) rebuild(folder);
+    else schedule(doc);
+  }
+  function changed(uri) {
+    if (!workspace.isTrusted || !core.validPath(cli())) return;
+    const folder = folderFor(uri);
+    if (!folder) return;
+    const active = folders.get(key(folder));
+    if (uri.toString() === Uri.joinPath(folder.uri, 'qwain.toml').toString() ||
+        active && (active.members.has(uri.toString()) || !active.entries && inFolder(folder, uri))) {
+      rebuild(folder);
+    }
+  }
+  const watcher = workspace.createFileSystemWatcher('**/{qwain.toml,*.qw,*.qwain}');
+  subs.push(watcher, watcher.onDidCreate(changed), watcher.onDidDelete(changed), watcher.onDidChange(changed),
+    workspace.onDidChangeWorkspaceFolders(() => restart()),
+    workspace.onDidOpenTextDocument(doc => { if (eligible(doc)) refresh(doc); }),
+    workspace.onDidChangeTextDocument(e => { if (eligible(e.document) && e.contentChanges.length) refresh(e.document); }),
     workspace.onDidCloseTextDocument(doc => {
       if (doc.uri.scheme === 'qwain-preview') forget(previews.get(key(doc)));
-      else if (states.has(key(doc))) clear(doc);
+      else if (states.has(key(doc))) {
+        const previous = states.get(key(doc)).group;
+        clear(doc);
+        if (group?.members.has(key(doc))) {
+          if (entry === key(doc)) entry = undefined;
+          restart();
+        } else if (previous && folderFor(doc.uri)) rebuild(folderFor(doc.uri));
+      }
     }),
-    workspace.onDidGrantWorkspaceTrust(restart),
-    workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('qwain.cliPath')) restart(); }));
+    workspace.onDidGrantWorkspaceTrust(() => restart()),
+    workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('qwain.cliPath')) { manual.dispose(); restart(); } }));
   function asRange({ start, end }) {
     return new Range(start.line, start.character, end.line, end.character);
   }
@@ -101,23 +183,26 @@ function activate(context) {
     const state = states.get(key(doc));
     if (state?.current() && workspace.isTrusted) return core.symbolAt(state.index, state.source, pos);
   }
+  function location(doc, use) {
+    return new vscode.Location(use.uri ? Uri.parse(use.uri) : doc.uri, asRange(use.range));
+  }
   subs.push(languages.registerDefinitionProvider(selector, {
     provideDefinition(doc, pos) {
       const hit = symbol(doc, pos);
-      if (hit) return new vscode.Location(doc.uri, asRange(hit.symbol.uses[0].range));
+      if (hit) return location(doc, hit.symbol.uses[0]);
     }
   }), languages.registerReferenceProvider(selector, {
     provideReferences(doc, pos, context) {
       const hit = symbol(doc, pos);
       return hit?.symbol.uses.slice(context.includeDeclaration ? 0 : 1)
-        .map(use => new vscode.Location(doc.uri, asRange(use.range))) || [];
+        .map(use => location(doc, use)) || [];
     }
   }), languages.registerDocumentSymbolProvider(selector, {
     provideDocumentSymbols(doc) {
       const state = states.get(key(doc));
       if (!state?.current() || !workspace.isTrusted) return [];
       const kinds = { type: vscode.SymbolKind.Struct, function: vscode.SymbolKind.Function };
-      return core.symbols(state.index, state.source).map(s => {
+      return core.symbols(state.index, state.source).filter(s => !s.imported).map(s => {
         const range = asRange(s.uses[0].range);
         return new vscode.DocumentSymbol(s.name, s.kind, kinds[s.kind] ?? vscode.SymbolKind.Variable, range, range);
       });
@@ -157,6 +242,8 @@ function activate(context) {
       const index = state.index;
       const origin = core.originAt(index, state.source, doc.offsetAt(pos));
       if (origin) return new vscode.Hover(new vscode.MarkdownString().appendCodeblock(origin.label, 'text'), asRange(origin.range));
+      const info = core.projectHover(index, state.source, pos);
+      if (info) return new vscode.Hover(new vscode.MarkdownString().appendCodeblock(info.label, 'qwain'), asRange(info.range));
       const range = doc.getWordRangeAtPosition(pos);
       if (!range || !index) return;
       const label = core.typeAt(index, pos.line + 1, doc.lineAt(pos.line).text, range.start.character, doc.getText(range));
@@ -186,7 +273,7 @@ function activate(context) {
           const failed = state.results.get(line);
           add(line, failed ? '$(error) Failed · Run' : state.results.has(line) ? '$(pass) Passed · Run' : '$(play) Run', 'test', line);
           add(line, 'Why?', 'why', line);
-          if (failed) add(line, 'Preview fix…', 'fix');
+          if (failed && !state.index.project) add(line, 'Preview fix…', 'fix');
         }
       }
       return result;
@@ -287,12 +374,20 @@ function activate(context) {
         return commands.executeCommand('qwain.fix', state.doc.uri, state.version);
       }
       const step = report.steps[i];
-      if (!step || step.module || step.line < 1 || step.line > state.doc.lineCount) return;
-      await window.showTextDocument(state.doc, {
-        viewColumn: vscode.ViewColumn.One, selection: state.doc.lineAt(step.line - 1).range
-      });
+      if (!step) return;
+      const uri = step.module ? state.index?.project?.modules.get(step.module)?.uri : key(state.doc);
+      if (uri) await visit(state, uri, step.line, vscode.ViewColumn.One);
     });
-    view.webview.html = why.render(report);
+    view.webview.html = why.render(report, state.index?.project?.modules);
+  }
+  async function visit(state, uri, line, viewColumn) {
+    assertCurrent(state);
+    const member = state.group?.members.get(uri);
+    if (uri !== key(state.doc) && !member) return;
+    const target = states.get(uri)?.doc || await workspace.openTextDocument(Uri.parse(uri));
+    if (!workspace.isTrusted || target.getText() !== (member?.text ?? state.source) ||
+        line < 1 || line > target.lineCount) return;
+    await window.showTextDocument(target, { viewColumn, selection: target.lineAt(line - 1).range });
   }
   function assertCurrent(state) {
     if (!workspace.isTrusted || !state.current() || states.get(key(state.doc)) !== state) throw new Error(core.stale);
@@ -308,6 +403,97 @@ function activate(context) {
     }));
   }
   register('applyFix', uri => finish(uri, true));
+  register('useProject', () => {
+    const doc = window.activeTextEditor?.document;
+    if (!eligible(doc) || !core.projectPath(key(doc), key(doc))) throw new Error('Open the project entry file first.');
+    if (!core.validPath(cli())) throw new Error(core.setup);
+    entry = key(doc);
+    restart();
+    window.setStatusBarMessage('Qwain project · ' + doc.fileName, 5000);
+  });
+  register('closeProject', () => {
+    const folder = window.activeTextEditor && folderFor(window.activeTextEditor.document.uri);
+    if (folder) selections.set(key(folder), null);
+    entry = undefined;
+    restart();
+  });
+  register('selectEntry', async () => {
+    const local = workspace.workspaceFolders?.filter(f => f.uri.scheme === 'file') || [];
+    const folder = (window.activeTextEditor && folderFor(window.activeTextEditor.document.uri)) ||
+      (local.length === 1 ? local[0] : await window.showWorkspaceFolderPick());
+    if (!folder || folder.uri.scheme !== 'file') return;
+    const active = folders.get(key(folder));
+    const entries = active?.entries || (await core.request(cli(), '', 'workspace', { dir: folder.uri.fsPath, list: true })).entries;
+    const chosen = await window.showQuickPick(entries.map(item => ({ label: item.name, description: item.path })),
+      { title: 'Choose a Qwain project entry' });
+    if (!chosen || !workspace.isTrusted) return;
+    const next = await core.request(cli(), '', 'workspace', { dir: folder.uri.fsPath, name: chosen.label });
+    if (next.entry !== chosen.description || !workspace.isTrusted) throw new Error(core.stale);
+    selections.set(key(folder), chosen.label);
+    entry = undefined;
+    restart();
+    await window.showTextDocument(Uri.joinPath(folder.uri, chosen.description));
+  });
+  register('testProject', async () => {
+    const doc = window.activeTextEditor?.document;
+    const state = doc && states.get(key(doc));
+    if (!state?.group) throw new Error('Open a Qwain project first.');
+    await analyze(state);
+    assertCurrent(state);
+    if (!state.index?.project) throw new Error('Choose a file in the checked project.');
+    const report = await state.group.session.tests.send(cli(), state.group);
+    assertCurrent(state);
+    for (const row of report.files) {
+      const member = [...state.group.members.values()].find(m => m.path === row.path);
+      const other = member && states.get(member.uri);
+      if (other?.group !== state.group) continue;
+      await analyze(other);
+      assertCurrent(state);
+      assertCurrent(other);
+      other.runProblem = undefined;
+      other.results.clear();
+      for (const n of row.passed) other.results.set(n, null);
+      for (const failure of row.failures) other.results.set(failure.line, failure);
+      publish(other);
+    }
+    const summary = report.passed + '/' + report.total + ' passed · ' +
+      report.executed + ' executed · ' + report.reused + ' reused';
+    const failed = report.files.flatMap(row => row.failures.map(f => ({ path: row.path, line: f.line })));
+    if (failed.length) {
+      const items = failed.map(f => ({ label: f.path + ':' + f.line, ...f }));
+      void window.showQuickPick(items, { title: summary }).then(choice => {
+        if (!choice || states.get(key(doc)) !== state) return;
+        const member = [...state.group.members.values()].find(m => m.path === choice.path);
+        if (member) void visit(state, member.uri, choice.line).catch(() => {});
+      });
+    } else window.setStatusBarMessage('Qwain · ' + summary, 7000);
+    lenses.fire();
+    return { passed: report.passed, total: report.total, executed: report.executed, reused: report.reused };
+  });
+  register('impact', async () => {
+    const editor = window.activeTextEditor;
+    const state = editor && states.get(key(editor.document));
+    if (!state?.group) throw new Error('Run Qwain: Use Active File as Project Entry first.');
+    await analyze(state);
+    assertCurrent(state);
+    const fn = symbol(state.doc, editor.selection.active)?.symbol.fn;
+    if (!fn) throw new Error('Place the cursor on a function name or a call in the project.');
+    const choice = fn.defaults.length ? await window.showQuickPick([
+      { label: 'All callers' }, ...fn.defaults.map(param => ({ label: 'Change default for ' + param, param }))
+    ], { title: fn.id }) : {};
+    if (!choice) return;
+    assertCurrent(state);
+    const result = await core.projectRun(cli(), state.index, 'impact',
+      { id: fn.id, param: choice.param }, state.controller.signal);
+    assertCurrent(state);
+    const row = await window.showQuickPick(result.impact.map(item => ({
+      label: item.chain.join(' → '), description: item.path + ':' + item.line, item
+    })), { title: 'Review these functions and their examples' });
+    if (!row) return;
+    assertCurrent(state);
+    const target = [...state.group.members.values()].find(m => m.path === row.item.path);
+    if (target) await visit(state, target.uri, row.item.line);
+  });
   register('discardFix', uri => finish(uri, false));
   register('selectCli', async () => {
     const picked = await window.showOpenDialog({ title: 'Select a trusted Qwain executable', canSelectMany: false });
@@ -323,11 +509,18 @@ function activate(context) {
       if (!core.validPath(cli())) throw new Error(core.setup);
       const state = states.get(key(doc));
       if (!state || version !== undefined && state.version !== version) throw new Error(core.stale);
+      if (state.group) {
+        await analyze(state);
+        assertCurrent(state);
+        if (!state.index) throw new Error(state.problems[0] || state.setupProblem || core.stale);
+      }
       const action = { doc, controller: new AbortController() };
       actions.add(action);
       async function run(mode, arg) {
         assertCurrent(state);
-        const result = await core.request(cli(), state.source, mode, arg, action.controller.signal);
+        const result = state.index?.project ?
+          await core.projectRun(cli(), state.index, mode, arg, action.controller.signal) :
+          await core.request(cli(), state.source, mode, arg, action.controller.signal);
         assertCurrent(state);
         return result;
       }

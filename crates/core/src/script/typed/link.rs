@@ -38,15 +38,15 @@ impl<'a> Linker<'a> {
         }
         // Lower the entire body before following edges. Even a call in an
         // unvisited branch or optional default must be valid in the plan.
-        let (mut plan, dependencies) =
+        let mut plan =
             Lower::function(script, function).map_err(|error| located(function.line, error))?;
-        for callee in dependencies {
-            let owner = script.owner(&callee);
+        for callee in plan.omitted.keys() {
+            let owner = script.owner(callee);
             let child_key = (owner.module_name(), callee.clone());
             let child = match self.ready.get(&child_key) {
                 Some(shared) => Arc::clone(shared),
                 None => {
-                    let child = Arc::new(self.function(owner, &callee).map_err(|error| {
+                    let child = Arc::new(self.function(owner, callee).map_err(|error| {
                         if owner.module_name() != script.module_name() {
                             format!("{}:{error}", owner.module_name())
                         } else {
@@ -62,7 +62,7 @@ impl<'a> Linker<'a> {
                 return Err(format!("{} limit.calls", function.line));
             }
             plan.call_depth = plan.call_depth.max(child.call_depth + 1);
-            plan.callees.insert(callee, child);
+            plan.callees.insert(callee.clone(), child);
         }
         self.active.remove(&key);
         Ok(plan)
@@ -90,7 +90,7 @@ impl Lower<'_> {
         }
         let function = self.script.local_function(name)?;
         let values = self.arguments(&function.typed_params(), args, false)?;
-        self.dependencies.insert(name.into());
+        self.dependency(name, &function.params, values.iter().map(|(i, _)| *i));
         Ok((
             Type::declared(self.script, &function.result)?,
             Node::Call(name.into(), values),
@@ -108,7 +108,7 @@ impl Lower<'_> {
         }
         let input = Type::declared(self.script, &first.ty)?.list()?;
         let source = self.expr(source)?.expect(input)?;
-        self.dependencies.insert(name.into());
+        self.dependency(name, &params, std::iter::once(0));
         let output = Type::declared(self.script, &function.result)?.list()?;
         Ok((output, Node::Each(name.into(), Box::new(source))))
     }

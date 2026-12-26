@@ -45,7 +45,9 @@ fn invoke(dir: &Path, args: &[&str], input: &str, status: i32) -> String {
     if status == 2 {
         String::from_utf8(out.stderr).unwrap()
     } else {
-        if status == 1 && args[0] == "test" {
+        if status == 1 && args[0] == "run" {
+            return String::from_utf8(out.stderr).unwrap();
+        } else if status == 1 && args[0] == "test" {
             assert!(String::from_utf8_lossy(&out.stderr).contains("example.mismatch"));
         } else {
             assert!(out.stderr.is_empty(), "{out:?}");
@@ -153,5 +155,90 @@ fn saved_demos_preserve_the_selected_condition_or_unmet_requirement() {
         assert!(report.contains(check.lines().last().unwrap()));
         assert!(invoke(root, &["demo", "--out", dir], "5\n", 2).contains("already exists"));
         assert_eq!(fs::read_to_string(saved.join(file)).unwrap(), source);
+    }
+}
+
+#[test]
+fn manifest_is_explicit_for_new_projects_and_never_grants_reads_by_import() {
+    let Scratch(ref root) = Scratch::new();
+    invoke(root, &["new", "Привет Qwain", "--project"], "", 0);
+    let dir = root.join("Привет Qwain");
+    assert!(dir.join("qwain.toml").is_file());
+    assert_eq!(invoke(&dir, &["run"], "", 0), "Hello, Qwain!\n");
+    assert_eq!(
+        invoke(&dir, &["project", "--agent"], "", 0).trim(),
+        r#"{"schema":"qwain.agent.v1","files":[]}"#
+    );
+    assert!(invoke(root, &["new", "Привет Qwain", "--project"], "", 2).contains("already exists"));
+    fs::write(
+        dir.join("qwain.toml"),
+        "[project]\nentry='main.qw'\nmodules=['missing.qw']\n[agent]\nread=['main.qw']",
+    )
+    .unwrap();
+    assert!(invoke(&dir, &["project", "--agent"], "", 0).contains("greeting"));
+    assert!(invoke(&dir, &["run"], "", 2).contains("missing.qw"));
+    fs::write(
+        dir.join("qwain.toml"),
+        "[project]\nentry='main.qw'\n[agent]\nread=['private.qw']",
+    )
+    .unwrap();
+    assert!(invoke(&dir, &["project", "--agent"], "", 2).contains("agent.scope"));
+    assert!(invoke(&dir, &["run"], "", 2).contains("manifest.agent_scope"));
+    assert_eq!(invoke(&dir, &["run", "main.qw"], "", 0), "Hello, Qwain!\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn manifest_rejects_linked_sources_and_directories() {
+    use std::os::unix::fs::symlink;
+    let Scratch(ref root) = Scratch::new();
+    let dir = root.join("app");
+    fs::create_dir(&dir).unwrap();
+    fs::write(root.join("private.qw"), "fn private() -> int:\n\treturn 42").unwrap();
+    symlink(root.join("private.qw"), dir.join("file.qw")).unwrap();
+    symlink(root, dir.join("other")).unwrap();
+    for path in ["file.qw", "other/private.qw"] {
+        fs::write(
+            dir.join("qwain.toml"),
+            format!("[project]\nentry='{path}'\n[agent]\nread=['{path}']"),
+        )
+        .unwrap();
+        assert!(invoke(&dir, &["project"], "", 2).contains("manifest.link"));
+        assert!(invoke(&dir, &["project", "--agent"], "", 2).contains("agent.scope"));
+    }
+    symlink(dir.join("qwain.toml"), root.join("qwain.toml")).unwrap();
+    assert!(invoke(root, &["project"], "", 2).contains("manifest.link"));
+}
+
+#[test]
+fn view_and_program_input_permissions_are_separate() {
+    let Scratch(ref root) = Scratch::new();
+    fs::write(
+        root.join("qwain.toml"),
+        "[project]\nentry='main.qw'\n[agent]\nread=['main.qw']",
+    )
+    .unwrap();
+    fs::write(
+        root.join("main.qw"),
+        r#"fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+	let path = runtime.args.get(0) else return Err("Missing path")
+	let lines = runtime.files.read_lines(path) else return
+	return runtime.out.write(lines[0])
+"#,
+    )
+    .unwrap();
+    assert!(invoke(root, &["project", "--list"], "", 0).contains("agent.read  main.qw"));
+    for flags in [&[][..], &["--typed"][..]] {
+        for args in [&["main.qw"][..], &["--", "main.qw"][..]] {
+            let cmd = [&["run", "."][..], flags, args].concat();
+            assert!(invoke(root, &cmd, "", 1).contains("effect.read_denied"));
+        }
+        let cmd = [
+            &["run", "."][..],
+            flags,
+            &["--allow-read", "main.qw", "--", "main.qw"],
+        ]
+        .concat();
+        assert!(invoke(root, &cmd, "", 0).starts_with("fn main()"));
     }
 }

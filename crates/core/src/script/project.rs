@@ -1,0 +1,230 @@
+//! One closed import graph for the CLI, editors and agent clients.
+//! Only the host knows where the bytes came from. Analysis never evaluates examples.
+use super::{editor::Declaration, modules, Arc, BTreeMap, Result, Script};
+use std::collections::{BTreeSet, VecDeque};
+
+mod incremental;
+pub(super) use incremental::Dependencies;
+pub use incremental::{FileTests, TestSession};
+mod manifest;
+pub use manifest::Manifest;
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    entry: String,
+    modules: BTreeMap<String, (String, Arc<Script>)>,
+}
+
+impl Snapshot {
+    pub fn parse(entry: &str, files: &[(&str, &str)]) -> Result<Self> {
+        Self::refresh(None, entry, files)
+    }
+
+    /// Keep a parsed module only when its source, path and entire import closure match.
+    pub fn refresh(previous: Option<&Self>, entry: &str, files: &[(&str, &str)]) -> Result<Self> {
+        let root = modules::Project::refresh(entry, files, previous)?;
+        let paths = files
+            .iter()
+            .map(|(p, _)| Ok((modules::name(p)?, *p)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let mut pending = vec![root];
+        let mut units = BTreeMap::new();
+        while let Some(script) = pending.pop() {
+            let name = script.module_name();
+            if units.contains_key(name) {
+                continue;
+            }
+            pending.extend(script.imports.values().cloned());
+            units.insert(name.to_owned(), (paths[name].to_owned(), script));
+        }
+        Ok(Self {
+            entry: entry.into(),
+            modules: units,
+        })
+    }
+
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    /// Reachable files only, once each, including shared transitive imports.
+    pub fn files(&self) -> impl Iterator<Item = (&str, &Script)> {
+        self.modules
+            .values()
+            .map(|(path, script)| (path.as_str(), script.as_ref()))
+    }
+
+    pub fn file(&self, path: &str) -> Result<&Script> {
+        self.files()
+            .find(|(p, _)| *p == path)
+            .map(|(_, s)| s)
+            .ok_or_else(|| format!("project.unreachable {path}"))
+    }
+
+    pub fn index(&self) -> Index<'_> {
+        Index {
+            files: self
+                .files()
+                .map(|(path, script)| Unit {
+                    path,
+                    script,
+                    functions: script.function_info(),
+                })
+                .collect(),
+        }
+    }
+}
+
+pub struct Unit<'a> {
+    pub path: &'a str,
+    pub script: &'a Script,
+    pub functions: Vec<FunctionInfo<'a>>,
+}
+
+pub struct FunctionInfo<'a> {
+    pub declaration: Declaration<'a>,
+    pub id: String,
+    pub public: bool,
+    pub defaults: Vec<&'a str>,
+    pub slots: Result<Vec<(String, String)>>,
+    /// Each direct local or imported callee and the parameters omitted by at least one call.
+    pub calls: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl Script {
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    pub fn imported_symbols(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.imports
+            .iter()
+            .map(|(s, owner)| (s.as_str(), owner.module_name()))
+    }
+
+    pub fn function_info(&self) -> Vec<FunctionInfo<'_>> {
+        self.declarations()
+            .into_iter()
+            .map(|declaration| {
+                let name = declaration.name;
+                let f = &self.functions[name];
+                let mut calls = BTreeMap::new();
+                let plan = if name == "main" {
+                    self.typed_entry()
+                } else {
+                    self.typed(name)
+                };
+                let slots = plan.map(|plan| {
+                    for target in plan.callees() {
+                        let callee = target.name();
+                        if self.owner(callee).functions[callee].standard {
+                            continue;
+                        }
+                        calls.insert(
+                            format!("{}.{callee}", target.module_name()),
+                            plan.omitted[callee].clone(),
+                        );
+                    }
+                    plan.slots()
+                        .iter()
+                        .map(|s| {
+                            (
+                                s.name.clone(),
+                                s.declared.clone().unwrap_or_else(|| s.ty.to_string()),
+                            )
+                        })
+                        .collect()
+                });
+                FunctionInfo {
+                    declaration,
+                    id: format!("{}.{name}", self.module_name()),
+                    public: f.exported,
+                    defaults: f
+                        .params
+                        .iter()
+                        .filter(|p| p.default.is_some())
+                        .map(|p| p.name.as_str())
+                        .collect(),
+                    slots,
+                    calls,
+                }
+            })
+            .collect()
+    }
+}
+
+pub struct Index<'a> {
+    pub files: Vec<Unit<'a>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Affected<'a> {
+    pub path: &'a str,
+    pub line: usize,
+    pub examples: &'a [usize],
+    /// One shortest path from the affected function to the changed declaration.
+    pub chain: Vec<&'a str>,
+}
+
+impl Index<'_> {
+    pub fn complete(&self) -> bool {
+        self.files
+            .iter()
+            .all(|u| u.functions.iter().all(|f| f.slots.is_ok()))
+    }
+
+    /// A default-only change filters the first reverse edge. Further callers
+    /// depend on the result regardless of their own argument lists.
+    pub fn impact(&self, target: &str, default: Option<&str>) -> Result<Vec<Affected<'_>>> {
+        let mut functions = BTreeMap::new();
+        let mut callers = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for unit in &self.files {
+            for f in &unit.functions {
+                if let Err(e) = &f.slots {
+                    return Err(format!("project.incomplete {}:{e}", unit.path));
+                }
+                let id = f.id.as_str();
+                if functions.insert(id, (unit.path, f)).is_some() {
+                    return Err(format!("project.ambiguous {id}"));
+                }
+                for (to, omitted) in &f.calls {
+                    if to == target && default.is_some_and(|p| !omitted.contains(p)) {
+                        continue;
+                    }
+                    callers.entry(to).or_default().insert(id);
+                }
+            }
+        }
+        let (&start, (_, root)) = functions
+            .get_key_value(target)
+            .ok_or_else(|| format!("project.unknown {target}"))?;
+        if let Some(p) = default {
+            if !root.defaults.contains(&p) {
+                return Err(format!("project.no_default {target} {p}"));
+            }
+        }
+        let mut result = Vec::new();
+        let mut seen = BTreeSet::from([start]);
+        let mut queue = VecDeque::from([vec![start]]);
+        while let Some(chain) = queue.pop_front() {
+            let id = chain[0];
+            let (path, f) = functions[id];
+            if let Some(parents) = callers.get(id) {
+                for &parent in parents {
+                    if seen.insert(parent) {
+                        let mut next = vec![parent];
+                        next.extend_from_slice(&chain);
+                        queue.push_back(next);
+                    }
+                }
+            }
+            result.push(Affected {
+                path,
+                line: f.declaration.line,
+                examples: &f.declaration.examples,
+                chain,
+            });
+        }
+        Ok(result)
+    }
+}

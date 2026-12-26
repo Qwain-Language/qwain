@@ -5,7 +5,7 @@ use super::*;
 /// Upper bound on explicitly supplied files, including the entry point.
 pub const MAX_MODULE_FILES: usize = 32;
 
-fn name(path: &str) -> Result<String> {
+pub(super) fn name(path: &str) -> Result<String> {
     let stem = path
         .strip_suffix(".qw")
         .or_else(|| path.strip_suffix(".qwain"));
@@ -30,24 +30,7 @@ impl Script {
     /// Parse the entry file and its transitive imports from a supplied snapshot.
     /// Each pair is (relative path with forward slashes, UTF-8 source).
     pub fn parse_project(entry: &str, files: &[(&str, &str)]) -> Result<Self> {
-        if files.len() > MAX_MODULE_FILES {
-            return Err("limit.modules".into());
-        }
-        let mut project = Project::default();
-        for &(path, source) in files {
-            if source.len() > crate::MAX_SOURCE {
-                return Err(format!("{path}:limit.source"));
-            }
-            if let Some((other, _)) = project.files.insert(name(path)?, (path, source)) {
-                return Err(format!("module.duplicate {other} {path}"));
-            }
-        }
-        let root = name(entry)?;
-        let &(_, source) = project
-            .files
-            .get(&root)
-            .filter(|(path, _)| *path == entry)
-            .ok_or_else(|| format!("module.entry {entry}"))?;
+        let (mut project, root, source) = Project::inputs(entry, files)?;
         project.active.push(root.clone());
         with_stack(|| parse::module(source, &root, &mut project))
     }
@@ -172,7 +155,46 @@ impl Script {
     }
 }
 
-impl Project<'_> {
+impl<'a> Project<'a> {
+    fn inputs(entry: &str, files: &[(&'a str, &'a str)]) -> Result<(Self, String, &'a str)> {
+        if files.len() > MAX_MODULE_FILES {
+            return Err("limit.modules".into());
+        }
+        let mut project = Project::default();
+        for &(path, source) in files {
+            if source.len() > crate::MAX_SOURCE {
+                return Err(format!("{path}:limit.source"));
+            }
+            if let Some((other, _)) = project.files.insert(name(path)?, (path, source)) {
+                return Err(format!("module.duplicate {other} {path}"));
+            }
+        }
+        let root = name(entry)?;
+        let &(_, source) = project
+            .files
+            .get(&root)
+            .filter(|(path, _)| *path == entry)
+            .ok_or_else(|| format!("module.entry {entry}"))?;
+        Ok((project, root, source))
+    }
+
+    pub(super) fn refresh(
+        entry: &str,
+        files: &[(&'a str, &'a str)],
+        old: Option<&project::Snapshot>,
+    ) -> Result<Arc<Script>> {
+        // Always validate the entire input, even when the entry itself is unchanged.
+        let (mut project, root, source) = Self::inputs(entry, files)?;
+        if let Some(old) = old.filter(|s| s.entry() == entry) {
+            project.ready = old.reusable(&project.files);
+            if let Some(script) = project.ready.remove(&root) {
+                return Ok(script);
+            }
+        }
+        project.active.push(root.clone());
+        with_stack(|| parse::module(source, &root, &mut project).map(Arc::new))
+    }
+
     pub(super) fn library(&self) -> bool {
         self.active.len() > 1
     }

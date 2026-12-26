@@ -130,7 +130,7 @@ impl Lower<'_> {
         let qualified = format!("{owner}.{method}");
         let function = self.script.local_function(&qualified)?;
         let args = self.arguments(&function.params, args, false)?;
-        self.dependencies.insert(qualified.clone());
+        self.dependency(&qualified, &function.params, args.iter().map(|(i, _)| *i));
         Ok((
             Type::declared(self.script, &function.result)?,
             Node::Method(slot, qualified, args),

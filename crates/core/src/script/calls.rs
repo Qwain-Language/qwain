@@ -15,6 +15,7 @@ impl<'a> Vm<'a> {
             output: String::new(),
             in_main: false,
             trace: None,
+            dependencies: None,
             steps: 2_000_000,
             bytes_left: 64 * 1024 * 1024,
             depth: 0,
@@ -78,7 +79,13 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn bind(&mut self, params: &[Param], args: Args, env: &mut Env) -> Result<Fields> {
+    fn bind(
+        &mut self,
+        params: &[Param],
+        args: Args,
+        env: &mut Env,
+        function: Option<&str>,
+    ) -> Result<Fields> {
         let mut slots = vec![None; params.len()];
         for (i, (key, val)) in args.into_iter().enumerate() {
             let index = match key {
@@ -94,12 +101,15 @@ impl<'a> Vm<'a> {
             }
         }
         let mut fields = Vec::new();
-        for (p, value) in params.iter().zip(slots) {
+        for (i, (p, value)) in params.iter().zip(slots).enumerate() {
             let v = match value {
                 Some(v) => v,
                 None => {
                     if let Some(g) = self.graph() {
                         g.begin(false);
+                    }
+                    if let Some(name) = function {
+                        self.record_use(name, Some(i));
                     }
                     let default = self.eval(p.default.as_ref().ok_or("call.arity")?, env)?;
                     if let Some(g) = self.graph() {
@@ -114,6 +124,14 @@ impl<'a> Vm<'a> {
             fields.push((p.name.clone(), v));
         }
         Ok(fields)
+    }
+
+    fn record_use(&mut self, name: &str, parameter: Option<usize>) {
+        if let Some(deps) = &mut self.dependencies {
+            if !deps.record(self.program.module_name(), name, parameter) {
+                self.dependencies = None;
+            }
+        }
     }
 
     pub(super) fn call(
@@ -144,11 +162,11 @@ impl<'a> Vm<'a> {
             }
             return Ok(Value::Record(
                 name.into(),
-                self.bind(params, args, &mut env)?,
+                self.bind(params, args, &mut env, None)?,
             ));
         }
         if let Some((_, params)) = self.program.variants.get(name) {
-            let fields = self.bind(params, args, &mut env)?;
+            let fields = self.bind(params, args, &mut env, None)?;
             return Ok(Value::Variant(
                 name.into(),
                 fields.into_iter().map(|(_, v)| v).collect(),
@@ -156,6 +174,7 @@ impl<'a> Vm<'a> {
         }
         let caller = self.program;
         self.program = caller.owner(name);
+        self.record_use(name, None);
         let f = self
             .program
             .functions
@@ -186,7 +205,7 @@ impl<'a> Vm<'a> {
             }
             env.aggregate = Some((p.name.clone(), items));
         } else {
-            self.bind(&f.params, args, &mut env)?;
+            self.bind(&f.params, args, &mut env, Some(name))?;
         }
         if let Some(obj) = receiver.as_deref() {
             let owner = name.split_once('.').ok_or("call.receiver")?.0;

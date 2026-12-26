@@ -163,6 +163,10 @@ cargo run -q --frozen -- run tournament.qwain --typed --allow-read cup.txt -- cu
 
 </details>
 
+### Which callers rely on a default?
+
+The league raises its passing score. [This year's invitation](examples/league/main.qw) depends on the new threshold. [Last year's round](examples/league/cup/round.qwain) passes 70 explicitly. Build the current source and open `examples/league`. Run `qwain project --list` to see the two programs in [qwain.toml](examples/league/qwain.toml). Start `qwain project --test --session`. Change the default from 70 to 75, save and press Enter. Four examples run again. Three keep their passing results. [Which three?](docs/projects.md#check-only-what-changed)
+
 ## Preview notes
 
 [Qwain Core](crates/core/src/script.rs) and the [CLI](crates/cli/src/main.rs) are written in Rust. This preview was tested with Rust 1.91.1. Run `cargo test --workspace --frozen` from the repository root to check the build.

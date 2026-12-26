@@ -1,0 +1,14 @@
+import cup.rules.Player
+import cup.rules.qualifies
+
+pub fn current(player: Player) -> bool:
+	examples:
+		Player(score: 70) => true
+
+	return qualifies(player)
+
+pub fn previous(player: Player) -> bool:
+	examples:
+		Player(score: 70) => true
+
+	return qualifies(player, passing: 70)

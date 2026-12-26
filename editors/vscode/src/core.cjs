@@ -1,5 +1,5 @@
 'use strict';
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const path = require('node:path');
 
 const maxSource = 65536;
@@ -18,30 +18,50 @@ function parse(text) {
   return JSON.parse(safe);
 }
 
-function request(file, source, mode, argument, signal) {
+function request(file, source, mode, argument, signal, project) {
   return new Promise((resolve, reject) => {
     if (!validPath(file)) throw new Error(setup);
-    if (Buffer.byteLength(source) > maxSource) throw new Error('limit.source');
-    const args = ['ide', mode];
+    if (!project && Buffer.byteLength(source) > maxSource) throw new Error('limit.source');
+    const disk = mode === 'workspace';
+    const args = disk ? ['project'] : ['ide'];
+    if (disk) {
+      if (!path.isAbsolute(argument.dir)) throw new Error('Choose an absolute project folder.');
+      args.push(path.join(argument.dir, 'qwain.toml'));
+      if (argument.name) args.push('--entry', argument.name);
+      args.push(argument.list ? '--list' : '--sources', '--json');
+    } else if (project) {
+      args.push('project');
+      source = frame(project);
+      if (mode === 'impact') {
+        args.push('--impact', argument.id);
+        if (argument.param) args.push('--default', argument.param);
+      } else if (mode !== 'inspect') {
+        if (!['test', 'why', 'call'].includes(mode)) throw new Error('Use single-file mode to preview a fix.');
+        args.push(mode, project.path);
+      }
+    } else args.push(mode);
     if (mode === 'call') {
       if (!argument || /[\r\n\0]/.test(argument) || Buffer.byteLength(argument) > 4096) throw new Error('why.query');
       source = argument + '\n' + source;
-    } else if (argument !== undefined) {
+    } else if (!disk && mode !== 'impact' && argument !== undefined) {
       if (!Number.isSafeInteger(argument) || argument < 1) throw new Error('example.unknown');
       args.push(String(argument));
     }
     const child = execFile(file, args, {
       cwd: __dirname, windowsHide: true, shell: false, signal, encoding: 'utf8',
-      timeout: mode === 'inspect' ? 6000 : 30000, maxBuffer: 4 * 1024 * 1024
+      timeout: ['inspect', 'impact', 'workspace'].includes(mode) ? 6000 : 30000,
+      maxBuffer: (disk ? 16 : 4) * 1024 * 1024
     }, (error, stdout) => {
       if (error?.name === 'AbortError') return reject(error);
       if (error?.killed || error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
         return reject(new Error('The Qwain request exceeded the time or output limit.'));
       }
       let reply;
-      try { reply = parse(stdout); } catch { /* Older builds may print usage. */ }
-      const schema = ['why', 'call'].includes(mode) ? 'qwain.why.graph.v1' : 'qwain.ide.v1';
-      if (reply?.schema === 'qwain.ide.v1' && typeof reply.error === 'string') {
+      try { reply = disk ? JSON.parse(stdout) : parse(stdout); } catch { /* Older builds may print usage. */ }
+      const schema = disk ? (argument.list ? 'qwain.manifest.v1' : 'qwain.workspace.v1') :
+        project && ['inspect', 'impact'].includes(mode) ? 'qwain.project.v1' :
+        ['why', 'call'].includes(mode) ? 'qwain.why.graph.v1' : 'qwain.ide.v1';
+      if (['qwain.ide.v1', 'qwain.project.v1'].includes(reply?.schema) && typeof reply.error === 'string') {
         return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix }));
       }
       if (error || reply?.schema !== schema) {
@@ -53,6 +73,233 @@ function request(file, source, mode, argument, signal) {
     child.stdin.on('error', () => {});
     child.stdin.end(source, 'utf8');
   });
+}
+
+// The process has one fixed operation and accepts only complete snapshots.
+// Keep at most one outstanding request. Cancellation retires its transport,
+// so a delayed answer can never satisfy a different request.
+function session(test = false) {
+  let child, binary, pending, idle;
+  const aborted = () => Object.assign(new Error(stale), { name: 'AbortError' });
+  function close(reason = aborted()) {
+    clearTimeout(idle);
+    const old = child;
+    child = undefined;
+    old?.kill();
+    pending?.finish(reason);
+  }
+  function start(file) {
+    const args = ['ide', 'project', 'session'];
+    if (test) args.push('--test');
+    const proc = spawn(file, args, {
+      cwd: __dirname, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']
+    });
+    binary = file;
+    child = proc;
+    const failed = () => {
+      if (child === proc) close(new Error('Qwain session ended. Check the CLI version.'));
+    };
+    proc.once('error', failed);
+    proc.once('close', failed);
+    proc.stdin.on('error', failed);
+    proc.stdout.on('error', failed);
+    proc.stdout.on('data', chunk => {
+      if (child !== proc) return;
+      if (!pending || (pending.size += chunk.length) > 4 * 1024 * 1024 + 2) {
+        return close(new Error('Qwain session output limit exceeded.'));
+      }
+      pending.chunks.push(chunk);
+      const end = chunk.indexOf(10);
+      if (end < 0) return;
+      if (end !== chunk.length - 1) return failed();
+      let reply;
+      try { reply = parse(Buffer.concat(pending.chunks).toString('utf8')); }
+      catch { return failed(); }
+      if (reply?.schema === 'qwain.project.v1' && typeof reply.error === 'string') {
+        pending.finish(Object.assign(new Error(reply.error), { core: true }));
+      } else if (reply?.schema === (test ? 'qwain.project.tests.v1' : 'qwain.project.v1')) {
+        pending.finish(null, reply);
+      } else return failed();
+      idle = setTimeout(close, 120000);
+      idle.unref();
+    });
+  }
+  function send(file, group) {
+    return new Promise((resolve, reject) => {
+      const signal = group.controller.signal;
+      if (signal.aborted) throw aborted();
+      if (!validPath(file)) throw new Error(setup);
+      const data = frame(group);
+      if (pending || file !== binary) close();
+      clearTimeout(idle);
+      if (!child) start(file);
+      const stop = () => close();
+      const timer = setTimeout(() => close(new Error('Qwain session timed out.')), test ? 30000 : 6000);
+      pending = { size: 0, chunks: [], finish(error, reply) {
+        pending = undefined;
+        clearTimeout(timer);
+        signal.removeEventListener('abort', stop);
+        if (error) reject(error);
+        else resolve(reply);
+      }};
+      signal.addEventListener('abort', stop, { once: true });
+      child.stdin.write(Buffer.byteLength(data) + '\n' + data);
+    });
+  }
+  return { send, close };
+}
+
+function projectSession() {
+  const index = session(), tests = session(true);
+  return { index, tests, dispose() { index.close(); tests.close(); } };
+}
+
+// An explicit entry URI limits the project to open Qwain buffers in its tree.
+// The host only maps returned module names back to those original URI strings.
+function projectPath(entry, uri) {
+  if (!entry || !uri) return;
+  try {
+    const base = new URL(entry), doc = new URL(uri);
+    if (base.protocol !== 'file:' || doc.protocol !== 'file:' || base.host !== doc.host ||
+        doc.search || doc.hash || base.search || base.hash) return;
+    const root = base.pathname.slice(0, base.pathname.lastIndexOf('/') + 1);
+    if (!doc.pathname.startsWith(root)) return;
+    const relative = decodeURIComponent(doc.pathname.slice(root.length));
+    if (/^(?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?$/.test(relative)) return relative;
+  } catch { /* not a project URI */ }
+}
+
+function openProject(entry, documents) {
+  const members = new Map(), controller = new AbortController();
+  for (const { uri, text } of documents) {
+    const path = projectPath(entry, uri);
+    if (path) members.set(uri, { uri, path, text });
+  }
+  return { entry, members, controller };
+}
+
+// The CLI owns manifest parsing and path checks. Only the files it returns
+// enter the frame. An open buffer wins even when its contents are empty.
+function diskProject(dir, name, uriFor, documents) {
+  const root = uriFor('qwain.toml');
+  const group = openProject(root, documents);
+  group.buffers = group.members;
+  const overlays = new Map(Array.from(group.members.values(), m => [m.path, m]));
+  group.load = async file => {
+    const snapshot = await request(file, '', 'workspace', { dir, name }, group.controller.signal);
+    if (group.controller.signal.aborted) throw new Error(stale);
+    const members = new Map();
+    for (const { path, source } of snapshot.files) {
+      if (typeof path !== 'string' || !/^(?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?$/.test(path)) {
+        throw new Error(stale);
+      }
+      const member = overlays.get(path) || { uri: uriFor(path), path, text: source };
+      if (projectPath(root, member.uri) !== path || members.has(member.uri)) throw new Error(stale);
+      members.set(member.uri, member);
+      if (snapshot.entry === path) group.entry = member.uri;
+    }
+    if (!members.has(group.entry)) throw new Error(stale);
+    group.members = members;
+    group.entries = snapshot.entries;
+  };
+  return group;
+}
+
+function frame({ entry, members }) {
+  if (!members.has(entry)) throw new Error('Open the Qwain project entry file first.');
+  if (members.size > 32) throw new Error('limit.modules');
+  const encode = ({ path, text }) => {
+    if (typeof text !== 'string' || Buffer.byteLength(text) > maxSource) throw new Error('limit.source');
+    return path + ' ' + Buffer.byteLength(text) + '\n' + text;
+  };
+  return encode(members.get(entry)) + Array.from(members.values(), m => m.uri === entry ? '' : encode(m)).join('');
+}
+
+function linkProject(group, report) {
+  const byPath = new Map(Array.from(group.members.values(), m => [m.path, m]));
+  const modules = new Map(), indices = new Map();
+  for (const index of report.files) {
+    const member = byPath.get(index.path);
+    if (!member || modules.has(index.module)) throw new Error(stale);
+    const { uri, text } = member;
+    index.project = { ...group, path: member.path, modules };
+    indices.set(uri, index);
+    const globals = new Map();
+    for (const s of symbols(index, text)) {
+      if (!['function', 'type'].includes(s.kind)) continue;
+      for (const use of s.uses) use.uri = uri;
+      s.imported = index.imports.some(i => i.name === s.name);
+      if (s.imported) continue;
+      const fn = index.functions.find(f => f.name === s.name);
+      const signature = fn ? s.name + '(' + fn.params.map(([n,t]) => n + ': ' + t).join(', ') +
+        ') -> ' + fn.result : 'type ' + s.name;
+      s.linked = { ...s, uses: [...s.uses], fn, label: signature + '\n' + index.path + ':' + s.owner };
+      globals.set(s.name, s.linked);
+    }
+    modules.set(index.module, { uri, globals });
+  }
+  for (const [uri, index] of indices) {
+    const local = symbols(index, group.members.get(uri).text);
+    for (const item of index.imports) {
+      const symbol = local.find(s => s.imported && s.name === item.name);
+      const target = modules.get(item.module)?.globals.get(item.name);
+      if (!symbol || !target || target.kind !== symbol.kind) continue;
+      symbol.linked = target;
+      target.uses.push(...symbol.uses);
+    }
+  }
+  return indices;
+}
+
+async function inspectProject(file, group, uri, signal) {
+  const member = (group.buffers || group.members).get(uri);
+  group.analysis ??= (async () => {
+    if (group.load) await group.load(file);
+    const report = group.session ? await group.session.index.send(file, group) :
+      await request(file, '', 'inspect', undefined, group.controller.signal, group);
+    if (group.controller.signal.aborted) throw new Error(stale);
+    return linkProject(group, report);
+  })();
+  let indices;
+  try {
+    indices = await group.analysis;
+  } catch (e) {
+    if (group.buffers && group.members !== group.buffers && !group.members.has(uri)) {
+      return request(file, member.text, 'inspect', undefined, signal);
+    }
+    if (!e.core || !group.members.has(group.entry)) throw e;
+    // The parser prefixes a failing dependency with each import line and path.
+    let path = group.members.get(group.entry).path, message = e.message, match;
+    while ((match = /^\d+ ([\w/]+\.qw(?:ain)?):(.+)$/s.exec(message))) {
+      [, path, message] = match;
+    }
+    throw Object.assign(new Error(path === member.path ? message :
+      'project.blocked Check ' + path + ' · ' + message), { core: true });
+  }
+  // An unrelated open file is still a single document.
+  return indices.get(uri) || request(file, member.text, 'inspect', undefined, signal);
+}
+
+function projectRun(file, index, mode, arg, signal) {
+  if (mode === 'inspect') return Promise.resolve(index);
+  return request(file, '', mode, arg, signal, index.project);
+}
+
+function projectHover(index, source, position) {
+  if (!index?.project) return;
+  const hit = symbolAt(index, source, position);
+  if (hit?.symbol.label) return { range: hit.range, label: hit.symbol.label };
+}
+
+async function recheck(file, index, text, signal) {
+  const { entry, members, path } = index.project;
+  const next = new Map(members);
+  const member = [...members.values()].find(m => m.path === path);
+  next.set(member.uri, { ...member, text });
+  const result = await request(file, '', 'inspect', undefined, signal, { entry, members: next });
+  const checked = result.files.find(f => f.path === path);
+  if (!checked || !result.complete) throw new Error('Cannot verify all uses in the project.');
+  return checked;
 }
 
 function snapshot(doc) {
@@ -128,7 +375,8 @@ function symbolAt(index, source, pos) {
   for (const symbol of symbols(index, source)) {
     const use = symbol.uses.find(({ range: { start, end } }) =>
       start.line === pos.line && start.character <= pos.character && pos.character < end.character);
-    if (use) return { symbol, range: use.range, canRename: symbol.rename && index.fullyTyped && !index.diagnostics.length };
+    if (use) return { symbol: symbol.linked || symbol, range: use.range,
+      canRename: symbol.rename && index.fullyTyped && !index.diagnostics.length };
   }
 }
 
@@ -166,7 +414,8 @@ async function rename(file, source, index, hit, name, signal) {
     edits.push({ range, newText });
   }
   next += source.slice(cursor);
-  const checked = await request(file, next, 'inspect', undefined, signal);
+  const checked = index.project ? await recheck(file, index, next, signal) :
+    await request(file, next, 'inspect', undefined, signal);
   const rebound = symbols(checked, next).find(item => item.name === name && item.kind === s.kind && item.owner === s.owner);
   if (!checked.fullyTyped || checked.diagnostics.length || rebound?.uses.length !== edits.length) {
     throw new Error('Cannot verify all uses of this name.');
@@ -252,4 +501,5 @@ function explainError(message) {
 }
 
 module.exports = { request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
+  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, projectHover,
   fieldEdit, originAt, point, symbols, symbolAt, rename };

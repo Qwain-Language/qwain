@@ -22,29 +22,27 @@ fn fix_json(fix: &FieldFix) -> String {
     )
 }
 
-fn inspect(script: &Script, source: &str) -> String {
+pub(super) fn inspect(
+    script: &Script,
+    info: &[qwain_core::script::project::FunctionInfo<'_>],
+    project: bool,
+) -> String {
+    let source = script.source();
     let mut diagnostics = std::collections::BTreeSet::new();
     let mut checked = std::collections::BTreeSet::new();
     let mut bindings = std::collections::BTreeMap::new();
-    let functions = join(script.declarations(), |decl| {
+    let functions = join(info, |f| {
+        let decl = &f.declaration;
         let binding = |name: &str, ty: &str| format!(r#"[{},{}]"#, quoted(name), quoted(ty));
-        let params = join(decl.parameters, |(name, ty)| binding(name, ty));
-        let plan = if decl.name == "main" {
-            script.typed_entry()
-        } else {
-            script.typed(decl.name)
-        };
-        let slots = match plan {
-            Ok(plan) => {
+        let params = join(&decl.parameters, |(name, ty)| binding(name, ty));
+        let slots = match &f.slots {
+            Ok(slots) => {
                 checked.insert(decl.line);
                 bindings.insert(
                     decl.line,
-                    plan.slots().iter().map(|s| s.name.clone()).collect(),
+                    slots.iter().map(|(name, _)| name.clone()).collect(),
                 );
-                join(plan.slots(), |s| match &s.declared {
-                    Some(ty) => binding(&s.name, ty),
-                    None => binding(&s.name, &s.ty.to_string()),
-                })
+                join(slots, |(name, ty)| binding(name, ty))
             }
             Err(message) => {
                 // Unsupported lowering is not evidence that a script is invalid.
@@ -73,8 +71,31 @@ fn inspect(script: &Script, source: &str) -> String {
                 String::new()
             }
         };
+        let links = if project {
+            let calls = join(&f.calls, |(to, omitted)| {
+                format!(
+                    r#"{{"to":{},"omitted":[{}]}}"#,
+                    quoted(to),
+                    join(omitted, |p| quoted(p))
+                )
+            });
+            let defaults = join(&f.defaults, |p| quoted(p));
+            let unavailable = f
+                .slots
+                .as_ref()
+                .err()
+                .map(|s| quoted(s))
+                .unwrap_or_else(|| "null".into());
+            format!(
+                r#","id":{},"public":{},"defaults":[{defaults}],"calls":[{calls}],"unavailable":{unavailable}"#,
+                quoted(&f.id),
+                f.public
+            )
+        } else {
+            String::new()
+        };
         format!(
-            r#"{{"name":{},"line":{},"params":[{}],"result":{},"slots":[{}],"examples":[{}]}}"#,
+            r#"{{"name":{},"line":{},"params":[{}],"result":{},"slots":[{}],"examples":[{}]{links}}}"#,
             quoted(decl.name),
             decl.line,
             params,
@@ -113,6 +134,7 @@ fn inspect(script: &Script, source: &str) -> String {
     });
     let fix = diagnostics
         .first()
+        .filter(|_| !project)
         .and_then(|d| field_fix(source, d))
         .map_or_else(String::new, |edit| fix_json(&edit));
     format!(
@@ -180,8 +202,17 @@ fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String>
             *correction = field_fix(source, error);
         }
     })?;
+    execute(&script, mode, line, query)
+}
+
+pub(super) fn execute(
+    script: &Script,
+    mode: &str,
+    line: Option<usize>,
+    query: &str,
+) -> Result<String> {
     let fields = match mode {
-        "inspect" => inspect(&script, source),
+        "inspect" => inspect(script, &script.function_info(), false),
         "test" => {
             let rows = match line {
                 Some(n) => vec![script.test_example(n)?],
@@ -197,13 +228,18 @@ fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String>
         }
         "why" => return graph_json(&script.why_example(line.ok_or(USAGE)?)?, None),
         "call" => return graph_json(&script.why_graph(query.trim_end_matches('\r'))?, None),
-        "fixes" => fixes(&script)?,
+        "fixes" => fixes(script)?,
         _ => unreachable!(),
     };
     Ok(format!(r#"{{"schema":"qwain.ide.v1",{fields}}}"#))
 }
 
 pub(super) fn run(args: &[String]) -> Result<bool> {
+    if let [cmd, rest @ ..] = args {
+        if cmd == "project" {
+            return super::project::ide(rest);
+        }
+    }
     let mut correction = None;
     match respond(args, &mut correction) {
         Ok(reply) => {

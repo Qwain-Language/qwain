@@ -144,14 +144,17 @@ pub(super) fn run(file: &str, query: &str, mut options: &[String], machine: bool
                 focus = Some(key.as_str());
                 options = rest;
             }
-            [flag, path, rest @ ..] if flag == "--module" => {
+            [flag, path, rest @ ..] if flag == "--module" || flag == "--entry" => {
                 modules.extend([flag.clone(), path.clone()]);
                 options = rest;
             }
             _ => return Err(USAGE.into()),
         }
     }
-    let (program, _) = script::load(file, &modules)?;
+    let (program, remaining) = script::load(file, &modules)?;
+    if !remaining.is_empty() {
+        return Err(USAGE.into());
+    }
     if let Some(right) = other {
         return compare(program.why_compare(query, right, focus)?, focus, machine);
     }

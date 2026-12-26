@@ -2,9 +2,9 @@
   "name": "qwain",
   "displayName": "Qwain",
   "description": "Test inline examples, trace a result with Why and review edits checked by Qwain Core.",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "main": "./src/extension.cjs",
-  "activationEvents": ["onLanguage:qwain"],
+  "activationEvents": ["onLanguage:qwain", "workspaceContains:qwain.toml"],
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
@@ -38,6 +38,11 @@
   "contributes": {
     "commands": [
       { "command": "qwain.selectCli", "category": "Qwain", "title": "Select CLI…" },
+      { "command": "qwain.useProject", "category": "Qwain", "title": "Use Active File as Project Entry" },
+      { "command": "qwain.selectEntry", "category": "Qwain", "title": "Select Project Entry…" },
+      { "command": "qwain.closeProject", "category": "Qwain", "title": "Return to Single Files" },
+      { "command": "qwain.impact", "category": "Qwain", "title": "Show Project Impact" },
+      { "command": "qwain.testProject", "category": "Qwain", "title": "Run Project Examples" },
       { "command": "qwain.test", "category": "Qwain", "title": "Run Examples" },
       { "command": "qwain.why", "category": "Qwain", "title": "Why?" },
       { "command": "qwain.fix", "category": "Qwain", "title": "Preview Fix" },

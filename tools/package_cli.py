@@ -61,6 +61,14 @@ def verify(binary, version):
         if expected not in output:
             raise SystemExit(f"Unexpected output for {args!r}: {output}")
 
+    league = ("project", "examples/league/main.qw", "--module", "examples/league/cup/round.qwain",
+              "--module", "examples/league/cup/rules.qw")
+    run(*league, "--test", expected="7/7 examples passed")
+    run("project", "examples/league", "--test", expected="7/7 examples passed")
+    run("run", "examples/league", "--entry", "history", expected="Qualified last year")
+    run("project", "examples/league", "--agent", expected='"schema":"qwain.agent.v1"')
+    run(*league, "--impact", "cup.rules.qualifies", "--default", "passing",
+        expected="main.invitation -> cup.round.current -> cup.rules.qualifies")
     run("--version", expected=f"qwain {version}")
     run("new", "hello", expected="main.qw")
     project = binary.parent / "hello"
@@ -96,18 +104,25 @@ def main():
     if args.commit:
         require_checkout(args.commit)
     host, version, binary = build()
+    package(out, args.commit, host, version, binary)
+
+
+def package(out, commit, host, version, binary):
+    """Package one already-built binary. Only build() selects the executable."""
     with TemporaryDirectory() as working:
         temp = Path(working)
         staging = temp / "bundle"
         staging.mkdir()
-        if args.commit:
-            (staging / "SOURCE_COMMIT").write_bytes((args.commit + "\n").encode("ascii"))
+        if commit:
+            (staging / "SOURCE_COMMIT").write_bytes((commit + "\n").encode("ascii"))
         for path in [binary, ROOT / "LICENSE", ROOT / "NOTICE", ROOT / "TRADEMARKS.md"]:
             shutil.copyfile(path, staging / path.name)
         for path in ("docs/quickstart.md", "docs/why.md", "examples/shop/boundary.qw",
                      "examples/shop/checkout.qw", "examples/warehouse.qw",
                      "examples/shop/edit.qw", "examples/receipts/main.qw",
-                     "examples/receipts/receipts.qw"):
+                     "examples/receipts/receipts.qw", "docs/projects.md", "examples/league/main.qw",
+                     "examples/league/history.qw", "examples/league/qwain.toml",
+                     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw"):
             (staging / path).parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / path, staging / path)
         if os.name == "posix":
@@ -123,8 +138,8 @@ def main():
         extracted = temp / "extracted"
         shutil.unpack_archive(archive, extracted)
         verify(extracted / binary.name, version)
-        if args.commit:
-            require_checkout(args.commit)
+        if commit:
+            require_checkout(commit)
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         out.mkdir(parents=True)
         shutil.copyfile(archive, out / archive.name)

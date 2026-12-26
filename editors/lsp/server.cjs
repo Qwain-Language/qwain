@@ -4,15 +4,22 @@
 // Read-only stdio adapter. Reuse the same snapshot bridge as the VS Code
 // extension. A URI identifies a buffer and is never opened as a path.
 const core = require('../vscode/src/core.cjs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
 const { stdin, stdout } = process;
 const [flag, cli, ...extra] = process.argv.slice(2);
-if (flag !== '--cli' || !core.validPath(cli) || extra.length) {
-  console.error('Usage: node server.cjs --cli ABSOLUTE_PATH_TO_QWAIN');
+const [projectFlag, dir, entryFlag, entryName] = extra;
+if (flag !== '--cli' || !core.validPath(cli) || (extra.length &&
+    (projectFlag !== '--project' || !dir || !path.isAbsolute(dir) ||
+    !(extra.length === 2 || extra.length === 4 && entryFlag === '--entry' && /^[a-zA-Z0-9_-]+$/.test(entryName))))) {
+  console.error('Usage: node server.cjs --cli ABSOLUTE_PATH_TO_QWAIN [--project ABSOLUTE_DIR [--entry NAME]]');
   process.exit(2);
 }
 
 const docs = new Map(), pending = new Map();
-let phase = 'start';
+const session = core.projectSession();
+const uriFor = name => pathToFileURL(path.join(dir, name)).href;
+let phase = 'start', entry, project;
 function send(message) {
   const body = JSON.stringify({ jsonrpc: '2.0', ...message });
   stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body);
@@ -49,7 +56,8 @@ function invalidate(uri) {
 }
 function inspect(doc) {
   clearTimeout(doc.timer);
-  doc.analysis ??= core.request(cli, doc.text, 'inspect', undefined, doc.controller.signal).then(index => {
+  doc.analysis ??= (doc.group ? core.inspectProject(cli, doc.group, doc.uri, doc.controller.signal) :
+    core.request(cli, doc.text, 'inspect', undefined, doc.controller.signal)).then(index => {
     if (docs.get(doc.uri) !== doc) return;
     doc.addition = core.fieldEdit(doc.text, index.fieldFix);
     publish(doc, index.diagnostics);
@@ -59,9 +67,33 @@ function inspect(doc) {
     if (e.core && e.fieldFix) {
       try { doc.addition = core.fieldEdit(doc.text, e.fieldFix); } catch { /* diagnostic only */ }
     }
-    publish(doc, [e.core ? e.message : 'ide.unavailable Check the Qwain executable and the ide protocol.']);
+    publish(doc, [e.core || e.message === 'limit.source' ? e.message : 'ide.unavailable Check the Qwain executable and the ide protocol.']);
   });
   return doc.analysis;
+}
+// A change to any member retires all pending lookups on that snapshot.
+function regroup(delay) {
+  project?.controller.abort();
+  const members = [...docs.values()].filter(doc => core.projectPath(entry, doc.uri));
+  project = dir ? core.diskProject(dir, entryName, uriFor, members) :
+    docs.has(entry) ? core.openProject(entry, members) : undefined;
+  if (project && members.length) project.session = session;
+  else session.dispose();
+  for (const old of members) {
+    invalidate(old.uri);
+    const doc = { uri: old.uri, version: old.version, text: old.text, lines: old.lines,
+      controller: new AbortController(), group: project };
+    docs.set(doc.uri, doc);
+    schedule(doc, delay);
+  }
+}
+function schedule(doc, delay) {
+  if (doc.text == null) {
+    doc.analysis = Promise.resolve(undefined);
+    publish(doc, ['limit.source']);
+  } else {
+    doc.timer = setTimeout(() => inspect(doc), delay);
+  }
 }
 function update(uri, version, text, delay) {
   if (typeof uri !== 'string' || typeof text !== 'string' || !Number.isSafeInteger(version)) return;
@@ -71,15 +103,11 @@ function update(uri, version, text, delay) {
   }
   invalidate(uri);
   const large = Buffer.byteLength(text) > core.maxSource;
-  const doc = { uri, version, text: large ? '' : text, lines: large ? [''] : text.split(/\r?\n/),
+  const doc = { uri, version, text: large ? null : text, lines: large ? [''] : text.split(/\r?\n/),
     controller: new AbortController() };
   docs.set(uri, doc);
-  if (large) {
-    doc.analysis = Promise.resolve(undefined);
-    publish(doc, ['limit.source']);
-  } else {
-    doc.timer = setTimeout(() => inspect(doc), delay);
-  }
+  if (core.projectPath(entry, uri)) regroup(delay);
+  else schedule(doc, delay);
 }
 
 function actions(doc, params) {
@@ -99,7 +127,7 @@ const methods = ['hover', 'definition', 'codeAction', 'references', 'prepareRena
 async function lookup(doc, index, params, method) {
   if (method === 'textDocument/codeAction') return actions(doc, params);
   if (method === 'textDocument/documentSymbol') {
-    return core.symbols(index, doc.text).map(s => ({
+    return core.symbols(index, doc.text).filter(s => !s.imported).map(s => ({
       name: s.name, kind: s.kind === 'function' ? 12 : s.kind === 'type' ? 23 : 13,
       location: { uri: doc.uri, range: s.uses[0].range }
     }));
@@ -107,10 +135,11 @@ async function lookup(doc, index, params, method) {
   const pos = params.position;
   if (!index || !Number.isInteger(pos?.line) || !Number.isInteger(pos.character)) return null;
   const hit = core.symbolAt(index, doc.text, pos);
-  if (method === 'textDocument/definition') return hit ? { uri: doc.uri, range: hit.symbol.uses[0].range } : null;
+  const location = use => ({ uri: use.uri || doc.uri, range: use.range });
+  if (method === 'textDocument/definition') return hit ? location(hit.symbol.uses[0]) : null;
   if (method === 'textDocument/references') {
     return hit ? hit.symbol.uses.slice(params.context?.includeDeclaration ? 0 : 1)
-      .map(use => ({ uri: doc.uri, range: use.range })) : [];
+      .map(location) : [];
   }
   if (method === 'textDocument/prepareRename') return hit?.canRename ? hit.range : null;
   if (method === 'textDocument/rename') {
@@ -128,6 +157,8 @@ async function lookup(doc, index, params, method) {
     const offset = doc.text.split('\n', pos.line).reduce((n, row) => n + row.length + 1, pos.character);
     const origin = core.originAt(index, doc.text, offset);
     if (origin) return { contents: { kind: 'plaintext', value: origin.label }, range: origin.range };
+    const info = core.projectHover(index, doc.text, pos);
+    if (info) return { contents: { kind: 'plaintext', value: info.label }, range: info.range };
   }
   for (const match of line.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {
     const [word] = match, start = match.index, end = start + word.length;
@@ -144,12 +175,20 @@ function handle(packet) {
   const { id, method, params } = packet;
   const request = id !== undefined;
   if (method === 'exit' && !request) {
+    project?.controller.abort();
+    session.dispose();
     for (const uri of docs.keys()) invalidate(uri);
     process.exitCode = phase === 'stopped' ? 0 : 1;
     stdin.destroy();
     return;
   }
   if (phase === 'start' && method === 'initialize' && request) {
+    const root = params?.initializationOptions?.qwainEntry;
+    if (root !== undefined && (typeof root !== 'string' || !core.projectPath(root, root))) {
+      return error(id, -32602, 'qwainEntry must be a Qwain file URI');
+    }
+    if (dir && root) return error(id, -32602, 'Choose --project or qwainEntry');
+    entry = dir ? uriFor('qwain.toml') : root;
     phase = 'ready';
     return reply(id, { capabilities: {
       textDocumentSync: { openClose: true, change: 1 }, positionEncoding: 'utf-16',
@@ -163,6 +202,8 @@ function handle(packet) {
   }
   if (method === 'shutdown' && request) {
     phase = 'stopped';
+    project?.controller.abort();
+    session.dispose();
     for (const uri of docs.keys()) invalidate(uri);
     return reply(id, null);
   }
@@ -170,6 +211,10 @@ function handle(packet) {
   const doc = docs.get(uri);
   if (!request) {
     switch (method) {
+      case 'workspace/didChangeWatchedFiles':
+        // Client paths are only invalidation hints. Always reload the configured root.
+        if (dir) regroup(150);
+        break;
       case 'textDocument/didOpen':
         if (file?.languageId === 'qwain') update(uri, file.version, file.text, 0);
         break;
@@ -181,11 +226,13 @@ function handle(packet) {
         else {
           invalidate(uri);
           publish(doc, ['ide.full_sync The editor must send the complete document.']);
+          if (core.projectPath(entry, uri)) regroup(0);
         }
         break;
       }
       case 'textDocument/didClose':
         if (doc) { invalidate(uri); publish(doc, []); }
+        if (doc && core.projectPath(entry, uri)) regroup(0);
         break;
       case '$/cancelRequest':
         if (pending.delete(params?.id)) error(params.id, -32800, 'Request cancelled');
@@ -243,4 +290,4 @@ stdin.on('data', chunk => {
     console.error('Invalid Qwain LSP message');
   }
 });
-stdin.on('close', () => { for (const uri of docs.keys()) invalidate(uri); });
+stdin.on('close', () => { session.dispose(); for (const uri of docs.keys()) invalidate(uri); });

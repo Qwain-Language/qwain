@@ -8,16 +8,26 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub(super) const USAGE: &str = r#"Getting started
   qwain demo [--out NEW_DIR]           Review one change to a checkout rule.
-  qwain new DIR                        Create a small program in a new directory.
-  qwain run [FILE] [--typed]           Run main.qw or main.qwain by default.
-  qwain test [FILE] [--typed]          Run the examples in a program.
-  qwain check [FILE]                   Check a program without running it.
+  qwain new DIR [--project]            Add --project to create qwain.toml.
+  qwain run [FILE|DIR] [--entry NAME] [--typed]    Use qwain.toml or a main file.
+  qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
+  qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
+  qwain why [DIR] 'FUNCTION(ARGS)' [--entry NAME] [--graph] [--json]
   qwain why [FILE] 'CALL' [vs 'CALL'] [--graph] [--focus NAME] [--module PATH]... [--json]
   qwain why [FILE] 'FUNCTION(ARGS)' --review NEW_DIR
   qwain why FILE --rank [--probe] [--out NEW_DIR] [--json]
 
 Execution
+  qwain project [DIR] [--entry NAME] [--impact MODULE.FUNCTION [--default PARAM]] [--json]
+  qwain project [DIR] [--entry NAME] --test [--session] [--json]
+  qwain ide project session [--test]    Read length-prefixed snapshots from stdin.
+  qwain project [DIR] --list [--json]  Show declared entries, modules and agent access.
+  qwain project [DIR] --agent         Export only the sources listed in agent.read.
+  qwain project [DIR] [--entry NAME] --sources   Read local editor sources, including private modules.
+  qwain project FILE [--module PATH]... [--impact MODULE.FUNCTION [--default PARAM]] [--json]
+  qwain project FILE [--module PATH]... --test [--json]
+  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH]   Read a project from stdin.
   qwain ide inspect|test [LINE]|why LINE|call|fixes   Read one editor snapshot from stdin.
   qwain run FILE [--typed] [--module PATH]... [--allow-read PATH] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
@@ -64,6 +74,9 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
 }
 
 pub(super) fn entry() -> Result<&'static str> {
+    if super::manifest::present() {
+        return Ok(super::manifest::NAME);
+    }
     match (
         Path::new("main.qw").is_file(),
         Path::new("main.qwain").is_file(),
@@ -88,25 +101,41 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 	return runtime.out.write("{message}\n")
 "#;
 
-fn write_new(dir: &str, name: &str, content: &str) -> Result<()> {
+fn write_new(dir: &str, files: Vec<(String, &str)>) -> Result<()> {
     let path = Path::new(dir);
-    save(path, vec![(name.to_owned(), content)]).map_err(|error| {
+    let names: Vec<_> = files.iter().map(|(name, _)| path.join(name)).collect();
+    save(path, files).map_err(|error| {
         if error.kind() == io::ErrorKind::AlreadyExists {
             format!("Directory {dir:?} already exists. Choose a new directory.")
         } else {
             format!("Cannot create {dir:?}: {error}")
         }
     })?;
-    println!("Created {}", path.join(name).display());
+    for name in names {
+        println!("Created {}", name.display());
+    }
     Ok(())
 }
 
 pub(super) fn new_project(args: &[String]) -> Result<bool> {
     let dir = match args {
-        [dir] if !dir.is_empty() && !dir.starts_with('-') => dir,
-        _ => return Err("Usage: qwain new DIR".into()),
+        [dir, rest @ ..]
+            if !dir.is_empty()
+                && !dir.starts_with('-')
+                && (rest.is_empty() || rest == ["--project"]) =>
+        {
+            dir
+        }
+        _ => return Err("Usage: qwain new DIR [--project]".into()),
     };
-    write_new(dir, "main.qw", HELLO)?;
+    let mut files = vec![("main.qw".into(), HELLO)];
+    if args.len() == 2 {
+        files.push((
+            super::manifest::NAME.into(),
+            "[project]\nentry = \"main.qw\"\nmodules = []\n\n[agent]\nread = []\n",
+        ));
+    }
+    write_new(dir, files)?;
     println!("In the new directory, try qwain run and qwain test.");
     Ok(true)
 }
@@ -188,7 +217,7 @@ pub(super) fn demo(args: &[String]) -> Result<bool> {
     let passed = rows.iter().filter(|row| row.passed()).count();
     println!("{passed}/{} examples passed", rows.len());
     if let Some(dir) = out {
-        write_new(dir, name, source)?;
+        write_new(dir, vec![(name.into(), source)])?;
     } else {
         println!("To keep the next review, run qwain demo --out review.");
     }

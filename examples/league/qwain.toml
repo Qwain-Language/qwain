@@ -1,0 +1,12 @@
+[project]
+entry = "main.qw"
+modules = [
+    "cup/round.qwain",
+    "cup/rules.qw",
+]
+
+[entries]
+history = "history.qw"
+
+[agent]
+read = ["cup/rules.qw"]

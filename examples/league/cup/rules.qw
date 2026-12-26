@@ -1,0 +1,9 @@
+pub type Player:
+	score: int
+
+pub fn qualifies(player: Player, passing: int = 70) -> bool:
+	examples:
+		Player(score: 70) => true
+		(Player(score: 70), 75) => false
+
+	return player.score >= passing

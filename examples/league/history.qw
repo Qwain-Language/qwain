@@ -1,0 +1,14 @@
+import cup.rules.Player
+import cup.round.previous
+
+fn outcome(score: int) -> str:
+	examples:
+		70 => "Qualified last year"
+		69 => "Below last year's threshold"
+
+	if previous(Player(score:)):
+		return "Qualified last year"
+	return "Below last year's threshold"
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	return runtime.out.write(outcome(70))

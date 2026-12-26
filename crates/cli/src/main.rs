@@ -5,6 +5,8 @@ mod compare;
 mod diagnose;
 mod examples;
 mod ide;
+mod manifest;
+mod project;
 mod question;
 mod script;
 mod session;
@@ -51,11 +53,19 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "demo" => return start::demo(rest),
         "why" => return why::run(rest),
         "ide" => return ide::run(rest),
+        "project" => return project::run(rest),
         "compare" => return compare::files(rest),
         "session" => return session::run(rest),
         _ => {}
     }
     let (file, options) = match rest {
+        [flag, ..]
+            if matches!(cmd.as_str(), "run" | "check" | "test")
+                && flag.starts_with("--")
+                && manifest::present() =>
+        {
+            (manifest::NAME, rest)
+        }
         [] if matches!(cmd.as_str(), "run" | "test" | "check") => (start::entry()?, rest),
         [flag] if flag == "--json" && cmd == "test" => (start::entry()?, rest),
         [flag] if flag == "--typed" && matches!(cmd.as_str(), "run" | "test") => {
@@ -75,6 +85,11 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
     }
     if cmd == "run" {
         return script::run(file, options);
+    }
+    if matches!(cmd.as_str(), "check" | "test") {
+        if let Some(root) = manifest::root(file) {
+            return project::check(root, cmd, options);
+        }
     }
     if cmd == "test" && options == ["--json"] {
         return examples::run(file);

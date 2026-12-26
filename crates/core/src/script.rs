@@ -16,6 +16,7 @@ mod expr;
 mod modules;
 mod parse;
 mod predicate;
+pub mod project;
 mod question;
 mod targets;
 pub mod typed;
@@ -183,9 +184,10 @@ struct Vm<'a> {
     host: Option<&'a mut Reader<'a>>,
     in_main: bool,
     trace: Option<Box<why::Recorder>>,
+    dependencies: Option<project::Dependencies>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Param {
     name: String,
     ty: String,
@@ -207,7 +209,7 @@ struct Function {
     exported: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct Example {
     line: usize,
     receiver: Option<Expr>,
@@ -333,27 +335,39 @@ impl Script {
                     if line.is_some_and(|n| n != case.line) {
                         continue;
                     }
-                    let mut vm = Vm::new(self, &[], None);
-                    vm.line = case.line;
-                    let row = vm
-                        .example(f, case)
-                        .map_err(|e| format!("{} {} {e}", vm.location(self), f.name))?;
-                    if let Some(plan) = plan {
-                        let mut receiver = row.receiver.clone();
-                        let typed = match &mut receiver {
-                            Some(value) => plan.call_method(value, row.inputs.clone())?,
-                            None => plan.call(row.inputs.clone())?,
-                        };
-                        if typed != row.actual || receiver != row.actual_receiver {
-                            return Err(format!("{} typed.disagreement {}", case.line, f.name));
-                        }
-                    }
+                    let (row, _) = self.check_case(f, case, plan, false)?;
                     rows.push(row);
                 }
             }
             rows.sort_by_key(|r| r.line);
             Ok(rows)
         })
+    }
+
+    fn check_case(
+        &self,
+        f: &Function,
+        case: &Example,
+        plan: Option<&typed::TypedFunction<'_>>,
+        track: bool,
+    ) -> Result<(ExampleResult, Option<project::Dependencies>)> {
+        let mut vm = Vm::new(self, &[], None);
+        vm.line = case.line;
+        vm.dependencies = track.then(project::Dependencies::default);
+        let row = vm
+            .example(f, case)
+            .map_err(|e| format!("{} {} {e}", vm.location(self), f.name))?;
+        if let Some(plan) = plan {
+            let mut receiver = row.receiver.clone();
+            let typed = match &mut receiver {
+                Some(value) => plan.call_method(value, row.inputs.clone())?,
+                None => plan.call(row.inputs.clone())?,
+            };
+            if typed != row.actual || receiver != row.actual_receiver {
+                return Err(format!("{} typed.disagreement {}", case.line, f.name));
+            }
+        }
+        Ok((row, vm.dependencies))
     }
 
     /// Invoke a function without granting filesystem or console access.

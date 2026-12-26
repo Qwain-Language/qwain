@@ -1,4 +1,5 @@
-//! Single-document navigation. A local name is linked only if it resolves to
+//! Physical positions within a module. Imports bind at the final name of
+//! the import statement. A local name is linked only if it resolves to
 //! one typed slot and an identifiable declaration in this function.
 use super::super::Script;
 use super::records::{tokens, SourceTokens, Token};
@@ -79,6 +80,19 @@ impl Script {
                     !duplicates.contains(n)
                         && !matches!(*n, "_" | "self" | "before" | "after" | "result" | "runtime")
                 });
+                if ts.first().is_some_and(|t| t.text == "import") {
+                    if let Some(&t) = ts.last().filter(|t| self.imports.contains_key(t.text)) {
+                        let kind = if self.records.contains_key(t.text) {
+                            "type"
+                        } else {
+                            "function"
+                        };
+                        globals.insert(t.text, symbols.len());
+                        declarations.insert(t.offset);
+                        symbols.push(symbol(t, owner, kind, false));
+                    }
+                    continue;
+                }
                 let first = usize::from(ts.first().is_some_and(|t| t.text == "pub"));
                 let (Some(k), Some(name)) = (ts.get(first), ts.get(first + 1)) else {
                     continue;

@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import zipfile
 
-from package_cli import ROOT, build, require_checkout, verify
+from package_cli import ROOT, build, package, require_checkout, verify
 
 EDITOR = ROOT / "editors/vscode"
 VSCE = ROOT / "tools/vsce/node_modules/@vscode/vsce/vsce"
@@ -46,15 +46,22 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True, help="new directory for the archive and checksums")
     parser.add_argument("--commit", help="require a clean checkout of this SHA")
+    parser.add_argument("--cli-out", type=Path, help="also package this exact CLI in a standalone archive")
     args = parser.parse_args()
     out = args.out.resolve()
     if out.exists():
         parser.error("--out requires a new directory")
+    cli_out = args.cli_out.resolve() if args.cli_out else None
+    if cli_out and (cli_out.exists() or out.is_relative_to(cli_out) or cli_out.is_relative_to(out)):
+        parser.error("--cli-out needs a separate new directory")
     if args.commit:
         require_checkout(args.commit)
     if not VSCE.is_file():
         parser.error("Run npm ci --ignore-scripts in tools/vsce and editors/vscode first")
     host, cli_version, binary = build()
+    digest = hashlib.sha256(binary.read_bytes()).digest()
+    if cli_out:
+        package(cli_out, args.commit, host, cli_version, binary)
     extension = json.loads((EDITOR / "package.json").read_bytes())["version"]
     env = dict(os.environ, QWAIN_BIN=str(binary))
     subprocess.run(["node", "--test", "test/grammar.test.cjs", "test/ide.test.cjs"],
@@ -71,7 +78,9 @@ def main():
         for name in (LSP, BRIDGE, "editors/lsp/README.md", "editors/vscode/README.md",
                      "LICENSE", "NOTICE", "TRADEMARKS.md", "examples/shop/boundary.qw",
                      "examples/shop/checkout.qw", "examples/shop/edit.qw", "examples/warehouse.qw",
-                     "examples/records.qw"):
+                     "examples/records.qw", "docs/projects.md", "docs/why.md", "examples/league/main.qw",
+                     "examples/league/history.qw", "examples/league/qwain.toml",
+                     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw"):
             dest = stage / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, dest)
@@ -86,6 +95,8 @@ def main():
                                           root_dir=stage, owner="root", group="root"))
         test = tmp / "unpacked"
         shutil.unpack_archive(archive, test)
+        if hashlib.sha256((test / binary.name).read_bytes()).digest() != digest:
+            raise ValueError("CLI changed during editor packaging")
         verify(test / binary.name, cli_version)
         subprocess.run([test / binary.name, "test", "examples/records.qw", "--typed"], cwd=test, check=True)
         check_vsix(test / vsix.name)
