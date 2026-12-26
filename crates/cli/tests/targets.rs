@@ -116,3 +116,69 @@ fn a_well_typed_but_wrong_edit_remains_available_for_diagnosis() {
         .contains(r#""passed":0"#));
     assert_eq!(dir.read("app.qw"), SRC);
 }
+
+#[test]
+fn ranking_and_diagnosis_share_one_editable_root_and_reject_a_stale_snapshot() {
+    let dir = Trial::new();
+    let src="fn irrelevant(x: int) -> int:\n\treturn x\n\nfn adult(age: int) -> bool:\n\texamples:\n\t\t17 => false\n\t\t18 => true\n\t\t19 => true\n\treturn age > 18\n";
+    fs::write(dir.0.join("app.qw"), src).unwrap();
+    let map = dir.run(&["targets", "app.qw", "--json"], 0);
+    assert!(map.contains(r#""id":"e2","function":"adult""#));
+    let legacy = dir.run(&["diagnose", "app.qw", "--json"], 1);
+    assert!(!legacy.contains(r#""target":"#));
+    for args in [
+        vec!["diagnose", "app.qw", "--targets", "--json"],
+        vec!["why", "app.qw", "adult(18)", "--graph", "--json"],
+        vec![
+            "why", "app.qw", "--rank", "--probe", "--out", "snapshot", "--json",
+        ],
+    ] {
+        let data = dir.run(&args, 1);
+        assert!(data.contains(r#""target":"e2""#), "{data}");
+        if args.contains(&"--rank") {
+            assert!(data.contains(r#""schema":"qwain.why.rank.v1""#));
+            assert!(data.contains(r#""witness":"age >= 18""#));
+        }
+    }
+    assert_eq!(dir.read("snapshot/source.qw"), src);
+    let args = [
+        "replace",
+        "app.qw",
+        "e2",
+        "age >= 18",
+        "--snapshot",
+        "snapshot",
+        "--out",
+        "result",
+        "--json",
+    ];
+    dir.run(&args, 0);
+    assert_eq!(dir.read("app.qw"), src);
+    dir.run(&["test", "result/candidate.qw", "--typed"], 0);
+    fs::write(dir.0.join("app.qw"), format!("# Changed\n{src}")).unwrap();
+    assert!(dir
+        .replace("e2", "age >= 18", 2)
+        .contains("edit.stale_revision"));
+    assert!(!dir.0.join("change").exists());
+}
+
+#[test]
+fn rank_output_is_opt_in_and_never_uses_an_index_id_for_the_root() {
+    let dir = Trial::new();
+    let data = dir.run(&["why", "app.qw", "--rank", "--json"], 1);
+    assert!(data.contains(r#""target":"e1""#));
+    assert!(!data.contains(r#""target":"e2""#));
+    assert!(data.contains(r#""probes":0"#));
+    assert!(!dir.0.join("snapshot").exists());
+    for tail in [
+        vec!["--probe", "--probe"],
+        vec!["--out"],
+        vec!["--focus", "result"],
+    ] {
+        let mut args = vec!["why", "app.qw", "--rank"];
+        args.extend(tail);
+        args.push("--json");
+        let err = dir.run(&args, 2);
+        assert!(err.contains(r#""schema":"qwain.why.rank.v1","status":"error""#));
+    }
+}

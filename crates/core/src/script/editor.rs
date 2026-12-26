@@ -6,6 +6,46 @@ use super::expr::lex;
 use crate::{Operator, Site, MAX_SOURCE};
 use std::ops::Range;
 
+mod records;
+mod symbols;
+pub use records::{field_fix, FieldFix, FieldOrigin, RecordOrigin};
+pub use symbols::{Reference, Symbol};
+
+/// Source-level names and lines survive even when typed lowering is unavailable.
+pub struct Declaration<'a> {
+    pub line: usize,
+    pub name: &'a str,
+    pub parameters: Vec<(&'a str, &'a str)>,
+    pub result: &'a str,
+    pub examples: Vec<usize>,
+}
+
+impl super::Script {
+    pub fn declarations(&self) -> Vec<Declaration<'_>> {
+        let mut items: Vec<_> = self
+            .local_functions()
+            .map(|f| Declaration {
+                line: f.line,
+                name: &f.name,
+                parameters: f
+                    .params
+                    .iter()
+                    .map(|p| (p.name.as_str(), p.ty.as_str()))
+                    .collect(),
+                result: &f.result,
+                examples: f.examples.iter().map(|e| e.line).collect(),
+            })
+            .collect();
+        items.sort_by_key(|item| item.line);
+        items
+    }
+
+    /// In the same order used by nominal types in the typed plan.
+    pub fn record_names(&self) -> impl Iterator<Item = &str> {
+        self.records.keys().map(String::as_str)
+    }
+}
+
 /// Zero-based line and UTF-16 code unit offset, as used by LSP.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Position {

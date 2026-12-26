@@ -1,0 +1,159 @@
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const BOUNDARY: &str = include_str!("../../../examples/shop/boundary.qw");
+
+#[test]
+fn spread_reports_real_field_errors_and_forbids_an_accidental_override() {
+    let input = |extra: &str, ty: &str, missing: &str| {
+        format!(
+        "type Data:\n\tteam: str\n{extra}\ntype Appeal:\n\tline: int\n\tteam: {ty}\n{missing}\nfn attach(d: Data) -> int:\n\tlet appeal = Appeal(..d, +line: 7)\n\treturn appeal.line\n"
+    )
+    };
+    for (source, error) in [
+        (input("\tz: int\n", "str", ""), "10 name.unknown_field z"),
+        (input("", "int", ""), "9 typed.spread_field team"),
+        (
+            input("", "str", "\tstart: int\n"),
+            "10 typed.missing_field start",
+        ),
+    ] {
+        assert!(ide(&["inspect"], &source, 2).contains(error));
+    }
+    let valid = input("", "str", "");
+    assert!(ide(&["inspect"], &valid, 0).contains(r#""diagnostics":[]"#));
+    let conflict = input("\tline: int\n", "str", "");
+    assert!(ide(&["inspect"], &conflict, 2).contains("10 call.field_exists line"));
+    assert!(ide(&["inspect"], &conflict.replace("+line", "line"), 2)
+        .contains("10 call.spread_override line"));
+    assert!(
+        ide(&["inspect"], &valid.replace("+line", "line"), 2).contains("9 call.add_required line")
+    );
+    let reversed = conflict.replace("..d, +line: 7", "line: 7, ..d");
+    assert!(ide(&["inspect"], &reversed, 2).contains("10 call.spread_order"));
+}
+
+fn ide(args: &[&str], source: &str, code: i32) -> String {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qwain"))
+        .arg("ide")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(source.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn field_origins_follow_the_typed_constructor_and_the_original_bytes() {
+    let src = include_str!("../../../examples/records.qw")
+        .replace("\r\n", "\n")
+        .replace(
+            "Player(..person, +team, +score)",
+            "Player(\n\t\t..person, # +extra: 1\n\t\t+team, +score: score + 0)",
+        )
+        .replace('\n', "\r\n");
+    let reply = ide(&["inspect"], &src, 0);
+    for (offset, base) in src.match_indices("..person") {
+        assert!(reply.contains(&format!(
+            r#""offset":{offset},"end":{},"target":"Player","base":"person""#,
+            offset + base.len()
+        )));
+    }
+    assert_eq!(reply.matches(r#""base":"person""#).count(), 2);
+    assert!(reply.contains(r#""name":"name","kind":"copied","value":null"#));
+    assert!(reply.contains(r#""name":"team","kind":"added","value":"team""#));
+    assert!(reply.contains(r#""name":"score","kind":"added","value":"score + 0""#));
+    assert!(reply.contains(r#""name":"score","kind":"updated","value":"points""#));
+}
+
+#[test]
+fn only_a_unique_statically_valid_addition_is_offered_without_running_examples() {
+    let valid = "type Data:\n\tid: int\ntype Row:\n\tid: int\n\tline: int\n\
+        fn attach(d: Data, line: int) -> Row:\n\treturn Row(..d, line: line)\n\
+        fn never() -> int:\n\texamples:\n\t\t() => 5\n\treturn 1 // 0\n";
+    for (old, expected) in [
+        ("line: line", "line"),
+        (".line", ".line"),
+        ("line:", "line:"),
+    ] {
+        let src = valid.replace("line: line", old);
+        let out = ide(&["inspect"], &src, 2);
+        assert!(
+            out.contains(&format!(r#""original":"{expected}","replacement":"+line""#)),
+            "{out}"
+        );
+    }
+    for bad in [
+        valid.replace("type Row:", "\tline: int\ntype Row:"),
+        valid.replace("line: line", "line: 'wrong'"),
+        valid.replace("line: line", "line: unknown"),
+        valid.replace("line: line", "line: line, line: line"),
+        valid.replace("1 // 0", "unknown"),
+    ] {
+        assert!(!ide(&["inspect"], &bad, 2).contains("fieldFix"));
+    }
+}
+
+#[test]
+fn inspection_does_not_run_examples_and_selection_skips_other_cases() {
+    let source = "fn half(n: int) -> int:\n\texamples:\n\t\t2 => 1\n\t\t0 => 2\n\treturn 2 // n\n";
+    let out = ide(&["inspect"], source, 0);
+    assert!(out.contains(r#""examples":[3,4]"#));
+    assert!(out.contains(r#""params":[["n","int"]]"#));
+    assert!(ide(&["test", "3"], source, 0).contains(r#""passed":[3]"#));
+    assert!(ide(&["test"], source, 2).contains(r#""error":"#));
+    assert!(ide(&["why", "5"], source, 2).contains("example.unknown"));
+    assert!(ide(&["test", "5"], source, 2).contains("example.unknown"));
+}
+
+#[test]
+fn the_same_snapshot_drives_diagnostics_graph_and_checked_replace() {
+    let source = format!(
+        "# Тариф 🌍\r\n{}",
+        BOUNDARY.replace("\r\n", "\n").replace('\n', "\r\n")
+    );
+    assert!(
+        ide(&["test"], &source, 0).contains(r#""line":5,"inputs":[50],"expected":0,"actual":5"#)
+    );
+    let graph = ide(&["why", "5"], &source, 0);
+    assert!(graph.contains(r#""example":{"line":5,"expected":0}"#));
+    assert!(graph.contains(r#""control":[2]"#));
+    assert_eq!(graph, ide(&["call"], &format!("shipping(50)\n{source}"), 0));
+    let offset = source.find("total > 50").unwrap();
+    let fixes = ide(&["fixes"], &source, 0);
+    assert!(fixes.contains(&format!(
+        r#""offset":{offset},"original":"total > 50","replacement":"total >= 50""#
+    )));
+    let fixed = source.replace("total > 50", "total >= 50");
+    assert!(ide(&["fixes"], &fixed, 0).contains(r#""fixes":[]"#));
+}
+
+#[test]
+fn receiver_state_is_included_in_the_selected_trace_and_failure() {
+    let source = include_str!("../../../examples/warehouse.qw").replace("held: 5\n", "held: 4\n");
+    let source = source.replace("held: 5\r\n", "held: 4\r\n");
+    let trace = ide(&["why", "22"], &source, 0);
+    assert!(trace.contains(r#""status":"failed""#));
+    assert!(trace.contains(r#""expected_after":{"record":"Stock""#));
+    assert!(ide(&["test", "22"], &source, 0)
+        .contains(r#""field":"held","before":2,"expected":4,"actual":5"#));
+}
+
+#[test]
+fn bad_source_and_wrong_locations_are_structured_errors() {
+    assert!(ide(&["inspect"], "fn f() -> int:\n\treturn true\n", 2).contains("2 type.expected int"));
+    assert!(ide(&["inspect"], &" ".repeat(65537), 2).contains("limit.source"));
+    assert!(ide(&["why", "0"], BOUNDARY, 2).contains("example.unknown"));
+    assert!(ide(&["call"], "shipping(50)", 2).contains("why.query"));
+    assert!(ide(&["call"], &format!("main()\n{BOUNDARY}"), 2).contains(r#""error":"#));
+}

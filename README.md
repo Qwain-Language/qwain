@@ -11,6 +11,8 @@
   <a href="#try-it">Try it</a> &nbsp;·&nbsp;
   <a href="docs/quickstart.md">First program</a> &nbsp;·&nbsp;
   <a href="docs/why.md">Why did it cost $5?</a> &nbsp;·&nbsp;
+  <a href="editors/vscode/README.md">VS Code</a> &nbsp;·&nbsp;
+  <a href="editors/lsp/README.md">Language server</a> &nbsp;·&nbsp;
   <a href="#where-the-agent-fits">Agent edits</a> &nbsp;·&nbsp;
   <a href="#read-a-program">Programs</a> &nbsp;·&nbsp;
   <a href="#preview-notes">Preview notes</a>
@@ -43,6 +45,8 @@ Here's the [entire patch](examples/shop/edit.qw).
 Both versions pass. Would you merge it?
 
 ## Try it
+
+For a prebuilt CLI, download [preview.2 for Windows or Linux](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.2). Build the current checkout to try file-wide ranking with `why --rank`.
 
 Start at the repository root with a recent stable Rust toolchain. Cargo builds the CLI on the first run. This review runs offline, without a model.
 
@@ -142,6 +146,7 @@ Start with `inspect`. It's the only function that calls `graph.routes` directly.
 | Start with | Look for |
 | --- | --- |
 | [A warehouse](examples/warehouse.qw) | Reserving three items changes two fields. The examples check both balances and the receipt. |
+| [Player registration](examples/records.qw) | `Player(..person, +team, +score)` copies a person's details. If `Person` ever gains a `score` field, Qwain flags the conflict at `+score`. |
 | [A tournament](examples/quasimodo/tournament.qwain) | Follow an appeal from a [score sheet](examples/quasimodo/cup.txt) to the [final standings](examples/quasimodo/expected.txt). The reports are in Russian. |
 | [The standard library](std) | See how Qwain implements an aggregate in [stats.qw](std/stats.qw). |
 

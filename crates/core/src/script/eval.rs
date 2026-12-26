@@ -519,31 +519,33 @@ impl Vm<'_> {
         Ok(Value::Str(out))
     }
 
-    fn arguments(&mut self, args: &[Arg], target: Option<&str>, env: &mut Env) -> Result<Args> {
+    pub(super) fn arguments(
+        &mut self,
+        args: &[Arg],
+        target: Option<&str>,
+        env: &mut Env,
+    ) -> Result<Args> {
         let mut out = Args::new();
         for (i, arg) in args.iter().enumerate() {
             match arg {
                 Arg::Pos(e) => out.push((None, self.eval(e, env)?)),
-                Arg::Named(name, e) => out.push((Some(name.clone()), self.eval(e, env)?)),
+                Arg::Named { key, value, .. } => {
+                    out.push((Some(key.clone()), self.eval(value, env)?))
+                }
                 Arg::Spread(e) => {
-                    let Some(record) = target.and_then(|t| self.program.records.get(t)) else {
-                        return Err("call.spread_target".into());
-                    };
+                    let target = target.ok_or("call.spread_target")?;
                     if i != 0 {
                         return Err("call.spread_order".into());
                     }
-                    let Value::Record(_, fields) = self.eval(e, env)? else {
+                    let Value::Record(source, fields) = self.eval(e, env)? else {
                         return Err("type.expected_record".into());
                     };
+                    self.program.validate_spread(&source, target, &args[1..])?;
                     for (field, value) in fields {
-                        if !record.iter().any(|p| p.name == field) {
-                            return Err(format!("name.unknown_field {field}"));
-                        }
-                        // Explicit fields override their copied values, independent of order.
-                        if !args
-                            .iter()
-                            .any(|arg| matches!(arg, Arg::Named(name, _) if name == &field))
-                        {
+                        // Only an ordinary field in a same-type copy may replace a value.
+                        if !args.iter().any(
+                            |arg| matches!(arg, Arg::Named{key, add: false, ..} if key == &field),
+                        ) {
                             out.push((Some(field), value));
                         }
                     }

@@ -4,6 +4,7 @@ mod behavior;
 mod compare;
 mod diagnose;
 mod examples;
+mod ide;
 mod question;
 mod script;
 mod session;
@@ -49,6 +50,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "new" => return start::new_project(rest),
         "demo" => return start::demo(rest),
         "why" => return why::run(rest),
+        "ide" => return ide::run(rest),
         "compare" => return compare::files(rest),
         "session" => return session::run(rest),
         _ => {}

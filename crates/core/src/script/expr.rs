@@ -186,27 +186,53 @@ impl<'a> Parser<'a> {
         Ok(values)
     }
 
+    fn argument(&mut self, depth: usize, line: Option<usize>) -> Result<Arg> {
+        if self.take("..") {
+            return Ok(Arg::Spread(self.parse(LOGIC, depth)?));
+        }
+        let add = self.take("+");
+        let shorthand = !add && self.take(".");
+        let labeled = self.tokens.get(1) == Some(&":") && identifier(self.peek());
+        if !(add || shorthand || labeled) {
+            return Ok(Arg::Pos(self.parse(LOGIC, depth)?));
+        }
+        let key = self.name()?;
+        let value = if shorthand || (add && self.peek() != ":") {
+            Expr::Name(key.clone())
+        } else {
+            self.require(":")?;
+            if line.is_some() {
+                self.tuple_or_value(depth)?
+            } else if !add && matches!(self.peek(), "," | ")") {
+                Expr::Name(key.clone())
+            } else {
+                self.parse(LOGIC, depth)?
+            }
+        };
+        Ok(Arg::Named {
+            key,
+            value,
+            add,
+            line,
+        })
+    }
+
+    fn tuple_or_value(&mut self, depth: usize) -> Result<Expr> {
+        let first = self.parse(LOGIC, depth)?;
+        if self.peek() != "," {
+            return Ok(first);
+        }
+        let mut values = vec![first];
+        while self.take(",") {
+            values.push(self.parse(LOGIC, depth)?);
+        }
+        Ok(Expr::Tuple(values))
+    }
+
     fn arguments(&mut self, depth: usize) -> Result<Vec<Arg>> {
         let mut args = Vec::new();
         while !self.take(")") {
-            let arg = if self.take("..") {
-                Arg::Spread(self.parse(LOGIC, depth)?)
-            } else if self.take(".") {
-                let name = self.name()?;
-                Arg::Named(name.clone(), Expr::Name(name))
-            } else if self.tokens.get(1) == Some(&":") && identifier(self.peek()) {
-                let name = self.name()?;
-                self.require(":")?;
-                let value = if matches!(self.peek(), "," | ")") {
-                    Expr::Name(name.clone())
-                } else {
-                    self.parse(LOGIC, depth)?
-                };
-                Arg::Named(name, value)
-            } else {
-                Arg::Pos(self.parse(LOGIC, depth)?)
-            };
-            args.push(arg);
+            args.push(self.argument(depth, None)?);
             if !self.take(",") {
                 self.require(")")?;
                 break;
@@ -406,6 +432,21 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// A block entry is one constructor argument, with no trailing comma.
+pub(super) fn record_arg(text: &str, line: usize) -> Result<Arg> {
+    let tokens = lex(text, line)?;
+    let mut parser = Parser {
+        tokens: &tokens,
+        line,
+        operators: 0,
+    };
+    let arg = parser.argument(0, Some(line))?;
+    if !parser.tokens.is_empty() || matches!(arg, Arg::Pos(_)) {
+        return Err(format!("{line} syntax.field"));
+    }
+    Ok(arg)
+}
+
 /// A comma-separated return can omit its tuple's outer parentheses.
 pub(super) fn expr(text: &str, line: usize) -> Result<Expr> {
     let tokens = lex(text, line)?;
@@ -414,17 +455,7 @@ pub(super) fn expr(text: &str, line: usize) -> Result<Expr> {
         line,
         operators: 0,
     };
-    let mut value = parser.parse(LOGIC, 0)?;
-    if parser.take(",") {
-        let mut values = vec![value];
-        loop {
-            values.push(parser.parse(LOGIC, 0)?);
-            if !parser.take(",") {
-                break;
-            }
-        }
-        value = Expr::Tuple(values);
-    }
+    let value = parser.tuple_or_value(0)?;
     if !parser.tokens.is_empty() {
         return Err(parser.error("syntax.trailing"));
     }
@@ -500,7 +531,7 @@ mod tests {
     #[test]
     fn method_calls_and_named_constructors_preserve_argument_order() {
         let Expr::Call(method, args) =
-            parse("rows[i].push!(Row(..point, .team, name:, total: item.total,))")
+            parse("rows[i].push!(Row(..point, +team, +total: item.total,))")
         else {
             panic!()
         };
@@ -511,8 +542,8 @@ mod tests {
             panic!()
         };
         assert!(
-            matches!(&fields[..], [Arg::Spread(Expr::Name(point)), Arg::Named(a, Expr::Name(b)), Arg::Named(c, Expr::Name(d)), Arg::Named(e, Expr::Field(..))]
-                        if point=="point" && a=="team" && a==b && c=="name" && c==d && e=="total")
+            matches!(&fields[..], [Arg::Spread(Expr::Name(point)), Arg::Named { key: a, value: Expr::Name(b), add: true, .. }, Arg::Named { key: e, value: Expr::Field(..), add: true, .. }]
+                        if point=="point" && a=="team" && a==b && e=="total")
         );
     }
 

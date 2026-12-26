@@ -31,7 +31,7 @@ struct Address {
 /// The owner retains the original source. Public target metadata is never
 /// accepted back from the caller as input to a patch.
 pub struct ExpressionTargets<'a> {
-    script: &'a Script,
+    pub(super) script: &'a Script,
     items: Vec<ExpressionTarget>,
     unsupported: Vec<(String, String)>,
 }
@@ -84,6 +84,13 @@ impl Script {
 }
 
 impl ExpressionTargets<'_> {
+    /// Resolve a statement root, never its independently editable index.
+    pub fn root_at(&self, function: &str, line: usize) -> Option<&ExpressionTarget> {
+        self.items
+            .iter()
+            .find(|t| !t.address.index && t.function == function && t.line == line)
+    }
+
     pub fn items(&self) -> &[ExpressionTarget] {
         &self.items
     }

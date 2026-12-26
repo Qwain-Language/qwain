@@ -41,6 +41,81 @@ impl Script {
         ty
     }
 
+    // Validate the name of the source type, not just its shape. An addition
+    // asserts absence in the declaration, including defaulted/optional fields.
+    pub(super) fn validate_spread(&self, source: &str, target: &str, args: &[Arg]) -> Result<()> {
+        let source = self.resolve_alias(source);
+        let from = self.records.get(source).ok_or("type.expected_record")?;
+        let to = self.records.get(target).ok_or("call.spread_target")?;
+        for arg in args {
+            let Arg::Named { key, add, .. } = arg else {
+                return Err("call.spread_order".into());
+            };
+            let present = from.iter().any(|field| field.name == *key);
+            let code = match (*add, present) {
+                (true, true) => "call.field_exists",
+                (false, true) if source != target => "call.spread_override",
+                (false, false) => "call.add_required",
+                _ => continue,
+            };
+            return Err(arg.located(format!("{code} {key}")));
+        }
+        if source != target {
+            for field in from {
+                self.check_spread_field(field, to)?;
+            }
+            for field in to {
+                if field.default.is_none()
+                    && !from.iter().any(|p| p.name == field.name)
+                    && !args
+                        .iter()
+                        .any(|a| matches!(a, Arg::Named { key, .. } if key == &field.name))
+                {
+                    return Err(format!("typed.missing_field {}", field.name));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Looking only at the current value or the lowered Int type would lose
+    // constraints, especially inside an empty collection.
+    fn check_spread_field(&self, field: &Param, target: &[Param]) -> Result<()> {
+        let dest = target
+            .iter()
+            .find(|p| p.name == field.name)
+            .ok_or_else(|| format!("name.unknown_field {}", field.name))?;
+        if !self.same_field_type(&field.ty, &dest.ty, &mut BTreeSet::new()) {
+            return Err(format!("typed.spread_field {}", field.name));
+        }
+        Ok(())
+    }
+
+    fn same_field_type<'a>(
+        &'a self,
+        left: &'a str,
+        right: &'a str,
+        seen: &mut BTreeSet<(&'a str, &'a str)>,
+    ) -> bool {
+        let a = self.resolve_alias(left);
+        let b = self.resolve_alias(right);
+        // Type validation already checked the depth and ruled out cycles.
+        // Memoize repeated pairs instead of expanding a whole tree of aliases.
+        if a == b || !seen.insert((a, b)) {
+            return true;
+        }
+        if let (Some(x), Some(y)) = (a.strip_prefix("int in "), b.strip_prefix("int in ")) {
+            return matches!((bounds(x), bounds(y)), (Ok(lo), Ok(hi)) if lo == hi);
+        }
+        match (components(a), components(b)) {
+            (Some((k, xs)), Some((l, ys))) if k == l && xs.len() == ys.len() => xs
+                .into_iter()
+                .zip(ys)
+                .all(|(x, y)| self.same_field_type(x, y, seen)),
+            _ => false,
+        }
+    }
+
     pub(super) fn validate_type(&self, ty: &str) -> Result<()> {
         self.check_type(ty, 0, &mut BTreeSet::new())
     }

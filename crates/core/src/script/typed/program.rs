@@ -114,30 +114,12 @@ impl Lower<'_> {
         let Type::Record(id) = base.ty else {
             return Err("type.expected_record".into());
         };
-        let from = self
-            .script
-            .records
-            .values()
-            .nth(id)
-            .ok_or("typed.receiver")?;
+        let (source, from) = self.script.records.iter().nth(id).ok_or("typed.receiver")?;
         let to = &self.script.records[name];
-        if args.iter().any(|a| !matches!(a, Arg::Named(..))) {
-            return Err("call.spread_order".into());
-        }
+        self.script.validate_spread(source, name, args)?;
         let values = self.arguments(to, args, false)?;
-        let mut filled = values.iter().map(|(i, _)| *i).collect::<BTreeSet<_>>();
-        for p in from {
-            let i = to
-                .iter()
-                .position(|f| f.name == p.name)
-                .ok_or_else(|| format!("name.unknown_field {}", p.name))?;
-            if filled.insert(i)
-                && Type::declared(self.script, &p.ty)? != Type::declared(self.script, &to[i].ty)?
-            {
-                return Err(format!("typed.spread_field {}", p.name));
-            }
-        }
-        if filled.len() != to.len() {
+        // After validation, different records have disjoint explicit fields.
+        if from.len() + values.len() < to.len() {
             return Err("typed.record_default".into());
         }
         Ok((

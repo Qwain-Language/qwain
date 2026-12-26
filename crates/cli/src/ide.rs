@@ -1,0 +1,222 @@
+//! One immutable stdin snapshot per request. No source path, imports from
+//! disk, host permissions, background execution of examples or journal.
+use super::{answer::quoted, diagnose::join, examples::failure, why::graph::graph_json, USAGE};
+use qwain_core::{
+    script::{
+        editor::{field_fix, FieldFix},
+        Script,
+    },
+    MAX_SOURCE,
+};
+use std::io::{self, Read};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn fix_json(fix: &FieldFix) -> String {
+    format!(
+        r#","fieldFix":{{"line":{},"offset":{},"original":{},"replacement":{}}}"#,
+        fix.line,
+        fix.offset,
+        quoted(&fix.original),
+        quoted(&fix.replacement)
+    )
+}
+
+fn inspect(script: &Script, source: &str) -> String {
+    let mut diagnostics = std::collections::BTreeSet::new();
+    let mut checked = std::collections::BTreeSet::new();
+    let mut bindings = std::collections::BTreeMap::new();
+    let functions = join(script.declarations(), |decl| {
+        let binding = |name: &str, ty: &str| format!(r#"[{},{}]"#, quoted(name), quoted(ty));
+        let params = join(decl.parameters, |(name, ty)| binding(name, ty));
+        let plan = if decl.name == "main" {
+            script.typed_entry()
+        } else {
+            script.typed(decl.name)
+        };
+        let slots = match plan {
+            Ok(plan) => {
+                checked.insert(decl.line);
+                bindings.insert(
+                    decl.line,
+                    plan.slots().iter().map(|s| s.name.clone()).collect(),
+                );
+                join(plan.slots(), |s| match &s.declared {
+                    Some(ty) => binding(&s.name, ty),
+                    None => binding(&s.name, &s.ty.to_string()),
+                })
+            }
+            Err(message) => {
+                // Unsupported lowering is not evidence that a script is invalid.
+                if message.split_whitespace().any(|key| {
+                    matches!(
+                        key,
+                        "typed.expected"
+                            | "typed.expected_list"
+                            | "typed.comparison"
+                            | "typed.missing_return"
+                            | "typed.uninitialized"
+                            | "typed.loop_arity"
+                            | "typed.match_missing"
+                            | "typed.predicate_result"
+                            | "typed.propagation"
+                            | "typed.missing_field"
+                            | "typed.spread_field"
+                            | "call.field_exists"
+                            | "call.spread_override"
+                            | "call.add_required"
+                            | "name.unknown_field"
+                    )
+                }) {
+                    diagnostics.insert(message);
+                }
+                String::new()
+            }
+        };
+        format!(
+            r#"{{"name":{},"line":{},"params":[{}],"result":{},"slots":[{}],"examples":[{}]}}"#,
+            quoted(decl.name),
+            decl.line,
+            params,
+            quoted(decl.result),
+            slots,
+            join(&decl.examples, usize::to_string)
+        )
+    });
+    let symbols = join(script.editor_symbols(&bindings), |s| {
+        let refs = join(s.references, |r| format!(r#"[{},"{}"]"#, r.offset, r.form));
+        format!(
+            r#"{{"name":{},"kind":"{}","definition":{},"owner":{},"rename":{},"refs":[{refs}]}}"#,
+            quoted(&s.name),
+            s.kind,
+            s.definition,
+            s.owner,
+            s.rename
+        )
+    });
+    let origins = join(script.record_origins(&checked), |site| {
+        let fields = join(site.fields, |field| {
+            let value = field.value.as_deref().map_or_else(|| "null".into(), quoted);
+            format!(
+                r#"{{"name":{},"kind":"{}","value":{value}}}"#,
+                quoted(&field.name),
+                field.kind
+            )
+        });
+        format!(
+            r#"{{"offset":{},"end":{},"target":{},"base":{},"fields":[{fields}]}}"#,
+            site.offset,
+            site.end,
+            quoted(&site.target),
+            quoted(&site.base)
+        )
+    });
+    let fix = diagnostics
+        .first()
+        .and_then(|d| field_fix(source, d))
+        .map_or_else(String::new, |edit| fix_json(&edit));
+    format!(
+        r#""functions":[{functions}],"records":[{}],"diagnostics":[{}],"origins":[{origins}],"symbols":[{symbols}],"fullyTyped":{}{fix}"#,
+        join(script.record_names(), quoted),
+        join(&diagnostics, |s| quoted(s)),
+        checked.len() == script.local_function_names().count()
+    )
+}
+
+fn fixes(script: &Script) -> Result<String> {
+    let targets = script.expression_targets()?;
+    let rank = targets.rank_examples(true)?;
+    let mut edits = vec![];
+    for site in rank.sites {
+        if let (Some(id), Some(witness)) = (site.target, site.witness) {
+            let item = targets
+                .items()
+                .iter()
+                .find(|t| t.id == id)
+                .ok_or("edit.unknown")?;
+            edits.push(format!(
+                r#"{{"line":{},"offset":{},"original":{},"replacement":{}}}"#,
+                item.line,
+                item.offset,
+                quoted(&item.expression),
+                quoted(&witness)
+            ));
+        }
+    }
+    Ok(format!(
+        r#""total":{},"failures":{},"limited":{},"fixes":[{}]"#,
+        rank.total,
+        rank.failures,
+        rank.limited,
+        edits.join(",")
+    ))
+}
+
+fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String> {
+    let (mode, line) = match args {
+        [cmd] if matches!(cmd.as_str(), "inspect" | "call" | "fixes" | "test") => {
+            (cmd.as_str(), None)
+        }
+        [cmd, n] if matches!(cmd.as_str(), "test" | "why") => {
+            (cmd.as_str(), Some(n.parse::<usize>()?))
+        }
+        _ => return Err(USAGE.into()),
+    };
+    let mut input = String::new();
+    let limit = MAX_SOURCE + if mode == "call" { 4097 } else { 0 };
+    io::stdin()
+        .take(limit as u64 + 1)
+        .read_to_string(&mut input)?;
+    if input.len() > limit {
+        return Err("limit.source".into());
+    }
+    let (query, source) = if mode == "call" {
+        input.split_once('\n').ok_or("why.query")?
+    } else {
+        ("", input.as_str())
+    };
+    let script = Script::parse(source).inspect_err(|error| {
+        if mode == "inspect" {
+            *correction = field_fix(source, error);
+        }
+    })?;
+    let fields = match mode {
+        "inspect" => inspect(&script, source),
+        "test" => {
+            let rows = match line {
+                Some(n) => vec![script.test_example(n)?],
+                None => script.test()?,
+            };
+            let passed = rows.iter().filter(|r| r.passed());
+            let failed = rows.iter().filter(|r| !r.passed());
+            format!(
+                r#""passed":[{}],"failures":[{}]"#,
+                join(passed, |r| r.line.to_string()),
+                join(failed, failure)
+            )
+        }
+        "why" => return graph_json(&script.why_example(line.ok_or(USAGE)?)?, None),
+        "call" => return graph_json(&script.why_graph(query.trim_end_matches('\r'))?, None),
+        "fixes" => fixes(&script)?,
+        _ => unreachable!(),
+    };
+    Ok(format!(r#"{{"schema":"qwain.ide.v1",{fields}}}"#))
+}
+
+pub(super) fn run(args: &[String]) -> Result<bool> {
+    let mut correction = None;
+    match respond(args, &mut correction) {
+        Ok(reply) => {
+            println!("{reply}");
+            Ok(true)
+        }
+        Err(e) => {
+            println!(
+                r#"{{"schema":"qwain.ide.v1","error":{}{}}}"#,
+                quoted(&e.to_string()),
+                correction.as_ref().map_or_else(String::new, fix_json)
+            );
+            Err(e)
+        }
+    }
+}

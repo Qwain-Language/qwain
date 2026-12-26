@@ -425,12 +425,9 @@ impl Vm<'_> {
                     ..
                 }] = block.as_slice()
                 {
-                    let args = self
-                        .eval_fields(fields, env)?
-                        .into_iter()
-                        .map(|(k, v)| (Some(k), v))
-                        .collect();
-                    self.call(ty, args, None)?
+                    let target = self.program.resolve_alias(ty);
+                    let args = self.arguments(fields, Some(target), env)?;
+                    self.call(target, args, None)?
                 } else {
                     match self.nested(block, env)? {
                         Flow::Next(v) => v,

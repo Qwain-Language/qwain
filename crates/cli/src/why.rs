@@ -9,7 +9,8 @@ use super::{
 use qwain_core::script::{Explanation, Script, Value, WhyAction, WhyStep};
 use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
-mod graph;
+pub(super) mod graph;
+mod rank;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -352,12 +353,23 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
     } else {
         args
     };
-    match explain(args, machine) {
+    let ranking = matches!(args, [_, flag, ..] if flag=="--rank");
+    let result = if ranking {
+        rank::run(&args[0], &args[2..], machine)
+    } else {
+        explain(args, machine)
+    };
+    match result {
         Ok(passed) => Ok(passed),
         Err(e) => {
             if machine {
+                let schema = if ranking {
+                    "qwain.why.rank.v1"
+                } else {
+                    "qwain.why.v1"
+                };
                 println!(
-                    r#"{{"schema":"qwain.why.v1","status":"error","error":{}}}"#,
+                    r#"{{"schema":"{schema}","status":"error","error":{}}}"#,
                     quoted(&e.to_string())
                 );
             }

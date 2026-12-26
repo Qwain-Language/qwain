@@ -24,4 +24,5 @@ jobs:
       - run: cargo run --quiet --frozen -- test target/review/candidate.qw --typed
       - run: cargo run --quiet --frozen -- test examples/quasimodo/tournament.qwain --typed
       - run: cargo run --quiet --frozen -- test examples/warehouse.qw --typed
+      - run: cargo run --quiet --frozen -- test examples/records.qw --typed
       - run: cargo run --quiet --frozen -- test examples/quasimodo/repairs.qw --typed

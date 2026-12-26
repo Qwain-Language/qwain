@@ -335,22 +335,12 @@ impl Explanation {
     /// No post-hoc matching of numeric or string values is involved.
     pub fn slice(&self, focus: Option<&str>) -> Result<Vec<&WhyStep>> {
         let root = self.focus_step(focus.unwrap_or("result"))?;
-        let mut keep = std::collections::BTreeSet::new();
-        keep.insert(root.node.as_ref().ok_or("why.graph_required")?.id);
-        let mut out = vec![];
-        for step in self.steps.iter().rev() {
-            let node = step.node.as_ref().ok_or("why.graph_required")?;
-            if keep.contains(&node.id)
+        backwards(&self.steps, |step| {
+            std::ptr::eq(step, root)
                 || (focus.is_none()
                     && step.depth == 0
                     && matches!(step.action, WhyAction::After(_)))
-            {
-                out.push(step);
-                keep.extend(node.data.iter().chain(&node.control).copied());
-            }
-        }
-        out.reverse();
-        Ok(out)
+        })
     }
     fn focus_value(&self, focus: &str) -> Result<&Value> {
         if focus == "result" {
@@ -361,6 +351,23 @@ impl Explanation {
             .as_ref()
             .ok_or_else(|| "why.focus_value_omitted".into())
     }
+}
+
+pub(super) fn backwards(
+    steps: &[WhyStep],
+    root: impl Fn(&WhyStep) -> bool,
+) -> Result<Vec<&WhyStep>> {
+    let mut keep = std::collections::BTreeSet::new();
+    let mut out = vec![];
+    for step in steps.iter().rev() {
+        let node = step.node.as_ref().ok_or("why.graph_required")?;
+        if keep.contains(&node.id) || root(step) {
+            out.push(step);
+            keep.extend(node.data.iter().chain(&node.control).copied());
+        }
+    }
+    out.reverse();
+    Ok(out)
 }
 
 fn decision(step: &WhyStep) -> Option<(&'static str, usize)> {

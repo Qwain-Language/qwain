@@ -1,0 +1,31 @@
+# Qwain Language Server
+
+Open a Qwain buffer and hover over a parameter to see its type. Put the cursor on a call to a local function and ask your editor to go to its definition. A syntax or type error appears as a diagnostic on the affected line.
+
+## Run the server
+
+Use Node.js 22 or later. Set your editor's language ID to `qwain` for `.qw` and `.qwain`. Configure an [LSP](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/) client to start the following process over standard input and output. Use absolute paths to the script and a trusted CLI.
+
+```sh
+node /opt/qwain/editors/lsp/server.cjs --cli /opt/qwain/qwain
+```
+
+On Windows the executable is `qwain.exe`. Keep the unpacked directories together. The server imports the same small [CLI bridge](../vscode/src/core.cjs) used by the VS Code extension. It runs without a VS Code process or npm dependencies. The [VSIX](../vscode/README.md) already handles diagnostics directly, so use one integration per editor.
+
+The server accepts full document updates. It keeps up to 32 open buffers of up to 64 KiB each. Each analysis runs `qwain ide inspect` over stdin. The server never opens document URIs, runs program examples or applies edits. Changes cancel work on older versions. A request can still fail if a program imports local files. For now, only built-in modules are available.
+
+Try `examples/records.qw` in the bundle. Hover over `..person` in `debut` to see where each field comes from. Removing the plus before `score: 0` gives you a quick fix if Core can type check the entire corrected document. A conflict with an existing field requires a decision from the author.
+
+The server provides document symbols, definitions and references within one buffer. It can rename unambiguous locals, private functions and their parameters in a fully typed document. Renaming a parameter from `team` to `club` expands `+team` to `+team: club`. Member lookup and cross-file rename are outside this preview. The server returns a versioned `WorkspaceEdit` for a quick fix or rename. Clients should discard edits for older versions.
+
+## Build the editor kit
+
+From the repository root, install the test dependencies and packaging tool separately. Both installations use lockfiles. The packager needs Python 3, Rust and Node.js. Choose a new output directory.
+
+```sh
+npm --prefix editors/vscode ci --ignore-scripts
+npm --prefix tools/vsce ci --ignore-scripts
+python -B tools/package_editors.py --out target/editor-bundle
+```
+
+The output includes a VSIX, checksums and a platform archive containing that VSIX, the server, its CLI and sample files. Look in `build.json` for the versions and the source commit when built by GitHub Actions. The packaging test starts the server from the extracted archive and talks to it over stdio.

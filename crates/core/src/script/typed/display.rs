@@ -84,8 +84,9 @@ impl Display for TypedExpr {
             }
             Spread(name, base, args) => {
                 write!(out, "record {name}(..{base}")?;
+                let marker = if self.ty == base.ty { "" } else { "+" };
                 for (i, v) in args {
-                    write!(out, ", #{i}: {v}")?;
+                    write!(out, ", {marker}#{i}: {v}")?;
                 }
                 out.write_str(")")
             }

@@ -99,7 +99,7 @@ fn flat(line: &Line, children: &[Line]) -> Result<()> {
     }
 }
 
-/// Shared by record constructors, method returns and expected state in examples.
+/// State updates and expected state never add fields or accept a spread.
 pub(super) fn fields(lines: &[Line]) -> Result<Vec<(String, Expr)>> {
     let mut seen = BTreeSet::new();
     let mut result = Vec::new();
@@ -219,10 +219,19 @@ fn initializer(lines: &[Line]) -> Result<Block> {
     if cut(&first.text, "=>").is_some() {
         return guards(lines);
     }
-    if cut(&first.text, ":").is_some_and(|(key, _)| crate::syntax::is_name(key)) {
+    if first.text.starts_with(['.', '+'])
+        || cut(&first.text, ":").is_some_and(|(key, _)| crate::syntax::is_name(key))
+    {
+        let mut args = Vec::new();
+        for row in lines {
+            if row.depth != first.depth {
+                return Err(format!("{} syntax.indent", row.no));
+            }
+            args.push(expr::record_arg(&row.text, row.no)?);
+        }
         return Ok(vec![Statement {
             line: first.no,
-            kind: Stmt::Fields(fields(lines)?),
+            kind: Stmt::Fields(args),
         }]);
     }
     block(lines)

@@ -88,7 +88,11 @@ fn guarded_cases_do_not_prove_exhaustiveness_and_nested_cases_check_all_payloads
 fn record_spread_evaluates_once_with_explicit_overrides() {
     let source = "type Point:\n\tx: int\n\ty: int\n\
         type Pixel:\n\tx: int\n\ty: int\n\tname: str\n\
-        fn pick(p: Point) -> Pixel:\n\treturn Pixel(..p, name: 'one', y: 7)";
+        fn pick(p: Point) -> Pixel:\n\tlet shifted = Point(..p, y: 7)\n\treturn Pixel(..shifted, +name: 'one')";
+    let old = source.replace("..shifted, +name: 'one'", "..p, +name: 'one', y: 7");
+    assert!(Script::parse(&old)
+        .unwrap_err()
+        .contains("call.spread_override y"));
     let s = Script::parse(source).unwrap();
     let p = Record(
         "Point".into(),
@@ -104,6 +108,198 @@ fn record_spread_evaluates_once_with_explicit_overrides() {
     );
     assert_eq!(s.call_typed("pick", vec![p.clone()]).unwrap(), expected);
     assert_eq!(s.call("pick", vec![p]).unwrap(), expected);
+}
+
+#[test]
+fn additions_require_a_declared_new_field_and_a_single_source() {
+    let prefix = "type Data:\n\tid: int\ntype Row:\n\tid: int\n\tline: int\n\
+                  fn attach(d: Data, line: int) -> Row:\n\treturn ";
+    for (fields, code) in [
+        ("..d, line: 7", "call.add_required line"),
+        ("..d, .line", "call.add_required line"),
+        ("..d, +line, id: 2", "call.spread_override id"),
+        ("..d, +line, +id: 2", "call.field_exists id"),
+        ("..d, +line, +line", "call.duplicate_argument line"),
+        ("..d, +other: 1", "name.unknown_field other"),
+        ("..d, ..d, +line", "call.spread_order"),
+        ("id: 0, +line", "call.add_without_spread line"),
+        ("..d", "typed.missing_field line"),
+    ] {
+        let err = Script::parse(&format!("{prefix}Row({fields})")).unwrap_err();
+        assert!(err.contains(code), "{fields}: {err}");
+    }
+    let valid = format!("{prefix}Row(..d, +line)");
+    for (source, code) in [
+        (
+            valid.replace("line: int)", "n: int)"),
+            "name.unknown_variable line",
+        ),
+        (
+            valid.replace("type Row:", "\told: int\ntype Row:"),
+            "name.unknown_field old",
+        ),
+        (
+            valid.replace("type Row:", "\tline: int\ntype Row:"),
+            "call.field_exists line",
+        ),
+        (
+            valid.replace("type Row:", "\tline: Option[int]\ntype Row:"),
+            "call.field_exists line",
+        ),
+        (
+            valid.replace("type Row:", "\tline: int = 0\ntype Row:"),
+            "call.field_exists line",
+        ),
+    ] {
+        let err = Script::parse(&source).unwrap_err();
+        assert!(err.contains(code), "{source}\n{err}");
+    }
+    for malformed in ["..d, +line:", "..d, +line + 1", "+line, ..d", "..d, +.line"] {
+        assert!(Script::parse(&format!("{prefix}Row({malformed})")).is_err());
+    }
+    assert!(Script::parse("fn f(n: int) -> int:\n\treturn f(+n)")
+        .unwrap_err()
+        .contains("call.add_without_spread n"));
+}
+
+#[test]
+fn a_block_checks_the_physical_field_line_and_keeps_arithmetic_and_aliases() {
+    let src = "type Data:\n\tid: int\ntype Row:\n\tid: int\n\tline: int\ntype Alias = Row\n\
+        fn attach(line: int) -> int:\n\tlet data = Data(id: 1)\n\tlet row: Alias\n\
+        \t\t..data\n\t\t+line: line + 1\n\tlet copy: Row\n\t\t..row\n\t\tline: row.line + 1\n\treturn copy.line";
+    let script = Script::parse(src).unwrap();
+    assert_eq!(script.call("attach", vec![Int(5)]).unwrap(), Int(7));
+    assert_eq!(script.call_typed("attach", vec![Int(5)]).unwrap(), Int(7));
+    for (source, code) in [
+        (
+            src.replace("type Row:", "\tline: int\ntype Row:")
+                .replace("Data(id: 1)", "Data(id: 1, line: 42)"),
+            "12 call.field_exists line",
+        ),
+        (src.replace("+line:", "line:"), "11 call.add_required line"),
+        (
+            src.replace("line: row.line", "+line: row.line"),
+            "14 call.field_exists line",
+        ),
+    ] {
+        let err = Script::parse(&source).unwrap_err();
+        assert!(err.contains(code), "{err}");
+    }
+}
+
+#[test]
+fn late_bound_spreads_recheck_field_origin_in_both_engines() {
+    for (fields, code) in [
+        ("+line: 7", "call.field_exists line"),
+        ("line: 7", "call.spread_override line"),
+    ] {
+        let script = Script::parse(&format!(
+            "type Data:\n\tline: int\ntype Row:\n\tline: int\n\
+            fn attach() -> Row:\n\tvar d = Data(line: 1)\n\treturn Row(..d, {fields})"
+        ))
+        .unwrap();
+        for error in [
+            script.call("attach", vec![]).unwrap_err(),
+            script.call_typed("attach", vec![]).unwrap_err(),
+        ] {
+            assert!(error.contains(code), "{error}");
+        }
+    }
+}
+
+#[test]
+fn an_added_value_respects_field_bounds_in_either_form() {
+    let prefix = "type Score = int in 0..=100\ntype Person:\n\tid: int\ntype Player:\n\tid: int\n\tscore: Score\n\
+        fn debut(score: int) -> Player:\n\tlet p = Person(id: 1)\n\t";
+    for body in [
+        "return Player(..p, +score)",
+        "let player: Player\n\t\t..p\n\t\t+score: score + 1\n\treturn player",
+    ] {
+        let script = Script::parse(&format!("{prefix}{body}")).unwrap();
+        for error in [
+            script.call("debut", vec![Int(101)]).unwrap_err(),
+            script.call_typed("debut", vec![Int(101)]).unwrap_err(),
+        ] {
+            assert!(error.contains("type.expected Score"), "{error}");
+        }
+    }
+}
+
+#[test]
+fn the_editor_cannot_turn_an_addition_into_an_implicit_override() {
+    let src = include_str!("../../../examples/records.qw");
+    let script = Script::parse(src).unwrap();
+    assert!(script
+        .typed("register")
+        .unwrap()
+        .to_string()
+        .contains("+#2:"));
+    let map = script.expression_targets().unwrap();
+    let target = map
+        .items()
+        .iter()
+        .find(|t| t.expression == "Player(..person, +team, +score)")
+        .unwrap();
+    assert!(map
+        .replace(&target.id, "Player(..person, team: team, +score)")
+        .is_err());
+    assert_eq!(
+        map.replace(&target.id, "Player(..person, +team: team, +score)")
+            .unwrap_err(),
+        "edit.unchanged"
+    );
+    assert!(map
+        .replace(&target.id, "Player(..person, +team, +score: 0)")
+        .is_ok());
+}
+
+#[test]
+fn spread_checks_declared_fields_even_for_empty_values_and_overrides() {
+    for (from, to, input, override_field) in [
+        ("str", "int", "'draft'", ", x: 7"),
+        ("int", "Score", "7", ""),
+        ("Score", "int in 0..=90", "7", ", x: 7"),
+        ("List[Score]", "List[int]", "[]", ""),
+        ("List[Score]", "List[int in 0..100]", "[]", ", x: []"),
+    ] {
+        let source = format!(
+            "type Score = int in 0..=100\ntype Source:\n\tx: {from}\ntype Dest:\n\tx: {to}\n\
+             fn copy() -> Dest:\n\tlet item = Source(x: {input})\n\treturn Dest(..item{override_field})\n"
+        );
+        if !override_field.is_empty() {
+            assert!(Script::parse(&source)
+                .unwrap_err()
+                .contains("call.spread_override x"));
+        }
+        let plain = source.replace(override_field, "");
+        assert!(Script::parse(&plain)
+            .unwrap_err()
+            .contains("typed.spread_field x"));
+        // Mutable unannotated locals defer this check to lowering or execution.
+        let script = Script::parse(&plain.replace("let item", "var item")).unwrap();
+        for error in [
+            script.call("copy", vec![]).unwrap_err(),
+            script.call_typed("copy", vec![]).unwrap_err(),
+        ] {
+            assert!(error.contains("typed.spread_field x"), "{source}\n{error}");
+        }
+    }
+}
+
+#[test]
+fn spread_resolves_nested_aliases_and_equivalent_integer_bounds() {
+    let script = Script::parse(
+        "type Score = int in 0..=100\ntype Marks = List[Score]\n\
+         type Source:\n\tx: Marks\ntype Dest:\n\tx: List[int in 0..101]\n\
+         fn copy() -> Dest:\n\tlet item = Source(x: [0, 100])\n\treturn Dest(..item)\n",
+    )
+    .unwrap();
+    let expected = Record(
+        "Dest".into(),
+        vec![("x".into(), List(vec![Int(0), Int(100)]))],
+    );
+    assert_eq!(script.call("copy", vec![]).unwrap(), expected);
+    assert_eq!(script.call_typed("copy", vec![]).unwrap(), expected);
 }
 
 #[test]

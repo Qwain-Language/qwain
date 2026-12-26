@@ -125,7 +125,7 @@ impl Lower<'_> {
         for (i, arg) in args.iter().enumerate() {
             let (index, value) = match arg {
                 Arg::Pos(e) => (i, e),
-                Arg::Named(key, e) => {
+                Arg::Named { key, value: e, .. } => {
                     let index = params
                         .iter()
                         .position(|p| p.name == *key)
@@ -136,7 +136,7 @@ impl Lower<'_> {
             };
             let parameter = params.get(index).ok_or("call.arity")?;
             let ty = Type::declared(self.script, &parameter.ty)?;
-            values.push((index, self.expr_as(value, &ty)?));
+            values.push((index, self.expr_as(value, &ty).map_err(|e| arg.located(e))?));
         }
         if record && values.len() != params.len() {
             return Err("typed.record_default".into());

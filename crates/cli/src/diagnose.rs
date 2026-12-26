@@ -1,13 +1,22 @@
 //! Comparison observations and source previews. Never write to a source file.
 use super::{answer::quoted, read_source, USAGE};
-use qwain_core::script::{ComparisonChoices, Diagnosis, PredicateCases, Preview, Script};
+use qwain_core::script::{
+    ComparisonChoices, Diagnosis, ExpressionTargets, PredicateCases, Preview, Script,
+};
 use qwain_core::Operator;
 
-pub(super) fn join<T>(items: impl IntoIterator<Item = T>, render: impl Fn(T) -> String) -> String {
+pub(super) fn join<T>(
+    items: impl IntoIterator<Item = T>,
+    render: impl FnMut(T) -> String,
+) -> String {
     items.into_iter().map(render).collect::<Vec<_>>().join(",")
 }
 
-fn evidence_json(p: &PredicateCases, source: &str) -> String {
+fn evidence_json(
+    p: &PredicateCases,
+    source: &str,
+    targets: Option<&ExpressionTargets<'_>>,
+) -> String {
     let ir = &p.predicate;
     let statement = source.lines().nth(ir.line - 1).unwrap().trim();
     let sites = join(ir.sites.iter().enumerate(), |(i, s)| {
@@ -38,8 +47,11 @@ fn evidence_json(p: &PredicateCases, source: &str) -> String {
             steps
         )
     });
+    let target = targets
+        .and_then(|m| m.root_at(&p.function, ir.line))
+        .map_or_else(String::new, |t| format!(r#","target":{}"#, quoted(&t.id)));
     format!(
-        r#"{{"function":{},"parameters":[{}],"line":{},"statement":{},"sites":[{}],"examples":[{}]}}"#,
+        r#"{{"function":{},"parameters":[{}],"line":{},"statement":{},"sites":[{}],"examples":[{}]{target}}}"#,
         quoted(&p.function),
         join(&ir.parameters, |v| quoted(v)),
         ir.line,
@@ -49,7 +61,11 @@ fn evidence_json(p: &PredicateCases, source: &str) -> String {
     )
 }
 
-fn diagnosis_json(report: &Diagnosis, source: &str) -> String {
+fn diagnosis_json(
+    report: &Diagnosis,
+    source: &str,
+    targets: Option<&ExpressionTargets<'_>>,
+) -> String {
     let unsupported = join(&report.unsupported, |(function, line, reason)| {
         format!(
             r#"{{"function":{},"line":{},"reason":{}}}"#,
@@ -62,7 +78,7 @@ fn diagnosis_json(report: &Diagnosis, source: &str) -> String {
         r#"{{"schema":"qwain.diagnose.v1","passed":{},"total":{},"predicates":[{}],"unsupported":[{}]}}"#,
         report.passed,
         report.total,
-        join(&report.predicates, |p| evidence_json(p, source)),
+        join(&report.predicates, |p| evidence_json(p, source, targets)),
         unsupported
     )
 }
@@ -155,10 +171,15 @@ pub(super) fn run(
         _ => (args, false),
     };
     match (cmd, args) {
-        ("diagnose", []) => {
+        ("diagnose", []) | ("diagnose", [_])
+            if args.is_empty() || (json && args[0] == "--targets") =>
+        {
             let report = script.diagnose().map_err(|e| format!("{file}:{e}"))?;
             if json {
-                println!("{}", diagnosis_json(&report, &source));
+                let targets = (!args.is_empty())
+                    .then(|| script.expression_targets())
+                    .transpose()?;
+                println!("{}", diagnosis_json(&report, &source, targets.as_ref()));
             } else {
                 display(file, &report);
             }

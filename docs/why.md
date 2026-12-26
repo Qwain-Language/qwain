@@ -19,6 +19,36 @@ shipping(50) => 5
 
 Line 7 excludes the exact amount the example promises to include. Execution skips line 8. Qwain tried changing the condition on a copy. Both interpreters agreed on all three examples. You still decide if the change fits the store's policy.
 
+## Which line should I check first?
+
+With the preview.3 development build, you can start from the whole file. No call to type, no model to configure.
+
+```sh
+qwain why examples/shop/boundary.qw --rank
+qwain why examples/shop/boundary.qw --rank --probe --out fee-map --json
+```
+
+Both commands exit 1 because the original example fails. The first puts `return 5` on line 9 ahead of the condition. Every order reaches the condition, but fewer passing orders reach that return. The second tries small changes on copies. Changing the comparison on line 7 to `total >= 50` passes all three examples in both interpreters. Line 7 moves to first place.
+
+Only `--out` writes a snapshot. Use a fresh directory. The report's `target` has the same meaning as the ID from `targets`, the source address in a `why` step and the optional `target` on a `diagnose FILE --targets --json` predicate. The predicate ID refers to the whole returned expression. A comparison's ordinal identifies an operator inside it. Pass the snapshot back to `replace` to try the change.
+
+```sh
+qwain replace examples/shop/boundary.qw e1 'total >= 50' --snapshot fee-map --out fee-fix
+qwain test fee-fix/candidate.qw --typed
+```
+
+An ID belongs to one source snapshot. Start again if the file changed. An event ID such as `#3` belongs to one call and cannot address an edit.
+
+### Reading `qwain.why.rank.v1`
+
+- `status` is `empty` or `passed` (exit 0), `failed` (exit 1) or `error` (exit 2). A success with no failing examples has no ranked locations.
+- `sites` counts each location once per example, even inside a loop. A failed call contributes the dependencies of its wrong result or fields. A passing call contributes the whole result and final state. A site with `failing = f` and `passing = p` ranks by `f² / (f + p)`, highest first. The common factor of the squared Ochiai score cancels. An inclusive `rank` of `[1, 3]` means three sites share first place.
+- A `target` of `null` marks an observation without an editable expression, such as a selected match arm. Keep it for review. Avoid guessing an ID from the line number.
+- `--probe` tries nearby integers and variations of arithmetic, range, comparison and logical operators. A non-null `witness` is the first trial expression at that site that passes every example without changing the inputs, expected values or expected state. These sites come first. The examples can still miss a bug. Review the change before keeping it.
+- `tried` counts trials at one site and `probes` counts them across the file. The limits are six per site and 24 overall. A round runs only if there is room for every participating site. `limited` flags a round skipped for budget reasons. A missing witness gives no guarantee that the expression is correct.
+
+Ranking accepts a single file with up to 64 examples on pure local functions and methods. It stops on unsupported calls or incomplete traces. It never writes a candidate or invokes a model. Keep trial replacements out of prompts when evaluating whether a model can generate its own fix.
+
 ## Who decides what should happen?
 
 ```sh
@@ -117,5 +147,25 @@ Graph queries skip edit search. A `block_value` step points to the value selecte
 If the run exceeds 128 events, graph queries return `why.incomplete_trace`. Collections can share one source, and some decisions have no counterpart when execution paths differ. Graphs show recorded dependencies. They cannot establish that a given line is the only possible cause.
 
 **Check the full report before sharing.** Focusing filters the steps. JSON still contains arguments, the full result and, for methods, the receiver before and after the call.
+
+## Editor requests
+
+The [VS Code extension](../editors/vscode/README.md) starts a fresh local CLI process for each request. Send the UTF-8 buffer on stdin and close the stream. No filename or permission flags are accepted. Lines start at 1. Byte offsets start at 0 and refer to the exact input, including CRLF. Replies use one JSON object on stdout.
+
+| Request | Reply |
+| --- | --- |
+| `qwain ide inspect` | Function signatures, typed slots, record names, example lines, diagnostics, field origins and symbols. No examples run. |
+| `qwain ide test [LINE]` | Passing lines and failed examples, including individual receiver fields. Omit the line to run all examples. |
+| `qwain ide why LINE` | Dependency graph for that precise example, including its expected state. |
+| `qwain ide call` | Dependency graph for a call. Put the call on a line of its own before the source on stdin. |
+| `qwain ide fixes` | Original expression, byte offset and replacement for each candidate that passes every example in both engines. |
+
+Graph replies use `qwain.why.graph.v1`. The other replies use `qwain.ide.v1`. A completed report exits 0 even when it contains failed examples. A request error exits 2 with an `error` field in `qwain.ide.v1`. Clients must keep the original snapshot, invalidate pending results on edits and ask before applying a replacement.
+
+For `Player(..person, +team, +score: 0)`, find the `origins` entry whose half-open byte range `[offset, end)` covers `..person`. Its `base` is `person` and its `target` is `Player`. The fields follow target declaration order. A `copied` field reads the same name on the base and has `value: null`. An `added` or `updated` field carries the source expression as text. A shorthand such as `+team` has value `team`. Core omits unsupported bodies and limits this index to 4,096 fields and 256 KiB of names and expressions.
+
+An inspection can include `fieldFix` alongside a `call.add_required` diagnostic, including in an error reply. Core checks that a single replacement makes the entire document type check. Verify the byte `offset` and `original` against the unchanged buffer before offering `replacement`. No examples ran during this check. A field with two possible sources gets no automatic choice.
+
+In `symbols`, `definition` is the byte offset of the name, `owner` is the one-based declaration line and each entry in `refs` is a pair of byte offset and spelling (`name`, `dot`, `add` or `colon`). Check `fullyTyped` and the symbol's `rename` flag before preparing a rename. The [editor bridge](../editors/vscode/src/core.cjs) expands shorthand, rechecks the candidate and compares the number of resolved uses before offering edits.
 
 See [Your first Qwain program](quickstart.md) for setup and project creation.

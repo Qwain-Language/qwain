@@ -1,0 +1,176 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const path = require('node:path');
+const uri = 'untitled:Тариф.qw';
+const text = '# 🚀 Тариф\r\nfn fee(total: int) -> int:\r\n\treturn total\r\n\r\nfn bill() -> int:\r\n\treturn fee(50)\r\n';
+const rpc = (method, params, id) => ({ jsonrpc: '2.0', method, params, id });
+const open = (source = text) => rpc('textDocument/didOpen', { textDocument: { languageId: 'qwain', uri, version: 1, text: source } });
+const change = (version, source) => rpc('textDocument/didChange', {
+  textDocument: { uri, version }, contentChanges: [{ text: source }]
+});
+const at = (line, character) => ({ textDocument: { uri }, position: { line, character } });
+function frame(packet) {
+  const body = Buffer.from(JSON.stringify(packet));
+  return Buffer.concat([Buffer.from('Content-Length: ' + body.length + '\r\n\r\n'), body]);
+}
+function host(t) {
+  assert.ok(process.env.QWAIN_BIN, 'Set QWAIN_BIN to the absolute path of a local CLI');
+  const child = spawn(process.execPath, [path.join(__dirname, 'server.cjs'), '--cli', process.env.QWAIN_BIN], { windowsHide: true });
+  const exit = once(child, 'exit');
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const output = child.stdout[Symbol.asyncIterator]();
+  let buffer = Buffer.alloc(0);
+  const write = (...packets) => child.stdin.write(Buffer.concat(packets.map(frame)));
+  async function next() {
+    for (;;) {
+      const end = buffer.indexOf('\r\n\r\n');
+      if (end !== -1) {
+        const length = Number(buffer.toString('ascii', 0, end).split(': ')[1]);
+        const stop = end + 4 + length;
+        if (buffer.length >= stop) {
+          const message = JSON.parse(buffer.toString('utf8', end + 4, stop));
+          buffer = buffer.subarray(stop);
+          return message;
+        }
+      }
+      const part = await output.next();
+      assert.equal(part.done, false, 'Unexpected end of output');
+      buffer = Buffer.concat([buffer, part.value]);
+    }
+  }
+  async function start() {
+    write(rpc('initialize', { capabilities: {} }, 1), rpc('initialized', {}));
+    const msg = await next();
+    assert.equal(msg.result.capabilities.textDocumentSync.change, 1);
+    assert.equal(msg.result.capabilities.positionEncoding, 'utf-16');
+  }
+  async function stop() {
+    write(rpc('shutdown', null, 99));
+    assert.deepEqual(await next(), { jsonrpc: '2.0', id: 99, result: null });
+    write(rpc('exit'));
+    assert.equal((await exit)[0], 0);
+  }
+  return { child, write, next, start, stop, exit };
+}
+
+test('stdio lifecycle, fragmented Cyrillic, hover, local definition and close', { timeout: 10000 }, async t => {
+  const { child, write, next, start, stop } = host(t);
+  write(rpc('textDocument/hover', at(2, 9), 0));
+  assert.equal((await next()).error.code, -32002);
+  await start();
+  const data = frame(open());
+  const split = data.indexOf(Buffer.from('🚀')) + 1;
+  child.stdin.write(data.subarray(0, split));
+  await new Promise(resolve => setTimeout(resolve, 20));
+  child.stdin.write(data.subarray(split));
+  assert.deepEqual((await next()).params, { uri, version: 1, diagnostics: [] });
+  write(rpc('textDocument/hover', at(2, 9), 2), rpc('textDocument/definition', at(5, 9), 3));
+  assert.equal((await next()).result.contents.value, 'total: int');
+  assert.deepEqual((await next()).result, { uri, range: { start: { line: 1, character: 3 }, end: { line: 1, character: 6 } } });
+  write(rpc('textDocument/hover', at(0, 3), 4));
+  assert.equal((await next()).result, null);
+  write(rpc('textDocument/didClose', { textDocument: { uri } }));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  await stop();
+});
+
+test('record origins and versioned quick fixes use physical UTF-16 ranges', { timeout: 10000 }, async t => {
+  const { write, next, start, stop } = host(t);
+  await start();
+  const source = '# 🚀\r\ntype Data:\r\n\tid: int\r\ntype Row:\r\n\tid: int\r\n\tline: int\r\n\tlabel: str\r\n' +
+    'fn attach(d: Data, line: int) -> Row:\r\n\treturn Row(..d, +label: "🔥, .line",\r\n\t\t+line) # ..d\r\n';
+  write(open(source));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  write(rpc('textDocument/hover', at(8, 12), 2));
+  const origin = (await next()).result;
+  assert.equal(origin.contents.value, 'Row\n  id    ← d.id\n  line  ← line\n  label ← "🔥, .line"');
+  assert.deepEqual(origin.range, { start: { line: 8, character: 12 }, end: { line: 8, character: 15 } });
+  write(change(2, source.replace('+line)', '.line)')));
+  const [problem] = (await next()).params.diagnostics;
+  assert.equal(problem.code, 'call.add_required');
+  assert.deepEqual(problem.range, { start: { line: 9, character: 2 }, end: { line: 9, character: 7 } });
+  const ask = id => rpc('textDocument/codeAction', {
+    textDocument: { uri }, range: problem.range, context: { diagnostics: [problem] }
+  }, id);
+  write(ask(3));
+  const [fix] = (await next()).result;
+  assert.deepEqual(fix.edit.documentChanges, [{ textDocument: { uri, version: 2 },
+    edits: [{ range: problem.range, newText: '+line' }] }]);
+  write(change(3, source.replace('type Row:', '\tline: int\r\ntype Row:')));
+  assert.equal((await next()).params.diagnostics[0].code, 'call.field_exists');
+  write(ask(4));
+  assert.deepEqual((await next()).result, []);
+  await stop();
+});
+
+test('references and rename preserve field names and reject a collision or stale request', { timeout: 10000 }, async t => {
+  const { write, next, start, stop } = host(t);
+  await start();
+  const src = '# 🚀\r\ntype Data:\r\n\tid: int\r\ntype Row:\r\n\tid: int\r\n\tteam: str\r\n' +
+    'fn add(d: Data, team: str) -> Row:\r\n\treturn Row(..d, +team) # team\r\n';
+  write(open(src));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  const pos = at(7, 18);
+  write(rpc('textDocument/definition', pos, 2));
+  assert.deepEqual((await next()).result.range.start, { line: 6, character: 16 });
+  write(rpc('textDocument/references', { ...pos, context: { includeDeclaration: true } }, 3));
+  assert.equal((await next()).result.length, 2);
+  write(rpc('textDocument/prepareRename', pos, 4));
+  assert.deepEqual((await next()).result.start, { line: 7, character: 18 });
+  const rename = (newName, id) => rpc('textDocument/rename', { ...pos, newName }, id);
+  write(rename('club', 5));
+  const [changeSet] = (await next()).result.documentChanges;
+  assert.deepEqual(changeSet.textDocument, { uri, version: 1 });
+  assert.deepEqual(changeSet.edits.map(e => e.newText), ['club', 'team: club']);
+  write(rename('d', 6));
+  assert.equal((await next()).error.code, -32803);
+  write(rename('club', 7), change(2, src + '# later'));
+  assert.equal((await next()).error.code, -32801);
+  assert.equal((await next()).params.version, 2);
+  await stop();
+});
+
+test('a change to the source type points to the conflicting addition', { timeout: 10000 }, async t => {
+  const { write, next, start, stop } = host(t);
+  await start();
+  const src = 'type Data:\n\tid: int\ntype Row:\n\tid: int\n\tline: int\n' +
+    'fn attach(d: Data, line: int) -> Row:\n\tlet row: Row\n\t\t..d\n\t\t+line\n\treturn row\n';
+  write(open(src));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  write(change(2, src.replace('type Row:', '\tline: int\ntype Row:')));
+  const [d] = (await next()).params.diagnostics;
+  assert.equal(d.code, 'call.field_exists');
+  assert.deepEqual(d.range, { start: { line: 9, character: 2 }, end: { line: 9, character: 7 } });
+  write(change(3, src));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  await stop();
+});
+
+test('outdated, cancelled and superseded requests cannot replace new diagnostics', { timeout: 10000 }, async t => {
+  const { write, next, start, stop } = host(t);
+  await start();
+  write(open(), rpc('textDocument/hover', at(2, 9), 2), rpc('$/cancelRequest', { id: 2 }),
+    rpc('textDocument/definition', at(5, 9), 3), change(3, text.replace('return total', 'return true')), change(2, text));
+  assert.equal((await next()).error.code, -32800);
+  assert.equal((await next()).error.code, -32801);
+  const message = await next();
+  assert.equal(message.params.version, 3);
+  assert.equal(message.params.diagnostics[0].range.start.line, 2);
+  assert.equal(message.params.diagnostics[0].code, 'type.expected');
+  write(change(4, 'x'.repeat(65537)));
+  assert.equal((await next()).params.diagnostics[0].code, 'limit.source');
+  write(change(5, text));
+  assert.deepEqual((await next()).params, { uri, version: 5, diagnostics: [] });
+  write(rpc('workspace/executeCommand', { command: 'test' }, 4));
+  assert.equal((await next()).error.code, -32601);
+  await stop();
+});
+
+test('invalid length closes the server without starting a CLI', { timeout: 5000 }, async t => {
+  const { child, exit } = host(t);
+  child.stdin.write('Content-Length: 1048577\r\n\r\n');
+  assert.equal((await exit)[0], 1);
+});

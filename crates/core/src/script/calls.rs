@@ -292,6 +292,8 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn example(&mut self, f: &Function, ex: &Example) -> Result<ExampleResult> {
+        // Setup and expected values are requirements, not part of the call's graph.
+        let trace = self.trace.take();
         let mut env = Env::default();
         let mut receiver = ex
             .receiver
@@ -307,6 +309,7 @@ impl<'a> Vm<'a> {
             let fields = self.eval_fields(&ex.changes, &mut env)?;
             self.patch_fields(before, fields)?;
         }
+        self.trace = trace;
         let actual = self.call(&f.name, args, receiver.as_mut())?;
         Ok(ExampleResult {
             line: ex.line,

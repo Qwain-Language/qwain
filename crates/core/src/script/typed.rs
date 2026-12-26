@@ -534,12 +534,9 @@ impl<'a> Lower<'a> {
                         kind: Stmt::Fields(fields),
                         line,
                     }] => {
-                        let args = fields
-                            .iter()
-                            .map(|(key, value)| Arg::Named(key.clone(), value.clone()))
-                            .collect::<Vec<_>>();
-                        let (ty, kind) =
-                            self.call(declared, &args).map_err(|e| located(*line, e))?;
+                        let (ty, kind) = self
+                            .call(self.script.resolve_alias(declared), fields)
+                            .map_err(|e| located(*line, e))?;
                         TypedExpr {
                             ty,
                             kind,

@@ -17,6 +17,7 @@ fn every_embedded_example_uses_both_engines() {
     for (source, count) in [
         (CUP, 28),
         (STOCK, 9),
+        (include_str!("../../../examples/records.qw"), 3),
         (include_str!("../../../examples/quasimodo/repairs.qw"), 26),
     ] {
         let p = Script::parse(source).unwrap();

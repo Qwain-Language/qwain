@@ -4,6 +4,15 @@ use super::*;
 use block::split;
 
 pub(super) fn lines(source: &str) -> Result<Vec<Line>> {
+    lines_with(source, |_, _, _| {})
+}
+
+/// Expose the exact physical code slices behind each logical statement.
+/// Editors must ignore the same comments and continuations as the parser.
+pub(super) fn lines_with<'s>(
+    source: &'s str,
+    mut piece: impl FnMut(usize, usize, &'s str),
+) -> Result<Vec<Line>> {
     let mut out = vec![];
     let mut stack = Vec::new();
     let mut current = Line {
@@ -75,6 +84,7 @@ pub(super) fn lines(source: &str) -> Result<Vec<Line>> {
             current.text.push(' ');
             current.text.push_str(text);
         }
+        piece(current.no, no, text);
         if stack.is_empty() {
             out.push(Line {
                 no: current.no,

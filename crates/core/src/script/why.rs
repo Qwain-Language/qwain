@@ -2,8 +2,10 @@
 //! enables observation. A candidate is a separate, checked experiment.
 use super::*;
 pub(super) mod graph;
+mod rank;
 use graph::Origin;
 pub use graph::{WhyComparison, WhyNode};
+pub use rank::{RankedSite, WhyRanking};
 
 const STEP_LIMIT: usize = 128;
 const EDIT_LIMIT: usize = 8;
@@ -248,6 +250,53 @@ fn literal(e: &Expr) -> bool {
 }
 
 impl Script {
+    fn trace_case(&self, f: &Function, case: &Example) -> Result<(ExampleResult, Box<Recorder>)> {
+        if f.aggregate || !f.effects.is_empty() || f.name == "main" {
+            return Err(format!("why.pure_function {}", f.name));
+        }
+        let mut vm = Vm::new(self, &[], None);
+        vm.line = case.line;
+        vm.trace = Some(Box::new(Recorder {
+            graph: Some(graph::Graph::default()),
+            ..Recorder::default()
+        }));
+        let row = vm
+            .example(f, case)
+            .map_err(|e| format!("{} {} {e}", case.line, f.name))?;
+        let trace = vm.trace.take().ok_or("why.graph_required")?;
+        if trace.truncated {
+            return Err("why.incomplete_trace".into());
+        }
+        Ok((row, trace))
+    }
+
+    /// Observe the selected oracle directly. Two examples may share inputs.
+    pub fn why_example(&self, line: usize) -> Result<Explanation> {
+        let (f, case) = self
+            .local_functions()
+            .find_map(|f| f.examples.iter().find(|e| e.line == line).map(|e| (f, e)))
+            .ok_or_else(|| format!("{line} example.unknown"))?;
+        let (row, trace) = with_stack(|| self.trace_case(f, case))?;
+        let mut report = Explanation {
+            function: row.function,
+            inputs: row.inputs,
+            receiver: row.receiver,
+            expected_receiver: row.expected_receiver,
+            actual: row.actual,
+            after: row.actual_receiver,
+            expectation: Some((row.line, row.expected)),
+            steps: trace.steps,
+            truncated: trace.truncated,
+            suggestions: vec![],
+        };
+        if self.module_name().is_empty() {
+            if let Ok(targets) = self.expression_targets() {
+                report.locate(&targets);
+            }
+        }
+        Ok(report)
+    }
+
     /// Explain one pure local call. No host capabilities and no source writes.
     pub fn why(&self, query: &str) -> Result<Explanation> {
         self.explain(query, false)
@@ -291,7 +340,7 @@ impl Script {
                 if !self.records.contains_key(ty)
                     || !fields
                         .iter()
-                        .all(|arg| matches!(arg,Arg::Named(_,e)|Arg::Pos(e) if literal(e)))
+                        .all(|arg| matches!(arg,Arg::Named { value: e, add: false, .. }|Arg::Pos(e) if literal(e)))
                 {
                     return Err("why.literal_receiver".into());
                 }
@@ -388,23 +437,7 @@ impl Explanation {
 
     fn locate(&mut self, targets: &ExpressionTargets<'_>) {
         for step in &mut self.steps {
-            if !step.module.is_empty()
-                || !matches!(
-                    step.action,
-                    WhyAction::Branch
-                        | WhyAction::Return
-                        | WhyAction::Write(_)
-                        | WhyAction::Bind(_)
-                        | WhyAction::Assign(_)
-                )
-            {
-                continue;
-            }
-            if let Some(t) = targets
-                .items()
-                .iter()
-                .find(|t| t.function == step.function && t.line == step.line)
-            {
+            if let Some(t) = step.target(targets) {
                 step.site = Some((t.id.clone(), t.expression.clone()));
             }
         }
@@ -469,6 +502,23 @@ fn same_examples(before: &[ExampleResult], after: &[ExampleResult]) -> bool {
 }
 
 impl WhyStep {
+    fn target<'t>(&self, targets: &'t ExpressionTargets<'_>) -> Option<&'t ExpressionTarget> {
+        if self.module.is_empty()
+            && matches!(
+                self.action,
+                WhyAction::Branch
+                    | WhyAction::Return
+                    | WhyAction::Write(_)
+                    | WhyAction::Bind(_)
+                    | WhyAction::Assign(_)
+            )
+        {
+            targets.root_at(&self.function, self.line)
+        } else {
+            None
+        }
+    }
+
     fn boundary_edit(&self) -> Option<(&str, String)> {
         let (id, expression) = self.site.as_ref()?;
         let WhyOperation {

@@ -1,0 +1,54 @@
+{
+  "Main program": {
+    "prefix": "main",
+    "description": "Write one line to the console.",
+    "body": [
+      "fn main() -> Result[Unit, IoError] uses [console.write]:",
+      "\treturn runtime.out.write(\"${1:Hello, Qwain!}\\n\")$0"
+    ]
+  },
+  "Function with examples": {
+    "prefix": "fn",
+    "description": "Define a function and test it with two inputs.",
+    "body": [
+      "fn ${1:double}(${2:value}: int) -> int:",
+      "\texamples:",
+      "\t\t0 => 0",
+      "\t\t21 => 42",
+      "",
+      "\treturn $2 * ${3:2}$0"
+    ]
+  },
+  "Examples block": {
+    "prefix": "examples",
+    "description": "Add an input and expected result inside a function.",
+    "body": [
+      "examples:",
+      "\t${1:21} => ${2:42}$0"
+    ]
+  },
+  "Record type": {
+    "prefix": "type",
+    "description": "Declare a record with two fields.",
+    "body": [
+      "type ${1:Point}:",
+      "\t${2:x}: ${3:int}",
+      "\t${4:y}: ${5:int}$0"
+    ]
+  },
+  "Aggregate": {
+    "prefix": "agg",
+    "description": "Process each value, including a test for an empty list.",
+    "body": [
+      "agg ${1:total}(${2:item}: int) -> int:",
+      "\texamples:",
+      "\t\t[] => 0",
+      "\t\t[2, 3] => 5",
+      "",
+      "\tvar ${3:amount} = 0",
+      "\teach:",
+      "\t\t$3 = $3 + $2",
+      "\treturn $3$0"
+    ]
+  }
+}

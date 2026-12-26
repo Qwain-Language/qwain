@@ -1,0 +1,144 @@
+{
+  "name": "Qwain",
+  "scopeName": "source.qwain",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#declarations" },
+    { "include": "#sigils" },
+    { "include": "#keywords" },
+    { "include": "#values" },
+    { "include": "#operators" },
+    { "include": "#names" },
+    { "match": "[()\\[\\]{}]", "name": "punctuation.section.brackets.qwain" },
+    { "match": "[,:]", "name": "punctuation.separator.qwain" },
+    { "match": "\\.", "name": "punctuation.accessor.qwain" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "^\\s*(##.*)$",
+          "captures": { "1": { "name": "comment.line.documentation.qwain" } }
+        },
+        { "match": "#.*$", "name": "comment.line.number-sign.qwain" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.qwain",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [{ "include": "#stringContent" }]
+        },
+        {
+          "name": "string.quoted.single.qwain",
+          "begin": "'",
+          "end": "'|$",
+          "patterns": [{ "include": "#stringContent" }]
+        }
+      ]
+    },
+    "stringContent": {
+      "patterns": [
+        { "match": "\\\\[\\\\\"'nrt0]|\\{\\{|\\}\\}", "name": "constant.character.escape.qwain" },
+        {
+          "match": "(\\{)\\s*([A-Za-z_][A-Za-z_0-9]*(?:\\s*\\.\\s*[A-Za-z_][A-Za-z_0-9]*)*)\\s*(\\})",
+          "name": "meta.interpolation.qwain",
+          "captures": {
+            "1": { "name": "punctuation.section.interpolation.begin.qwain" },
+            "2": { "name": "variable.other.readwrite.qwain" },
+            "3": { "name": "punctuation.section.interpolation.end.qwain" }
+          }
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn|agg)\\s+(?:([A-Za-z_][A-Za-z_0-9]*)(\\.))?([A-Za-z_][A-Za-z_0-9]*)(!(?!=))?",
+          "captures": {
+            "1": { "name": "storage.type.function.qwain" },
+            "2": { "name": "entity.name.type.qwain" },
+            "3": { "name": "punctuation.accessor.qwain" },
+            "4": { "name": "entity.name.function.qwain" },
+            "5": { "name": "storage.modifier.mutating.qwain" }
+          }
+        },
+        {
+          "match": "\\b(type|contract)\\s+([A-Za-z_][A-Za-z_0-9]*)",
+          "captures": {
+            "1": { "name": "storage.type.qwain" },
+            "2": { "name": "entity.name.type.qwain" }
+          }
+        },
+        {
+          "match": "\\b(import)\\s+([A-Za-z_][A-Za-z_0-9]*(?:\\.[A-Za-z_][A-Za-z_0-9]*)*)",
+          "captures": {
+            "1": { "name": "keyword.control.import.qwain" },
+            "2": { "name": "entity.name.namespace.qwain" }
+          }
+        },
+        { "match": "\\b(?:pub|override|distinct)\\b", "name": "storage.modifier.qwain" },
+        { "match": "\\b(?:let|var|const)\\b", "name": "storage.type.variable.qwain" }
+      ]
+    },
+    "sigils": {
+      "patterns": [
+        {
+          "match": "(?:^|(?<=[,(]))[ \\t]*(\\+)[ \\t]*([A-Za-z_][A-Za-z_0-9]*)(?=[ \\t]*(?:[:,)]|#|$))",
+          "captures": {
+            "1": { "name": "keyword.operator.field-add.qwain" },
+            "2": { "name": "variable.other.property.qwain" }
+          }
+        },
+        {
+          "match": "(@)([A-Za-z_][A-Za-z_0-9]*)",
+          "captures": {
+            "1": { "name": "punctuation.definition.contract.qwain" },
+            "2": { "name": "entity.name.type.contract.qwain" }
+          }
+        },
+        { "match": "\\?(?:[A-Za-z_][A-Za-z_0-9]*)?", "name": "variable.language.hole.qwain" },
+        { "match": "!(?=\\s*\\()", "name": "storage.modifier.mutating.qwain" }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "match": "\\bexamples(?=\\s*:)", "name": "keyword.control.examples.qwain" },
+        { "match": "\\b(?:if|elif|else|match|return|for|while|break|continue|each|edit|where|uses|as|seq)\\b", "name": "keyword.control.qwain" },
+        { "match": "\\b(?:first|last|group)\\b(?=\\s+[^#]*=>)", "name": "keyword.control.aggregate.qwain" },
+        { "match": "\\b(?:step|limit)\\b(?=\\s+[A-Za-z_0-9(?-])|\\breverse\\b(?!\\s*\\()", "name": "keyword.control.range.qwain" },
+        { "match": "\\b(?:and|or|not|in)\\b", "name": "keyword.operator.logical.qwain" }
+      ]
+    },
+    "values": {
+      "patterns": [
+        { "match": "\\b(?:true|false|None)\\b", "name": "constant.language.qwain" },
+        { "match": "\\b(?:Ok|Err|Some)\\b", "name": "support.function.constructor.qwain" },
+        { "match": "\\b(?:int|bool|str|frac|float|bigint|bigfrac|ieee64|List|Dict|Set|Result|Option|Unit)\\b", "name": "support.type.qwain" },
+        { "match": "\\b(?:self|before|after|runtime)\\b", "name": "variable.language.qwain" },
+        { "match": "\\b[0-9]+(?:\\.[0-9]+)?\\b", "name": "constant.numeric.qwain" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "match": "\\.\\.=?|\\^", "name": "keyword.operator.range.qwain" },
+        { "match": "=>|->", "name": "keyword.operator.arrow.qwain" },
+        { "match": "!=|==|<=|>=|[<>]", "name": "keyword.operator.comparison.qwain" },
+        { "match": "//|\\+-|±|[-+*/%]", "name": "keyword.operator.arithmetic.qwain" },
+        { "match": "=", "name": "keyword.operator.assignment.qwain" },
+        { "match": "\\|", "name": "keyword.operator.pattern.qwain" }
+      ]
+    },
+    "names": {
+      "patterns": [
+        { "match": "\\b[A-Z][A-Za-z_0-9]*\\b", "name": "entity.name.type.qwain" },
+        { "match": "\\b[a-z_][A-Za-z_0-9]*(?=!?\\s*\\()", "name": "entity.name.function.call.qwain" },
+        { "match": "(?<=\\.)[a-z_][A-Za-z_0-9]*", "name": "variable.other.property.qwain" },
+        { "match": "\\b[a-z_][A-Za-z_0-9]*(?=\\s*:)", "name": "variable.parameter.qwain" }
+      ]
+    }
+  }
+}

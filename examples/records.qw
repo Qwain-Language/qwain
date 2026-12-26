@@ -1,0 +1,35 @@
+## A new player keeps the person's name and age. Only a player has a team and a score.
+
+type Person:
+	name: str
+	age: int
+
+type Score = int in 0..=100
+
+type Player:
+	name: str
+	age: int
+	team: str
+	score: Score
+
+fn register(person: Person, team: str, score: Score) -> Player:
+	examples:
+		(Person(name: "Анна", age: 24), "Север", 87) => Player(name: "Анна", age: 24, team: "Север", score: 87)
+
+	return Player(..person, +team, +score)
+
+fn debut(person: Person, team: str) -> Player:
+	examples:
+		(Person(name: "Анна", age: 24), "Север") => Player(name: "Анна", age: 24, team: "Север", score: 0)
+
+	let player: Player
+		..person
+		+team
+		+score: 0
+	return player
+
+fn rescore(player: Player, points: Score) -> Player:
+	examples:
+		(Player(name: "Анна", age: 24, team: "Север", score: 87), 92) => Player(name: "Анна", age: 24, team: "Север", score: 92)
+
+	return Player(..player, score: points)

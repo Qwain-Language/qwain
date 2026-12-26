@@ -1,0 +1,106 @@
+{
+  "name": "qwain",
+  "displayName": "Qwain",
+  "description": "Test inline examples, trace a result with Why and review edits checked by Qwain Core.",
+  "version": "0.3.0",
+  "main": "./src/extension.cjs",
+  "activationEvents": ["onLanguage:qwain"],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Highlighting and snippets work without trust. Running the local Qwain CLI requires a trusted workspace.",
+      "restrictedConfigurations": ["qwain.cliPath"]
+    }
+  },
+  "publisher": "qwain-language",
+  "author": "@skvipers",
+  "license": "Apache-2.0",
+  "private": true,
+  "icon": "images/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Qwain-Language/qwain.git",
+    "directory": "editors/vscode"
+  },
+  "engines": { "vscode": "^1.80.0" },
+  "categories": ["Programming Languages", "Snippets"],
+  "files": [
+    "README.md",
+    "LICENSE",
+    "NOTICE",
+    "TRADEMARKS.md",
+    "images/*",
+    "language-configuration.json",
+    "snippets/*.json",
+    "src/*.cjs",
+    "syntaxes/*.json"
+  ],
+  "contributes": {
+    "commands": [
+      { "command": "qwain.selectCli", "category": "Qwain", "title": "Select CLI…" },
+      { "command": "qwain.test", "category": "Qwain", "title": "Run Examples" },
+      { "command": "qwain.why", "category": "Qwain", "title": "Why?" },
+      { "command": "qwain.fix", "category": "Qwain", "title": "Preview Fix" },
+      { "command": "qwain.applyFix", "category": "Qwain", "title": "Apply Fix", "icon": "$(check)" },
+      { "command": "qwain.discardFix", "category": "Qwain", "title": "Discard Fix", "icon": "$(close)" }
+    ],
+    "menus": {
+      "editor/title": [
+        { "command": "qwain.applyFix", "when": "resourceScheme == qwain-preview", "group": "navigation@1" },
+        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview", "group": "navigation@2" }
+      ],
+      "commandPalette": [
+        { "command": "qwain.applyFix", "when": "resourceScheme == qwain-preview" },
+        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview" }
+      ]
+    },
+    "configuration": {
+      "title": "Qwain",
+      "properties": {
+        "qwain.cliPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Absolute path to a trusted Qwain executable with the ide command. Leave empty for highlighting and snippets only."
+        }
+      }
+    },
+    "languages": [
+      {
+        "id": "qwain",
+        "aliases": ["Qwain", "qwain"],
+        "extensions": [".qw", ".qwain"],
+        "configuration": "./language-configuration.json",
+        "icon": {
+          "light": "./images/on-light.svg",
+          "dark": "./images/on-dark.svg"
+        }
+      }
+    ],
+    "grammars": [
+      {
+        "language": "qwain",
+        "scopeName": "source.qwain",
+        "path": "./syntaxes/qwain.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      { "language": "qwain", "path": "./snippets/qwain.json" }
+    ],
+    "configurationDefaults": {
+      "[qwain]": {
+        "editor.insertSpaces": false,
+        "editor.tabSize": 4,
+        "editor.detectIndentation": true
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/grammar.test.cjs test/ide.test.cjs",
+    "package": "vsce package --pre-release --no-dependencies"
+  },
+  "devDependencies": {
+    "vscode-oniguruma": "2.0.1",
+    "vscode-textmate": "9.4.1"
+  }
+}

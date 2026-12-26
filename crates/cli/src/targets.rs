@@ -36,6 +36,23 @@ fn manifest(sites: &ExpressionTargets<'_>) -> String {
     text
 }
 
+pub(super) fn save_snapshot(
+    file: &str,
+    source: &str,
+    sites: &ExpressionTargets<'_>,
+    dir: &str,
+) -> Result<()> {
+    require_current(file, source)?;
+    save(
+        Path::new(dir),
+        vec![
+            ("source.qw".into(), source),
+            ("sites.txt".into(), &manifest(sites)),
+        ],
+    )?;
+    Ok(())
+}
+
 pub(super) fn run(cmd: &str, file: &str, args: &[String]) -> Result<bool> {
     let json = args.iter().any(|a| a == "--json");
     let schema = if cmd == "targets" {
@@ -72,14 +89,7 @@ fn process(cmd: &str, file: &str, args: &[String], json: bool, schema: &str) -> 
     match (cmd, args.as_slice()) {
         ("targets", [] | ["--out", _]) => {
             if let ["--out", dir] = args.as_slice() {
-                require_current(file, &source)?;
-                save(
-                    Path::new(dir),
-                    vec![
-                        ("source.qw".into(), &source),
-                        ("sites.txt".into(), &manifest(&sites)),
-                    ],
-                )?;
+                save_snapshot(file, &source, &sites, dir)?;
             }
             if json {
                 let targets = join(sites.items(), target_json);

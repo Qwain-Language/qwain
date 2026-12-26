@@ -69,13 +69,18 @@ fn arity(params: &[Param], count: usize) -> Result<()> {
     Ok(())
 }
 
-fn arguments(scope: &Scope<'_>, params: &[Param], args: &[Arg], record: bool) -> Result<()> {
+fn arguments(
+    scope: &Scope<'_>,
+    params: &[Param],
+    args: &[Arg],
+    record: Option<&str>,
+) -> Result<()> {
     let mut supplied = vec![false; params.len()];
     let mut named = false;
     let mut spread = false;
     for (i, arg) in args.iter().enumerate() {
         let index = match arg {
-            Arg::Spread(_) if !record => return Err("call.spread_target".into()),
+            Arg::Spread(_) if record.is_none() => return Err("call.spread_target".into()),
             Arg::Spread(_) if i != 0 => return Err("call.spread_order".into()),
             Arg::Spread(_) => {
                 spread = true;
@@ -84,21 +89,38 @@ fn arguments(scope: &Scope<'_>, params: &[Param], args: &[Arg], record: bool) ->
             }
             Arg::Pos(_) if named => return Err("call.positional_after_named".into()),
             Arg::Pos(_) => i,
-            Arg::Named(key, _) => {
+            Arg::Named { key, add, line, .. } => {
+                if *add && !spread {
+                    return Err(arg.located(format!("call.add_without_spread {key}")));
+                }
                 named = true;
-                params
-                    .iter()
-                    .position(|p| &p.name == key)
-                    .ok_or_else(|| format!("call.unknown_argument {key}"))?
+                params.iter().position(|p| &p.name == key).ok_or_else(|| {
+                    let code = if line.is_some() || *add {
+                        "name.unknown_field"
+                    } else {
+                        "call.unknown_argument"
+                    };
+                    arg.located(format!("{code} {key}"))
+                })?
             }
         };
         let slot = supplied.get_mut(index).ok_or("call.arity")?;
         if *slot {
-            return Err(format!("call.duplicate_argument {}", params[index].name));
+            let code = if matches!(arg, Arg::Named { line: Some(_), .. }) {
+                "name.duplicate_field"
+            } else {
+                "call.duplicate_argument"
+            };
+            return Err(arg.located(format!("{code} {}", params[index].name)));
         }
         *slot = true;
-        if let Arg::Pos(e) | Arg::Named(_, e) = arg {
-            scope.expected(e, &params[index].ty)?;
+        scope
+            .expected(arg.value(), &params[index].ty)
+            .map_err(|e| arg.located(e))?;
+    }
+    if let (Some(target), [Arg::Spread(base), rest @ ..]) = (record, args) {
+        if let Some(source) = scope.hint(base).filter(|ty| *ty != "T") {
+            scope.script.validate_spread(source, target, rest)?;
         }
     }
     // The fields copied from a spread are checked against the actual record.
@@ -184,12 +206,12 @@ impl Scope<'_> {
         arity(params, count)?;
         self.value(&case.expected)?;
         if let Some(owner) = owner {
-            self.fields(owner, &case.changes, false)?;
+            self.fields(owner, &case.changes)?;
         }
         Ok(())
     }
 
-    fn fields(&self, owner: &str, fields: &[(String, Expr)], complete: bool) -> Result<()> {
+    fn fields(&self, owner: &str, fields: &[(String, Expr)]) -> Result<()> {
         let params = self
             .script
             .records
@@ -202,13 +224,6 @@ impl Scope<'_> {
                 .ok_or_else(|| format!("name.unknown_field {key}"))?;
             self.value(value)?;
             self.expected(value, &p.ty)?;
-        }
-        if complete
-            && params
-                .iter()
-                .any(|p| p.default.is_none() && !fields.iter().any(|(key, _)| p.name == *key))
-        {
-            return Err("call.arity".into());
         }
         Ok(())
     }
@@ -366,7 +381,12 @@ impl Scope<'_> {
         if self.script.functions.get(name).is_some_and(|f| f.aggregate) {
             return positional(args, 1);
         }
-        arguments(self, params, args, self.script.records.contains_key(name))
+        arguments(
+            self,
+            params,
+            args,
+            self.script.records.contains_key(name).then_some(name),
+        )
     }
 
     fn effect(&self, action: &str) -> Result<()> {
@@ -405,7 +425,7 @@ impl Scope<'_> {
                 .functions
                 .get(&name)
                 .ok_or_else(|| format!("name.unknown_method {name}"))?;
-            return arguments(self, &f.params, args, false);
+            return arguments(self, &f.params, args, None);
         }
         let arity = match method {
             "sort" | "sort!" => 0,
@@ -415,7 +435,7 @@ impl Scope<'_> {
                 let mut error = format!("name.unknown_method {method}");
                 for f in self.script.functions.values() {
                     if f.name.split_once('.').is_some_and(|(_, key)| key == method) {
-                        match arguments(self, &f.params, args, false) {
+                        match arguments(self, &f.params, args, None) {
                             Ok(()) => return Ok(()),
                             Err(e) => error = e,
                         }
@@ -543,8 +563,7 @@ impl Scope<'_> {
                     _ => return Err("type.callee".into()),
                 }
                 for arg in args {
-                    let (Arg::Pos(v) | Arg::Named(_, v) | Arg::Spread(v)) = arg;
-                    self.value(v)?;
+                    self.value(arg.value()).map_err(|e| arg.located(e))?;
                 }
             }
         }
@@ -604,7 +623,16 @@ impl Scope<'_> {
                     ..
                 }] = init.as_slice()
                 {
-                    self.fields(ty, fields, true)?;
+                    let name = self.script.resolve_alias(ty);
+                    let params = self
+                        .script
+                        .records
+                        .get(name)
+                        .ok_or("type.expected_record")?;
+                    arguments(self, params, fields, Some(name))?;
+                    for arg in fields {
+                        self.value(arg.value()).map_err(|e| arg.located(e))?;
+                    }
                 } else {
                     self.nested().block(init)?;
                 }
@@ -636,7 +664,7 @@ impl Scope<'_> {
                         .and_then(|f| f.name.split_once('.'))
                         .ok_or("edit.invalid_return")?
                         .0;
-                    self.fields(owner, fields, false)?;
+                    self.fields(owner, fields)?;
                 }
             }
             Stmt::Fields(_) => return Err("syntax.fields".into()),

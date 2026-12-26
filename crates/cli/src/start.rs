@@ -15,8 +15,10 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
   qwain why [FILE] 'CALL' [vs 'CALL'] [--graph] [--focus NAME] [--module PATH]... [--json]
   qwain why [FILE] 'FUNCTION(ARGS)' --review NEW_DIR
+  qwain why FILE --rank [--probe] [--out NEW_DIR] [--json]
 
 Execution
+  qwain ide inspect|test [LINE]|why LINE|call|fixes   Read one editor snapshot from stdin.
   qwain run FILE [--typed] [--module PATH]... [--allow-read PATH] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
   qwain check FILE [--module PATH]...
@@ -31,6 +33,7 @@ Edits and examples
   qwain distinguish LEFT RIGHT FUNCTION --out NEW_DIR [--json]
   qwain confirm LEFT RIGHT QUESTION_DIR INT --out NEW_DIR [--json]
   qwain diagnose FILE [--json]
+  qwain diagnose FILE --targets --json
   qwain choices FILE FUNCTION [--json]
   qwain ask FILE FUNCTION --out NEW_DIR [--json]
   qwain answer FILE QUESTION_DIR true|false --out NEW_DIR [--json]

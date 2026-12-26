@@ -30,7 +30,8 @@ pub use predicate::{ComparisonSite, Observation, Predicate};
 pub use question::{ComparisonDecision, ComparisonQuestion};
 pub use targets::{ExpressionTarget, ExpressionTargets};
 pub use why::{
-    Explanation, WhyAction, WhyComparison, WhyEdit, WhyField, WhyNode, WhyOperation, WhyStep,
+    Explanation, RankedSite, WhyAction, WhyComparison, WhyEdit, WhyField, WhyNode, WhyOperation,
+    WhyRanking, WhyStep,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -57,8 +58,34 @@ pub enum Value {
 #[derive(Clone, Debug, PartialEq)]
 enum Arg {
     Pos(Expr),
-    Named(String, Expr),
+    Named {
+        key: String,
+        value: Expr,
+        /// Explicit addition to a record, distinct from an override.
+        add: bool,
+        /// Block fields have their own physical line.
+        line: Option<usize>,
+    },
     Spread(Expr),
+}
+
+impl Arg {
+    fn value(&self) -> &Expr {
+        match self {
+            Self::Pos(e) | Self::Spread(e) | Self::Named { value: e, .. } => e,
+        }
+    }
+
+    fn located(&self, message: String) -> String {
+        match self {
+            Self::Named { line: Some(n), .. }
+                if !message.starts_with(|c: char| c.is_ascii_digit()) =>
+            {
+                format!("{n} {message}")
+            }
+            _ => message,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -126,7 +153,7 @@ enum Stmt {
     Match(Expr, Vec<(Pattern, Option<Expr>, Block)>),
     Edit(Expr, String, Block, Block),
     Expr(Expr),
-    Fields(Vec<(String, Expr)>),
+    Fields(Vec<Arg>),
     Each(Block),
 }
 
@@ -264,13 +291,20 @@ impl Script {
     /// Run all local examples, with no external resources. Imported examples
     /// are checked when testing the corresponding module separately.
     pub fn test(&self) -> Result<Vec<ExampleResult>> {
-        self.test_selected(None)
+        self.test_selected(None, None)
+    }
+
+    /// Run exactly one inline example in this snapshot, including its receiver.
+    pub fn test_example(&self, line: usize) -> Result<ExampleResult> {
+        self.test_selected(None, Some(line))?
+            .pop()
+            .ok_or_else(|| format!("{line} example.unknown"))
     }
 
     /// Execute the selected function or method's examples through both paths.
     /// A disagreement between interpreters is distinct from a wrong example.
     pub fn test_typed(&self, name: &str) -> Result<Vec<ExampleResult>> {
-        self.test_selected(Some(&self.typed(name)?))
+        self.test_selected(Some(&self.typed(name)?), None)
     }
 
     /// Check every local example with both engines. An unsupported function
@@ -284,7 +318,11 @@ impl Script {
         Ok(rows)
     }
 
-    fn test_selected(&self, plan: Option<&typed::TypedFunction<'_>>) -> Result<Vec<ExampleResult>> {
+    fn test_selected(
+        &self,
+        plan: Option<&typed::TypedFunction<'_>>,
+        line: Option<usize>,
+    ) -> Result<Vec<ExampleResult>> {
         with_stack(|| {
             let mut rows = vec![];
             for f in self.local_functions() {
@@ -292,6 +330,9 @@ impl Script {
                     continue;
                 }
                 for case in &f.examples {
+                    if line.is_some_and(|n| n != case.line) {
+                        continue;
+                    }
                     let mut vm = Vm::new(self, &[], None);
                     vm.line = case.line;
                     let row = vm

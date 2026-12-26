@@ -2,7 +2,7 @@
 use super::*;
 use qwain_core::script::WhyComparison;
 
-fn graph_json(report: &Explanation, focus: Option<&str>) -> Result<String> {
+pub(crate) fn graph_json(report: &Explanation, focus: Option<&str>) -> Result<String> {
     let steps = report.slice(focus)?;
     let selection = focus.map_or_else(|| "null".to_owned(), quoted);
     let example = report.expectation.as_ref().map_or_else(

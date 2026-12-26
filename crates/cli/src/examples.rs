@@ -31,7 +31,7 @@ pub(super) fn json(v: &Value) -> String {
     }
 }
 
-fn failure(row: &ExampleResult) -> String {
+pub(super) fn failure(row: &ExampleResult) -> String {
     let mut changes = vec![];
     if let (
         Some(Value::Record(_, before)),
