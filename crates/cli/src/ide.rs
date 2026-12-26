@@ -1,6 +1,12 @@
 //! One immutable stdin snapshot per request. No source path, imports from
 //! disk, host permissions, background execution of examples or journal.
-use super::{answer::quoted, diagnose::join, examples::failure, why::graph::graph_json, USAGE};
+use super::{
+    answer::quoted,
+    diagnose::join,
+    examples::failure,
+    why::graph::{comparison_json, graph_json, views_json},
+    USAGE,
+};
 use qwain_core::{
     script::{
         editor::{field_fix, FieldFix},
@@ -179,9 +185,46 @@ fn fixes(script: &Script) -> Result<String> {
     ))
 }
 
+fn query_lines(mode: &str) -> usize {
+    match mode {
+        "compare" => 2,
+        "views" | "call" => 1,
+        _ => 0,
+    }
+}
+
+pub(super) fn query_bytes(mode: &str) -> usize {
+    query_lines(mode) * 4097
+}
+
+pub(super) fn split_query<'a>(input: &'a str, mode: &str) -> Result<(&'a str, &'a str)> {
+    let mut rest = input;
+    for _ in 0..query_lines(mode) {
+        let (q, tail) = rest.split_once('\n').ok_or("why.query")?;
+        let text = q.strip_suffix('\r').unwrap_or(q);
+        if q.len() > 4096 || text.is_empty() || text.contains(['\0', '\r']) {
+            return Err("why.query".into());
+        }
+        rest = tail;
+    }
+    let prefix = &input[..input.len() - rest.len()];
+    Ok((
+        prefix
+            .strip_suffix('\n')
+            .unwrap_or(prefix)
+            .trim_end_matches('\r'),
+        rest,
+    ))
+}
+
 fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String> {
     let (mode, line) = match args {
-        [cmd] if matches!(cmd.as_str(), "inspect" | "call" | "fixes" | "test") => {
+        [cmd]
+            if matches!(
+                cmd.as_str(),
+                "inspect" | "call" | "views" | "compare" | "fixes" | "test"
+            ) =>
+        {
             (cmd.as_str(), None)
         }
         [cmd, n] if matches!(cmd.as_str(), "test" | "why") => {
@@ -190,18 +233,14 @@ fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String>
         _ => return Err(USAGE.into()),
     };
     let mut input = String::new();
-    let limit = MAX_SOURCE + if mode == "call" { 4097 } else { 0 };
+    let limit = MAX_SOURCE + query_bytes(mode);
     io::stdin()
         .take(limit as u64 + 1)
         .read_to_string(&mut input)?;
     if input.len() > limit {
         return Err("limit.source".into());
     }
-    let (query, source) = if mode == "call" {
-        input.split_once('\n').ok_or("why.query")?
-    } else {
-        ("", input.as_str())
-    };
+    let (query, source) = split_query(&input, mode)?;
     let script = Script::parse(source).inspect_err(|error| {
         if mode == "inspect" {
             *correction = field_fix(source, error);
@@ -232,6 +271,12 @@ pub(super) fn execute(
             )
         }
         "why" => return graph_json(&script.why_example(line.ok_or(USAGE)?)?, None),
+        "views" => return views_json(&script.why_selection(query)?, None, "trace"),
+        "compare" => {
+            let (left, right) = query.split_once('\n').ok_or("why.query")?;
+            let pair = script.why_compare_selections(left.trim_end_matches('\r'), right)?;
+            return comparison_json(&pair, None, Some("trace"));
+        }
         "call" => return graph_json(&script.why_graph(query.trim_end_matches('\r'))?, None),
         "fixes" => fixes(script)?,
         _ => unreachable!(),

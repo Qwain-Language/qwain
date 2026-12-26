@@ -298,6 +298,16 @@ pub struct WhyComparison {
     pub decision: Option<(usize, usize)>,
 }
 
+/// All IDs refer to one Explanation, including events outside its result slice.
+#[derive(Debug)]
+pub struct WhyViews {
+    pub selected: Vec<usize>,
+    pub roots: Vec<usize>,
+    pub decisions: Vec<usize>,
+    /// Named values at the same dependency depth share a row.
+    pub layers: Vec<Vec<usize>>,
+}
+
 impl Explanation {
     fn focus_step(&self, focus: &str) -> Result<&WhyStep> {
         if self.truncated {
@@ -340,6 +350,91 @@ impl Explanation {
                 || (focus.is_none()
                     && step.depth == 0
                     && matches!(step.action, WhyAction::After(_)))
+        })
+    }
+
+    /// Project the original recording without evaluating any expressions again.
+    pub fn views(&self, focus: Option<&str>) -> Result<WhyViews> {
+        let slice = self.slice(focus)?;
+        for (i, step) in self.steps.iter().enumerate() {
+            let node = step.node.as_ref().ok_or("why.graph_required")?;
+            if node.id != i + 1
+                || node
+                    .data
+                    .iter()
+                    .chain(&node.control)
+                    .any(|&parent| parent == 0 || parent >= node.id)
+            {
+                return Err("why.invalid_graph".into());
+            }
+        }
+        let root = self.focus_step(focus.unwrap_or("result"))?;
+        let mut selected = vec![];
+        let mut roots = vec![];
+        let mut levels = vec![0; self.steps.len() + 1];
+        let mut layers: Vec<Vec<usize>> = vec![];
+        for step in &slice {
+            let node = step.node.as_ref().ok_or("why.graph_required")?;
+            let id = node.id;
+            let is_root = std::ptr::eq(*step, root)
+                || (focus.is_none()
+                    && step.depth == 0
+                    && matches!(step.action, WhyAction::After(_)));
+            if is_root {
+                roots.push(id);
+            }
+            selected.push(id);
+            let level = node
+                .data
+                .iter()
+                .chain(&node.control)
+                .map(|&i| levels[i])
+                .max()
+                .unwrap_or(0);
+            // Unnamed arithmetic and calls carry dependencies through to the
+            // next named value. Never merge repeated writes to the same name.
+            if is_root
+                || matches!(
+                    step.action,
+                    WhyAction::Input(_)
+                        | WhyAction::Bind(_)
+                        | WhyAction::Assign(_)
+                        | WhyAction::Write(_)
+                )
+            {
+                if level == layers.len() {
+                    layers.push(vec![]);
+                }
+                layers[level].push(id);
+                levels[id] = level + 1;
+            } else {
+                levels[id] = level;
+            }
+        }
+        // Walk each incoming path up to its nearest decision. Independent
+        // contributions (e.g. delivery and discount) may have different guards.
+        let mut pending = roots
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut decisions = vec![];
+        for step in slice.iter().rev() {
+            let node = step.node.as_ref().ok_or("why.graph_required")?;
+            if !pending.remove(&node.id) {
+                continue;
+            }
+            if decision(step).is_some() || matches!(step.action, WhyAction::SkipRight(_)) {
+                decisions.push(node.id);
+            } else {
+                pending.extend(node.control.iter().chain(&node.data).copied());
+            }
+        }
+        decisions.reverse();
+        Ok(WhyViews {
+            selected,
+            roots,
+            decisions,
+            layers,
         })
     }
     fn focus_value(&self, focus: &str) -> Result<&Value> {
@@ -408,8 +503,28 @@ impl Script {
         right: &str,
         focus: Option<&str>,
     ) -> Result<WhyComparison> {
-        let left = self.why_graph(left)?;
-        let right = self.why_graph(right)?;
+        Self::compare_traces(self.why_graph(left)?, self.why_graph(right)?, focus)
+    }
+
+    /// Editor selectors can identify an exact example, even when two examples
+    /// have equal inputs and different expectations.
+    pub fn why_selection(&self, query: &str) -> Result<Explanation> {
+        if let Some(line) = query.strip_prefix('@') {
+            self.why_example(line.parse().map_err(|_| "example.unknown")?)
+        } else {
+            self.why_graph(query)
+        }
+    }
+
+    pub fn why_compare_selections(&self, left: &str, right: &str) -> Result<WhyComparison> {
+        Self::compare_traces(self.why_selection(left)?, self.why_selection(right)?, None)
+    }
+
+    fn compare_traces(
+        left: Explanation,
+        right: Explanation,
+        focus: Option<&str>,
+    ) -> Result<WhyComparison> {
         if left.function != right.function {
             return Err("why.different_functions".into());
         }

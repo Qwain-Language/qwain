@@ -38,6 +38,62 @@ pub(super) fn decimal(raw: &str) -> std::result::Result<i64, &'static str> {
     raw.parse::<i64>().map_err(|_| "OutOfRange")
 }
 
+/// Split an outer conversion once. Each '+' starts a new summand, each
+/// '-' stays numeric inside its summand. Parentheses are ordinary operands.
+pub(super) fn cast_terms(mut expr: &Expr) -> Vec<(&Expr, Vec<&Expr>)> {
+    let mut terms = Vec::new();
+    let mut subtract = Vec::new();
+    while let Expr::Binary(left, op, right) = expr {
+        match op.as_str() {
+            "-" => subtract.push(right.as_ref()),
+            "+" => {
+                subtract.reverse();
+                terms.push((right.as_ref(), std::mem::take(&mut subtract)));
+            }
+            _ => break,
+        }
+        expr = left;
+    }
+    subtract.reverse();
+    terms.push((expr, subtract));
+    terms.reverse();
+    terms
+}
+
+// Both execution paths produce terms lazily. A conversion error must prevent
+// all later calls, including a potentially failing subtraction or division.
+pub(super) fn int_sum(parts: impl Iterator<Item = Result<Value>>) -> Result<Value> {
+    let mut sum = 0_i64;
+    let mut fallible = false;
+    for part in parts {
+        let n = match part? {
+            Value::Int(n) => n,
+            Value::Str(raw) => {
+                fallible = true;
+                match decimal(&raw) {
+                    Ok(n) => n,
+                    Err(reason) => return Ok(failure(reason)),
+                }
+            }
+            _ => return Err("type.cast".into()),
+        };
+        sum = sum.checked_add(n).ok_or("runtime.overflow")?;
+    }
+    Ok(if fallible {
+        success(Value::Int(sum))
+    } else {
+        Value::Int(sum)
+    })
+}
+
+pub(super) fn str_sum(parts: impl Iterator<Item = Result<Value>>) -> Result<Value> {
+    let mut text = String::new();
+    for part in parts {
+        append(&mut text, &scalar_text(part?)?)?;
+    }
+    Ok(Value::Str(text))
+}
+
 pub(super) enum Fragment<'a> {
     Text(&'a str),
     Field(String, Expr),
@@ -298,7 +354,12 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn eval(&mut self, e: &Expr, env: &mut Env) -> Result<Value> {
+    pub(super) fn eval(&mut self, mut e: &Expr, env: &mut Env) -> Result<Value> {
+        // Grouping fixes precedence (and stops a conversion chain) but doesn't
+        // create a second runtime value. The typed plan erases it here too.
+        while let Expr::Group(inner) = e {
+            e = inner;
+        }
         self.tick()?;
         if self.eval_depth >= 128 {
             return Err("limit.expression_depth".into());
@@ -337,7 +398,7 @@ impl Vm<'_> {
     fn evaluate(&mut self, e: &Expr, env: &mut Env) -> Result<Value> {
         use Expr::*;
         match e {
-            Group(inner) => self.eval(inner, env),
+            Group(_) => unreachable!("groups are stripped before evaluation"),
             Int(x) => Ok(Value::Int(*x)),
             Bool(x) => Ok(Value::Bool(*x)),
             Str(text) => self.interpolate(text, env),
@@ -454,56 +515,30 @@ impl Vm<'_> {
         }
     }
 
-    /// Outer plus signs separate conversion fragments. Subtraction remains
-    /// inside its fragment, and Group prevents crossing parentheses.
-    fn cast(&mut self, mut first: &Expr, target: &str, env: &mut Env) -> Result<Value> {
+    fn cast(&mut self, first: &Expr, target: &str, env: &mut Env) -> Result<Value> {
         if !matches!(target, "int" | "str") || matches!(first, Expr::Cast(..)) {
             return Err("type.cast".into());
         }
-        let mut tail = vec![];
-        while let Expr::Binary(left, op, right) = first {
-            if !matches!(op.as_str(), "+" | "-") {
-                break;
-            }
+        let terms = cast_terms(first);
+        for _ in 1..terms.len() {
             self.tick()?;
-            tail.push((op.as_str(), right.as_ref()));
-            first = left;
         }
-
-        let mut text = String::new();
-        let mut sum = 0_i64;
-        let mut fallible = false;
-        loop {
-            let mut value = self.eval(first, env)?;
-            while let Some(("-", right)) = tail.last() {
+        let values = terms.into_iter().map(|(head, subtract)| {
+            for _ in &subtract {
+                self.tick()?;
+            }
+            let mut value = self.eval(head, env)?;
+            for right in subtract {
                 value = numeric(as_int(value)?, "-", as_int(self.eval(right, env)?)?)?;
                 self.charge(&value)?;
-                tail.pop();
             }
-            if target == "str" {
-                append(&mut text, &scalar_text(value)?)?;
-            } else {
-                let part = match value {
-                    Value::Int(n) => n,
-                    Value::Str(raw) => {
-                        fallible = true;
-                        match decimal(&raw) {
-                            Ok(n) => n,
-                            Err(reason) => return Ok(failure(reason)),
-                        }
-                    }
-                    _ => return Err("type.cast".into()),
-                };
-                sum = sum.checked_add(part).ok_or("runtime.overflow")?;
-            }
-            let Some((_, next)) = tail.pop() else { break };
-            first = next;
+            Ok(value)
+        });
+        if target == "str" {
+            str_sum(values)
+        } else {
+            int_sum(values)
         }
-        Ok(match target {
-            "str" => Value::Str(text),
-            _ if fallible => success(Value::Int(sum)),
-            _ => Value::Int(sum),
-        })
     }
 
     fn interpolate(&mut self, text: &str, env: &mut Env) -> Result<Value> {

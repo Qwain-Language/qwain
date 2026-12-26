@@ -563,30 +563,6 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         }
     }
 
-    fn int_sum(&mut self, parts: &[TypedExpr]) -> Result<Value> {
-        let mut sum = 0_i64;
-        let mut fallible = false;
-        for part in parts {
-            let n = match self.eval(part)? {
-                Value::Int(n) => n,
-                Value::Str(raw) => {
-                    fallible = true;
-                    match eval::decimal(&raw) {
-                        Ok(n) => n,
-                        Err(reason) => return Ok(eval::failure(reason)),
-                    }
-                }
-                _ => return Err("type.cast".into()),
-            };
-            sum = sum.checked_add(n).ok_or("runtime.overflow")?;
-        }
-        Ok(if fallible {
-            eval::success(Value::Int(sum))
-        } else {
-            Value::Int(sum)
-        })
-    }
-
     fn eval(&mut self, expr: &TypedExpr) -> Result<Value> {
         if let Some(line) = expr.line {
             self.budget.line = line;
@@ -628,9 +604,16 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     .collect::<Result<_>>()?;
                 self.budget.runtime(name, args)
             }
-            Node::Text(parts) | Node::StrSum(parts) => {
+            Node::StrSum(parts) => eval::str_sum(parts.iter().map(|part| self.eval(part))),
+            Node::Text(parts) => {
                 let mut out = String::new();
                 for part in parts {
+                    // A template's literal spans are part of the parent string.
+                    // Explicit casts still evaluate every summand, including literals.
+                    if let Node::Constant(Value::Str(text)) = &part.kind {
+                        eval::append(&mut out, text)?;
+                        continue;
+                    }
                     eval::append(&mut out, &eval::scalar_text(self.eval(part)?)?)?;
                 }
                 Ok(Value::Str(out))
@@ -711,8 +694,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             Node::Split(text, sep) => {
                 eval::split_text(vec![(None, self.eval(text)?), (None, self.eval(sep)?)])
             }
-            Node::ParseInt(raw) => self.int_sum(std::slice::from_ref(raw)),
-            Node::IntSum(parts) => self.int_sum(parts),
+            Node::ParseInt(raw) => eval::int_sum(std::iter::once(self.eval(raw))),
+            Node::IntSum(parts) => eval::int_sum(parts.iter().map(|part| self.eval(part))),
             Node::Contains(a, b, negate) => Ok(Value::Bool(
                 eval::compare(&self.eval(a)?, "in", &self.eval(b)?)? != *negate,
             )),
@@ -805,12 +788,6 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     .map(|(_, v)| v)
                     .ok_or_else(|| "name.unknown_field".into())
             }
-            Node::Count(source) => {
-                let Value::List(items) = self.eval(source)? else {
-                    return Err("type.aggregate_input".into());
-                };
-                Ok(Value::Int(items.len() as i64))
-            }
             Node::Sort(source) => {
                 let Value::List(mut items) = self.eval(source)? else {
                     return Err("type.sort".into());
@@ -879,6 +856,74 @@ mod tests {
         let actual = script.call_typed(name, args);
         assert_eq!(actual, expected, "{name}");
         actual
+    }
+
+    #[test]
+    fn casts_share_grouping_lazy_errors_and_resource_cost() {
+        let script = Script::parse(
+            "fn join(n: int) -> str:\n\
+             \treturn 9 - n - 2 + 7 - 3 + (1 + 2) -> str\n\
+             fn parse(raw: str) -> int:\n\
+             \tlet n = raw + 5 - 2 + 8 - 1 -> int else -1\n\
+             \treturn n\n\
+             fn lazy(raw: str) -> int:\n\
+             \tlet n = raw + 1 - (10 // 0) -> int else -1\n\
+             \treturn n",
+        )
+        .unwrap();
+        for (name, arg, expected) in [
+            ("join", Int(1), Str("643".into())),
+            ("parse", Str("2".into()), Int(12)),
+            ("lazy", Str("bad".into()), Int(-1)),
+        ] {
+            let plan = script.typed(name).unwrap();
+            let mut tree = Vm::new(&script, &[], None);
+            let mut typed = Vm::new(&script, &[], None);
+            assert_eq!(
+                tree.call(name, vec![(None, arg.clone())], None).unwrap(),
+                expected
+            );
+            assert_eq!(
+                plan.execute(vec![Some(arg)], &mut typed, None).unwrap(),
+                expected
+            );
+            assert_eq!(
+                (typed.steps, typed.bytes_left),
+                (tree.steps, tree.bytes_left),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn count_and_templates_consume_the_same_budget_in_both_interpreters() {
+        let script = Script::parse(
+            "import std.stats.count\n\
+             fn describe(xs: List[int]) -> str:\n\
+             \tlet n = count(xs)\n\
+             \treturn \"size {n} of {n}!\"\n\
+             fn cast(xs: List[int]) -> str:\n\
+             \treturn \"size \" + count(xs) + \"!\" -> str",
+        )
+        .unwrap();
+        for name in ["describe", "cast"] {
+            let plan = script.typed(name).unwrap();
+            assert_eq!(plan.callees().next().unwrap().name(), "count");
+            for xs in [ints(&[]), ints(&[7, 9, 9])] {
+                let mut tree = Vm::new(&script, &[], None);
+                let mut typed = Vm::new(&script, &[], None);
+                let result = tree.call(name, vec![(None, xs.clone())], None).unwrap();
+                assert_eq!(
+                    plan.execute(vec![Some(xs)], &mut typed, None).unwrap(),
+                    result
+                );
+                assert_eq!(
+                    (typed.steps, typed.bytes_left),
+                    (tree.steps, tree.bytes_left),
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[test]

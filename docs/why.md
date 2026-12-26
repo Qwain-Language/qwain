@@ -19,6 +19,42 @@ shipping(50) => 5
 
 Line 7 excludes the exact amount the example promises to include. Execution skips line 8. Qwain tried changing the condition on a copy. Both interpreters agreed on all three examples. You still decide if the change fits the store's policy.
 
+## How much of the run do I need?
+
+With the preview.6 build, start with the answer and follow a numbered event when you need more detail. These views use the same event numbers for the same execution. Each CLI command starts a new run. Switching views in VS Code uses the recording already open.
+
+| View | What you see |
+| --- | --- |
+| `--view summary` | The selected outcome and the nearest recorded decisions on its incoming paths. Arithmetic alone may give you a result with no branch. |
+| `--view layers` | Inputs, named values and selected outputs grouped by dependency depth. Repeated assignments keep separate event numbers. |
+| `--view trace` | All recorded events in execution order. An asterisk marks events in the selected slice. |
+
+Try a [small network that learns XOR](../examples/why-xor/xor.qw). The two hidden units have fixed thresholds. Training adjusts the two output weights and a bias. Each line from `run` gives the epoch, both weights and the bias.
+
+```sh
+qwain run examples/why-xor/xor.qw --typed
+qwain why examples/why-xor/xor.qw 'predict(1,1,1,-2,0)' --view layers
+```
+
+```text
+predict(1,1,1,-2,0) => 0  [passed]
+  Layer 1   #1 x = 1, #2 y = 1, #3 a = 1, #4 b = -2, #5 bias = 0
+  Layer 2   #9 either = 1, #14 both = 1
+  Layer 3   #18 score = -1
+  Layer 4   #21 result = 0
+```
+
+Both hidden units fire. Their votes add up to −1, below the threshold of 1. Compare this with the initial weights.
+
+```sh
+qwain why examples/why-xor/xor.qw 'predict(1,1,0,1,0)' vs 'predict(1,1,1,-2,0)' --view summary
+qwain why examples/why-xor/xor.qw 'predict(1,1,1,-2,0)' --focus '#18' --view trace
+```
+
+The output test on line 3 changes from true to false. To check one weight in isolation, call `predict(1,1,0,-2,0)` or click **Try only b** in the editor comparison. That one change gives class 0 for this input. Try the same weight on another input before drawing a wider conclusion.
+
+The same grouping works at checkout. Run `qwain why examples/shop/checkout.qw 'checkout(25,4)' --view layers`. The subtotal feeds both the discount and the shipping fee, so they share a layer.
+
 ## Which line should I check first?
 
 With the preview.3 development build, you can start from the whole file. No call to type, no model to configure.
@@ -140,6 +176,10 @@ A method query takes a literal record constructor and runs on a private copy. A 
 
 ## Graph clients
 
+With `--view` and `--json`, read `qwain.why.views.v1`. The `view` field identifies the projection. `recorded` counts all events in the original run. `roots` names the selected outputs by ID. Summary includes `decisions` and just the events needed to show the answer. Layers includes `layers`, an array of rows of event IDs, and their events. References in these two compact replies can lead outside the projection. Trace includes all events, both indexes and the `selected` IDs. Even with `--focus`, trace keeps events outside the selection. Use trace to resolve all links. An incomplete recording fails with `why.incomplete_trace`.
+
+A comparison with `--view` uses `qwain.why.views.compare.v1`. Its `left` and `right` reports have independent event IDs. `changed` and `decision` follow the same rules as the original comparison.
+
 Append `--json` to any of these commands. Calls with `--graph`, `--focus` or a mutating method produce `qwain.why.graph.v1`. Each step has an event `id`, a `call` number and arrays of earlier event IDs in `data` and `control`. A comparison produces `qwain.why.compare.v1` with `left` and `right` graphs, `changed` and a nullable `decision` pair. A comparison exits 1 if either example fails. Different outcomes alone are allowed. Request errors use the original `qwain.why.v1` error envelope and exit 2.
 
 Graph queries skip edit search. A `block_value` step points to the value selected by a block, including a one-line match arm. It can have a source line without an editable target. Postconditions still run, but their internal calculations do not consume graph events. A failed contract ends the request before any state is committed.
@@ -158,9 +198,13 @@ The [VS Code extension](../editors/vscode/README.md) uses a fresh local CLI proc
 | `qwain ide test [LINE]` | Passing lines and failed examples, including individual receiver fields. Omit the line to run all examples. |
 | `qwain ide why LINE` | Dependency graph for that precise example, including its expected state. |
 | `qwain ide call` | Dependency graph for a call. Put the call on a line of its own before the source on stdin. |
+| `qwain ide views` | Send a call or an example line such as `@4` before the source. Returns the full trace with view indexes. |
+| `qwain ide compare` | Send two selectors on separate lines, then the source. Returns both full traces and the comparison. |
 | `qwain ide fixes` | Original expression, byte offset and replacement for each candidate that passes every example in both engines. |
 
-Graph replies use `qwain.why.graph.v1`. The other replies use `qwain.ide.v1`. A completed report exits 0 even when it contains failed examples. A request error exits 2 with an `error` field in `qwain.ide.v1`. Clients must keep the original snapshot, invalidate pending results on edits and ask before applying a replacement.
+For a project, use `qwain ide project views PATH` or `qwain ide project compare PATH`. Put the same selector lines before the project frames. A selector fits in 4,096 bytes. An example line selects its own expectation, even if a different example has identical inputs.
+
+The `why` and `call` requests use `qwain.why.graph.v1`. The `views` and `compare` requests use the views schemas above. Inspection, tests and fixes use `qwain.ide.v1`. A completed report exits 0 even when it contains failed examples. A single-file request error exits 2 with an `error` field in `qwain.ide.v1`. Clients must keep the original snapshot, invalidate pending results on edits and ask before applying a replacement.
 
 For `Player(..person, +team, +score: 0)`, find the `origins` entry whose half-open byte range `[offset, end)` covers `..person`. Its `base` is `person` and its `target` is `Player`. The fields follow target declaration order. A `copied` field reads the same name on the base and has `value: null`. An `added` or `updated` field carries the source expression as text. A shorthand such as `+team` has value `team`. Core omits unsupported bodies and limits this index to 4,096 fields and 256 KiB of names and expressions.
 

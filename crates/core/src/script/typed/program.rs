@@ -5,29 +5,20 @@ use crate::script::eval::{self, Fragment};
 impl Lower<'_> {
     // Qwain converts each summand separately. Subtraction stays numeric
     // inside its summand, and a group ends the outer chain.
-    pub(super) fn cast(&mut self, mut first: &Expr, target: &str) -> Result<(Type, Node)> {
+    pub(super) fn cast(&mut self, first: &Expr, target: &str) -> Result<(Type, Node)> {
         if matches!(first, Expr::Cast(..)) {
             return Err("type.cast".into());
         }
-        let mut tail = vec![];
-        while let Expr::Binary(left, op, right) = first {
-            if !matches!(op.as_str(), "+" | "-") {
-                break;
-            }
-            tail.push((op.as_str(), right.as_ref()));
-            first = left;
-        }
         let mut parts = vec![];
-        loop {
-            let mut value = self.expr(first)?;
-            while let Some(("-", right)) = tail.last() {
+        for (head, subtract) in eval::cast_terms(first) {
+            let mut value = self.expr(head)?;
+            for right in subtract {
                 let left = Box::new(value.expect(Type::Int)?);
                 value = TypedExpr {
                     ty: Type::Int,
                     kind: Node::Subtract(left, self.checked(right, Type::Int)?),
                     line: None,
                 };
-                tail.pop();
             }
             if target == "int" && !matches!(value.ty, Type::Int | Type::Str) {
                 return Err("type.cast".into());
@@ -36,10 +27,6 @@ impl Lower<'_> {
                 return Err("type.expected_scalar".into());
             }
             parts.push(value);
-            let Some((_, next)) = tail.pop() else {
-                break;
-            };
-            first = next;
         }
         if target == "str" {
             return Ok((Type::Str, Node::StrSum(parts)));

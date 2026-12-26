@@ -158,7 +158,6 @@ impl Display for TypedExpr {
                 }
                 out.write_str("]")
             }
-            Count(xs) => write!(out, "count({xs})"),
             Sort(xs) => write!(out, "sort({xs})"),
             Index(xs, i) => write!(out, "{xs}[{i}]"),
             Negate(x) => write!(out, "(-{x})"),

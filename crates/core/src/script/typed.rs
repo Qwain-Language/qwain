@@ -144,7 +144,6 @@ pub enum Node {
     StrSum(Vec<TypedExpr>),
     Each(String, Box<TypedExpr>),
     TryEach(String, Box<TypedExpr>),
-    Count(Box<TypedExpr>),
     Sort(Box<TypedExpr>),
     Index(Box<TypedExpr>, Box<TypedExpr>),
     Negate(Box<TypedExpr>),
@@ -283,10 +282,7 @@ impl Script {
             .functions
             .get(name)
             .ok_or_else(|| format!("name.unknown_function {name}"))?;
-        if (function.aggregate
-            && (function.standard && function.generic_item
-                || function.params[0].default.is_some()
-                || name.contains('.')))
+        if (function.aggregate && (function.params[0].default.is_some() || name.contains('.')))
             || !function.effects.is_empty()
             || matches!(name, "main" | "split")
             || (name.ends_with('!') && !name.contains('.'))
@@ -1009,20 +1005,6 @@ impl<'a> Lower<'a> {
                         Node::Present(Box::new(inner)),
                     )
                 }
-                (Expr::Name(name), [Arg::Pos(list)])
-                    if name == "count"
-                        && self
-                            .script
-                            .functions
-                            .get(name)
-                            .is_some_and(|f| f.standard && f.aggregate)
-                        && !self.script.records.contains_key(name)
-                        && !self.script.variants.contains_key(name) =>
-                {
-                    let list = self.expr(list)?;
-                    list.ty.element()?;
-                    (Int, Node::Count(Box::new(list)))
-                }
                 (Expr::Name(name), [Arg::Pos(raw), Arg::Pos(sep)]) if name == "split" => {
                     let ty =
                         Type::Result(Box::new(Str.list()?), Box::new(Type::BuiltinError("split")));
@@ -1270,7 +1252,14 @@ mod tests {
             Value::Int(999)
         );
         let s = Script::parse("import std.stats.count\nfn main() -> Unit:\n\treturn ()").unwrap();
-        for name in ["main", "count", "absent"] {
+        assert_eq!(
+            s.typed("count")
+                .unwrap()
+                .call(vec![Value::List(vec![])])
+                .unwrap(),
+            Value::Int(0)
+        );
+        for name in ["main", "absent"] {
             assert!(s.typed(name).is_err());
         }
     }

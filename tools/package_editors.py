@@ -78,6 +78,7 @@ def main():
         for name in (LSP, BRIDGE, "editors/lsp/README.md", "editors/vscode/README.md",
                      "LICENSE", "NOTICE", "TRADEMARKS.md", "examples/shop/boundary.qw",
                      "examples/shop/cart.qw", "examples/countdown.qw", "examples/podium.qw", "examples/bracket.qw",
+                     "examples/why-xor/xor.qw",
                      "examples/shop/checkout.qw", "examples/shop/edit.qw", "examples/warehouse.qw",
                      "examples/records.qw", "examples/total.qw", "docs/projects.md", "docs/why.md", "examples/league/main.qw",
                      "examples/league/history.qw", "examples/league/qwain.toml",
@@ -100,6 +101,8 @@ def main():
             raise ValueError("CLI changed during editor packaging")
         verify(test / binary.name, cli_version)
         subprocess.run([test / binary.name, "test", "examples/records.qw", "--typed"], cwd=test, check=True)
+        subprocess.run([test / binary.name, "why", "examples/why-xor/xor.qw", "predict(1,1,0,1,0)",
+                        "vs", "predict(1,1,1,-2,0)", "--view", "summary"], cwd=test, check=True)
         check_vsix(test / vsix.name)
         # With no code launcher on PATH, fail before writing any user files.
         probe = subprocess.run([test / binary.name, "install", "--vscode", "--no-path"],

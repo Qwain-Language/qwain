@@ -303,7 +303,7 @@ fn installer_is_idempotent_and_refuses_to_replace_other_files() {
             .unwrap()
     };
     // A similarly named VSIX in the current folder cannot be installed.
-    fs::write(root.join("qwain-vscode-0.5.0.vsix"), b"other").unwrap();
+    fs::write(root.join("qwain-vscode-0.6.0.vsix"), b"other").unwrap();
     for invalid in [&["--vscode"], &["--no-path"], &["--force"]] {
         assert!(!run(invalid).status.success());
         assert!(!profile.exists());

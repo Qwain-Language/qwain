@@ -71,6 +71,9 @@ def verify(binary, version):
             raise SystemExit("Installed CLI differs from the archive")
         subprocess.run([home / name, "--version"], env=env, cwd=home, timeout=30, check=True)
     run("test", "examples/bracket.qw", "--typed", expected="9/9 examples passed")
+    run("test", "examples/why-xor/xor.qw", "--typed", expected="8/8 examples passed")
+    run("why", "examples/why-xor/xor.qw", "predict(1,1,1,-2,0)", "--view", "layers",
+        expected="score = -1")
     run("test", "examples/podium.qw", "--typed", expected="11/11 examples passed")
     run("test", "examples/countdown.qw", "--typed", expected="12/12 examples passed")
     shop = binary.parent / "examples/shop"
@@ -140,6 +143,7 @@ def package(out, commit, host, version, binary):
             shutil.copyfile(path, staging / path.name)
         for path in ("docs/quickstart.md", "docs/why.md", "examples/shop/boundary.qw",
                      "examples/shop/cart.qw", "examples/countdown.qw", "examples/podium.qw", "examples/bracket.qw",
+                     "examples/why-xor/xor.qw",
                      "examples/shop/checkout.qw", "examples/warehouse.qw", "examples/total.qw",
                      "examples/shop/edit.qw", "examples/receipts/main.qw",
                      "examples/receipts/receipts.qw", "docs/projects.md", "examples/league/main.qw",

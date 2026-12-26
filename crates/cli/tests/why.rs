@@ -3,6 +3,52 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 const BOUNDARY: &str = "../../examples/shop/boundary.qw";
+
+#[test]
+fn views_distinguish_compact_projections_and_complete_execution() {
+    let file = "../../examples/shop/checkout.qw";
+    let call = "checkout(25,4)";
+    let summary = run(&[file, call, "--view", "summary", "--json"], 0);
+    assert!(summary.contains(r#""schema":"qwain.why.views.v1""#));
+    assert!(summary.contains(r#""recorded":11,"roots":[11],"decisions":[4,7]"#));
+    assert_eq!(summary.matches(r#""id":"#).count(), 3);
+    let layers = run(&[file, call, "--view", "layers", "--json"], 0);
+    assert!(layers.contains(r#""layers":[[1,2],[3],[6,9],[11]]"#));
+    assert_eq!(layers.matches(r#""id":"#).count(), 6);
+    let full = run(
+        &[
+            file, call, "--view", "trace", "--focus", "delivery", "--json",
+        ],
+        0,
+    );
+    assert!(full.contains(r#""selected":[1,2,3,7,8,9]"#));
+    assert_eq!(full.matches(r#""id":"#).count(), 11);
+    assert!(run(&[file, call, "--view", "layers"], 0).contains("delivery = 5"));
+    assert!(run(&[file, call, "--view", "summary"], 0).contains("100 > 100 => false"));
+    assert!(run(&[BOUNDARY, "shipping(50)", "--view", "summary"], 1).contains("Expected 0"));
+    let pair = run(
+        &[
+            BOUNDARY,
+            "shipping(50)",
+            "vs",
+            "shipping(51)",
+            "--view",
+            "trace",
+            "--json",
+        ],
+        1,
+    );
+    assert!(pair.contains(r#""schema":"qwain.why.views.compare.v1","changed":true"#));
+    for flags in [
+        vec!["--view", "other"],
+        vec!["--graph", "--view", "trace"],
+        vec!["--view", "summary", "--view", "trace"],
+    ] {
+        let mut args = vec![file, call];
+        args.extend(flags);
+        run(&args, 2);
+    }
+}
 fn run(args: &[&str], code: i32) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_qwain"))
         .arg("why")

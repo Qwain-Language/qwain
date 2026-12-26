@@ -46,13 +46,17 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--impact', argument.id);
         if (argument.param) args.push('--default', argument.param);
       } else if (mode !== 'inspect') {
-        if (!['test', 'why', 'call'].includes(mode)) throw new Error('Use single-file mode to preview a fix.');
+        if (!['test', 'why', 'call', 'views', 'compare'].includes(mode)) throw new Error('Use single-file mode to preview a fix.');
         args.push(mode, project.path);
       }
     } else args.push(mode);
-    if (mode === 'call') {
-      if (!argument || /[\r\n\0]/.test(argument) || Buffer.byteLength(argument) > 4096) throw new Error('why.query');
-      source = argument + '\n' + source;
+    if (['call', 'views', 'compare'].includes(mode)) {
+      const queries = mode === 'compare' ? argument : [argument];
+      if (!Array.isArray(queries) || queries.length !== (mode === 'compare' ? 2 : 1)) throw new Error('why.query');
+      for (const q of queries) {
+        if (typeof q !== 'string' || !q || /[\r\n\0]/.test(q) || Buffer.byteLength(q) > 4096) throw new Error('why.query');
+      }
+      source = queries.join('\n') + '\n' + source;
     } else if (!disk && mode !== 'impact' && argument !== undefined) {
       if (!Number.isSafeInteger(argument) || argument < 1) throw new Error('example.unknown');
       args.push(String(argument));
@@ -70,6 +74,8 @@ function request(file, source, mode, argument, signal, project) {
       try { reply = disk ? JSON.parse(stdout) : parse(stdout); } catch { /* Older builds may print usage. */ }
       const schema = disk ? (argument.list ? 'qwain.manifest.v1' : 'qwain.workspace.v1') :
         project && ['inspect', 'impact'].includes(mode) ? 'qwain.project.v1' :
+        mode === 'views' ? 'qwain.why.views.v1' :
+        mode === 'compare' ? 'qwain.why.views.compare.v1' :
         ['why', 'call'].includes(mode) ? 'qwain.why.graph.v1' : 'qwain.ide.v1';
       if (['qwain.ide.v1', 'qwain.project.v1'].includes(reply?.schema) && typeof reply.error === 'string') {
         return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix }));

@@ -6,6 +6,83 @@ const STOCK: &str = include_str!("../../../examples/warehouse.qw");
 const HOLD: &str = "Stock(free: 10, held: 2).reserve!(3)";
 const REFUSED: &str = "Stock(free: 10, held: 2).reserve!(11)";
 
+#[test]
+fn views_keep_independent_decisions_and_original_ids_even_with_a_focus() {
+    let report = Script::parse(CHECKOUT)
+        .unwrap()
+        .why_graph("checkout(25,4)")
+        .unwrap();
+    let all = report.views(None).unwrap();
+    assert_eq!(all.decisions, [4, 7]);
+    assert_eq!(all.roots, [11]);
+    assert_eq!(all.layers, [vec![1, 2], vec![3], vec![6, 9], vec![11]]);
+    let delivery = report.views(Some("delivery")).unwrap();
+    assert_eq!(delivery.decisions, [7]);
+    assert_eq!(delivery.selected, [1, 2, 3, 7, 8, 9]);
+    assert_eq!(delivery.layers, [vec![1, 2], vec![3], vec![9]]);
+    assert_eq!(report.steps.len(), 11);
+    assert_eq!(report.views(Some("#4")).unwrap().roots, [4]);
+    assert_eq!(
+        report.views(Some("missing")).unwrap_err(),
+        "why.unknown_focus missing"
+    );
+}
+
+#[test]
+fn xor_views_preserve_both_neurons_and_the_output_threshold() {
+    let code = Script::parse(include_str!("../../../examples/why-xor/xor.qw")).unwrap();
+    let pair = code
+        .why_compare_selections("@9", "predict(1,1,1,-2,0)")
+        .unwrap();
+    assert_eq!(pair.decision, Some((19, 19)));
+    assert_eq!(pair.left.actual, Value::Int(1));
+    assert_eq!(pair.right.actual, Value::Int(0));
+    for r in [&pair.left, &pair.right] {
+        let view = r.views(None).unwrap();
+        assert_eq!(
+            view.layers,
+            [vec![1, 2, 3, 4, 5], vec![9, 14], vec![18], vec![21]]
+        );
+        assert_eq!(view.decisions, [19]);
+        assert_eq!(view.selected.len(), 21);
+        assert!(!r.failed());
+    }
+}
+
+#[test]
+fn view_indexes_require_a_complete_recording_and_drop_dead_assignments() {
+    let s = Script::parse("fn f(x: int) -> int:\n\tvar y = x + 1\n\ty = 5\n\treturn y").unwrap();
+    let mut r = s.why_graph("f(1)").unwrap();
+    let view = r.views(None).unwrap();
+    assert!(view.decisions.is_empty());
+    assert!(view.selected.len() < r.steps.len());
+    assert!(view.selected.iter().all(|i| !matches!(
+        r.steps[i - 1].action,
+        WhyAction::Input(_) | WhyAction::Bind(_)
+    )));
+    r.truncated = true;
+    assert_eq!(r.views(None).unwrap_err(), "why.incomplete_trace");
+    r.truncated = false;
+    r.steps[0].node.as_mut().unwrap().data.push(10_000);
+    assert_eq!(r.views(None).unwrap_err(), "why.invalid_graph");
+}
+
+#[test]
+fn state_roots_and_exact_oracles_survive_view_selection() {
+    let r = Script::parse(STOCK).unwrap().why_graph(HOLD).unwrap();
+    assert_eq!(r.views(None).unwrap().roots.len(), 3);
+    let held = r.views(Some("after.held")).unwrap();
+    assert_eq!(held.roots.len(), 1);
+    assert!(
+        matches!(&r.steps[held.roots[0]-1].action,WhyAction::After(field) if field.name == "held")
+    );
+    let s = Script::parse("fn f(x: int) -> int:\n\texamples:\n\t\t1 => 1\n\t\t1 => 2\n\treturn x")
+        .unwrap();
+    let pair = s.why_compare_selections("@3", "@4").unwrap();
+    assert!(!pair.changed && !pair.left.failed() && pair.right.failed());
+    assert_eq!(pair.decision, None);
+}
+
 fn check_edges(report: &Explanation, name: Option<&str>) {
     let mut seen = BTreeSet::new();
     for step in report.slice(name).unwrap() {

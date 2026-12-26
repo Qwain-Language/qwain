@@ -15,7 +15,7 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
   qwain why [DIR] 'FUNCTION(ARGS)' [--entry NAME] [--graph] [--json]
-  qwain why [FILE] 'CALL' [vs 'CALL'] [--graph] [--focus NAME] [--module PATH]... [--json]
+  qwain why [FILE] 'CALL' [vs 'CALL'] [--graph | --view summary|layers|trace] [--focus NAME] [--module PATH]... [--json]
   qwain why [FILE] 'FUNCTION(ARGS)' --review NEW_DIR
   qwain why FILE --rank [--probe] [--out NEW_DIR] [--json]
 
@@ -28,8 +28,8 @@ Execution
   qwain project [DIR] [--entry NAME] --sources   Read local editor sources, including private modules.
   qwain project FILE [--module PATH]... [--impact MODULE.FUNCTION [--default PARAM]] [--json]
   qwain project FILE [--module PATH]... --test [--json]
-  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH]   Read a project from stdin.
-  qwain ide inspect|test [LINE]|why LINE|call|fixes   Read one editor snapshot from stdin.
+  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH]   Read a project from stdin.
+  qwain ide inspect|test [LINE]|why LINE|call|views|compare|fixes   Read one editor snapshot from stdin.
   qwain run FILE [--typed] [--module PATH]... [--allow-read PATH] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
   qwain check FILE [--module PATH]...

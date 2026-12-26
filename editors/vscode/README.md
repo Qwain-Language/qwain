@@ -23,6 +23,14 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 **Qwain: Why?** in the Command Palette follows the example under the cursor. Elsewhere you can choose an example or type a call such as `shipping(51)`. A call without an example shows what happened without declaring the result correct.
 
+## Compare two calls
+
+Open `examples/why-xor/xor.qw` from the preview.6 kit. Click **Why?** above the first example in `predict`. Choose **Compare…**, then the last example of the same function. The inputs are still 1 and 1. The weights changed, and the answer went from 1 to 0.
+
+Select **Try only a**, then **Try only b**. Each button runs the first call with one input from the second. Changing just `a` leaves the class at 1. Changing just `b` flips it to 0. Trials are available for pure functions with fully supplied integer or Boolean arguments and at least two changed inputs. Methods, strings, collections and omitted defaults stay available for comparison without trials.
+
+**Summary** links the result to the decisions behind it. **Layers** groups named values by dependency. **Trace** shows all recorded events. Follow a data or control link to jump back through the same call. Switching tabs reuses the recording. **Qwain: Compare Two Calls…** starts a fresh comparison from the current buffers. Editing a source closes the old panel.
+
 ## Follow a field
 
 Open `examples/records.qw` from the editor bundle. In `debut`, hover over `..person`. The player inherits two fields, joins the team passed to the function and starts with zero points.
@@ -66,8 +74,8 @@ The extension keeps separate local CLI processes for project analysis and explic
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.5.0.vsix` through **Extensions: Install from VSIX…**.
-2. Use the Qwain executable from the [preview.5 editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.5). If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
+1. Install the local `qwain-vscode-0.6.0.vsix` through **Extensions: Install from VSIX…**.
+2. Use the Qwain executable from the same preview.6 editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
 The extension ignores workspace overrides for the executable. It sends the current text to that local process over standard input, including unsaved edits. Typing triggers analysis after a short pause. Core can check a missing `+` during that analysis. Running examples, tracing calls and searching for changes that pass examples each require a command. The extension never invokes the program entry point. Keep untrusted projects in Restricted Mode to disable the CLI. It creates no temporary copies of the source on disk.
@@ -89,7 +97,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci
 npm test
-npm run package -- --out qwain-vscode-0.5.0.vsix
+npm run package -- --out qwain-vscode-0.6.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

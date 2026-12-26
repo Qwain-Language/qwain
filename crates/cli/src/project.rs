@@ -283,26 +283,22 @@ pub(super) fn ide(args: &[String]) -> Result<bool> {
     result(
         (|| {
             let mut input = String::new();
-            let limit = (MAX_SOURCE + 270) * MAX_MODULE_FILES + 4097;
+            let op = args.first().map_or("", String::as_str);
+            let limit = (MAX_SOURCE + 270) * MAX_MODULE_FILES + ide::query_bytes(op);
             io::stdin()
                 .take(limit as u64 + 1)
                 .read_to_string(&mut input)?;
             if input.len() > limit {
                 return Err("limit.project".into());
             }
-            let (query, data) = if args.first().is_some_and(|s| s == "call") {
-                input
-                    .split_once('\n')
-                    .filter(|(q, _)| q.len() <= 4096)
-                    .ok_or("why.query")?
-            } else {
-                ("", input.as_str())
-            };
+            let (query, data) = ide::split_query(&input, op)?;
             let project = snapshot(data, None)?;
             let (mode, path, line) = match args {
                 [] => return report(&project, args, true),
                 [flag, ..] if flag == "--impact" => return report(&project, args, true),
-                [cmd, path] if matches!(cmd.as_str(), "test" | "call") => (cmd, path, None),
+                [cmd, path] if matches!(cmd.as_str(), "test" | "call" | "views" | "compare") => {
+                    (cmd, path, None)
+                }
                 [cmd, path, n] if matches!(cmd.as_str(), "test" | "why") => {
                     (cmd, path, Some(n.parse()?))
                 }

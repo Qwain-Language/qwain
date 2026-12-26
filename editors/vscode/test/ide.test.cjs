@@ -7,6 +7,74 @@ const why = require('../src/why.cjs');
 const cli = process.env.QWAIN_BIN;
 const boundary = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/boundary.qw'), 'utf8');
 
+test('one recording serves all Why views and keeps the selected path distinct', { skip: !cli }, async () => {
+  const source = 'fn f(x: int) -> int:\n\tlet unused = x + 1\n\tif x > 2:\n\t\treturn x\n\treturn 0';
+  const report = await core.request(cli, source, 'views', 'f(3)');
+  assert.equal(report.view, 'trace');
+  assert.equal(report.recorded, report.steps.length);
+  assert.deepEqual(report.selected, (await core.request(cli, source, 'call', 'f(3)')).steps.map(s => s.id));
+  assert.equal(report.decisions.length, 1);
+  const dead = report.steps.find(s => s.name === 'unused');
+  assert.ok(dead && !report.selected.includes(dead.id));
+  const html = why.render(report);
+  for (const name of ['Summary', 'Layers', 'Trace']) assert.ok(html.includes('data-tab="' + name + '"'));
+  assert.match(html, /outside result/);
+  assert.ok(html.includes('data-jump="0-' + report.decisions[0] + '"'));
+  assert.ok(html.includes('id="s0-' + report.decisions[0] + '"'));
+});
+
+test('comparison keeps separate event and source addresses and exact examples', { skip: !cli }, async () => {
+  const report = await core.request(cli, boundary, 'compare', ['@4', 'shipping(51)']);
+  assert.equal(report.left.status, 'failed');
+  assert.equal(report.left.example.line, 4);
+  assert.equal(report.right.status, 'observed');
+  assert.equal(report.changed, true);
+  assert.equal(report.decision.left.value, false);
+  assert.equal(report.decision.right.value, true);
+  const html = why.render(report);
+  assert.match(html, /First differing decision/);
+  assert.match(html, /Changed input previews/);
+  assert.doesNotMatch(html, /Preview fix/);
+  for (const [index, side] of [report.left, report.right].entries()) {
+    for (const step of side.steps) assert.ok(html.includes('id="s' + index + '-' + step.id + '"'));
+  }
+  assert.ok(html.includes('data-index="' + report.left.steps.length + '"'));
+  const same = await core.request(cli, boundary, 'compare', ['@3', '@4']);
+  assert.equal(same.changed, false);
+  assert.match(why.render(same), /Same outcome/);
+  for (const arg of [['@3'], ['@3', ''], ['@4', 'x\nignored'], ['a\0', 'b'], ['x','я'.repeat(2049)]]) {
+    await assert.rejects(core.request(cli, boundary, 'compare', arg), /why.query/);
+  }
+  await assert.rejects(core.request(cli, boundary, 'compare', ['@1','@4']), /example.unknown/);
+});
+
+test('comparison escapes text in both calls and preserves large inputs', { skip: !cli }, async () => {
+  const source = 'fn f(x: int, text: str) -> str:\n\treturn text';
+  const pair = await core.request(cli, source, 'compare',
+    ['f(9223372036854775807,"</button><img src=x>")', 'f(1,"</script><script>alert(1)</script>")']);
+  const html = why.render(pair);
+  assert.match(html, /9223372036854775807/);
+  assert.match(html, /&lt;img/);
+  assert.doesNotMatch(html, /<img|<script>alert/);
+  assert.deepEqual(why.trials(pair), []);
+});
+
+test('one-at-a-time trials change only the requested argument in A', { skip: !cli }, async () => {
+  const source = fs.readFileSync(path.resolve(__dirname, '../../../examples/why-xor/xor.qw'), 'utf8');
+  const pair = await core.request(cli, source, 'compare', ['@9','@13']);
+  const probes = why.trials(pair);
+  assert.deepEqual(probes, [
+    { name: 'a', call: 'predict(1,1,1,1,0)' },
+    { name: 'b', call: 'predict(1,1,0,-2,0)' }
+  ]);
+  assert.deepEqual(await Promise.all(probes.map(async p => (await core.request(cli, source, 'views', p.call)).actual)), [1, 0]);
+  assert.match(why.render(pair), /Try only b/);
+  assert.deepEqual(why.trials({ ...pair, left: { ...pair.left, before: {} } }), []);
+  assert.deepEqual(why.trials({ ...pair, left: { ...pair.left, inputs: pair.left.inputs.slice(0,4) } }), []);
+  pair.left.inputs[0] = { $integer: '0)\nprobe()' };
+  assert.deepEqual(why.trials(pair), []);
+});
+
 test('offer only a known per-user install location, never a project executable', () => {
   const local = { LOCALAPPDATA: 'C:\\Users\\A B\\AppData\\Local', PATH: 'C:\\checkout' };
   assert.equal(core.installedPath('win32', local), local.LOCALAPPDATA + '\\Qwain\\bin\\qwain.exe');
@@ -174,6 +242,11 @@ test('project navigation, examples and Why share the same unsaved input', { skip
   assert.deepEqual(impact.impact.map(row => row.chain[0]), ['cup.rules.qualifies', 'cup.round.current', 'main.invitation', 'main.main']);
   assert.deepEqual((await core.projectRun(cli, app, 'test')).failures.map(e => e.line), [7]);
   const trace = await core.projectRun(cli, app, 'why', 7);
+  const pair = await core.projectRun(cli, app, 'compare', ['@7','invitation(75)']);
+  assert.equal(pair.changed, true);
+  assert.equal(pair.left.status, 'failed');
+  assert.deepEqual(pair.left, await core.projectRun(cli, app, 'views', '@7'));
+  assert.match(why.render(pair, app.project.modules), /Go to source">cup.rules L/);
   assert.ok(trace.steps.some(s => s.module === 'cup.rules'));
   assert.match(why.render(trace, app.project.modules), /Go to source">cup.rules L/);
   const local = core.symbolAt(app, main.text, { line: 4, character: 15 });

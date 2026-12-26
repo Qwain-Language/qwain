@@ -46,6 +46,9 @@ exports.run = async function () {
     const tabs = () => window.tabGroups.all.flatMap(g => g.tabs);
     await until(() => tabs().some(t => t.label.includes('Why?')), 'trace');
     log('Why panel OK');
+    await commands.executeCommand('qwain.compare', doc.uri, doc.version, ['@4', 'shipping(51)']);
+    await until(() => tabs().some(t => t.label.includes('Why? · Compare · shipping')), 'comparison');
+    log('Comparison of an unsaved example and a call OK');
     await commands.executeCommand('qwain.fix', doc.uri, doc.version);
     const diff = await until(() => tabs().find(t => t.input instanceof vscode.TabInputTextDiff), 'diff');
     const proposed = await workspace.openTextDocument(diff.input.modified);

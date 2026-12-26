@@ -4,7 +4,7 @@ use super::*;
 pub(super) mod graph;
 mod rank;
 use graph::Origin;
-pub use graph::{WhyComparison, WhyNode};
+pub use graph::{WhyComparison, WhyNode, WhyViews};
 pub use rank::{RankedSite, WhyRanking};
 
 const STEP_LIMIT: usize = 128;

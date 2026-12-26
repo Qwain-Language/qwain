@@ -350,44 +350,85 @@ function activate(context) {
     const range = new Range(state.doc.positionAt(edit.start), state.doc.positionAt(edit.end));
     if (!await editor.edit(builder => builder.replace(range, fix.replacement))) throw new Error(core.stale);
   }
-  async function explain(state, line, run) {
-    let report;
-    if (!line) {
+  async function selectCall(state, run, first) {
+    const index = state.index || await run('inspect');
+    const items = index.functions.flatMap(fn => fn.examples.map(n => ({
+      label: `${fn.name} · L${n}`, description: state.doc.lineAt(n - 1).text.trim(),
+      query: '@' + n, fn: fn.name
+    })));
+    if (!first) {
       const current = window.activeTextEditor;
       const cursor = current?.document === state.doc && current.selection.active.line + 1;
-      const index = state.index || await run('inspect');
-      const items = index.functions.flatMap(fn => fn.examples.map(n => ({
-        label: `${fn.name} · L${n}`, description: state.doc.lineAt(n - 1).text.trim(), line: n
-      })));
-      if (items.some(item => item.line === cursor)) line = cursor;
-      else if (items.length) {
-        const picked = await window.showQuickPick([...items, { label: 'Enter a call…' }], { title: 'Which result should Qwain explain?' });
-        if (!picked) return;
-        line = picked.line;
-      }
+      const match = items.find(item => item.query === '@' + cursor);
+      if (match) return match.query;
     }
-    if (line) report = await run('why', line);
-    else {
-      const call = await window.showInputBox({ prompt: 'Enter a pure Qwain call', placeHolder: 'shipping(50)' });
-      if (!call) return;
-      report = await run('call', call);
+    const fn = items.find(item => item.query === first)?.fn;
+    const choices = items.filter(item => (!fn || item.fn === fn) && item.query !== first);
+    if (choices.length) {
+      const picked = await window.showQuickPick([...choices, { label: 'Enter a call…' }],
+        { title: first ? 'Compare with another call to the same function' : 'Which result should Qwain explain?' });
+      if (!picked) return;
+      if (picked.query) return picked.query;
     }
+    return window.showInputBox({ prompt: first ? 'Enter another call to the same function' : 'Enter a pure Qwain call',
+      value: first && !first.startsWith('@') ? first : '', placeHolder: 'shipping(50)' });
+  }
+  async function explain(state, selection, run, compare, controller) {
+    // Explicit selectors let commands use the same path as the interactive picker.
+    const pair = compare && Array.isArray(selection) ? selection : undefined;
+    if (pair) selection = pair[0];
+    const first = typeof selection === 'number' ? '@' + selection : selection || await selectCall(state, run);
+    if (!first) return;
+    const second = compare && (pair ? pair[1] : await selectCall(state, run, first));
+    if (compare && !second) return;
+    const report = compare ? await run('compare', [first, second]) : await run('views', first);
+    const reports = compare ? [report.left, report.right] : [report];
+    const steps = reports.flatMap(r => r.steps);
+    const trials = why.trials(report);
+    const answers = new Map();
+    let running = false;
+    const html = why.render(report, state.index?.project?.modules);
     panel?.view.dispose();
-    const view = window.createWebviewPanel('qwain.why', 'Why? · ' + report.function,
+    const title = compare ? 'Why? · Compare · ' : 'Why? · ';
+    const view = window.createWebviewPanel('qwain.why', title + reports[0].function,
       vscode.ViewColumn.Beside, { enableScripts: true, localResourceRoots: [] });
     panel = { view, doc: state.doc };
-    view.onDidDispose(() => { if (panel?.view === view) panel = undefined; });
+    view.onDidDispose(() => {
+      controller.abort();
+      if (panel?.view === view) panel = undefined;
+    });
     view.webview.onDidReceiveMessage(async i => {
-      if (!Number.isSafeInteger(i) || !state.current() || panel?.view !== view) return;
-      if (i === -1 && report.status === 'failed') {
+      if (!workspace.isTrusted || !state.current() || panel?.view !== view) return;
+      if (i === 'compare') return commands.executeCommand('qwain.compare', state.doc.uri, state.version, first);
+      if (Number.isSafeInteger(i?.trial)) {
+        const trial = i.trial;
+        if (running || !trials[trial]) return;
+        running = true;
+        let result;
+        try {
+          if (!answers.has(trial)) {
+            const probe = await run('views', trials[trial].call);
+            answers.set(trial, trials[trial].call + ' → ' + why.value(probe.actual));
+          }
+          result = answers.get(trial);
+        } catch (e) {
+          result = e.message;
+        } finally { running = false; }
+        if (workspace.isTrusted && state.current() && panel?.view === view) {
+          await view.webview.postMessage({ trial, result });
+        }
+        return;
+      }
+      if (!Number.isSafeInteger(i)) return;
+      if (i === -1 && !compare && !state.group && report.status === 'failed') {
         return commands.executeCommand('qwain.fix', state.doc.uri, state.version);
       }
-      const step = report.steps[i];
+      const step = steps[i];
       if (!step) return;
       const uri = step.module ? state.index?.project?.modules.get(step.module)?.uri : key(state.doc);
       if (uri) await visit(state, uri, step.line, vscode.ViewColumn.One);
     });
-    view.webview.html = why.render(report, state.index?.project?.modules);
+    view.webview.html = html;
   }
   async function visit(state, uri, line, viewColumn) {
     assertCurrent(state);
@@ -522,7 +563,7 @@ function activate(context) {
     if (!picked) return;
     await connect(picked[0].fsPath);
   });
-  for (const name of ['test', 'why', 'fix']) {
+  for (const name of ['test', 'why', 'compare', 'fix']) {
     register(name, async (uri, version, line) => {
       const doc = uri ? workspace.textDocuments.find(d => key(d) === uri.toString()) : window.activeTextEditor?.document;
       if (!eligible(doc)) throw new Error('Open a .qw or .qwain document first.');
@@ -546,7 +587,9 @@ function activate(context) {
       }
       try {
         if (name === 'fix') return await preview(state, run);
-        if (name === 'why') return await explain(state, line, run);
+        if (name === 'why' || name === 'compare') {
+          return await explain(state, line, run, name === 'compare', action.controller);
+        }
         const report = await run('test', line);
         state.runProblem = undefined;
         if (!line) state.results.clear();
