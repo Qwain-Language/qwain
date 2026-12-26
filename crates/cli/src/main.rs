@@ -7,12 +7,13 @@ mod examples;
 mod question;
 mod script;
 mod session;
+mod start;
 mod targets;
+mod why;
 use qwain_core::{analyze, Analysis, Operator, Outcome, DEFAULT_STEPS, MAX_SOURCE};
+use start::USAGE;
 use std::io::Read;
 use std::process::ExitCode;
-
-const USAGE: &str = "qwain check|test|fmt FILE\nqwain check FILE [--module PATH]...\nqwain run FILE [--typed] [--module PATH]... [--allow-read PATH] [--] [ARGS...]\nqwain ir FILE FUNCTION [--module PATH]...\nqwain test FILE --json\nqwain test FILE [--typed] [--module PATH]... [FUNCTION]\nqwain targets FILE [--out NEW_DIR] [--json]\nqwain replace FILE ID EXPRESSION --snapshot SNAPSHOT_DIR --out NEW_DIR [--json]\nqwain diagnose FILE [--json]\nqwain choices FILE FUNCTION [--json]\nqwain ask FILE FUNCTION --out NEW_DIR [--json]\nqwain answer FILE QUESTION_DIR true|false --out NEW_DIR [--json]\nqwain distinguish LEFT RIGHT FUNCTION --out NEW_DIR [--json]\nqwain confirm LEFT RIGHT QUESTION_DIR INT --out NEW_DIR [--json]\nqwain preview FILE FUNCTION ORDINAL OLD NEW [--json]\nqwain fmt FILE --comparisons FUNCTION\nqwain impact FILE FUNCTION ORDINAL OP\nqwain compare A B FUNCTION [--limit N] [--steps N] [--ask --out NEW_DIR]\nqwain session FILE JOURNAL ACTION [ARGS]";
 
 fn read_source(file: &str) -> std::io::Result<String> {
     let mut source = String::new();
@@ -32,16 +33,34 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         .skip(1)
         .map(|s| s.into_string().map_err(|_| USAGE))
         .collect::<Result<Vec<_>, _>>()?;
-    if let [cmd, rest @ ..] = args.as_slice() {
-        if cmd == "compare" {
-            return compare::files(rest);
-        }
-        if cmd == "session" {
-            return session::run(rest);
-        }
+    let Some((cmd, rest)) = args.split_first() else {
+        return start::help(None);
+    };
+    if rest == ["--help"] || rest == ["-h"] {
+        return start::help(Some(cmd));
     }
-    let [cmd, file, options @ ..] = args.as_slice() else {
-        return Err(USAGE.into());
+    match cmd.as_str() {
+        "help" | "--help" | "-h" if rest.is_empty() => return start::help(None),
+        "help" if rest.len() == 1 => return start::help(Some(&rest[0])),
+        "--version" | "-V" if rest.is_empty() => {
+            println!("qwain {}", env!("CARGO_PKG_VERSION"));
+            return Ok(true);
+        }
+        "new" => return start::new_project(rest),
+        "demo" => return start::demo(rest),
+        "why" => return why::run(rest),
+        "compare" => return compare::files(rest),
+        "session" => return session::run(rest),
+        _ => {}
+    }
+    let (file, options) = match rest {
+        [] if matches!(cmd.as_str(), "run" | "test" | "check") => (start::entry()?, rest),
+        [flag] if flag == "--json" && cmd == "test" => (start::entry()?, rest),
+        [flag] if flag == "--typed" && matches!(cmd.as_str(), "run" | "test") => {
+            (start::entry()?, rest)
+        }
+        [file, options @ ..] => (file.as_str(), options),
+        _ => return Err(USAGE.into()),
     };
     if matches!(cmd.as_str(), "distinguish" | "confirm") {
         return behavior::run(cmd, file, options);

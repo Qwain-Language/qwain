@@ -306,11 +306,28 @@ impl Vm<'_> {
         if let Expr::Name(name) = e {
             if let Some(value) = env.vars.get(name) {
                 self.charge(value)?;
+                if let Some(g) = self.graph() {
+                    g.begin(false);
+                    if let Some(source) = env.origins.get(name) {
+                        g.replace(source.clone());
+                    }
+                    g.end(true);
+                }
                 return Ok(value.clone());
             }
         }
         self.eval_depth += 1;
+        if let Some(g) = self.graph() {
+            g.begin(matches!(e, Expr::Call(..)));
+        }
         let result = self.evaluate(e, env);
+        if let Some(g) = self.graph() {
+            if let Expr::Field(_, field) = e {
+                let source = g.current().field(field);
+                g.replace(source);
+            }
+            g.end(true);
+        }
         self.eval_depth -= 1;
         let value = result?;
         self.charge(&value)?;
@@ -376,6 +393,7 @@ impl Vm<'_> {
                 if op == "and" || op == "or" {
                     let flag = truth(&left)?;
                     if flag == (op == "or") {
+                        self.observe(|| WhyAction::SkipRight(op.clone()), &left, None);
                         return Ok(Value::Bool(flag));
                     }
                     return Ok(Value::Bool(truth(&self.eval(right, env)?)?));
@@ -386,7 +404,15 @@ impl Vm<'_> {
                         append(&mut s, &t)?;
                         Ok(Value::Str(s))
                     }
-                    (Value::Int(a), op, Value::Int(b)) => numeric(a, op, b),
+                    (Value::Int(a), op, Value::Int(b)) => {
+                        let value = numeric(a, op, b)?;
+                        self.observe(
+                            || WhyAction::Compute,
+                            &value,
+                            Some((&Value::Int(a), op, &Value::Int(b))),
+                        );
+                        Ok(value)
+                    }
                     _ => Err("type.arithmetic".into()),
                 }
             }
@@ -394,7 +420,13 @@ impl Vm<'_> {
                 let mut left = self.eval(first, env)?;
                 for (op, other) in rest {
                     let right = self.eval(other, env)?;
-                    if !compare(&left, op, &right)? {
+                    let result = compare(&left, op, &right)?;
+                    self.observe(
+                        || WhyAction::Compute,
+                        &Value::Bool(result),
+                        Some((&left, op, &right)),
+                    );
+                    if !result {
                         return Ok(Value::Bool(false));
                     }
                     left = right;
@@ -413,6 +445,7 @@ impl Vm<'_> {
             Each(name, source) => self.each(name, source, env, false),
             If(test, yes, no) => {
                 let flag = truth(&self.eval(test, env)?)?;
+                self.observe_root(|| WhyAction::Select, test, &Value::Bool(flag));
                 self.eval(if flag { yes } else { no }, env)
             }
             DictFor(names, sources, key, value) => {
@@ -568,6 +601,14 @@ impl Vm<'_> {
             _ => return Err(format!("name.unknown_method {method}")),
         };
         if let Some(name) = owner {
+            if let Some(g) = self.graph() {
+                let origin = if matches!(value, Value::Record(..)) {
+                    g.mutation()
+                } else {
+                    g.current()
+                };
+                env.origins.insert(name.into(), origin);
+            }
             self.set(name, value, env)?;
         }
         Ok(result)
@@ -630,6 +671,7 @@ impl Vm<'_> {
             self.charge(value)?;
         }
         let mut scope = Env {
+            origins: env.origins.clone(),
             vars: env.vars.clone(),
             ..Env::default()
         };

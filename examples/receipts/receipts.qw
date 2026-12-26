@@ -1,0 +1,19 @@
+import std.stats.count
+import std.stats.sum
+import std.text.join
+
+pub type Receipt:
+	items: int
+	total: int
+
+pub fn checkout(prices: List[int]) -> Receipt:
+	examples:
+		[] => Receipt(items: 0, total: 0)
+		[30, 45, 30] => Receipt(items: 3, total: 105)
+
+	return Receipt(items: count(prices), total: sum(prices))
+
+pub fn summary(receipt: Receipt) -> str:
+	let items = receipt.items
+	let total = receipt.total
+	return join(["Позиций {items}", "Итого {total}"], " · ")

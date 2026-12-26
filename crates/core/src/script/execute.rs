@@ -26,10 +26,14 @@ impl Env {
             if scope.contains_key(key) {
                 return Err(format!("name.duplicate_variable {key}"));
             }
-            let prior = self
-                .vars
-                .remove(key)
-                .map(|v| Binding(v, self.mutable.remove(key), self.types.remove(key)));
+            let prior = self.vars.remove(key).map(|v| {
+                Binding(
+                    v,
+                    self.mutable.remove(key),
+                    self.types.remove(key),
+                    self.origins.remove(key),
+                )
+            });
             scope.insert(key.into(), prior);
         } else if self.vars.contains_key(key) {
             return Err(format!("name.duplicate_variable {key}"));
@@ -48,7 +52,11 @@ impl Env {
             self.mutable.remove(&key);
             self.types.remove(&key);
             self.vars.remove(&key);
-            if let Some(Binding(v, m, t)) = prior {
+            self.origins.remove(&key);
+            if let Some(Binding(v, m, t, origin)) = prior {
+                if let Some(source) = origin {
+                    self.origins.insert(key.clone(), source);
+                }
                 if m {
                     self.mutable.insert(key.clone());
                 }
@@ -220,6 +228,7 @@ impl Vm<'_> {
         };
         let mut target = self.eval(base, env)?;
         Self::update_item(&mut target, key, value)?;
+        self.remember(env, name);
         self.set(name, target, env)
     }
 
@@ -273,10 +282,17 @@ impl Vm<'_> {
 
     pub(super) fn block(&mut self, block: &Block, env: &mut Env) -> Result<Flow> {
         let mut last = Value::Unit;
-        for statement in block {
+        for (index, statement) in block.iter().enumerate() {
             self.line = statement.line;
             self.tick()?;
-            match self.statement(&statement.kind, env)? {
+            if let Some(g) = self.graph() {
+                g.begin(false);
+            }
+            let flow = self.statement(&statement.kind, env)?;
+            if let Some(g) = self.graph() {
+                g.end(matches!(&flow,Flow::Next(v) if *v!=Value::Unit) && index + 1 == block.len());
+            }
+            match flow {
                 Flow::Next(v) => last = v,
                 flow => return Ok(flow),
             }
@@ -293,15 +309,47 @@ impl Vm<'_> {
 
     fn statement(&mut self, stmt: &Stmt, env: &mut Env) -> Result<Flow> {
         match stmt {
-            Stmt::Expr(e) => return Ok(Flow::Next(self.eval(e, env)?)),
+            Stmt::Expr(e) => {
+                let value = self.eval(e, env)?;
+                if self.graph().is_some() && value != Value::Unit {
+                    self.observe_root(|| WhyAction::BlockValue, e, &value);
+                }
+                return Ok(Flow::Next(value));
+            }
             Stmt::Return(e, changes) => {
-                return Ok(Flow::Return(
-                    self.eval(e, env)?,
-                    self.eval_fields(changes, env)?,
-                ))
+                let value = self.eval(e, env)?;
+                self.observe_root(|| WhyAction::Return, e, &value);
+                self.returned();
+                if self.graph().is_some() && !changes.is_empty() {
+                    let mut fields = vec![];
+                    let return_line = self.line;
+                    let mut lines = parse::lines(&self.program.source)?
+                        .into_iter()
+                        .skip_while(|row| row.no <= return_line);
+                    for (field, expr) in changes {
+                        self.line = lines.next().ok_or("why.field_location")?.no;
+                        if let Some(g) = self.graph() {
+                            g.begin(false);
+                        }
+                        let updated = self.eval(expr, env)?;
+                        self.observe_root(|| WhyAction::Write(field.clone()), expr, &updated);
+                        if let Some(g) = self.graph() {
+                            g.remember_write(field);
+                            g.end(false);
+                        }
+                        fields.push((field.clone(), updated));
+                    }
+                    self.line = return_line;
+                    return Ok(Flow::Return(value, fields));
+                }
+                return Ok(Flow::Return(value, self.eval_fields(changes, env)?));
             }
             Stmt::Assign(lhs, rhs) => {
                 let value = self.eval(rhs, env)?;
+                if let Expr::Name(k) = lhs {
+                    self.observe_root(|| WhyAction::Assign(k.clone()), rhs, &value);
+                    self.remember(env, k);
+                }
                 self.assign(lhs, value, env)?;
             }
             Stmt::Let {
@@ -315,6 +363,9 @@ impl Vm<'_> {
                     (Expr::Each(name, source), Some(_)) => self.each(name, source, env, true)?,
                     _ => self.eval(value, env)?,
                 };
+                if let ([Pattern::Bind(k)], None) = (names.as_slice(), fallback) {
+                    self.observe_root(|| WhyAction::Bind(k.clone()), value, &raw);
+                }
                 let separated = match (&raw, fallback) {
                     (Value::Variant(tag, args), Some(_))
                         if matches!(tag.as_str(), "Ok" | "Some") && args.len() == 1 =>
@@ -330,13 +381,15 @@ impl Vm<'_> {
                     Some(v) => v,
                     None => match fallback {
                         Some(Fallback::Return(ret)) => {
-                            return Ok(Flow::Return(
-                                match ret {
-                                    Some(e) => self.eval(e, env)?,
-                                    None => raw,
-                                },
-                                vec![],
-                            ))
+                            let returned = match ret {
+                                Some(e) => self.eval(e, env)?,
+                                None => raw,
+                            };
+                            if self.graph().is_some() {
+                                self.observe(|| WhyAction::Return, &returned, None);
+                                self.returned();
+                            }
+                            return Ok(Flow::Return(returned, vec![]));
                         }
                         Some(Fallback::Value(e)) => {
                             unpack(names, self.eval(e, env)?).ok_or("pattern.arity")?
@@ -344,13 +397,21 @@ impl Vm<'_> {
                         None => return Err("pattern.arity".into()),
                     },
                 };
+                let source = self.graph().map(|g| g.current());
                 for (name, v) in names.iter().zip(bindings) {
                     if let Some(t) = ty {
                         self.program.ensure(t, &v)?;
                     }
                     match name {
                         Pattern::Bind(k) | Pattern::Rest(k) => {
-                            env.define(k, v, *mutable, ty.as_deref())?
+                            if self.graph().is_some() && (fallback.is_some() || names.len() != 1) {
+                                if let (Some(g), Some(src)) = (self.graph(), &source) {
+                                    g.replace(src.clone());
+                                }
+                                self.observe(|| WhyAction::Bind(k.clone()), &v, None);
+                            }
+                            env.define(k, v, *mutable, ty.as_deref())?;
+                            self.remember(env, k);
                         }
                         Pattern::Wild => (),
                         _ => return Err("pattern.binding".into()),
@@ -358,6 +419,7 @@ impl Vm<'_> {
                 }
             }
             Stmt::BindBlock(name, ty, block) => {
+                let line = self.line;
                 let v = if let [Statement {
                     kind: Stmt::Fields(fields),
                     ..
@@ -376,22 +438,42 @@ impl Vm<'_> {
                     }
                 };
                 self.program.ensure(ty, &v)?;
+                if self.graph().is_some() {
+                    self.line = line;
+                    self.observe(|| WhyAction::Bind(name.clone()), &v, None);
+                }
                 env.define(name, v, false, Some(ty))?;
+                self.remember(env, name);
             }
             Stmt::Fields(_) => return Err("syntax.fields".into()),
             Stmt::If(test, yes, no) => {
                 let flag = truth(&self.eval(test, env)?)?;
-                return self.nested(if flag { yes } else { no }, env);
+                self.observe_root(|| WhyAction::Branch, test, &Value::Bool(flag));
+                let control = self.graph().map(|g| g.push_control());
+                let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
+                let flow = self.nested(taken, env)?;
+                if let (Some(g), Some(control)) = (self.graph(), control) {
+                    if !skipped.iter().any(|s| matches!(s.kind, Stmt::Return(..))) {
+                        g.restore_control(control);
+                    }
+                }
+                return Ok(flow);
             }
             Stmt::For(names, sources, body) => {
                 let mut out = Vec::new();
-                for row in self.rows(sources, env)? {
+                let rows = self.rows(sources, env)?;
+                let origin = self.graph().map(|g| g.current());
+                let control = self.graph().map(|g| g.push_control());
+                for row in rows {
                     if names.len() != row.len() {
                         return Err("pattern.arity".into());
                     }
                     env.push();
                     for (key, v) in names.iter().zip(row) {
                         env.define(key, v, false, None)?;
+                        if let Some(source) = &origin {
+                            env.origins.insert(key.clone(), source.clone());
+                        }
                     }
                     let flow = self.block(body, env)?;
                     env.pop();
@@ -401,24 +483,35 @@ impl Vm<'_> {
                         _ => return Ok(flow),
                     }
                 }
+                if let (Some(g), Some(old)) = (self.graph(), control) {
+                    g.restore_control(old);
+                }
                 return Ok(Flow::Next(Value::List(out)));
             }
             Stmt::Each(body) => {
                 let (name, items) = env.aggregate.take().ok_or("agg.outside")?;
+                let source = env.origins.get(&name).cloned().unwrap_or_default();
+                let control = self.graph().map(|g| g.add_control(source.bits));
                 for v in items {
                     self.tick()?;
                     env.push();
                     env.define(&name, v, false, None)?;
+                    if self.graph().is_some() {
+                        env.origins.insert(name.clone(), source.clone());
+                    }
                     let flow = self.block(body, env)?;
                     env.pop();
                     if matches!(flow, Flow::Return(..)) {
                         return Ok(flow);
                     }
                 }
+                if let (Some(g), Some(old)) = (self.graph(), control) {
+                    g.restore_control(old);
+                }
             }
             Stmt::Match(e, arms) => {
                 let v = self.eval(e, env)?;
-                for (pat, guard, body) in arms {
+                for (index, (pat, guard, body)) in arms.iter().enumerate() {
                     env.push();
                     if self.matches(pat, &v, env)?
                         && match guard {
@@ -426,7 +519,12 @@ impl Vm<'_> {
                             None => true,
                         }
                     {
+                        self.observe(|| WhyAction::Match(index + 1), &v, None);
+                        let control = self.graph().map(|g| g.push_control());
                         let flow = self.block(body, env)?;
+                        if let (Some(g), Some(old)) = (self.graph(), control) {
+                            g.restore_control(old);
+                        }
                         env.pop();
                         return Ok(flow);
                     }
@@ -449,8 +547,14 @@ impl Vm<'_> {
                 };
                 env.push();
                 env.define(local, item, true, None)?;
+                self.remember(env, local);
                 let flow = self.block(body, env)?;
                 let updated = env.vars.get(local).ok_or("edit.missing")?.clone();
+                if let Some(g) = self.graph() {
+                    if let Some(source) = env.origins.get(local) {
+                        g.merge(source.clone());
+                    }
+                }
                 env.pop();
                 // The key may contain braces from external input. Never parse data as code.
                 self.assign_at(base, Value::Str(k), updated, env)?;

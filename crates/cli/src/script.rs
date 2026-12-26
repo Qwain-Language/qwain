@@ -8,7 +8,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // Only paths on the command line enter this snapshot. No directory traversal
 // or import-directed file probing. Program input permissions remain separate.
-fn load<'a>(file: &str, mut options: &'a [String]) -> Result<(Script, &'a [String])> {
+pub(super) fn load<'a>(file: &str, mut options: &'a [String]) -> Result<(Script, &'a [String])> {
     let mut paths = vec![file];
     while let [flag, rest @ ..] = options {
         if flag != "--module" {

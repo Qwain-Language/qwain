@@ -9,6 +9,8 @@
 
 <p align="center">
   <a href="#try-it">Try it</a> &nbsp;·&nbsp;
+  <a href="docs/quickstart.md">First program</a> &nbsp;·&nbsp;
+  <a href="docs/why.md">Why did it cost $5?</a> &nbsp;·&nbsp;
   <a href="#where-the-agent-fits">Agent edits</a> &nbsp;·&nbsp;
   <a href="#read-a-program">Programs</a> &nbsp;·&nbsp;
   <a href="#preview-notes">Preview notes</a>
@@ -163,6 +165,8 @@ cargo run -q --frozen -- run tournament.qwain --typed --allow-read cup.txt -- cu
 - `test --typed` compares results and object state across two interpreters. `run --typed` uses the typed interpreter alone. It supports a subset of Qwain.
 - Editing covers selected single-line expressions. The search for a distinguishing input is bounded. It can miss a difference.
 - Run trusted programs locally. Execution limits and file permissions do not provide a sandbox. Syntax and tool formats can change.
+- `qwain run FILE PATH` passes the path to the program and grants read access to that file. Use `qwain run FILE -- ARG` to pass an argument without granting access. For an explicit grant, use `--allow-read PATH`.
+- A focused explanation filters events. JSON can still include the full input, output and receiver state. Check the report before sharing it with an agent.
 
 Found a case Qwain missed? Share the two smallest functions that reproduce it, the command you ran and an input where they disagree. Remove private data first.
 

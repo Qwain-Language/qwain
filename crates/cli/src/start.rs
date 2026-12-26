@@ -1,0 +1,193 @@
+//! First-run commands. The demo uses the same Core API as a two-file review.
+use super::{examples::json, question::save};
+use qwain_core::script::{BehaviorSide, Script};
+use std::io::{self, BufRead, Read, Write};
+use std::path::Path;
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub(super) const USAGE: &str = r#"Getting started
+  qwain demo [--out NEW_DIR]           Review one change to a checkout rule.
+  qwain new DIR                        Create a small program in a new directory.
+  qwain run [FILE] [--typed]           Run main.qw or main.qwain by default.
+  qwain test [FILE] [--typed]          Run the examples in a program.
+  qwain check [FILE]                   Check a program without running it.
+  qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
+  qwain why [FILE] 'CALL' [vs 'CALL'] [--graph] [--focus NAME] [--module PATH]... [--json]
+  qwain why [FILE] 'FUNCTION(ARGS)' --review NEW_DIR
+
+Execution
+  qwain run FILE [--typed] [--module PATH]... [--allow-read PATH] [--] [ARGS...]
+  qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
+  qwain check FILE [--module PATH]...
+  qwain test FILE [--typed] [--module PATH]... [FUNCTION]
+  qwain test [FILE] --json
+  qwain ir FILE FUNCTION [--module PATH]...
+  qwain fmt FILE [--comparisons FUNCTION]
+
+Edits and examples
+  qwain targets FILE [--out NEW_DIR] [--json]
+  qwain replace FILE ID EXPRESSION --snapshot SNAPSHOT_DIR --out NEW_DIR [--json]
+  qwain distinguish LEFT RIGHT FUNCTION --out NEW_DIR [--json]
+  qwain confirm LEFT RIGHT QUESTION_DIR INT --out NEW_DIR [--json]
+  qwain diagnose FILE [--json]
+  qwain choices FILE FUNCTION [--json]
+  qwain ask FILE FUNCTION --out NEW_DIR [--json]
+  qwain answer FILE QUESTION_DIR true|false --out NEW_DIR [--json]
+  qwain preview FILE FUNCTION ORDINAL OLD NEW [--json]
+  qwain impact FILE FUNCTION ORDINAL OP
+  qwain compare A B FUNCTION [--limit N] [--steps N] [--ask --out NEW_DIR]
+  qwain session FILE JOURNAL ACTION [ARGS]
+
+  qwain help [COMMAND]                 Show help for a command.
+  qwain --version                      Print the CLI version."#;
+
+pub(super) fn help(command: Option<&str>) -> Result<bool> {
+    if let Some(name) = command {
+        let mut found = false;
+        for line in USAGE.lines().filter(|line| {
+            line.starts_with("  qwain ") && line.split_whitespace().nth(1) == Some(name)
+        }) {
+            println!("{}", line.trim());
+            found = true;
+        }
+        if !found {
+            return Err(format!("Unknown command {name:?}. Try qwain --help.").into());
+        }
+    } else {
+        println!("Qwain {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
+    }
+    Ok(true)
+}
+
+pub(super) fn entry() -> Result<&'static str> {
+    match (
+        Path::new("main.qw").is_file(),
+        Path::new("main.qwain").is_file(),
+    ) {
+        (true, false) => Ok("main.qw"),
+        (false, true) => Ok("main.qwain"),
+        (true, true) => Err("Found both main.qw and main.qwain. Specify the file to use.".into()),
+        (false, false) => {
+            Err("No main.qw or main.qwain here. Pass a file or try qwain new hello.".into())
+        }
+    }
+}
+
+const HELLO: &str = r#"fn greeting(name: str) -> str:
+	examples:
+		"Qwain" => "Hello, Qwain!"
+
+	return "Hello, {name}!"
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let message = greeting("Qwain")
+	return runtime.out.write("{message}\n")
+"#;
+
+fn write_new(dir: &str, name: &str, content: &str) -> Result<()> {
+    let path = Path::new(dir);
+    save(path, vec![(name.to_owned(), content)]).map_err(|error| {
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            format!("Directory {dir:?} already exists. Choose a new directory.")
+        } else {
+            format!("Cannot create {dir:?}: {error}")
+        }
+    })?;
+    println!("Created {}", path.join(name).display());
+    Ok(())
+}
+
+pub(super) fn new_project(args: &[String]) -> Result<bool> {
+    let dir = match args {
+        [dir] if !dir.is_empty() && !dir.starts_with('-') => dir,
+        _ => return Err("Usage: qwain new DIR".into()),
+    };
+    write_new(dir, "main.qw", HELLO)?;
+    println!("In the new directory, try qwain run and qwain test.");
+    Ok(true)
+}
+
+fn read_fee() -> Result<Option<i64>> {
+    let mut input = io::stdin().lock();
+    loop {
+        print!("Shipping fee in whole dollars (q to quit): ");
+        io::stdout().flush()?;
+        let mut line = String::new();
+        let n = input.by_ref().take(64).read_line(&mut line)?;
+        // Windows PowerShell can prepend a UTF-8 BOM to piped input.
+        let line = line.trim_start_matches('\u{feff}').trim();
+        if n == 0 || line == "q" {
+            println!("Review cancelled.");
+            return Ok(None);
+        }
+        if n == 64 {
+            return Err("The amount is too long.".into());
+        }
+        if let Ok(fee @ 0..) = line.parse::<i64>() {
+            return Ok(Some(fee));
+        }
+        println!("Enter a nonnegative whole number. For free shipping, enter 0.");
+    }
+}
+
+pub(super) fn demo(args: &[String]) -> Result<bool> {
+    let out = match args {
+        [] => None,
+        [flag, dir] if flag == "--out" && !dir.is_empty() && !dir.starts_with('-') => Some(dir),
+        _ => return Err("Usage: qwain demo [--out NEW_DIR]".into()),
+    };
+    const ORIGINAL: &str = include_str!("../../../examples/shop/cart.qw");
+    let cart = Script::parse(ORIGINAL)?;
+    let targets = cart.expression_targets()?;
+    let site = targets
+        .items()
+        .iter()
+        .find(|t| t.expression == "total >= 50")
+        .ok_or("Missing checkout condition in the demo.")?;
+    let replacement = "total > 50";
+    let edit = Script::parse(&targets.replace(&site.id, replacement)?)?;
+    let question = cart.distinguish(&edit, &site.function)?;
+
+    println!("Who pays for shipping?\n\n{ORIGINAL}");
+    println!(
+        "Proposed change to {}\n- {}\n+ {replacement}",
+        site.id, site.expression
+    );
+    println!("\nBoth versions pass the examples. How much should shipping cost on this order?");
+    println!(
+        "{}({}) => ?",
+        question.function(),
+        json(&question.args()[0])
+    );
+    let Some(fee) = read_fee()? else {
+        return Ok(true);
+    };
+    let decision = cart.confirm(&edit, &question, fee)?;
+    println!("\nNew example: {}", decision.example);
+    let (name, source) = match &decision.candidate {
+        Some((side, source)) => {
+            println!(
+                "{}",
+                match side {
+                    BehaviorSide::Left => "The original rule matches your answer.",
+                    BehaviorSide::Right => "The proposed rule matches your answer.",
+                }
+            );
+            ("candidate.qw", source)
+        }
+        None => {
+            println!("Neither rule matches your answer. The fee needs a new rule.");
+            ("requirements.qw", &decision.requirements)
+        }
+    };
+    let rows = Script::parse(source)?.test_typed_all()?;
+    let passed = rows.iter().filter(|row| row.passed()).count();
+    println!("{passed}/{} examples passed", rows.len());
+    if let Some(dir) = out {
+        write_new(dir, name, source)?;
+    } else {
+        println!("To keep the next review, run qwain demo --out review.");
+    }
+    Ok(decision.candidate.is_some())
+}

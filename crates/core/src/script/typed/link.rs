@@ -89,7 +89,7 @@ impl Lower<'_> {
             ));
         }
         let function = self.script.local_function(name)?;
-        let values = self.arguments(&function.params, args, false)?;
+        let values = self.arguments(&function.typed_params(), args, false)?;
         self.dependencies.insert(name.into());
         Ok((
             Type::declared(self.script, &function.result)?,
@@ -99,7 +99,8 @@ impl Lower<'_> {
 
     pub(super) fn each(&mut self, name: &str, source: &Expr) -> Result<(Type, Node)> {
         let function = self.script.local_function(name)?;
-        let Some((first, rest)) = function.params.split_first() else {
+        let params = function.typed_params();
+        let Some((first, rest)) = params.split_first() else {
             return Err("call.arity".into());
         };
         if rest.iter().any(|p| p.default.is_none()) {

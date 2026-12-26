@@ -1,7 +1,7 @@
 //! Lower checked local functions and methods to typed expressions and slots.
 //! The snapshot is borrowed so a plan and its runtime type checks cannot drift.
 use super::{
-    with_stack, Arg, Block, Expr, Function, Pattern, Result, Script, Statement, Stmt, Value,
+    with_stack, Arg, Block, Expr, Function, Param, Pattern, Result, Script, Statement, Stmt, Value,
 };
 use crate::{Logic, Operator};
 use std::collections::{BTreeMap, BTreeSet};
@@ -221,7 +221,7 @@ impl Script {
             .functions
             .get(name)
             .ok_or_else(|| format!("name.unknown_function {name}"))?;
-        if function.aggregate
+        if (function.aggregate && (!function.standard || function.params[0].ty == "T"))
             || !function.effects.is_empty()
             || matches!(name, "main" | "split")
             || (name.ends_with('!') && !name.contains('.'))
@@ -232,6 +232,24 @@ impl Script {
             return Err(format!("{} typed.signature {name}", function.line));
         }
         Ok(function)
+    }
+}
+
+// A concrete aggregate accepts a list at the call site. Only its `each`
+// block binds the item parameter. The synthetic slot cannot shadow source names.
+const AGGREGATE_INPUT: &str = "$items";
+
+impl Function {
+    fn typed_params(&self) -> std::borrow::Cow<'_, [Param]> {
+        if self.aggregate {
+            std::borrow::Cow::Owned(vec![Param {
+                name: AGGREGATE_INPUT.into(),
+                ty: format!("List[{}]", self.params[0].ty),
+                default: None,
+            }])
+        } else {
+            std::borrow::Cow::Borrowed(&self.params)
+        }
     }
 }
 
@@ -336,6 +354,7 @@ impl TypedExpr {
 /// even if an inner block shadows a variable or a variable is never read.
 struct Lower<'a> {
     script: &'a Script,
+    aggregate_item: Option<String>,
     result: Type,
     receiver: Option<Receiver>,
     slots: Vec<Slot>,
@@ -347,6 +366,7 @@ impl<'a> Lower<'a> {
     fn function(script: &'a Script, f: &Function) -> Result<(TypedFunction<'a>, BTreeSet<String>)> {
         let mut lower = Self {
             script,
+            aggregate_item: f.aggregate.then(|| f.params[0].name.clone()),
             result: Type::declared(script, &f.result)?,
             receiver: None,
             slots: Vec::new(),
@@ -354,7 +374,7 @@ impl<'a> Lower<'a> {
             dependencies: BTreeSet::new(),
         };
         let mut defaults = Vec::with_capacity(f.params.len());
-        for p in &f.params {
+        for p in f.typed_params().iter() {
             let ty = Type::declared(script, &p.ty)?;
             // A default can only refer to earlier parameters.
             defaults.push(
@@ -577,15 +597,21 @@ impl<'a> Lower<'a> {
                 let (no, b) = self.nested(no)?;
                 return Ok((Action::If(test, yes, no), a && b));
             }
-            Stmt::For(names, sources, body) => {
-                let (slots, sources) = self.iteration(names, sources)?;
-                let (body, _) = self.block(body)?;
-                self.scopes.pop();
-                Action::For(slots, sources, body)
+            Stmt::For(names, sources, body) => self.for_loop(names, sources, body)?,
+            Stmt::Each(body) => {
+                let item = self.aggregate_item.take().ok_or("typed.aggregate")?;
+                self.for_loop(&[item], &[Expr::Name(AGGREGATE_INPUT.into())], body)?
             }
             _ => return Err("typed.statement".into()),
         };
         Ok((action, false))
+    }
+
+    fn for_loop(&mut self, names: &[String], sources: &[Expr], body: &Block) -> Result<Action> {
+        let (slots, sources) = self.iteration(names, sources)?;
+        let (body, _) = self.block(body)?;
+        self.scopes.pop();
+        Ok(Action::For(slots, sources, body))
     }
 
     fn initializer(&mut self, body: &Block, ty: Type) -> Result<TypedExpr> {

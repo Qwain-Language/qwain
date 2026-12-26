@@ -276,12 +276,22 @@ fn function(header: &str, line: usize, mut body: &[Line], standard: bool) -> Res
     })
 }
 
-fn declare(script: &mut Script, header: &str, line: usize, body: &[Line]) -> Result<()> {
+fn declare(
+    script: &mut Script,
+    header: &str,
+    line: usize,
+    body: &[Line],
+    library: bool,
+    public: bool,
+) -> Result<()> {
     let (ty, alias) = if let Some((n, rhs)) = header.split_once('=') {
         (name(n.trim())?, Some(rhs.trim()))
     } else {
         (name(header.strip_suffix(':').ok_or("syntax.type")?)?, None)
     };
+    if script.imports.contains_key(&ty) {
+        return Err(format!("import.conflict {ty}"));
+    }
     if script.records.contains_key(&ty)
         || script.aliases.contains_key(&ty)
         || script.variants.values().any(|(t, _)| *t == ty)
@@ -289,6 +299,9 @@ fn declare(script: &mut Script, header: &str, line: usize, body: &[Line]) -> Res
         return Err(format!("name.duplicate_type {ty}"));
     }
     if let Some(alias) = alias {
+        if library {
+            return Err("module.unsupported_type".into());
+        }
         if !body.is_empty() || alias.is_empty() {
             return Err("syntax.alias".into());
         }
@@ -299,8 +312,19 @@ fn declare(script: &mut Script, header: &str, line: usize, body: &[Line]) -> Res
         }
         if split(&body[0].text, ":").len() == 2 {
             let members = params(body.iter().map(|r| r.text.as_str()), line)?;
+            if public && library {
+                // Field defaults are expressions in the declaring module's scope.
+                // Only plain data crosses module boundaries in this subset.
+                if members.iter().any(|field| field.default.is_some()) {
+                    return Err(format!("module.record_default {ty}"));
+                }
+                script.exported_records.insert(ty.clone());
+            }
             script.records.insert(ty, members);
         } else {
+            if library {
+                return Err("module.unsupported_type".into());
+            }
             for row in body {
                 let (tag, fields) = if let Some(i) = row.text.find('(') {
                     (
@@ -354,10 +378,15 @@ pub(super) fn module(
         }
         let header = row.text.strip_prefix("pub ").unwrap_or(&row.text);
         if let Some(t) = header.strip_prefix("type ") {
-            if library {
-                return Err(format!("{} module.unsupported_type", row.no));
-            }
-            declare(&mut script, t, row.no, &group[1..]).map_err(|e| format!("{} {e}", row.no))?;
+            declare(
+                &mut script,
+                t,
+                row.no,
+                &group[1..],
+                library,
+                header != row.text,
+            )
+            .map_err(|e| format!("{} {e}", row.no))?;
             continue;
         }
         let f = if let Some(path) = header.strip_prefix("import ") {
@@ -367,10 +396,12 @@ pub(super) fn module(
             if path.starts_with("std.") {
                 Arc::new(standard(path, row.no)?)
             } else {
-                let (owner, f) = project
-                    .import(path)
-                    .map_err(|e| format!("{} {e}", row.no))?;
-                script.imports.insert(f.name.clone(), owner);
+                let Some(f) = project
+                    .import(&mut script, path)
+                    .map_err(|e| format!("{} {e}", row.no))?
+                else {
+                    continue;
+                };
                 f
             }
         } else {
@@ -395,26 +426,27 @@ pub(super) fn module(
             return Err(format!("{} name.duplicate_function {key}", row.no));
         }
     }
-    if script.functions.is_empty() {
+    if script.functions.is_empty() && script.records.is_empty() {
         return Err("syntax.empty".into());
     }
-    for key in script.imports.keys() {
-        if script.records.contains_key(key)
-            || script.variants.contains_key(key)
-            || script.aliases.contains_key(key)
-        {
-            return Err(format!("import.conflict {key}"));
-        }
-    }
+    script.validate_imports()?;
     script.validate_types()?;
+    if library {
+        script.validate_exports()?;
+    }
     check::check(&script)?;
     Ok(script)
 }
 
 // Compile the actual standard definitions. No per-program native substitutes.
 fn standard(path: &str, line: usize) -> Result<Function> {
+    const STATS: &str = include_str!("../../../../std/stats.qw");
     let (source, signature) = match path {
-        "std.stats.count" => (include_str!("../../../../std/stats.qw"), "pub agg count["),
+        "std.stats.count" => (STATS, "pub agg count["),
+        "std.stats.sum" => (STATS, "pub agg sum("),
+        "std.stats.product" => (STATS, "pub agg product("),
+        "std.stats.any" => (STATS, "pub agg any("),
+        "std.stats.all" => (STATS, "pub agg all("),
         "std.text.join" => (include_str!("../../../../std/text.qw"), "pub fn join("),
         _ => return Err(format!("{line} import.unknown {path}")),
     };

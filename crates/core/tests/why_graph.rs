@@ -1,0 +1,242 @@
+use qwain_core::script::{Explanation, Script, Value, WhyAction};
+use std::collections::BTreeSet;
+
+const CHECKOUT: &str = include_str!("../../../examples/shop/checkout.qw");
+const STOCK: &str = include_str!("../../../examples/warehouse.qw");
+const HOLD: &str = "Stock(free: 10, held: 2).reserve!(3)";
+const REFUSED: &str = "Stock(free: 10, held: 2).reserve!(11)";
+
+fn check_edges(report: &Explanation, name: Option<&str>) {
+    let mut seen = BTreeSet::new();
+    for step in report.slice(name).unwrap() {
+        let node = step.node.as_ref().unwrap();
+        for edge in node.data.iter().chain(&node.control) {
+            assert!(seen.contains(edge) && *edge < node.id, "{node:?}");
+        }
+        assert!(seen.insert(node.id));
+    }
+}
+
+#[test]
+fn slice_keeps_values_and_early_returns_only_on_the_selected_path() {
+    let code = Script::parse(CHECKOUT).unwrap();
+    let r = code.why_graph("checkout(25,4)").unwrap();
+    let delivery = r.slice(Some("delivery")).unwrap();
+    assert!(r
+        .slice(None)
+        .unwrap()
+        .iter()
+        .any(|s| s.function == "discount"));
+    assert!(!delivery.iter().any(|s| s.function == "discount"));
+    assert_eq!(delivery.len(), 6);
+    assert_eq!(delivery[2].node.as_ref().unwrap().data, vec![1, 2]);
+    assert_eq!(delivery[4].node.as_ref().unwrap().control, vec![7]);
+    assert_eq!(delivery[5].value, Some(Value::Int(5)));
+    assert_eq!(r.actual, Value::Int(105));
+    assert_eq!(r.actual, code.why("checkout(25,4)").unwrap().actual);
+    check_edges(&r, None);
+    check_edges(&r, Some("delivery"));
+    assert!(r.slice(Some("undefined")).is_err());
+    assert_eq!(r.slice(Some("#3")).unwrap().len(), 3);
+}
+
+#[test]
+fn only_live_versions_contribute_to_the_selected_value() {
+    let code=Script::parse("fn f(x: int) -> int:\n\tvar y = x + 5\n\ty = 10\n\tif x > 0:\n\t\tlet y = x + 100\n\treturn y\n").unwrap();
+    let r = code.why_graph("f(1)").unwrap();
+    let steps = r.slice(None).unwrap();
+    assert_eq!(steps.iter().map(|s| s.line).collect::<Vec<_>>(), [3, 6]);
+    assert_eq!(r.actual, Value::Int(10));
+    let code = Script::parse(
+        "fn f(n: int) -> int:\n\tvar a = 0\n\tfor i in 0..n:\n\t\ta = a + i\n\treturn a\n",
+    )
+    .unwrap();
+    let r = code.why_graph("f(4)").unwrap();
+    let steps = r.slice(None).unwrap();
+    assert_eq!(steps.iter().filter(|s| s.line == 4).count(), 4);
+    assert_eq!(r.actual, Value::Int(6));
+    check_edges(&r, None);
+    let r = code.why_graph("f(200)").unwrap();
+    assert!(r.truncated);
+    assert_eq!(r.actual, Value::Int(19900));
+    assert_eq!(r.slice(None).unwrap_err(), "why.incomplete_trace");
+}
+
+#[test]
+fn repeated_calls_use_position_and_bind_named_arguments_independently() {
+    let code=Script::parse("fn first(a: int, b: int) -> int:\n\treturn a\n\nfn f(x: int, y: int) -> int:\n\tlet a = first(x,y)\n\tlet b = first(b: x, a: y)\n\treturn a + b\n").unwrap();
+    let r = code.why_graph("f(1,1)").unwrap();
+    let s = r.slice(Some("b")).unwrap();
+    assert_eq!(s[0].action, WhyAction::Input("y".into()));
+    assert_eq!(s.len(), 3);
+    assert_ne!(
+        s[1].node.as_ref().unwrap().call,
+        r.slice(Some("a")).unwrap()[1].node.as_ref().unwrap().call
+    );
+    check_edges(&r, None);
+}
+
+#[test]
+fn fields_keep_their_own_origins_across_modules() {
+    let code = Script::parse_project(
+        "main.qw",
+        &[
+            (
+                "main.qw",
+                include_str!("../../../examples/receipts/main.qw"),
+            ),
+            (
+                "receipts.qw",
+                include_str!("../../../examples/receipts/receipts.qw"),
+            ),
+        ],
+    )
+    .unwrap();
+    let r = code.why_graph("print_line([30,45,30])").unwrap();
+    let s = r.slice(Some("sum.total")).unwrap();
+    assert_eq!(s.last().unwrap().value, Some(Value::Int(105)));
+    assert!(!s
+        .iter()
+        .any(|s| s.function == "count" || s.function == "join"));
+    let s = r.slice(Some("summary.total")).unwrap();
+    let read = s.last().unwrap().node.as_ref().unwrap();
+    assert_eq!(read.data.len(), 1);
+    assert_eq!(r.steps[read.data[0] - 1].function, "sum");
+    assert_eq!(r.steps[read.control[0] - 1].action, WhyAction::Branch);
+    check_edges(&r, Some("summary.total"));
+}
+
+#[test]
+fn compare_finds_relevant_decision_not_the_first_different_input() {
+    let code = Script::parse(CHECKOUT).unwrap();
+    let cmp = code
+        .why_compare("checkout(25,4)", "checkout(25,6)", Some("delivery"))
+        .unwrap();
+    let (a, b) = cmp.decision.unwrap();
+    assert!(cmp.changed);
+    assert_eq!(cmp.left.steps[a - 1].function, "shipping");
+    assert_eq!(cmp.right.steps[b - 1].function, "shipping");
+    assert!(
+        !code
+            .why_compare("checkout(25,4)", "checkout(20,5)", None)
+            .unwrap()
+            .changed
+    );
+    assert!(code
+        .why_compare("shipping(10)", "discount(10)", None)
+        .is_err());
+    assert!(code
+        .why_compare("shipping(10)", "shipping(20)", Some("#1"))
+        .is_err());
+}
+
+#[test]
+fn no_fabricated_decision_when_values_are_equal_or_only_arithmetic_differs() {
+    let code =
+        Script::parse("fn f(x: int) -> int:\n\tif x > 0:\n\t\tlet ignored = 7\n\treturn x * 2\n")
+            .unwrap();
+    let cmp = code.why_compare("f(0)", "f(1)", None).unwrap();
+    assert!(cmp.changed && cmp.decision.is_none());
+    let code =
+        Script::parse("fn f(x: int) -> int:\n\tif x > 0:\n\t\treturn 7\n\treturn 7\n").unwrap();
+    let cmp = code.why_compare("f(0)", "f(1)", None).unwrap();
+    assert!(!cmp.changed && cmp.decision.is_none());
+}
+
+#[test]
+fn changed_retained_and_explicitly_unchanged_are_distinct() {
+    let code = Script::parse(STOCK).unwrap();
+    let cmp = code.why_compare(HOLD, REFUSED, Some("after.held")).unwrap();
+    assert!(!cmp.left.failed() && !cmp.right.failed());
+    assert_eq!(cmp.left.steps[cmp.decision.unwrap().0 - 1].line, 33);
+    for (r, changed, expected) in [(&cmp.left, true, 5), (&cmp.right, false, 2)] {
+        let steps = r.slice(Some("after.held")).unwrap();
+        let event = steps.last().unwrap();
+        let WhyAction::After(field) = &event.action else {
+            panic!()
+        };
+        assert_eq!(field.before, Some(Value::Int(2)));
+        assert_eq!(field.changed, changed);
+        assert_eq!(field.written, changed);
+        assert_eq!(event.value, Some(Value::Int(expected)));
+        assert!(!steps
+            .iter()
+            .any(|s| s.action == WhyAction::Write("free".into())));
+        assert_eq!(r.slice(Some("before.held")).unwrap().len(), 1);
+        check_edges(r, Some("after.held"));
+    }
+    let code = Script::parse(
+        "type Counter:\n\tn: int\n\nfn Counter.set!(n: int) -> int:\n\treturn 0\n\t\tn: n\n",
+    )
+    .unwrap();
+    let cmp = code
+        .why_compare("Counter(n: 2).set!(2)", "Counter(n: 2).set!(3)", None)
+        .unwrap();
+    assert!(cmp.changed && cmp.decision.is_none());
+    let s = cmp.left.slice(Some("after.n")).unwrap();
+    assert!(matches!(&s.last().unwrap().action, WhyAction::After(f) if f.written && !f.changed));
+}
+
+#[test]
+fn receiver_state_is_checked_even_if_the_return_value_matches() {
+    let code = Script::parse(&STOCK.replacen("free: 7", "free: 8", 1)).unwrap();
+    let r = code.why(HOLD).unwrap();
+    assert_eq!(r.expectation.as_ref().unwrap().1, r.actual);
+    assert!(r.failed());
+    assert!(r.suggestions.is_empty());
+    let code =
+        Script::parse(&STOCK.replace("after.held >= before.held", "after.held == before.held"))
+            .unwrap();
+    assert!(code
+        .why_graph(HOLD)
+        .unwrap_err()
+        .contains("contract.failed"));
+    assert!(code
+        .why_graph("Stock(free: f(), held: 2).reserve!(3)")
+        .is_err());
+    assert!(code
+        .why_graph("Stock(free: 10, held: 2).reserve!(runtime.args)")
+        .is_err());
+}
+#[test]
+fn the_selected_inline_value_has_a_location_without_an_edit_handle() {
+    let code = Script::parse(include_str!("../../../examples/quasimodo/tournament.qwain")).unwrap();
+    let r = code.why_graph("medal(3)").unwrap();
+    let slice = r.slice(None).unwrap();
+    let row = slice
+        .iter()
+        .find(|s| s.action == WhyAction::BlockValue)
+        .unwrap();
+    assert_eq!(row.line, 331);
+    assert_eq!(row.value, Some(Value::Str("бронза".into())));
+    assert!(row.site.is_none());
+    assert!(!slice.iter().any(|s| matches!(s.line, 329 | 330 | 332)));
+    check_edges(&r, None);
+}
+
+#[test]
+fn a_large_postcondition_cannot_exhaust_the_graph_or_publish_invalid_state() {
+    let src = include_str!("../../../examples/quasimodo/tournament.qwain");
+    let query =
+        "Team(card: [[8,9,10],[4,5,6],[1,2,3]], attempts: 1).revise!(2, [[7,8,9],[9,10,11]])";
+    let r = Script::parse(src).unwrap().why_graph(query).unwrap();
+    assert!(!r.truncated && !r.failed());
+    check_edges(&r, Some("after.attempts"));
+    assert_eq!(
+        r.slice(Some("after.attempts"))
+            .unwrap()
+            .last()
+            .unwrap()
+            .value,
+        Some(Value::Int(0))
+    );
+    let invalid = src.replace(
+        "tally(after.card).total >= tally(before.card).total",
+        "tally(after.card).total < tally(before.card).total",
+    );
+    let error = Script::parse(&invalid)
+        .unwrap()
+        .why_graph(query)
+        .unwrap_err();
+    assert!(error.contains("contract.failed Team.revise!"), "{error}");
+}

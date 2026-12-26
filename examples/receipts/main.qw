@@ -1,0 +1,16 @@
+import receipts.Receipt
+import receipts.checkout
+import receipts.summary
+
+fn print_line(prices: List[int]) -> str:
+	examples:
+		[] => "Корзина пуста"
+		[30, 45, 30] => "Позиций 3 · Итого 105"
+
+	let receipt: Receipt = checkout(prices)
+	if receipt.items == 0:
+		return "Корзина пуста"
+	return summary(receipt)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	return runtime.out.write(print_line([30, 45, 30]))

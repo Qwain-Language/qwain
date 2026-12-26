@@ -224,4 +224,20 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert!(!dir.exists());
     }
+
+    #[test]
+    fn a_changed_input_is_rejected_without_writing() {
+        let root = std::env::temp_dir().join(format!("qwain-bundle-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let file = root.join("source.qw");
+        fs::write(&file, "current").unwrap();
+        assert_eq!(
+            require_current(file.to_str().unwrap(), "previous")
+                .unwrap_err()
+                .to_string(),
+            "question.stale_revision"
+        );
+        assert_eq!(fs::read_to_string(&file).unwrap(), "current");
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

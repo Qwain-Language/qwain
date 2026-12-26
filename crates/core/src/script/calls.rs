@@ -14,6 +14,7 @@ impl<'a> Vm<'a> {
             host,
             output: String::new(),
             in_main: false,
+            trace: None,
             steps: 2_000_000,
             bytes_left: 64 * 1024 * 1024,
             depth: 0,
@@ -96,7 +97,17 @@ impl<'a> Vm<'a> {
         for (p, value) in params.iter().zip(slots) {
             let v = match value {
                 Some(v) => v,
-                None => self.eval(p.default.as_ref().ok_or("call.arity")?, env)?,
+                None => {
+                    if let Some(g) = self.graph() {
+                        g.begin(false);
+                    }
+                    let default = self.eval(p.default.as_ref().ok_or("call.arity")?, env)?;
+                    if let Some(g) = self.graph() {
+                        env.origins.insert(p.name.clone(), g.current());
+                        g.end(true);
+                    }
+                    default
+                }
             };
             self.program.ensure(&p.ty, &v)?;
             env.vars.insert(p.name.clone(), v.clone());
@@ -128,6 +139,9 @@ impl<'a> Vm<'a> {
             ));
         }
         if let Some(params) = self.program.records.get(name) {
+            if let Some(g) = self.graph() {
+                g.construct(params, &args);
+            }
             return Ok(Value::Record(
                 name.into(),
                 self.bind(params, args, &mut env)?,
@@ -152,6 +166,12 @@ impl<'a> Vm<'a> {
         self.in_main = name == "main" && self.depth == 0 && self.host.is_some();
         self.line = f.line;
         self.depth += 1;
+        if let Some(trace) = &mut self.trace {
+            trace.enter(f);
+        }
+        if let Some(g) = self.graph() {
+            g.enter(f, line, &args, receiver.is_some(), &mut env);
+        }
         if f.aggregate {
             let mut values = args.into_iter();
             let Some((None, Value::List(items))) = values.next() else {
@@ -175,9 +195,13 @@ impl<'a> Vm<'a> {
         } else if name.contains('.') {
             return Err("call.receiver".into());
         }
+        if self.depth == 1 && self.graph().is_some() {
+            self.trace_inputs(f, &mut env)?;
+        }
         let Flow::Return(value, changes) = self.block(&f.body, &mut env)? else {
             return Err(format!("return.missing {name}"));
         };
+        let returned_line = self.line;
         self.program.ensure(&f.result, &value)?;
         env.vars.insert("result".into(), value.clone());
         if let Some(obj) = receiver {
@@ -191,12 +215,22 @@ impl<'a> Vm<'a> {
             env.vars.insert("before".into(), obj.clone());
             env.vars.insert("after".into(), after.clone());
             self.contracts(f, &mut env)?;
+            if self.graph().is_some() && name.ends_with('!') {
+                self.line = returned_line;
+                self.trace_commit(obj, &after);
+            }
             *obj = after;
         } else {
             if !changes.is_empty() {
                 return Err("edit.no_receiver".into());
             }
             self.contracts(f, &mut env)?;
+        }
+        if let Some(g) = self.graph() {
+            g.leave();
+        }
+        if let Some(trace) = &mut self.trace {
+            trace.leave();
         }
         self.program = caller;
         self.in_main = outer;
@@ -206,6 +240,19 @@ impl<'a> Vm<'a> {
     }
 
     fn contracts(&mut self, f: &Function, env: &mut Env) -> Result<()> {
+        // Postconditions validate a result that has already been computed.
+        // Keep their execution, errors and resource charges, but don't spend
+        // the dependency graph's event budget re-evaluating the same helpers.
+        if !f.contracts.is_empty() && self.graph().is_some() {
+            let recorder = self.trace.take();
+            let checked = self.check_contracts(f, env);
+            self.trace = recorder;
+            return checked;
+        }
+        self.check_contracts(f, env)
+    }
+
+    fn check_contracts(&mut self, f: &Function, env: &mut Env) -> Result<()> {
         for test in &f.contracts {
             self.line = f.line;
             if !truth(&self.eval(test, env)?)? {
@@ -230,6 +277,20 @@ impl<'a> Vm<'a> {
         self.program.ensure(&ty, target)
     }
 
+    pub(super) fn example_inputs(&mut self, ex: &Example, env: &mut Env) -> Result<Vec<Value>> {
+        // In the input column, () denotes an empty argument list even
+        // though evaluating the same expression as a return value gives Unit.
+        let mut input = &ex.args;
+        while let Expr::Group(e) = input {
+            input = e;
+        }
+        Ok(match self.eval(&ex.args, env)? {
+            Value::Unit if matches!(input, Expr::Tuple(items) if items.is_empty()) => vec![],
+            Value::Tuple(args) => args,
+            v => vec![v],
+        })
+    }
+
     pub(super) fn example(&mut self, f: &Function, ex: &Example) -> Result<ExampleResult> {
         let mut env = Env::default();
         let mut receiver = ex
@@ -239,17 +300,7 @@ impl<'a> Vm<'a> {
             .transpose()?;
         let before = receiver.clone();
         let mut expected_receiver = receiver.clone();
-        // In the input column, () denotes an empty argument list even
-        // though evaluating the same expression as a return value gives Unit.
-        let mut input = &ex.args;
-        while let Expr::Group(e) = input {
-            input = e;
-        }
-        let params = match self.eval(&ex.args, &mut env)? {
-            Value::Unit if matches!(input, Expr::Tuple(items) if items.is_empty()) => vec![],
-            Value::Tuple(args) => args,
-            v => vec![v],
-        };
+        let params = self.example_inputs(ex, &mut env)?;
         let args = params.iter().cloned().map(|v| (None, v)).collect();
         let expected = self.eval(&ex.expected, &mut env)?;
         if let Some(before) = &mut expected_receiver {

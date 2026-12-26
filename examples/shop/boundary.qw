@@ -1,0 +1,9 @@
+fn shipping(total: int) -> int:
+	examples:
+		35 => 5
+		50 => 0
+		80 => 0
+
+	if total > 50:
+		return 0
+	return 5

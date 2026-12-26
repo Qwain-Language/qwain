@@ -1,0 +1,23 @@
+name: Build Qwain CLI archives
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: cargo test --workspace --frozen
+      - run: python -B tools/package_cli.py --commit ${{ github.sha }} --out target/cli-bundle
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: qwain-${{ matrix.os }}
+          path: target/cli-bundle/*
+          if-no-files-found: error
+          compression-level: 0

@@ -20,6 +20,7 @@ mod question;
 mod targets;
 pub mod typed;
 mod types;
+mod why;
 pub use behavior::{BehaviorDecision, BehaviorQuestion, BehaviorSide};
 pub use choices::{Alternative, ComparisonChoices, Probe};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
@@ -28,6 +29,9 @@ pub use modules::MAX_MODULE_FILES;
 pub use predicate::{ComparisonSite, Observation, Predicate};
 pub use question::{ComparisonDecision, ComparisonQuestion};
 pub use targets::{ExpressionTarget, ExpressionTargets};
+pub use why::{
+    Explanation, WhyAction, WhyComparison, WhyEdit, WhyField, WhyNode, WhyOperation, WhyStep,
+};
 
 type Result<T> = std::result::Result<T, String>;
 type Args = Vec<(Option<String>, Value)>;
@@ -128,6 +132,7 @@ enum Stmt {
 
 #[derive(Default)]
 struct Env {
+    origins: BTreeMap<String, why::graph::Origin>,
     vars: BTreeMap<String, Value>,
     mutable: std::collections::BTreeSet<String>,
     types: BTreeMap<String, String>,
@@ -135,7 +140,7 @@ struct Env {
     aggregate: Option<(String, Vec<Value>)>,
 }
 
-struct Binding(Value, bool, Option<String>);
+struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
 type Reader<'a> = dyn FnMut(&str) -> Result<String> + 'a;
 
@@ -150,9 +155,10 @@ struct Vm<'a> {
     output: String,
     host: Option<&'a mut Reader<'a>>,
     in_main: bool,
+    trace: Option<Box<why::Recorder>>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Param {
     name: String,
     ty: String,
@@ -192,6 +198,7 @@ pub struct Script {
     functions: BTreeMap<String, Arc<Function>>,
     aliases: BTreeMap<String, String>,
     records: BTreeMap<String, Vec<Param>>,
+    exported_records: std::collections::BTreeSet<String>,
     variants: BTreeMap<String, (String, Vec<Param>)>,
 }
 

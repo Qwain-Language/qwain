@@ -1,0 +1,507 @@
+//! Explanations use the normal interpreter. Only an explicit why call
+//! enables observation. A candidate is a separate, checked experiment.
+use super::*;
+pub(super) mod graph;
+use graph::Origin;
+pub use graph::{WhyComparison, WhyNode};
+
+const STEP_LIMIT: usize = 128;
+const EDIT_LIMIT: usize = 8;
+
+#[derive(Debug)]
+pub struct Explanation {
+    pub receiver: Option<Value>,
+    pub after: Option<Value>,
+    pub expected_receiver: Option<Value>,
+    pub function: String,
+    pub inputs: Vec<Value>,
+    pub actual: Value,
+    /// Line and result of an explicit matching example, when present.
+    pub expectation: Option<(usize, Value)>,
+    pub steps: Vec<WhyStep>,
+    pub truncated: bool,
+    pub suggestions: Vec<WhyEdit>,
+}
+
+#[derive(Debug)]
+pub struct WhyEdit {
+    pub target: String,
+    pub line: usize,
+    pub replacement: String,
+    pub examples: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct WhyField {
+    pub name: String,
+    pub before: Option<Value>,
+    pub written: bool,
+    pub changed: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum WhyAction {
+    BlockValue,
+    Input(String),
+    Write(String),
+    After(WhyField),
+    Compute,
+    Branch,
+    Select,
+    Match(usize),
+    Return,
+    Bind(String),
+    Assign(String),
+    SkipRight(String),
+}
+
+#[derive(Debug)]
+pub struct WhyOperation {
+    pub left: Option<Value>,
+    pub operator: String,
+    pub right: Option<Value>,
+}
+
+#[derive(Debug)]
+pub struct WhyStep {
+    pub node: Option<WhyNode>,
+    pub module: String,
+    pub function: String,
+    pub depth: usize,
+    pub line: usize,
+    pub action: WhyAction,
+    /// Intermediate composite and long values are deliberately omitted.
+    pub value: Option<Value>,
+    pub operation: Option<WhyOperation>,
+    /// (snapshot-local ID, expression) for an editable statement root.
+    pub site: Option<(String, String)>,
+}
+
+// The interpreter can run millions of operations. Bound trace storage
+// independently of its execution budget and do not copy the environment.
+#[derive(Default)]
+pub(super) struct Recorder {
+    graph: Option<graph::Graph>,
+    frames: Vec<(String, bool)>,
+    steps: Vec<WhyStep>,
+    truncated: bool,
+}
+
+impl Recorder {
+    pub(super) fn enter(&mut self, f: &Function) {
+        self.frames.push((f.name.clone(), f.standard));
+    }
+
+    pub(super) fn leave(&mut self) {
+        self.frames.pop();
+    }
+}
+
+fn preview(value: &Value) -> Option<Value> {
+    match value {
+        Value::Unit | Value::Int(_) | Value::Bool(_) => Some(value.clone()),
+        Value::Str(s) if s.len() <= 128 => Some(value.clone()),
+        _ => None,
+    }
+}
+
+impl Vm<'_> {
+    pub(super) fn trace_inputs(&mut self, f: &Function, env: &mut Env) -> Result<()> {
+        for param in &f.params {
+            let value = env.vars.get(&param.name).ok_or("why.parameter")?;
+            if let Some(g) = self.graph() {
+                g.replace(env.origins.get(&param.name).cloned().unwrap_or_default());
+            }
+            self.observe(|| WhyAction::Input(param.name.clone()), value, None);
+            self.remember(env, &param.name);
+        }
+        if let Some(Value::Record(_, fields)) = env.vars.get("self") {
+            let mut origins = BTreeMap::new();
+            for (field, v) in fields {
+                if let Some(g) = self.graph() {
+                    g.replace(Origin::default());
+                } else {
+                    break;
+                }
+                self.observe(|| WhyAction::Input(format!("before.{field}")), v, None);
+                if let Some(g) = self.graph() {
+                    origins.insert(field.clone(), g.current().bits);
+                }
+            }
+            let receiver = Origin::record(origins);
+            env.origins.insert("self".into(), receiver.clone());
+            if let Some(g) = self.graph() {
+                g.receiver(receiver);
+            }
+        }
+        if let Some(g) = self.graph() {
+            g.replace(Origin::default());
+        }
+        Ok(())
+    }
+
+    // Called only after both the tentative state and the contract passed.
+    pub(super) fn trace_commit(&mut self, before: &Value, after: &Value) {
+        let (Value::Record(_, old), Value::Record(_, new)) = (before, after) else {
+            return;
+        };
+        for ((key, v), (_, updated)) in old.iter().zip(new) {
+            let Some(g) = self.graph() else { break };
+            let written = g.field_source(key);
+            self.observe(
+                || {
+                    WhyAction::After(WhyField {
+                        name: key.clone(),
+                        before: preview(v),
+                        written,
+                        changed: v != updated,
+                    })
+                },
+                updated,
+                None,
+            );
+            if let Some(g) = self.graph() {
+                g.committed(key);
+            }
+        }
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        action: impl FnOnce() -> WhyAction,
+        value: &Value,
+        operation: Option<(&Value, &str, &Value)>,
+    ) {
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        let Some((function, standard)) = trace.frames.last() else {
+            return;
+        };
+        if trace.steps.len() >= STEP_LIMIT {
+            trace.truncated = true;
+            return;
+        }
+        let module = if *standard {
+            "std"
+        } else {
+            self.program.module_name()
+        };
+        trace.steps.push(WhyStep {
+            node: trace
+                .graph
+                .as_mut()
+                .map(|g| g.node(trace.steps.len() + 1, value)),
+            function: function.clone(),
+            module: module.to_owned(),
+            line: self.line,
+            depth: self.depth - 1,
+            action: action(),
+            value: preview(value),
+            site: None,
+            operation: operation.map(|(left, op, right)| WhyOperation {
+                left: preview(left),
+                operator: op.into(),
+                right: preview(right),
+            }),
+        })
+    }
+
+    // Only fold the very last operation when the entire root is that
+    // operation. A nested call, predicate chain or skipped operand is distinct.
+    pub(super) fn observe_root(
+        &mut self,
+        action: impl FnOnce() -> WhyAction,
+        e: &Expr,
+        value: &Value,
+    ) {
+        let Some(trace) = self.trace.as_mut() else {
+            return;
+        };
+        let direct = matches!(e, Expr::Compare(_, rest) if rest.len() == 1)
+            || matches!(e, Expr::Binary(_, op, _) if op != "and" && op != "or");
+        if direct && !trace.truncated {
+            if let Some(step) = trace.steps.last_mut() {
+                if step.depth + 1 == self.depth
+                    && step.line == self.line
+                    && step.action == WhyAction::Compute
+                    && step.value.as_ref() == Some(value)
+                {
+                    step.action = action();
+                    return;
+                }
+            }
+        }
+        self.observe(action, value, None);
+    }
+}
+
+fn literal(e: &Expr) -> bool {
+    match e {
+        Expr::Int(_) | Expr::Bool(_) => true,
+        Expr::Str(s) => !s.contains(['{', '}']),
+        Expr::List(items) | Expr::Tuple(items) => items.iter().all(literal),
+        Expr::Group(e) => literal(e),
+        Expr::Unary(op, e) => op == "-" && matches!(**e, Expr::Int(_)),
+        _ => false,
+    }
+}
+
+impl Script {
+    /// Explain one pure local call. No host capabilities and no source writes.
+    pub fn why(&self, query: &str) -> Result<Explanation> {
+        self.explain(query, false)
+    }
+
+    /// Record dynamic dependencies without searching for fixes.
+    pub fn why_graph(&self, query: &str) -> Result<Explanation> {
+        self.explain(query, true)
+    }
+
+    fn explain(&self, query: &str, graph: bool) -> Result<Explanation> {
+        if query.len() > 4096 || query.contains(['\n', '\r', '\0']) {
+            return Err("why.query".into());
+        }
+        let mut report = with_stack(|| self.observe_call(query, graph))?;
+        if self.module_name().is_empty() {
+            if let Ok(targets) = self.expression_targets() {
+                report.locate(&targets);
+                if !graph && report.receiver.is_none() {
+                    report.check_edits(self, &targets);
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn observe_call(&self, query: &str, graph: bool) -> Result<Explanation> {
+        let Expr::Call(callee, args) = expr(query, 1)? else {
+            return Err("why.call".into());
+        };
+        let mut parser = Vm::new(self, &[], None);
+        let (name, receiver) = match *callee {
+            Expr::Name(name) => (name, None),
+            Expr::Field(base, method) if method.ends_with('!') => {
+                let Expr::Call(ctor, fields) = base.as_ref() else {
+                    return Err("why.literal_receiver".into());
+                };
+                let Expr::Name(ty) = ctor.as_ref() else {
+                    return Err("why.literal_receiver".into());
+                };
+                if !self.records.contains_key(ty)
+                    || !fields
+                        .iter()
+                        .all(|arg| matches!(arg,Arg::Named(_,e)|Arg::Pos(e) if literal(e)))
+                {
+                    return Err("why.literal_receiver".into());
+                }
+                (
+                    format!("{ty}.{method}"),
+                    Some(parser.eval(&base, &mut Env::default())?),
+                )
+            }
+            _ => return Err("why.call".into()),
+        };
+        let f = self
+            .functions
+            .get(&name)
+            .ok_or_else(|| format!("name.unknown_function {name}"))?;
+        if !self.is_local(f) || name == "main" || f.aggregate || !f.effects.is_empty() {
+            return Err("why.pure_function".into());
+        }
+        let mut inputs = Vec::new();
+        for arg in args {
+            match arg {
+                Arg::Pos(e) if literal(&e) => inputs.push(parser.eval(&e, &mut Env::default())?),
+                _ => return Err("why.literal_argument".into()),
+            }
+        }
+        let mut expectation = None;
+        let mut expected_receiver = None;
+        for ex in &f.examples {
+            if ex.receiver.is_some() != receiver.is_some() || !literal(&ex.args) {
+                continue;
+            }
+            let mut env = Env::default();
+            parser.line = ex.line;
+            if parser.example_inputs(ex, &mut env)? != inputs {
+                continue;
+            }
+            if ex
+                .receiver
+                .as_ref()
+                .map(|e| parser.eval(e, &mut env))
+                .transpose()?
+                != receiver
+            {
+                continue;
+            }
+            let expected = parser.eval(&ex.expected, &mut env)?;
+            let mut state = receiver.clone();
+            if let Some(before) = state.as_mut() {
+                let updates = parser.eval_fields(&ex.changes, &mut env)?;
+                parser.patch_fields(before, updates)?;
+            }
+            match &expectation {
+                Some((line, value)) if *value != expected || state != expected_receiver => {
+                    return Err(format!("why.conflicting_examples {line} {}", ex.line))
+                }
+                None => {
+                    expectation = Some((ex.line, expected));
+                    expected_receiver = state;
+                }
+                _ => (),
+            }
+        }
+        let mut vm = Vm::new(self, &[], None);
+        vm.trace = Some(Box::new(Recorder {
+            graph: (graph || receiver.is_some()).then(graph::Graph::default),
+            ..Recorder::default()
+        }));
+        let mut after = receiver.clone();
+        let args = inputs.iter().cloned().map(|value| (None, value)).collect();
+        let actual = vm
+            .call(&name, args, after.as_mut())
+            .map_err(|e| format!("{} {name} {e}", vm.location(self)))?;
+        let trace = *vm.trace.take().unwrap();
+        Ok(Explanation {
+            receiver,
+            after,
+            expected_receiver,
+            function: name,
+            inputs,
+            actual,
+            expectation,
+            steps: trace.steps,
+            truncated: trace.truncated,
+            suggestions: vec![],
+        })
+    }
+}
+
+impl Explanation {
+    pub fn failed(&self) -> bool {
+        self.expectation
+            .as_ref()
+            .is_some_and(|(_, v)| v != &self.actual || self.expected_receiver != self.after)
+    }
+
+    fn locate(&mut self, targets: &ExpressionTargets<'_>) {
+        for step in &mut self.steps {
+            if !step.module.is_empty()
+                || !matches!(
+                    step.action,
+                    WhyAction::Branch
+                        | WhyAction::Return
+                        | WhyAction::Write(_)
+                        | WhyAction::Bind(_)
+                        | WhyAction::Assign(_)
+                )
+            {
+                continue;
+            }
+            if let Some(t) = targets
+                .items()
+                .iter()
+                .find(|t| t.function == step.function && t.line == step.line)
+            {
+                step.site = Some((t.id.clone(), t.expression.clone()));
+            }
+        }
+    }
+
+    fn check_edits(&mut self, script: &Script, targets: &ExpressionTargets<'_>) {
+        if self.truncated || !self.failed() {
+            return;
+        }
+        let mut tried = std::collections::BTreeSet::new();
+        let mut baseline = None;
+        for step in &self.steps {
+            if tried.len() >= EDIT_LIMIT {
+                break;
+            }
+            let Some((id, replacement)) = step.boundary_edit() else {
+                continue;
+            };
+            if !tried.insert(id) {
+                continue;
+            }
+            let Ok(source) = targets.replace(id, &replacement) else {
+                continue;
+            };
+            let Ok(candidate) = Script::parse(&source) else {
+                continue;
+            };
+            let Ok(rows) = candidate.test_typed_all() else {
+                continue;
+            };
+            if rows.is_empty() || !rows.iter().all(ExampleResult::passed) {
+                continue;
+            }
+            // A helper used to compute an example input or oracle must not
+            // make a candidate pass by changing the question itself.
+            let Ok(original) = baseline.get_or_insert_with(|| script.test()) else {
+                return;
+            };
+            if !same_examples(original, &rows) {
+                continue;
+            }
+            self.suggestions.push(WhyEdit {
+                target: id.to_owned(),
+                line: step.line,
+                replacement,
+                examples: rows.len(),
+            });
+        }
+    }
+}
+
+fn same_examples(before: &[ExampleResult], after: &[ExampleResult]) -> bool {
+    before.len() == after.len()
+        && before.iter().zip(after).all(|(a, b)| {
+            a.function == b.function
+                && a.line == b.line
+                && a.inputs == b.inputs
+                && a.receiver == b.receiver
+                && a.expected == b.expected
+                && a.expected_receiver == b.expected_receiver
+        })
+}
+
+impl WhyStep {
+    fn boundary_edit(&self) -> Option<(&str, String)> {
+        let (id, expression) = self.site.as_ref()?;
+        let WhyOperation {
+            left: Some(Value::Int(a)),
+            right: Some(Value::Int(b)),
+            operator,
+        } = self.operation.as_ref()?
+        else {
+            return None;
+        };
+        if a != b {
+            return None;
+        }
+        let change = match operator.as_str() {
+            ">" => ">=",
+            ">=" => ">",
+            "<" => "<=",
+            "<=" => "<",
+            _ => return None,
+        };
+        // Lexer slices point into this exact expression. Quoted comparisons
+        // and ambiguous repeated operators must not become edit locations.
+        let mut tokens = expr::lex(expression, self.line)
+            .ok()?
+            .into_iter()
+            .filter(|s| *s == operator);
+        let token = tokens.next()?;
+        if tokens.next().is_some() {
+            return None;
+        }
+        let start = token.as_ptr() as usize - expression.as_ptr() as usize;
+        let mut replacement = expression.clone();
+        replacement.replace_range(start..start + token.len(), change);
+        Some((id, replacement))
+    }
+}
