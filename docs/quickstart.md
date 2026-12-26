@@ -114,7 +114,7 @@ From the repository root or the extracted archive, run `qwain run examples/total
 
 ## Check a rule used by several files
 
-With the preview.4 development build, `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
+In preview.4, `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
 

@@ -63,7 +63,7 @@ The extension keeps separate local CLI processes for project analysis and explic
 ## Connect the CLI
 
 1. Install the local `qwain-vscode-0.4.0.vsix` through **Extensions: Install from VSIX…**.
-2. Use the Qwain executable from the same build. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows). Project mode needs the preview.4 development CLI.
+2. Use the Qwain executable from the [preview.4 editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.4). If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
 The extension ignores workspace overrides for the executable. It sends the current text to that local process over standard input, including unsaved edits. Typing triggers analysis after a short pause. Core can check a missing `+` during that analysis. Running examples, tracing calls and searching for changes that pass examples each require a command. The extension never invokes the program entry point. Keep untrusted projects in Restricted Mode to disable the CLI. It creates no temporary copies of the source on disk.

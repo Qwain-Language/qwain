@@ -46,9 +46,11 @@ Both versions pass. Would you merge it?
 
 ## Try it
 
-[Download preview.3 for Windows or Linux](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.3). Choose the editor kit for VS Code or LSP. It includes the CLI, the extension and a [player registration example](examples/records.qw). Hover over `..person` in `debut` to see where each field comes from. For terminal use alone, choose the smaller CLI archive.
+[Download preview.4 for Windows or Linux](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.4). Both the CLI archive and the editor kit include [a league with two seasons](docs/projects.md). Raise this year's passing score from 70 to 75. Which of the seven examples need another run? Qwain reruns four and keeps the other three results.
 
-Start at the repository root with a recent stable Rust toolchain. Cargo builds the CLI on the first run. This review runs offline, without a model.
+For VS Code or LSP, choose the editor kit. It includes the CLI and the extension. Open `examples/league` and follow `current` from `main.qw` to the rule in `cup/round.qwain`.
+
+To try the shipping example above, start at the repository root with a recent stable Rust toolchain. Cargo builds the CLI on the first run. This review runs offline, without a model.
 
 ```sh
 cd examples/shop

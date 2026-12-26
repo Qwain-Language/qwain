@@ -16,7 +16,7 @@ Only `current` relies on the default. Let's follow that call from the rule back 
 
 ## Open a project folder
 
-Use the **preview.4 development build** of `qwain`. Start in `examples/league`. The [manifest](../examples/league/qwain.toml) names two programs that share the same rules.
+Start in `examples/league` from the [preview.4 download](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.4) or the repository. The [manifest](../examples/league/qwain.toml) names two programs that share the same rules.
 
 ```toml
 [project]
