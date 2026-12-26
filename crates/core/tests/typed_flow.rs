@@ -434,6 +434,21 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
 }
 
 #[test]
+fn subtractions_inside_a_cast_share_one_level_of_expression_depth() {
+    let src = "fn remaining(rounds: int) -> int:\n\
+               \tif rounds <= 0:\n\
+               \t\treturn 0\n\
+               \treturn remaining(rounds - 1) - 1 - 1 -> int";
+    same(src, "remaining", vec![Int(32)], Int(-64));
+    same(
+        "fn label() -> str:\n\treturn 'x' + 15 - 5 - (6 - 4) -> str",
+        "label",
+        vec![],
+        Str("x8".into()),
+    );
+}
+
+#[test]
 fn explicit_string_conversion_keeps_groups_and_numeric_subtraction() {
     for (expr, expected) in [
         ("1 + 2 -> str", "12"),

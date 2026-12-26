@@ -51,15 +51,29 @@ impl Display for TypedExpr {
         use Node::*;
         match &self.kind {
             Constant(v) => literal(v, out),
-            Tuple(xs)
-            | Text(xs)
-            | StrSum(xs)
-            | IntSum(xs)
-            | Runtime(_, xs)
-            | ListMethod(_, _, xs) => {
+            StrSum(terms) | IntSum(terms) => {
+                out.write_str(if matches!(self.kind, StrSum(_)) {
+                    "text("
+                } else {
+                    "int_sum("
+                })?;
+                for (i, term) in terms.iter().enumerate() {
+                    if i > 0 {
+                        out.write_str(", ")?;
+                    }
+                    for _ in &term.subtract {
+                        out.write_str("(")?;
+                    }
+                    write!(out, "{}", term.head)?;
+                    for right in &term.subtract {
+                        write!(out, " - {right})")?;
+                    }
+                }
+                out.write_str(")")
+            }
+            Tuple(xs) | Text(xs) | Runtime(_, xs) | ListMethod(_, _, xs) => {
                 match &self.kind {
-                    Text(_) | StrSum(_) => out.write_str("text(")?,
-                    IntSum(_) => out.write_str("int_sum(")?,
+                    Text(_) => out.write_str("text(")?,
                     Runtime(name, _) => write!(out, "{name}(")?,
                     ListMethod(i, name, _) => write!(out, "%{i}.{name}(")?,
                     _ => out.write_str("(")?,

@@ -44,7 +44,7 @@ Qwain keeps `>=` and adds **`50 => 0`** to the examples in `review/candidate.qw`
 
 ## Try it
 
-[Download the preview.5 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.5) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
+[Download the preview.6 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
 
 To install the CLI and VS Code extension together, run one command from the unpacked **editor kit**.
 
@@ -102,7 +102,7 @@ qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 
 ## Explore Qwain
 
-Write [your first program](docs/quickstart.md) or see [how Qwain explains a shipping charge](docs/why.md). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
+Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 
 [Browse the example programs](examples/README.md)
 

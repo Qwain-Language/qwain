@@ -111,6 +111,14 @@ pub struct TypedExpr {
     pub line: Option<usize>,
 }
 
+/// A cast converts each term after its left-to-right subtractions.
+/// Grouped expressions keep their own evaluation depth.
+#[derive(Debug)]
+pub struct CastTerm {
+    pub head: TypedExpr,
+    pub subtract: Vec<TypedExpr>,
+}
+
 #[derive(Debug)]
 pub enum Node {
     Select(Box<TypedExpr>, Vec<Arm<TypedExpr>>),
@@ -133,7 +141,7 @@ pub enum Node {
     Wrap(bool, Box<TypedExpr>),
     Split(Box<TypedExpr>, Box<TypedExpr>),
     ParseInt(Box<TypedExpr>),
-    IntSum(Vec<TypedExpr>),
+    IntSum(Vec<CastTerm>),
     Get(Box<TypedExpr>, Box<TypedExpr>),
     Contains(Box<TypedExpr>, Box<TypedExpr>, bool),
     DictFor(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>),
@@ -141,7 +149,7 @@ pub enum Node {
     ContractField(Box<TypedExpr>, String),
     Present(Box<TypedExpr>),
     Absent,
-    StrSum(Vec<TypedExpr>),
+    StrSum(Vec<CastTerm>),
     Each(String, Box<TypedExpr>),
     TryEach(String, Box<TypedExpr>),
     Sort(Box<TypedExpr>),

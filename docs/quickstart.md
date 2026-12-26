@@ -28,7 +28,7 @@ Run trusted programs locally. To pass an argument without granting file access, 
 
 ## Install a local build
 
-Unpack a verified **preview.5** archive. To install both tools, use the editor kit and make sure the VS Code `code` command is available. Run one command from the unpacked directory.
+Unpack a verified **preview.6** archive. To install both tools, use the editor kit and make sure the VS Code `code` command is available. Run one command from the unpacked directory.
 
 | Platform | CLI only | CLI and VS Code |
 | --- | --- | --- |
@@ -155,7 +155,7 @@ From the repository root or the extracted archive, run `qwain run examples/total
 
 ## Pick a winner
 
-Use preview.5 for these examples. A definition in `std/stats.qw` can describe a planned operation before the CLI can import it.
+A definition in `std/stats.qw` can describe a planned operation before the CLI can import it.
 
 | Feature | Preview.4 | Preview.5 |
 | --- | --- | --- |
@@ -182,7 +182,7 @@ Run `qwain test examples/podium.qw --typed`. Then try `qwain test examples/count
 
 ## Count the rounds in a tournament
 
-The [bracket example](../examples/bracket.qw) runs on preview.5. Five players enter a knockout tournament. Two winners and one player with a bye advance to the next round. From there, three players become two, then one. That takes three rounds.
+The [bracket example](../examples/bracket.qw) runs a knockout tournament with five players. Two winners and one player with a bye advance to the next round. From there, three players become two, then one. That takes three rounds.
 
 ```qwain
 type Draw:
@@ -197,7 +197,7 @@ At the repository root, run `qwain run examples/bracket.qw --typed`. Expect `3`.
 
 ## Check a rule used by several files
 
-In preview.5, `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
+`qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
 

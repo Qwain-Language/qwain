@@ -1,5 +1,5 @@
 //! Execution of a checked function over lexical slots.
-use super::{Action, Instruction, Node, Plan, Recovery, Type, TypedExpr, TypedFunction};
+use super::{Action, CastTerm, Instruction, Node, Plan, Recovery, Type, TypedExpr, TypedFunction};
 use crate::script::{
     aggregate_first, eval,
     execute::{separate, truth},
@@ -563,6 +563,18 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         }
     }
 
+    fn cast_term(&mut self, term: &CastTerm) -> Result<Value> {
+        for _ in &term.subtract {
+            self.budget.tick()?;
+        }
+        let mut value = self.eval(&term.head)?;
+        for right in &term.subtract {
+            value = eval::numeric(eval::as_int(value)?, "-", eval::as_int(self.eval(right)?)?)?;
+            self.budget.charge(&value)?;
+        }
+        Ok(value)
+    }
+
     fn eval(&mut self, expr: &TypedExpr) -> Result<Value> {
         if let Some(line) = expr.line {
             self.budget.line = line;
@@ -604,7 +616,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     .collect::<Result<_>>()?;
                 self.budget.runtime(name, args)
             }
-            Node::StrSum(parts) => eval::str_sum(parts.iter().map(|part| self.eval(part))),
+            Node::StrSum(parts) => eval::str_sum(parts.iter().map(|part| self.cast_term(part))),
             Node::Text(parts) => {
                 let mut out = String::new();
                 for part in parts {
@@ -695,7 +707,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 eval::split_text(vec![(None, self.eval(text)?), (None, self.eval(sep)?)])
             }
             Node::ParseInt(raw) => eval::int_sum(std::iter::once(self.eval(raw))),
-            Node::IntSum(parts) => eval::int_sum(parts.iter().map(|part| self.eval(part))),
+            Node::IntSum(parts) => eval::int_sum(parts.iter().map(|part| self.cast_term(part))),
             Node::Contains(a, b, negate) => Ok(Value::Bool(
                 eval::compare(&self.eval(a)?, "in", &self.eval(b)?)? != *negate,
             )),

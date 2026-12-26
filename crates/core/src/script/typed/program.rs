@@ -11,32 +11,34 @@ impl Lower<'_> {
         }
         let mut parts = vec![];
         for (head, subtract) in eval::cast_terms(first) {
-            let mut value = self.expr(head)?;
-            for right in subtract {
-                let left = Box::new(value.expect(Type::Int)?);
-                value = TypedExpr {
-                    ty: Type::Int,
-                    kind: Node::Subtract(left, self.checked(right, Type::Int)?),
-                    line: None,
-                };
+            let mut head = self.expr(head)?;
+            let mut operands = Vec::with_capacity(subtract.len());
+            if !subtract.is_empty() {
+                head = head.expect(Type::Int)?;
             }
-            if target == "int" && !matches!(value.ty, Type::Int | Type::Str) {
+            for right in subtract {
+                operands.push(self.expr_as(right, &Type::Int)?);
+            }
+            if target == "int" && !matches!(head.ty, Type::Int | Type::Str) {
                 return Err("type.cast".into());
             }
-            if !matches!(value.ty, Type::Str | Type::Bool | Type::Int) {
+            if !matches!(head.ty, Type::Str | Type::Bool | Type::Int) {
                 return Err("type.expected_scalar".into());
             }
-            parts.push(value);
+            parts.push(CastTerm {
+                head,
+                subtract: operands,
+            });
         }
         if target == "str" {
             return Ok((Type::Str, Node::StrSum(parts)));
         }
-        if !parts.iter().any(|part| part.ty == Type::Str) {
+        if !parts.iter().any(|part| part.head.ty == Type::Str) {
             return Ok((Type::Int, Node::IntSum(parts)));
         }
         let ty = Type::Result(Box::new(Type::Int), Box::new(Type::BuiltinError("decimal")));
         let node = if parts.len() == 1 {
-            Node::ParseInt(Box::new(parts.pop().unwrap()))
+            Node::ParseInt(Box::new(parts.pop().unwrap().head))
         } else {
             Node::IntSum(parts)
         };

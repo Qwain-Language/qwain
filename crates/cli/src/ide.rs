@@ -193,8 +193,10 @@ fn query_lines(mode: &str) -> usize {
     }
 }
 
+const MAX_SELECTOR: usize = 4096;
+
 pub(super) fn query_bytes(mode: &str) -> usize {
-    query_lines(mode) * 4097
+    query_lines(mode) * (MAX_SELECTOR + "\r\n".len())
 }
 
 pub(super) fn split_query<'a>(input: &'a str, mode: &str) -> Result<(&'a str, &'a str)> {
@@ -202,7 +204,7 @@ pub(super) fn split_query<'a>(input: &'a str, mode: &str) -> Result<(&'a str, &'
     for _ in 0..query_lines(mode) {
         let (q, tail) = rest.split_once('\n').ok_or("why.query")?;
         let text = q.strip_suffix('\r').unwrap_or(q);
-        if q.len() > 4096 || text.is_empty() || text.contains(['\0', '\r']) {
+        if text.len() > MAX_SELECTOR || text.is_empty() || text.contains(['\0', '\r']) {
             return Err("why.query".into());
         }
         rest = tail;
@@ -215,6 +217,19 @@ pub(super) fn split_query<'a>(input: &'a str, mode: &str) -> Result<(&'a str, &'
             .trim_end_matches('\r'),
         rest,
     ))
+}
+
+#[test]
+fn selector_limit_counts_bytes_without_the_line_ending() {
+    let selector = "é".repeat(MAX_SELECTOR / 2);
+    for ending in ["\n", "\r\n"] {
+        let pair = format!("{selector}{ending}{selector}{ending}");
+        assert!(pair.len() <= query_bytes("compare"));
+        let input = format!("{pair}source");
+        assert_eq!(split_query(&input, "compare").unwrap().1, "source");
+        let too_long = format!("{selector}x{ending}source");
+        assert!(split_query(&too_long, "views").is_err());
+    }
 }
 
 fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String> {
