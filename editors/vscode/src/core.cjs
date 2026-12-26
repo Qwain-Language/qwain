@@ -154,6 +154,12 @@ function projectSession() {
   return { index, tests, dispose() { index.close(); tests.close(); } };
 }
 
+// Normalize only the local drive for comparison. Keep the client's URI for replies.
+function projectPathname(url) {
+  if (process.platform !== 'win32' || url.host) return url.pathname;
+  return url.pathname.replace(/^\/([a-z])(?::|%3a)\//i, (_, drive) => '/' + drive.toUpperCase() + ':/');
+}
+
 // An explicit entry URI limits the project to open Qwain buffers in its tree.
 // The host only maps returned module names back to those original URI strings.
 function projectPath(entry, uri) {
@@ -162,9 +168,10 @@ function projectPath(entry, uri) {
     const base = new URL(entry), doc = new URL(uri);
     if (base.protocol !== 'file:' || doc.protocol !== 'file:' || base.host !== doc.host ||
         doc.search || doc.hash || base.search || base.hash) return;
-    const root = base.pathname.slice(0, base.pathname.lastIndexOf('/') + 1);
-    if (!doc.pathname.startsWith(root)) return;
-    const relative = decodeURIComponent(doc.pathname.slice(root.length));
+    const basePath = projectPathname(base), docPath = projectPathname(doc);
+    const root = basePath.slice(0, basePath.lastIndexOf('/') + 1);
+    if (!docPath.startsWith(root)) return;
+    const relative = decodeURIComponent(docPath.slice(root.length));
     if (/^(?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?$/.test(relative)) return relative;
   } catch { /* not a project URI */ }
 }

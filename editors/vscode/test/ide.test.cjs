@@ -182,6 +182,21 @@ test('project origins cannot refer to other folders, schemes or invalid names', 
   assert.equal(core.projectPath(entry, 'file:///work/src/x/lib.qwain'), 'x/lib.qwain');
 });
 
+test('only local Windows drive prefixes have equivalent URI spellings', () => {
+  const entry = 'file:///C:/work/main.qw';
+  for (const drive of ['c:', 'c%3A', 'C%3a']) {
+    const alt = 'file:///' + drive + '/work/';
+    const relative = process.platform === 'win32' ? 'lib.qw' : undefined;
+    assert.equal(core.projectPath(entry, alt + 'lib.qw'), relative);
+    assert.equal(core.projectPath(alt + 'main.qw', 'file:///C:/work/lib.qw'), relative);
+  }
+  for (const uri of ['file:///d%3A/work/lib.qw', 'file:///c:/Work/lib.qw',
+    'file:///c%253A/work/lib.qw', 'file:///c%3A/work2/lib.qw', 'file:///c%3A/work/../lib.qw']) {
+    assert.equal(core.projectPath(entry, uri), undefined);
+  }
+  assert.equal(core.projectPath('file://server/C:/work/main.qw', 'file://server/c:/work/lib.qw'), undefined);
+});
+
 test('manifest overlays only named buffers and reports the selected entry', { skip: !cli }, async () => {
   const dir = path.resolve(__dirname, '../../../examples/league');
   const uriFor = name => require('node:url').pathToFileURL(path.join(dir, name)).href;

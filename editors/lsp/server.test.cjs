@@ -221,7 +221,10 @@ test('explicit manifest resolves closed files and invalidates on a disk event', 
   const lib = 'pub fn price(n: int) -> int:\n\treturn n\n';
   fs.writeFileSync(main, 'invalid on disk');
   fs.writeFileSync(rules, lib);
-  const entry = pathToFileURL(main).href, target = pathToFileURL(rules).href;
+  // A Windows client can encode the drive differently from pathToFileURL.
+  const entry = pathToFileURL(main).href.replace(/^file:\/\/\/([a-z]):\//i,
+    (_, drive) => 'file:///' + drive.toLowerCase() + '%3A/');
+  const target = pathToFileURL(rules).href;
   const { write, next, start, stop } = host(t, ['--project', root, '--entry', 'app']);
   const go = id => rpc('textDocument/definition', {
     textDocument: { uri: entry }, position: { line: 2, character: 9 }
