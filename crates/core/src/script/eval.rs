@@ -477,6 +477,7 @@ impl Vm<'_> {
             let mut value = self.eval(first, env)?;
             while let Some(("-", right)) = tail.last() {
                 value = numeric(as_int(value)?, "-", as_int(self.eval(right, env)?)?)?;
+                self.charge(&value)?;
                 tail.pop();
             }
             if target == "str" {
@@ -892,6 +893,21 @@ mod tests {
         assert_eq!(evaluate("xs.insert!(1, 2)", &mut env).unwrap(), Unit);
         assert_eq!(evaluate("xs.push!(0)", &mut env).unwrap(), Unit);
         assert_eq!(env.vars["xs"], List(vec![Int(3), Int(2), Int(1), Int(0)]));
+    }
+
+    #[test]
+    fn cast_charges_intermediate_subtractions() {
+        let script = Script::default();
+        let mut vm = Vm::new(&script, &[], None);
+        for target in ["int", "str"] {
+            let e = expr(&format!("1 + 2 - 3 - 4 -> {target}"), 1).unwrap();
+            // Four literals and two differences leave no room for the cast.
+            vm.bytes_left = 6 * size_of_val(&Unit);
+            assert_eq!(
+                vm.eval(&e, &mut Env::default()).unwrap_err(),
+                "limit.memory"
+            );
+        }
     }
 
     #[test]

@@ -465,7 +465,12 @@ impl Vm<'_> {
                 let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
                 let flow = self.nested(taken, env)?;
                 if let (Some(g), Some(control)) = (self.graph(), control) {
-                    if !skipped.iter().any(|s| matches!(s.kind, Stmt::Return(..))) {
+                    // A conditional exit also guards the path that bypasses it.
+                    if !matches!(flow, Flow::Continue)
+                        && !skipped.iter().any(|s| {
+                            matches!(s.kind, Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue)
+                        })
+                    {
                         g.restore_control(control);
                     }
                 }
@@ -484,33 +489,43 @@ impl Vm<'_> {
                 let line = self.line;
                 let limit =
                     loop_limit(spec.limit.as_ref().map(|e| self.eval(e, env)).transpose()?)?;
-                for _ in 0..limit {
-                    self.line = line;
-                    self.tick()?;
-                    let value = self.eval(&spec.test, env)?;
-                    env.push();
-                    let enter = match &spec.pattern {
-                        Some(pattern) => self.matches(pattern, &value, env)?,
-                        None => truth(&value)?,
-                    };
-                    self.observe_root(|| WhyAction::Branch, &spec.test, &Value::Bool(enter));
-                    if !enter {
+                let outer = self.graph().map(|g| g.push_control());
+                let exit = 'search: {
+                    for _ in 0..limit {
+                        self.line = line;
+                        self.tick()?;
+                        let value = self.eval(&spec.test, env)?;
+                        env.push();
+                        let enter = match &spec.pattern {
+                            Some(pattern) => self.matches(pattern, &value, env)?,
+                            None => truth(&value)?,
+                        };
+                        self.observe_root(|| WhyAction::Branch, &spec.test, &Value::Bool(enter));
+                        if let Some(g) = self.graph() {
+                            // Reaching a later iteration or the fallback depends on
+                            // earlier tests and any guards that led to continue.
+                            g.push_control();
+                        }
+                        if !enter {
+                            env.pop();
+                            break;
+                        }
+                        let flow = self.block(&spec.body, env)?;
                         env.pop();
-                        break;
+                        match flow {
+                            Flow::Break(value) => {
+                                break 'search Flow::Next(value.unwrap_or(Value::Unit))
+                            }
+                            Flow::Return(..) => break 'search flow,
+                            Flow::Next(_) | Flow::Continue => (),
+                        }
                     }
-                    let control = self.graph().map(|g| g.push_control());
-                    let flow = self.block(&spec.body, env)?;
-                    env.pop();
-                    if let (Some(g), Some(old)) = (self.graph(), control) {
-                        g.restore_control(old);
-                    }
-                    match flow {
-                        Flow::Break(value) => return Ok(Flow::Next(value.unwrap_or(Value::Unit))),
-                        Flow::Return(..) => return Ok(flow),
-                        Flow::Next(_) | Flow::Continue => (),
-                    }
+                    self.nested(&spec.otherwise, env)?
+                };
+                if let (Some(g), Some(old)) = (self.graph(), outer) {
+                    g.restore_control(old);
                 }
-                return self.nested(&spec.otherwise, env);
+                return Ok(exit);
             }
             Stmt::For(names, sources, body) => {
                 let mut out = Vec::new();
@@ -579,7 +594,9 @@ impl Vm<'_> {
                         let control = self.graph().map(|g| g.push_control());
                         let flow = self.block(body, env)?;
                         if let (Some(g), Some(old)) = (self.graph(), control) {
-                            g.restore_control(old);
+                            if !matches!(flow, Flow::Continue) {
+                                g.restore_control(old);
+                            }
                         }
                         env.pop();
                         return Ok(flow);

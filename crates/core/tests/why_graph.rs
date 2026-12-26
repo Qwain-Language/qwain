@@ -271,6 +271,52 @@ fn value_break_carries_its_input_through_an_inner_branch() {
 }
 
 #[test]
+fn continue_guard_controls_both_break_and_loop_fallback() {
+    let code = Script::parse(
+        "fn f(x: int, skip: bool) -> int:
+\tlet n: int
+\t\twhile true limit 1:
+\t\t\tif skip:
+\t\t\t\tcontinue
+\t\t\tbreak x
+\t\telse: 0
+\treturn n",
+    )
+    .unwrap();
+    for (query, expected) in [("f(42,true)", 0), ("f(42,false)", 42)] {
+        let r = code.why_graph(query).unwrap();
+        check_edges(&r, None);
+        assert_eq!(r.actual, Value::Int(expected));
+        let steps = r.slice(None).unwrap();
+        assert!(steps
+            .iter()
+            .any(|s| s.action == WhyAction::Input("skip".into())));
+        assert!(steps
+            .iter()
+            .any(|s| s.action == WhyAction::Branch && s.line == 4));
+        assert_eq!(
+            steps
+                .iter()
+                .any(|s| s.action == WhyAction::Input("x".into())),
+            expected == 42
+        );
+    }
+    let countdown = Script::parse(include_str!("../../../examples/countdown.qw")).unwrap();
+    let r = countdown
+        .why_graph("first_low_within([75,42,95],2)")
+        .unwrap();
+    check_edges(&r, None);
+    assert_eq!(
+        r.slice(None)
+            .unwrap()
+            .iter()
+            .filter(|s| s.line == 28 && s.action == WhyAction::Branch)
+            .count(),
+        2
+    );
+}
+
+#[test]
 fn aggregate_result_depends_on_input_even_when_empty() {
     let code = Script::parse(
         "agg init(n: int) -> int else None:
