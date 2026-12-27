@@ -3,9 +3,11 @@
 use super::*;
 pub(super) mod graph;
 mod rank;
+mod repair;
 use graph::Origin;
 pub use graph::{WhyComparison, WhyNode, WhyViews};
 pub use rank::{RankedSite, WhyRanking};
+pub use repair::{Repair, RepairMode, RepairSite};
 
 const STEP_LIMIT: usize = 128;
 const EDIT_LIMIT: usize = 8;
@@ -46,7 +48,7 @@ pub struct WhyEdit {
     pub examples: usize,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WhyField {
     pub name: String,
     pub before: Option<Value>,
@@ -54,7 +56,7 @@ pub struct WhyField {
     pub changed: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WhyAction {
     BlockValue,
     Input(String),
@@ -338,14 +340,17 @@ impl Script {
         Ok((row, trace))
     }
 
-    /// Observe the selected oracle directly. Two examples may share inputs.
-    pub fn why_example(&self, line: usize) -> Result<Explanation> {
-        let mode = Recording::Views;
+    fn trace_line(&self, line: usize) -> Result<(ExampleResult, Box<Recorder>)> {
         let (f, case) = self
             .local_functions()
             .find_map(|f| f.examples.iter().find(|e| e.line == line).map(|e| (f, e)))
             .ok_or_else(|| format!("{line} example.unknown"))?;
-        let (row, trace) = with_stack(|| self.trace_case(f, case, mode))?;
+        with_stack(|| self.trace_case(f, case, Recording::Views))
+    }
+
+    /// Observe the selected oracle directly. Two examples may share inputs.
+    pub fn why_example(&self, line: usize) -> Result<Explanation> {
+        let (row, trace) = self.trace_line(line)?;
         let mut report = Explanation {
             function: row.function,
             inputs: row.inputs,
@@ -360,7 +365,7 @@ impl Script {
         };
         if self.module_name().is_empty() {
             if let Ok(targets) = self.expression_targets() {
-                report.locate(&targets, mode)?;
+                report.locate(&targets, Recording::Views)?;
             }
         }
         Ok(report)
@@ -541,10 +546,7 @@ impl Explanation {
             if !tried.insert(id) {
                 continue;
             }
-            let Ok(source) = targets.replace(id, &replacement) else {
-                continue;
-            };
-            let Ok(candidate) = Script::parse(&source) else {
+            let Ok(candidate) = targets.replace_checked(id, &replacement) else {
                 continue;
             };
             let Ok(rows) = candidate.test_typed_all() else {
@@ -572,20 +574,21 @@ impl Explanation {
 }
 
 fn same_examples(before: &[ExampleResult], after: &[ExampleResult]) -> bool {
-    before.len() == after.len()
-        && before.iter().zip(after).all(|(a, b)| {
-            a.function == b.function
-                && a.line == b.line
-                && a.inputs == b.inputs
-                && a.receiver == b.receiver
-                && a.expected == b.expected
-                && a.expected_receiver == b.expected_receiver
-        })
+    before.len() == after.len() && before.iter().zip(after).all(|(a, b)| same_example(a, b))
+}
+
+fn same_example(a: &ExampleResult, b: &ExampleResult) -> bool {
+    a.function == b.function
+        && a.line == b.line
+        && a.inputs == b.inputs
+        && a.receiver == b.receiver
+        && a.expected == b.expected
+        && a.expected_receiver == b.expected_receiver
 }
 
 impl WhyStep {
     fn target<'t>(&self, targets: &'t ExpressionTargets<'_>) -> Option<&'t ExpressionTarget> {
-        if self.module.is_empty()
+        if self.module == targets.script.module_name()
             && matches!(
                 self.action,
                 WhyAction::Branch

@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 const MAX_EXAMPLES: usize = 64;
-const MAX_PROBES: usize = 24;
-const PER_SITE: usize = 6;
+pub(super) const MAX_PROBES: usize = 24;
+pub(super) const PER_SITE: usize = 6;
 
 #[derive(Debug)]
 pub struct WhyRanking {
@@ -67,16 +67,7 @@ impl ExpressionTargets<'_> {
                 for case in &f.examples {
                     let (row, trace) = self.script.trace_case(f, case, super::Recording::Graph)?;
                     let passed = row.passed();
-                    let steps = graph::backwards(&trace.steps, |step| {
-                        if step.depth != 0 {
-                            return false;
-                        }
-                        match &step.action {
-                            WhyAction::Return => passed || row.actual != row.expected,
-                            WhyAction::After(field) => passed || field_differs(&row, &field.name),
-                            _ => false,
-                        }
-                    })?;
+                    let steps = evidence(&row, &trace.steps)?;
                     let mut seen = BTreeSet::new();
                     for step in steps {
                         let target = step.target(self);
@@ -139,6 +130,19 @@ impl ExpressionTargets<'_> {
     }
 }
 
+// A method may return the right value but change the wrong field.
+pub(super) fn evidence<'a>(row: &ExampleResult, steps: &'a [WhyStep]) -> Result<Vec<&'a WhyStep>> {
+    let passed = row.passed();
+    graph::backwards(steps, |step| {
+        step.depth == 0
+            && match &step.action {
+                WhyAction::Return => passed || row.actual != row.expected,
+                WhyAction::After(field) => passed || field_differs(row, &field.name),
+                _ => false,
+            }
+    })
+}
+
 fn field_differs(row: &ExampleResult, field: &str) -> bool {
     if let (Some(Value::Record(_, actual)), Some(Value::Record(_, expected))) =
         (&row.actual_receiver, &row.expected_receiver)
@@ -161,7 +165,7 @@ impl WhyRanking {
                 let target = map.root_at(&site.function, site.line)?;
                 site.target
                     .as_ref()
-                    .map(|_| (i, target, alternatives(target)))
+                    .map(|_| (i, target, alternatives(&target.expression, target.line)))
             })
             .collect();
         // Never spend the last partial round on the first lines of the file.
@@ -188,8 +192,7 @@ impl WhyRanking {
                 site.tried += 1;
                 self.probes += 1;
                 site.witness = map
-                    .replace(&t.id, change)
-                    .and_then(|code| Script::parse(&code))
+                    .replace_checked(&t.id, change)
                     .and_then(|candidate| candidate.test_typed_all())
                     .is_ok_and(|new| {
                         same_examples(baseline, &new) && new.iter().all(ExampleResult::passed)
@@ -200,10 +203,9 @@ impl WhyRanking {
     }
 }
 
-fn alternatives(t: &ExpressionTarget) -> Vec<String> {
-    let source = &t.expression;
+pub(super) fn alternatives(source: &str, line: usize) -> Vec<String> {
     let mut out = vec![];
-    let Ok(tokens) = expr::lex(source, t.line) else {
+    let Ok(tokens) = expr::lex(source, line) else {
         return out;
     };
     for token in tokens {
@@ -236,7 +238,7 @@ fn alternatives(t: &ExpressionTarget) -> Vec<String> {
             .map(|s| s.to_string())
             .chain(numbers.map(|n| n.to_string()))
         {
-            let mut variant = source.clone();
+            let mut variant = source.to_owned();
             variant.replace_range(offset..offset + token.len(), &change);
             out.push(variant);
             if out.len() > PER_SITE {

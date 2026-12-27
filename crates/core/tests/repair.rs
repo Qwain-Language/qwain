@@ -1,0 +1,345 @@
+use qwain_core::script::{project::Snapshot, RepairMode, Script, Value, WhyAction};
+use RepairMode::{Inspect, Probe};
+
+fn check<'a>(path: &'a str, target: &'a str, replacement: &'a str) -> RepairMode<'a> {
+    RepairMode::Check {
+        path,
+        target,
+        replacement,
+    }
+}
+
+#[test]
+fn a_proposal_can_fix_both_live_calls_beyond_the_probe_search() {
+    let source = "fn seconds(minutes: int, extra: int) -> int:
+    return minutes + extra
+
+fn round_trip(minutes: int, extra: int) -> int:
+    examples:
+        (2, 3) => 246
+        (1, 0) => 120
+        (0, 7) => 14
+    let scratch = seconds(minutes, extra)
+    let outward = seconds(extra: extra, minutes: minutes)
+    return outward + seconds(minutes, extra)";
+    let script = Script::parse(source).unwrap();
+    let report = script.repair(6, Inspect).unwrap();
+    assert_eq!((report.total, report.failures, report.probes), (3, 2, 0));
+    assert!(report
+        .sites
+        .iter()
+        .all(|s| s.replacement.is_none() && s.tried == 0));
+    let trace = script.why_example(6).unwrap();
+    let events: Vec<_> = trace
+        .steps
+        .iter()
+        .filter(|s| s.function == "seconds" && s.action == WhyAction::Return)
+        .map(|s| s.node.as_ref().unwrap().id)
+        .collect();
+    assert_eq!(events.len(), 3);
+    let helper = report.sites.iter().find(|s| s.target == "e1").unwrap();
+    assert_eq!((helper.event, helper.hits), (events[1], 2));
+    assert_eq!(helper.value, Some(Value::Int(5)));
+    assert_eq!(helper.expected, "int");
+    assert_eq!(
+        &source[helper.offset..helper.offset + helper.original.len()],
+        "minutes + extra"
+    );
+    assert_eq!(
+        script.repair(6, check("", "e2", "123")).unwrap_err(),
+        "repair.outside_slice"
+    );
+
+    let search = script.repair(6, Probe).unwrap();
+    assert!(search.probes > 0 && search.sites.iter().all(|s| s.replacement.is_none()));
+    let fix = "minutes * 60 + extra";
+    let checked = script.repair(6, check("", "e1", fix)).unwrap();
+    assert_eq!(checked.probes, 1);
+    let sites: Vec<_> = checked
+        .sites
+        .iter()
+        .filter(|s| s.replacement.is_some())
+        .collect();
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].target, "e1");
+    assert_eq!(sites[0].replacement.as_deref(), Some(fix));
+    assert_eq!(script.source(), source);
+    assert!(!script.test_example(6).unwrap().passed());
+}
+
+#[test]
+fn the_selected_row_is_unambiguous_even_when_arguments_repeat() {
+    let source = "fn size(n: int) -> int:
+    examples:
+        4 => 4
+        4 => 5
+    return n";
+    let script = Script::parse(source).unwrap();
+    assert_eq!(script.repair(3, Inspect).unwrap_err(), "3 repair.passed");
+    assert_eq!(script.repair(5, Inspect).unwrap_err(), "5 example.unknown");
+    let report = script.repair(4, Inspect).unwrap();
+    assert_eq!(report.failure.line, 4);
+    assert_eq!(report.failure.expected, Value::Int(5));
+    assert_eq!(
+        script.repair(4, check("", "e1", "n + 1")).unwrap_err(),
+        "3 repair.example_failed"
+    );
+}
+
+#[test]
+fn evaluating_example_inputs_does_not_authorize_edits_to_their_producers() {
+    let source = "fn twice(n: int) -> int:
+    return n * 2
+fn increment(n: int) -> int:
+    examples:
+        twice(4) => 9
+    return n";
+    let script = Script::parse(source).unwrap();
+    assert!(script.why("increment(8)").unwrap().expectation.is_none());
+    let report = script.repair(5, check("", "e2", "n + 1")).unwrap();
+    assert_eq!(report.failure.inputs, [Value::Int(8)]);
+    assert_eq!(report.sites.len(), 1);
+    assert_eq!(report.sites[0].target, "e2");
+    assert_eq!(
+        script.repair(5, check("", "e1", "n * 2 + 1")).unwrap_err(),
+        "repair.outside_slice"
+    );
+}
+
+#[test]
+fn a_passing_replay_cannot_change_any_example_requirement_via_a_helper() {
+    let prefix = "fn scale(n: int) -> int:
+    examples:
+        4 => 5
+    return n - 1
+fn anchor(n: int) -> int:
+    return scale(n)
+";
+    for other in [
+        "fn positive(n: int) -> bool:
+    examples:
+        anchor(4) => true
+    return n > 0",
+        "fn echo(n: int) -> int:
+    examples:
+        4 => anchor(4)
+    return scale(n)",
+        "type Counter:
+    value: int
+fn Counter.clear!(n: int) -> int:
+    examples:
+        Counter(value: anchor(4)):
+            0 => 0
+                value: 0
+    return 0
+        value: 0",
+        "type Counter:
+    value: int
+fn Counter.set!(n: int) -> int:
+    examples:
+        Counter(value: 2):
+            4 => 0
+                value: anchor(4)
+    return 0
+        value: scale(n)",
+    ] {
+        let script = Script::parse(&format!("{prefix}{other}")).unwrap();
+        let edited = script
+            .expression_targets()
+            .unwrap()
+            .replace("e1", "n + 1")
+            .unwrap();
+        let rows = Script::parse(&edited).unwrap().test_typed_all().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.passed()), "{other}");
+        let error = script.repair(3, check("", "e1", "n + 1")).unwrap_err();
+        assert_eq!(
+            error,
+            format!("{} repair.changed_example", rows[1].line),
+            "{other}"
+        );
+        let search = script.repair(3, Probe).unwrap();
+        assert!(
+            search.probes > 0 && search.sites.iter().all(|s| s.replacement.is_none()),
+            "{other}"
+        );
+    }
+}
+
+#[test]
+fn only_the_wrong_field_contributes_when_the_return_value_matches() {
+    let source = "type Meter:
+    count: int
+    seen: int
+fn Meter.tick!(delta: int) -> int:
+    examples:
+        Meter(count: 3, seen: 1):
+            3 => 1
+                seen: 2
+        Meter(count: 4, seen: 1):
+            3 => 1
+                seen: 2
+    return 1
+        count: delta
+        seen: self.seen + 1";
+    let script = Script::parse(source).unwrap();
+    let report = script.repair(10, check("", "e2", "self.count")).unwrap();
+    assert_eq!((report.total, report.failures), (2, 1));
+    let row = report.failure;
+    assert_eq!(row.actual, row.expected);
+    assert_ne!(row.actual_receiver, row.expected_receiver);
+    assert_eq!(report.sites.len(), 1);
+    let site = &report.sites[0];
+    assert_eq!(site.action, WhyAction::Write("count".into()));
+    assert_eq!(site.value, Some(Value::Int(3)));
+    assert_eq!(site.replacement.as_deref(), Some("self.count"));
+    for target in ["e1", "e3"] {
+        assert_eq!(
+            script.repair(10, check("", target, "0")).unwrap_err(),
+            "repair.outside_slice"
+        );
+    }
+}
+
+#[test]
+fn a_guard_is_editable_but_its_untaken_branch_is_not() {
+    let source = "fn eligible(n: int) -> bool:
+    examples:
+        3 => false
+        4 => true
+        5 => true
+    if n > 4:
+        return true
+    return false";
+    let script = Script::parse(source).unwrap();
+    let report = script.repair(4, Probe).unwrap();
+    let guard = report
+        .sites
+        .iter()
+        .find(|s| s.action == WhyAction::Branch)
+        .unwrap();
+    assert_eq!(guard.expected, "bool");
+    assert_eq!(guard.replacement.as_deref(), Some("n >= 4"));
+    assert_eq!(
+        script.repair(4, check("", "e2", "false")).unwrap_err(),
+        "repair.outside_slice"
+    );
+    for (replacement, reason) in [
+        ("n > 4", "edit.unchanged"),
+        ("4", "type.expected"),
+        ("n >= 4\n        return false", "edit.invalid_expression"),
+    ] {
+        let error = script.repair(4, check("", "e1", replacement)).unwrap_err();
+        assert!(error.contains(reason), "{replacement}: {error}");
+    }
+}
+
+#[test]
+fn a_passing_caller_can_veto_an_edit_through_its_result_or_a_contract() {
+    let source = "fn scale(n: int) -> int where result <= 5:
+    examples:
+        3 => 4
+    return n
+fn positive(n: int) -> bool:
+    examples:
+        5 => true
+    return scale(n) > 0";
+    let script = Script::parse(source).unwrap();
+    let error = script.repair(3, check("", "e1", "n + 1")).unwrap_err();
+    assert!(error.contains("contract.failed scale"), "{error}");
+    // Both proposals return 4 for scale(3). The second returns 0 for scale(5).
+    assert_eq!(
+        script.repair(3, check("", "e1", "10 - n * 2")).unwrap_err(),
+        "7 repair.example_failed"
+    );
+}
+
+fn project(expected: i64) -> Snapshot {
+    // All three modules have a private sample at line 3 with local target e1.
+    let entry = "import first.measure
+fn sample(n: int) -> int:
+    return n + 4
+fn display(n: int) -> int:
+    examples:
+        2 => 10
+    let scratch = sample(n)
+    return measure(n)";
+    let first = "import second.adjust
+fn sample(n: int) -> int:
+    return adjust(n)
+pub fn measure(n: int) -> int:
+    return sample(n)";
+    let second = format!(
+        "# leaf
+fn sample(n: int) -> int:
+    return n + 7
+fn independent(n: int) -> int:
+    examples:
+        2 => {expected}
+    return n
+pub fn adjust(n: int) -> int:
+    return sample(n)"
+    );
+    Snapshot::parse(
+        "main.qw",
+        &[
+            ("main.qw", entry),
+            ("first.qw", first),
+            ("second.qw", &second),
+        ],
+    )
+    .unwrap()
+}
+
+#[test]
+fn nested_calls_and_examples_with_matching_locations_keep_their_own_paths() {
+    let snapshot = project(2);
+    let edit = check("second.qw", "e1", "n + 8");
+    let report = snapshot.repair("main.qw", 6, edit).unwrap();
+    assert_eq!((report.files, report.total, report.failures), (3, 2, 1));
+    let mut helpers: Vec<_> = report
+        .sites
+        .iter()
+        .filter(|s| s.function == "sample")
+        .map(|s| {
+            (
+                s.path.as_str(),
+                s.target.as_str(),
+                s.line,
+                s.replacement.as_deref(),
+            )
+        })
+        .collect();
+    helpers.sort();
+    assert_eq!(
+        helpers,
+        [
+            ("first.qw", "e1", 3, None),
+            ("second.qw", "e1", 3, Some("n + 8"))
+        ]
+    );
+    assert_eq!(
+        snapshot
+            .repair("main.qw", 6, check("main.qw", "e1", "n + 8"))
+            .unwrap_err(),
+        "repair.outside_slice"
+    );
+    assert_eq!(
+        snapshot
+            .file("main.qw")
+            .unwrap()
+            .repair(6, Inspect)
+            .unwrap_err(),
+        "repair.project_required"
+    );
+
+    // The uncalled function also has an example on line 6. Its failure survives the edit.
+    let broken = project(3);
+    let report = broken.repair("main.qw", 6, Probe).unwrap();
+    assert_eq!(report.failures, 2);
+    assert!(report.sites.iter().all(|s| s.replacement.is_none()));
+    assert_eq!(
+        broken.repair("main.qw", 6, edit).unwrap_err(),
+        "second.qw:6 repair.example_failed"
+    );
+}
