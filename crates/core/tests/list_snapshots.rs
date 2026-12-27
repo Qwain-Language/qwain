@@ -117,6 +117,90 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn each_resolves_the_generic_result_before_processing_any_rows() {
+    let source = r#"import std.stats.count
+type Outcome = Result[int, str]
+type Rows = List[List[Outcome]]
+type Item = T
+
+agg head[T](item: T) -> Item:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+fn extract(rows: Rows) -> Result[List[int], str]:
+    let ys = each head in rows else return
+    return Ok(ys)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let answer: int
+        match extract(INPUT):
+            Ok(.xs) => count(xs)
+            Err(.reason) => if reason == "bad": -1 else: -2
+    return runtime.out.write(answer -> str)"#;
+    for (input, expected) in [
+        ("[]", "0"),
+        ("[[Ok(3)], [Ok(5)]]", "2"),
+        // Calling head on the last row would fail with bounds.index.
+        (r#"[[Ok(3)], [Err("bad")], []]"#, "-1"),
+    ] {
+        run(&source.replace("INPUT", input), expected);
+    }
+    let nested = source
+        .replace(
+            "type Outcome = Result[int",
+            "type Answer = Result[int, str]\ntype Outcome = Result[Answer",
+        )
+        .replace("Result[List[int]", "Result[List[Answer]")
+        .replace("INPUT", r#"[[Ok(Err("inner"))], [Ok(Ok(3))]]"#);
+    run(&nested, "2");
+}
+
+#[test]
+fn each_uses_the_lexical_item_type_and_only_unwraps_a_direct_guard() {
+    let source = r#"import std.stats.count
+type Outcome = Result[int, str]
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+agg pair[T](item: T) -> List[T]:
+    var rows: List[List[T]] = []
+    each:
+        rows.push!([item])
+    let a, b = each head in rows else return []
+    return [a, b]
+
+fn box(value: Outcome) -> List[Outcome]:
+    return [value]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let input: List[Outcome] = [Err("bad"), Ok(3)]
+    let rows = each box in input
+    let a, b = each head in rows else [0, 0]
+    let saved = each head in rows
+    let n = 100 * count(pair(input)) + 10 * count(saved) + a + b
+    return runtime.out.write(n -> str)"#;
+    run(source, "220");
+    run(&source.replace(r#"[Err("bad"), Ok(3)]"#, "[]"), "0");
+    let grouped = source.replace(
+        "each head in rows else return []",
+        "(each head in rows) else return []",
+    );
+    run(&grouped, "220");
+
+    // The unannotated dictionary keeps this function outside the typed
+    // subset. Never guess from the first element (or from an empty list).
+    let dynamic = source.replace("let rows = each", "let unused = {}\n    let rows = each");
+    let ambiguous = Script::parse(&dynamic).unwrap_err();
+    assert!(ambiguous.contains("type.each_source"), "{ambiguous}");
+    let explicit = dynamic.replace("let rows = each", "let rows: List[List[Outcome]] = each");
+    let program = Script::parse(&explicit).unwrap();
+    assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
+}
+
+#[test]
 fn each_with_else_charges_the_first_error_and_skips_later_elements() {
     let program = r#"fn convert(row: List[int]) -> Result[int, List[int]]:
     if row[0] == 0:

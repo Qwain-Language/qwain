@@ -1,5 +1,6 @@
 //! Lower checked local functions and methods to typed expressions and slots.
 //! The snapshot is borrowed so a plan and its runtime type checks cannot drift.
+use super::check::{EachMode, GuardSites};
 use super::{
     with_stack, Arg, Block, Expr, Function, Param, Pattern, Result, Script, Statement, Stmt, Value,
 };
@@ -272,12 +273,16 @@ impl<'a> TypedFunction<'a> {
     }
 }
 
-// A field contract is a static promise about every possible implementation.
-// Check the body once against the declared fields even on the source path.
-pub(super) fn check_contract_body(script: &Script, f: &Function) -> Result<()> {
-    Lower::function(script, f)
-        .map(|_| ())
-        .map_err(|e| located(f.line, e))
+// Use the same lexical inference for an aggregate returning T on both paths.
+// Only inspect this definition. Never link its callees or execute the source.
+pub(super) fn check_body(script: &Script, f: &Function, guards: &mut GuardSites) -> Result<()> {
+    let plan = Lower::function(script, f, Some(guards));
+    // Field contracts require a complete proof. For other functions the
+    // source interpreter also accepts bodies outside the typed subset.
+    if f.constraint.is_some() {
+        plan.map_err(|e| located(f.line, e))?;
+    }
+    Ok(())
 }
 
 impl Script {
@@ -470,6 +475,7 @@ impl TypedExpr {
 /// even if an inner block shadows a variable or a variable is never read.
 struct Lower<'a> {
     script: &'a Script,
+    generic_guards: Option<&'a mut GuardSites>,
     aggregate_item: Option<String>,
     type_parameter: Option<Type>,
     constraint: Option<&'a str>,
@@ -495,10 +501,15 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn function(script: &'a Script, f: &'a Function) -> Result<Plan<'a>> {
+    fn function(
+        script: &'a Script,
+        f: &'a Function,
+        generic_guards: Option<&'a mut GuardSites>,
+    ) -> Result<Plan<'a>> {
         let type_parameter = f.generic_item.then_some(Type::Parameter);
         let mut lower = Self {
             script,
+            generic_guards,
             aggregate_item: f.aggregate.then(|| f.params[0].name.clone()),
             result: Type::with_item(script, &f.result, type_parameter.as_ref())?,
             type_parameter,
@@ -667,6 +678,16 @@ impl<'a> Lower<'a> {
             let (kind, exits) = self
                 .statement(&row.kind)
                 .map_err(|e| located(row.line, e))?;
+            if let (Some(guards), Action::Guard(_, _, init, _)) = (&mut self.generic_guards, &kind)
+            {
+                if let Some(mode) = guards.get_mut(&row.line) {
+                    *mode = if matches!(init.kind, Node::TryEach(..)) {
+                        EachMode::Propagate
+                    } else {
+                        EachMode::Values
+                    };
+                }
+            }
             returns |= exits;
             code.push(Instruction {
                 line: row.line,

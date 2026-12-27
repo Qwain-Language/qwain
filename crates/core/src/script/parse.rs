@@ -566,7 +566,7 @@ pub(super) fn module(
         script.validate_exports()?;
     }
     check_function_names(&script)?;
-    check::check(&script)?;
+    script.generic_result_sites = check::check(&script)?;
     Ok(script)
 }
 

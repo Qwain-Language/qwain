@@ -54,10 +54,12 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn returns_result(&self, name: &str) -> bool {
-        self.program
-            .functions
-            .get(name)
-            .is_some_and(|f| self.program.resolve_alias(&f.result).starts_with("Result["))
+        let owner = self.program.owner(name);
+        owner.functions.get(name).is_some_and(|f| {
+            let result = owner.resolve_alias(&f.result);
+            result.starts_with("Result[")
+                || (result == "T" && self.program.generic_result_sites.contains(&self.line))
+        })
     }
 
     pub(super) fn runtime(&mut self, name: &str, args: Args) -> Result<Value> {

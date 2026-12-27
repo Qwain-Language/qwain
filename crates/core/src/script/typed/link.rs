@@ -38,8 +38,8 @@ impl<'a> Linker<'a> {
         }
         // Check the whole body before linking. Register the plan before visiting
         // its dependencies so even mutually recursive edges have a target.
-        let plan =
-            Lower::function(script, function).map_err(|error| located(function.line, error))?;
+        let plan = Lower::function(script, function, None)
+            .map_err(|error| located(function.line, error))?;
         let callees: Vec<_> = plan.omitted.keys().cloned().collect();
         let index = self.plans.len();
         self.indices.insert(key, index);

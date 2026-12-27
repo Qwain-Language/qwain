@@ -281,6 +281,9 @@ pub struct Script {
     records: BTreeMap<String, Vec<Param>>,
     exported_records: std::collections::BTreeSet<String>,
     variants: BTreeMap<String, (String, Vec<Param>)>,
+    // Guarded each sites whose aggregate returns T and binds T to a Result.
+    // A site belongs to this module, including when called via an import.
+    generic_result_sites: std::collections::BTreeSet<usize>,
 }
 
 /// Script examples compare both the return value and the entire receiver.
