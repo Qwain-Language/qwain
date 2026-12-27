@@ -1,0 +1,94 @@
+# From a failed example to a reviewed edit
+
+The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
+
+Use the CLI from this source build with the matching VS Code extension (0.8.1). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+
+## Follow the $5
+
+Run these commands individually. The first two exit with code 1 because [the example on line 4](../examples/shop/boundary.qw) fails.
+
+```sh
+qwain test examples/shop/boundary.qw --json
+qwain why examples/shop/boundary.qw '@4' --view summary
+qwain repair examples/shop/boundary.qw 4 --out shipping-review
+```
+
+```text
+shipping(50) => 5  [failed]
+  Expected 0 (example line 4)
+#2     7  e1 if total > 50  50 > 50 => false  <- #1
+#3     9  e3 return 5  if #2
+```
+
+There are three numbers to keep straight. Line **4** records the promise. Event **#2** records what the comparison did on this call. Target **e1** identifies the expression you can change on line **7** of this snapshot.
+
+The search tries `total >= 50`. Both interpreters now agree on all three orders. Replacing `5` with `0` would fix this order too, but the $35 order would fail. You can run `qwain test shipping-review/candidate.qw --typed` to check the copy.
+
+In VS Code, open the original `boundary.qw`. Click **Why?** above `50 => 0`, then **Preview fix…**. Inspect the diff and choose **Apply Fix**. The editor changes the buffer and checks all three examples again. Undo restores the original condition. Closing the diff discards the suggestion.
+
+## Give an agent one module
+
+An order contains eight items. A box holds seven and costs $4 to ship. [The quote](../examples/packing/order.qw) charges $4 for one box. [The packing rule](../examples/packing/packing.qw) dropped the last item.
+
+```sh
+qwain why examples/packing '@order.qw:9' --view trace
+qwain repair examples/packing order.qw:9 --sites --out box-review
+qwain project examples/packing --agent
+```
+
+Why follows the call to `packing.boxes`. Event #4 shows `8 // 7 => 1`. The `--sites` report names `packing.qw:e1` and `order.qw:e1`. Each module numbers its targets independently. This run checks the original project and skips the search.
+
+**Keep the review directory private.** It contains the selected entry and every declared module, including files outside `agent.read`. The JSON report can also reveal inputs, values and locations. Only `project --agent` reads the [export list](../examples/packing/qwain.toml). Here its entire output contains just `packing.qw` and the export schema. Inspect that output before sharing it. None of these commands contacts a model.
+
+Give the agent the reviewed export and a short request.
+
+> Replace only `count // capacity` at `packing.qw:e1`. Count a partial box as one. An empty order needs zero boxes. Inputs can reach the maximum signed 64-bit integer. Return one JSON object with keys `target` and `replace`. Supply a single Qwain expression.
+
+A tempting answer is `(count + capacity - 1) // capacity`. It passes the three examples in the exported module. The caller also checks what happens when `count` is 9,223,372,036,854,775,807. The addition overflows before the division runs. The local check rejects that proposal with `runtime.overflow`.
+
+Here is a version that handles zero separately and counts the first box before dividing the remaining items.
+
+```json
+{"target":"packing.qw:e1","replace":"if count == 0: 0 else: (count - 1) // capacity + 1"}
+```
+
+### Review in VS Code
+
+1. Open `examples/packing` as a trusted folder. Select the matching CLI and open `order.qw`, where the failing example lives.
+2. Choose **Qwain: Review Saved Repair…** and select `box-review/review.json`. Paste the JSON above. A review that already contains a proposal goes straight to the diff.
+3. Read the **Unchecked proposal** diff. Close it to discard the edit or choose **Check Proposal** to execute the examples on a copy. Inspect agent code before this step. Qwain has no sandbox.
+4. The checked diff reports **13 passed in both interpreters**. **Apply Fix** changes just `packing.qw` and reruns the examples using the current buffers. The extension never calls Save. Your editor's Auto Save setting still applies.
+
+The editor ignores `candidate.qw` and any claimed pass count. It reconstructs the diff from the open project and replays the expression through Core. Changing another module can invalidate the preview even if the target text still matches. Start a new review after an edit. If you cancel the recheck after Apply, the edit stays in the buffer and you can undo it.
+
+### Check from a terminal
+
+After reading the proposed code, pass the target and expression as separate arguments. The CLI runs the check immediately. When building a tool, pass an argument array without a shell. Never interpolate a model's answer into a command string.
+
+```sh
+qwain repair examples/packing order.qw:9 --replace packing.qw:e1 'if count == 0: 0 else: (count - 1) // capacity + 1' --snapshot box-review --out box-checked --json
+```
+
+The initial project passes 8 of 13 examples. The edit passes all 13 in both interpreters. `box-checked/candidate.qw` contains just the revised `packing.qw`. Open `box-checked/review.json` in the editor to review it with its caller. The original source files stay untouched.
+
+## Read a repair report
+
+Add `--json` last. For a named project entry put `--entry NAME` immediately after the directory. All example and source lines start at 1. Offsets count UTF-8 bytes from 0. For a single source, paths in the report are empty and targets look like `e1`.
+
+| `qwain.repair.v1` status | Exit | Meaning |
+| --- | ---: | --- |
+| `inspected` | 0 | `--sites` returned the expressions connected to the failing result or changed fields. No speculative edits ran. |
+| `verified` | 0 | Each site with a `replacement` passed the full check independently. Choose one. |
+| `no_match` | 1 | The bounded search found no passing edit. Read `sites` and `limited` before proposing a change. |
+| `error` | 2 | The request failed. Examples include a passing row, unsupported typed code, stale input and a rejected proposal. |
+
+`failure.line` identifies the selected example even when two rows have identical arguments. `failure.fields` lists mismatched receiver fields. `failures` counts **original** failures. A site's `event` refers to the first contributing event in the matching Why trace. `hits` counts occurrences, `tried` counts trials and `parent` links an editable index to its enclosing expression. Use `path` and `target` to propose the edit. The preview value can be omitted for large results.
+
+Only `--out` writes a new directory. `snapshot.json` and `sites.txt` bind the inputs and target locations. `review.json` describes the result. Exactly one verified edit also produces `candidate.qw`. Use a fresh directory each time. The CLI refuses to overwrite an existing one.
+
+## What does a pass guarantee?
+
+Core reparses the edited program and checks the expression's type and position. Both interpreters must agree on every reachable example for the selected entry. Changing an example's arguments, initial receiver, expected value or expected final receiver through a helper invalidates the proposal. A change that fixes one failure and leaves another fails the check. Other entries and untested inputs still need review.
+
+The search tries small operator and integer changes, at most six per expression and 24 in total. It can miss a good edit. It considers at most 64 contributing targets, 256 examples, [32 source files](projects.md#manifest-rules) and [8,192 trace events](why.md#why-did-recording-stop). A proposed expression fits on one line of at most 4,096 UTF-8 bytes. Exceeding a recording or suite limit stops the check. A successful search never relies on a partial test run.

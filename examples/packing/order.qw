@@ -1,0 +1,16 @@
+import packing.boxes
+
+## Carriers charge per box, including the last one.
+fn quote(count: int, capacity: int, rate: int = 4) -> int:
+	examples:
+		(0, 7) => 0
+		(1, 7) => 4
+		(7, 7) => 4
+		(8, 7) => 8
+		(20, 7) => 12
+		(55, 11) => 20
+		(9223372036854775807, 2, 1) => 4611686018427387904
+		(0, 2, 1) => 0
+		(9223372036854775807, 1, 1) => 9223372036854775807
+		(9223372036854775807, 9223372036854775807, 1) => 1
+	return boxes(count, capacity) * rate

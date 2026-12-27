@@ -120,8 +120,36 @@ exports.run = async function () {
     verify('--replace', 'e1', 'minutes * 60 + extra', '--snapshot', 'sites', '--out', 'proposal');
     fs.writeFileSync(path.join(review, 'proposal', 'candidate.qw'), 'untrusted text');
     const proposal = vscode.Uri.file(path.join(review, 'proposal', 'review.json'));
-    await commands.executeCommand('qwain.reviewRepair', agent.uri, agent.version, proposal);
-    const saved = await until(() => tabs().find(t => t.input instanceof vscode.TabInputTextDiff), 'saved repair');
+    const sites = vscode.Uri.file(path.join(review, 'sites', 'review.json'));
+    const diffFor = scheme => tabs().find(t => t.input instanceof vscode.TabInputTextDiff &&
+      t.input.modified.scheme === scheme);
+    async function unchecked(file, text) {
+      await commands.executeCommand('qwain.reviewRepair', agent.uri, agent.version, file, text);
+      const tab = await until(() => diffFor('qwain-proposal'), 'unchecked proposal');
+      assert.equal(agent.getText(), agentSource);
+      assert.ok(!diffFor('qwain-preview'));
+      return tab.input.modified;
+    }
+    // The bad expression is visible before a check, yet can never reach Apply.
+    const bad = await unchecked(sites, JSON.stringify({ target: 'e1', replace: 'unknown_minutes + extra' }));
+    assert.match((await workspace.openTextDocument(bad)).getText(), /unknown_minutes/);
+    await commands.executeCommand('qwain.applyFix', bad);
+    assert.equal(agent.getText(), agentSource);
+    assert.ok(diffFor('qwain-proposal'));
+    await commands.executeCommand('qwain.checkProposal', bad);
+    assert.ok(!diffFor('qwain-preview'));
+    assert.equal(agent.getText(), agentSource);
+    const pasted = await unchecked(sites, JSON.stringify({ target: 'e1', replace: 'minutes * 60 + extra' }));
+    await commands.executeCommand('qwain.checkProposal', pasted);
+    const checked = await until(() => diffFor('qwain-preview'), 'checked proposal');
+    await commands.executeCommand('qwain.discardFix', checked.input.modified);
+    assert.equal(agent.getText(), agentSource);
+    log('Proposed JSON is visible before checking, cannot skip verification, and can be discarded OK');
+    const proposedUri = await unchecked(proposal);
+    assert.equal((await workspace.openTextDocument(proposedUri)).getText(),
+      agentSource.replace('minutes + extra', 'minutes * 60 + extra'));
+    await commands.executeCommand('qwain.checkProposal', proposedUri);
+    const saved = await until(() => diffFor('qwain-preview'), 'saved repair');
     assert.deepEqual(await commands.executeCommand('qwain.applyFix', saved.input.modified), { passed: 2, total: 2 });
     assert.equal(agent.getText(), agentSource.replace('minutes + extra', 'minutes * 60 + extra'));
     assert.equal(fs.readFileSync(path.join(review, 'clock.qw'), 'utf8'), agentSource);
@@ -178,6 +206,42 @@ exports.run = async function () {
     log('Unsaved module repaired from its caller, 7 examples rechecked and one undo OK');
     await commands.executeCommand('qwain.closeProject');
     log('Cross-file navigation, unsaved dependency, examples and undo OK');
+    const packing = path.join(review, 'packing');
+    fs.mkdirSync(packing);
+    for (const name of ['order.qw', 'packing.qw', 'qwain.toml']) {
+      fs.copyFileSync(path.resolve(__dirname, '../../../examples/packing', name), path.join(packing, name));
+    }
+    execFileSync(process.env.QWAIN_BIN, ['repair', '.', 'order.qw:9', '--sites', '--out', 'ask'],
+      { cwd: packing, windowsHide: true });
+    const boxes = await workspace.openTextDocument(path.join(packing, 'packing.qw'));
+    const order = await workspace.openTextDocument(path.join(packing, 'order.qw'));
+    await window.showTextDocument(boxes, { preview: false });
+    await window.showTextDocument(order, { preview: false });
+    await commands.executeCommand('qwain.useProject');
+    const ask = vscode.Uri.file(path.join(packing, 'ask', 'review.json'));
+    const askToCheck = async replace => {
+      const answer = JSON.stringify({ target: 'packing.qw:e1', replace });
+      await commands.executeCommand('qwain.reviewRepair', order.uri, order.version, ask, answer);
+      const tab = await until(() => diffFor('qwain-proposal'), 'proposal in imported file');
+      await commands.executeCommand('qwain.checkProposal', tab.input.modified);
+    };
+    const old = boxes.getText();
+    await askToCheck('(count + capacity - 1) // capacity');
+    assert.ok(!diffFor('qwain-preview'));
+    assert.equal(boxes.getText(), old);
+    const answer = 'count // capacity + (1 - (capacity - count % capacity) // capacity)';
+    await askToCheck(answer);
+    const safe = await until(() => diffFor('qwain-preview'), 'checked import');
+    assert.equal((await workspace.openTextDocument(safe.input.modified)).getText(),
+      old.replace('count // capacity', answer));
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix', safe.input.modified), { passed: 13, total: 13 });
+    assert.equal(boxes.getText(), old.replace('count // capacity', answer));
+    assert.equal(fs.readFileSync(boxes.fileName, 'utf8'), old);
+    assert.ok(!order.isDirty);
+    await commands.executeCommand('undo');
+    await until(() => boxes.getText() === old, 'undo agent proposal');
+    await commands.executeCommand('qwain.closeProject');
+    log('Packing proposal checked with private caller cases, rejected overflow, 13 passed and undo OK');
     // The launcher optionally supplies a disposable copy of examples/league.
     const folder = path.join(path.dirname(process.env.QWAIN_TEST_LOG), 'manifest-fixture');
     if (workspace.workspaceFolders?.length && path.relative(workspace.workspaceFolders[0].uri.fsPath, folder) === '') {

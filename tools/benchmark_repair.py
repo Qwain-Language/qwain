@@ -153,6 +153,8 @@ def main():
     binaries = {"current": args.binary.resolve(strict=True)}
     if args.baseline:
         binaries["baseline"] = args.baseline.resolve(strict=True)
+    from package_cli import verify_repair
+    verify_repair(binaries["current"], EXAMPLES)
     results = {}
     with TemporaryDirectory() as temp:
         for case in workloads():

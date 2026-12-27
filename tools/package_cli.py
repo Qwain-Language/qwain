@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 # inventory explicit, so an unrelated file in a checkout never enters a kit.
 BUNDLE_FILES = (
     "LICENSE", "NOTICE", "TRADEMARKS.md", "docs/quickstart.md", "docs/why.md",
-    "docs/projects.md", "docs/benchmarks.md", "examples/README.md",
+    "docs/projects.md", "docs/benchmarks.md", "docs/repair.md", "examples/README.md",
+    "examples/packing/order.qw", "examples/packing/packing.qw", "examples/packing/qwain.toml",
     "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
     "examples/shop/edit.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
     "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
@@ -101,6 +102,54 @@ def verify_stream(binary):
         raise SystemExit("Unexpected output after a second run")
 
 
+def verify_repair(binary, examples):
+    """Run the agent walkthrough against a new copy. No model or network is needed."""
+    with TemporaryDirectory(prefix="qwain packing ") as folder:
+        root = Path(folder)
+        for name in ("order.qw", "packing.qw", "qwain.toml"):
+            shutil.copyfile(examples / "packing" / name, root / name)
+        original = {p.name: p.read_bytes() for p in root.iterdir()}
+
+        def request(*args, expected=0):
+            p = subprocess.run([binary, *args], cwd=root, stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=30, env=dict(os.environ, PATH=""))
+            if p.returncode != expected:
+                raise SystemExit(f"Unexpected result for {args!r}: {p!r}")
+            return json.loads(p.stdout)
+
+        public = request("project", "--agent")
+        allowed = {"path": "packing.qw", "source": original["packing.qw"].decode()}
+        if public != {"schema": "qwain.agent.v1", "files": [allowed]}:
+            raise SystemExit("Check the packing example's agent export")
+        why = request("why", ".", "@order.qw:9", "--view", "trace", "--json", expected=1)
+        args = ["repair", ".", "order.qw:9"]
+        report = request(*args, "--sites", "--out", "ask", "--json")
+        sites = [s for s in report["sites"] if s["path"] == "packing.qw"]
+        if (report["status"] != "inspected" or report["probes"] or report["failures"] != 5
+                or report["total"] != 13 or len(sites) != 1 or sites[0]["target"] != "e1"
+                or sites[0]["original"] != "count // capacity" or sites[0]["event"] not in why["selected"]):
+            raise SystemExit("Packing repair lost its link to Why")
+
+        def check(expr, expected=0):
+            return request(*args, "--replace", "packing.qw:e1", expr, "--snapshot", "ask",
+                           "--out", "checked", "--json", expected=expected)
+
+        bad = check("(count + capacity - 1) // capacity", 2)
+        if "runtime.overflow" not in bad["error"] or (root / "checked").exists():
+            raise SystemExit("An overflowing proposal must fail before export")
+        expr = "if count == 0: 0 else: (count - 1) // capacity + 1"
+        accepted = check(expr)
+        candidate = (root / "checked/candidate.qw").read_bytes()
+        if (accepted["status"] != "verified" or accepted["probes"] != 1 or accepted["total"] != 13
+                or candidate != original["packing.qw"].replace(b"count // capacity", expr.encode())
+                or any((root / p).read_bytes() != data for p, data in original.items())):
+            raise SystemExit("Unexpected packing edit or write to the original")
+        # A caller changed even though the target expression still matches.
+        (root / "order.qw").write_bytes(original["order.qw"] + b"\n# edited\n")
+        if check(expr, 2)["error"] != "edit.stale_revision":
+            raise SystemExit("A changed caller must invalidate the review")
+
+
 def verify(binary, version):
     for name in BUNDLE_FILES:
         if (binary.parent / name).read_bytes() != (ROOT / name).read_bytes():
@@ -153,6 +202,7 @@ def verify(binary, version):
         expected="edit found row => false")
     run("test", "examples/stream.qw", "--typed", expected="2/2 examples passed")
     verify_stream(binary)
+    verify_repair(binary, binary.parent / "examples")
     reported = subprocess.check_output(
         [binary, "--version"], cwd=binary.parent, timeout=30, env=dict(os.environ, PATH="")
     ).decode("utf-8").strip()
