@@ -1,6 +1,8 @@
 //! Slices and comparisons share Core's execution and event IDs.
 use super::*;
+use crate::{manifest, project};
 use qwain_core::script::WhyComparison;
+use std::borrow::Cow;
 
 pub(crate) fn graph_json(report: &Explanation, focus: Option<&str>) -> Result<String> {
     let steps = report.slice(focus)?;
@@ -295,6 +297,14 @@ fn compare(
     Ok(!left.failed() && !right.failed())
 }
 
+fn selector(query: &str) -> (Option<&str>, Cow<'_, str>) {
+    if let Some((path, line)) = query.strip_prefix('@').and_then(|s| s.rsplit_once(':')) {
+        (Some(path), Cow::Owned(format!("@{line}")))
+    } else {
+        (None, Cow::Borrowed(query))
+    }
+}
+
 pub(super) fn run(file: &str, query: &str, mut options: &[String], machine: bool) -> Result<bool> {
     let mut focus = None;
     let mut graph = false;
@@ -333,12 +343,36 @@ pub(super) fn run(file: &str, query: &str, mut options: &[String], machine: bool
             _ => return Err(USAGE.into()),
         }
     }
-    let (program, remaining) = script::load(file, &modules)?;
-    if !remaining.is_empty() {
-        return Err(USAGE.into());
+    let (path, left) = selector(query);
+    let (second, right) = other.map_or((None, None), |other| {
+        let (module, value) = selector(other);
+        (module, Some(value))
+    });
+    if path.is_some() && second.is_some() && path != second {
+        return Err("why.different_modules".into());
     }
-    if let Some(right) = other {
-        let pair = if view.is_some() {
+    let single;
+    let snapshot;
+    let program = if let Some(path) = path.or(second) {
+        // The selector is a lookup inside a checked project, never a path to open.
+        let root = manifest::root(file).ok_or("why.project_required")?;
+        let (entry, rest) = manifest::select(&modules)?;
+        if !rest.is_empty() {
+            return Err(USAGE.into());
+        }
+        snapshot = project::parse(&manifest::Project::open(root)?.sources(entry)?)?;
+        snapshot.file(path)?
+    } else {
+        let (program, remaining) = script::load(file, &modules)?;
+        if !remaining.is_empty() {
+            return Err(USAGE.into());
+        }
+        single = program;
+        &single
+    };
+    let query = left.as_ref();
+    if let Some(right) = right.as_deref() {
+        let pair = if view.is_some() || query.starts_with('@') || right.starts_with('@') {
             program.why_compare_views(query, right, focus)?
         } else {
             program.why_compare(query, right, focus)?

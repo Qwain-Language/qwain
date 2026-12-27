@@ -76,6 +76,13 @@ fn probing_and_reviewing_preserve_the_original_and_never_overwrite_an_export() {
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     let args = ["app.qw", "4", "--out", "review"];
     assert_eq!(dir.repair(&args, 0), preview);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let metadata = dir.0.join("review").metadata().unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o077, 0);
+    }
+    assert_eq!(dir.read("review/.gitignore"), "*\n");
     assert_eq!(dir.read("review/review.json") + "\n", preview);
     assert_eq!(
         dir.read("review/snapshot.json"),
@@ -103,6 +110,25 @@ fn probing_and_reviewing_preserve_the_original_and_never_overwrite_an_export() {
     assert_eq!(dir.read("change/candidate.qw"), alternate);
     assert_eq!(dir.read("change/review.json") + "\n", checked);
     assert_eq!(dir.read("app.qw"), SOURCE);
+}
+
+#[test]
+fn missing_option_values_never_create_a_directory_or_export_sources() {
+    let dir = Trial::new(SOURCE);
+    for arg in [
+        "--sites",
+        "--json",
+        "--replace",
+        "--snapshot",
+        "--help",
+        "-o",
+        "",
+    ] {
+        dir.repair(&["app.qw", "4", "--out", arg], 2);
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    }
+    dir.repair(&["app.qw", "4", "--out", "./-review"], 0);
+    assert_eq!(dir.read("-review/.gitignore"), "*\n");
 }
 
 #[test]
@@ -232,6 +258,44 @@ other = "other.qw"
     dir.write("lib/bridge.qw", BRIDGE);
     dir.write("lib/math.qwain", MATH);
     dir
+}
+
+#[test]
+fn why_uses_exact_rows_inside_the_selected_project_graph() {
+    let dir = project();
+    let query = "@lib/math.qwain:4";
+    let view = dir.run(
+        &[
+            "why", ".", query, "--entry", "other", "--view", "summary", "--json",
+        ],
+        1,
+    );
+    assert!(
+        view.contains(
+            r#""inputs":[2],"actual":2,"status":"failed","example":{"line":4,"expected":120}"#
+        ),
+        "{view}"
+    );
+    let pair = dir.run(
+        &[
+            "why",
+            ".",
+            query,
+            "vs",
+            "@lib/math.qwain:5",
+            "--view",
+            "summary",
+            "--json",
+        ],
+        1,
+    );
+    for row in [r#""line":4,"expected":120"#, r#""line":5,"expected":0"#] {
+        assert!(pair.contains(row), "{pair}");
+    }
+    dir.run(&["why", ".", query, "vs", "@app.qw:4"], 2);
+    dir.run(&["why", ".", "@other.qw:4"], 2);
+    dir.run(&["why", ".", "@lib/../app.qw:4"], 2);
+    dir.run(&["why", "app.qw", query], 2);
 }
 
 #[test]

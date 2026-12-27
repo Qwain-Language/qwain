@@ -85,7 +85,15 @@ pub(super) fn require_current(file: &str, source: &str) -> Result<()> {
 /// Write into a freshly reserved directory. The question is always last so an
 /// incomplete export cannot be used to continue a conversation.
 pub(super) fn save(dir: &Path, files: Vec<(String, &str)>) -> io::Result<()> {
-    fs::create_dir(dir)?;
+    // A snapshot can include sources outside the public agent selection.
+    // Restrict access when reserving the directory, before writing any file.
+    let builder = &mut fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(dir)?;
     let mut created = Vec::new();
     let result = files.into_iter().try_for_each(|(name, text)| {
         let path = dir.join(name);

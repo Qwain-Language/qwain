@@ -27,13 +27,17 @@ fn proposal<'a>(addressed: &'a str, replacement: &'a str) -> RepairMode<'a> {
 }
 
 fn site_json(s: &RepairSite) -> String {
+    let parent = s
+        .parent
+        .as_ref()
+        .map_or_else(String::new, |id| format!(r#","parent":{}"#, quoted(id)));
     let replacement = s.replacement.as_ref().map_or_else(String::new, |text| {
         format!(r#","replacement":{}"#, quoted(text))
     });
     format!(
         concat!(
             r#"{{"path":{},"target":{},"function":{},"line":{},"offset":{},"original":{},"type":{},"#,
-            r#""event":{},"action":"{}","hits":{},"tried":{}{}{} }}"#
+            r#""event":{},"action":"{}","hits":{},"tried":{}{}{}{}}}"#
         ),
         quoted(&s.path),
         quoted(&s.target),
@@ -46,6 +50,7 @@ fn site_json(s: &RepairSite) -> String {
         why::label(&s.action).0,
         s.hits,
         s.tried,
+        parent,
         why::preview("value", &s.value),
         replacement
     )
@@ -236,13 +241,20 @@ fn process(args: &[String], machine: bool) -> Result<bool> {
     let (path, n) = address(at.strip_prefix('@').unwrap_or(at));
     let line = n.parse::<usize>()?;
     let (rest, out) = match rest {
-        [opts @ .., flag, dir] if flag == "--out" => (opts, Some(Path::new(dir))),
+        [opts @ .., flag, dir] if flag == "--out" && !dir.is_empty() && !dir.starts_with('-') => {
+            (opts, Some(Path::new(dir)))
+        }
         _ => (rest, None),
     };
     let (mode, review) = match rest {
         [] => (RepairMode::Probe, None),
         [flag] if flag == "--sites" => (RepairMode::Inspect, None),
-        [flag, target, text, guard, dir] if flag == "--replace" && guard == "--snapshot" => {
+        [flag, target, text, guard, dir]
+            if flag == "--replace"
+                && guard == "--snapshot"
+                && !dir.is_empty()
+                && !dir.starts_with('-') =>
+        {
             (proposal(target, text), Some(Path::new(dir)))
         }
         _ => return Err(USAGE.into()),
@@ -254,9 +266,14 @@ fn process(args: &[String], machine: bool) -> Result<bool> {
     }
     let snapshot = || {
         format!(
-        "{{\"schema\":\"qwain.repair.snapshot.v1\",\"path\":{},\"line\":{line},\"files\":[{}]}}\n",
-        quoted(path), manifest::source_json(&files)
-    )
+            concat!(
+                r#"{{"schema":"qwain.repair.snapshot.v1","path":{},"line":{},"files":[{}]}}"#,
+                "\n"
+            ),
+            quoted(path),
+            line,
+            manifest::source_json(&files)
+        )
     };
     if let Some(dir) = review {
         let expected = snapshot();
@@ -295,7 +312,12 @@ fn process(args: &[String], machine: bool) -> Result<bool> {
     }
     if let Some(dir) = out {
         let snapshot = snapshot();
-        let mut output = vec![("snapshot.json".into(), snapshot.as_str())];
+        // A review can contain private project sources. Keep it out of an
+        // ordinary git add, including while the remaining files are written.
+        let mut output = vec![
+            (".gitignore".into(), "*\n"),
+            ("snapshot.json".into(), snapshot.as_str()),
+        ];
         let mut candidate;
         let mut edits = verified(&report);
         if let (Some(site), None) = (edits.next(), edits.next()) {
