@@ -102,6 +102,8 @@ qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 
 Already have a failing example? In a source build, run `qwain repair boundary.qw 4`. [Follow the $5 back to the condition](docs/repair.md). If two fixes pass, [compare them in VS Code](docs/repair.md#ask-in-vs-code) and turn your answer into a fourth example.
 
+What if the agent only sees one module? [Let the shop choose between two packing rules](docs/repair.md#ask-the-caller). The agent can see the box count. The price and its new example stay with the shop.
+
 ## Explore Qwain
 
 Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.

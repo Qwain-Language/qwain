@@ -224,6 +224,92 @@ test('a saved repair requires exact sources and a new trial, even with a passing
   await assert.rejects(read(), /changed/);
 });
 
+async function projectTrial(local, line, path, replacement) {
+  const report = await core.projectRun(cli, local.index, 'repair', { line, path, target: 'e1', replacement });
+  const [fix] = repair.candidates(local, report, line);
+  return { report, fix };
+}
+
+test('a private caller keeps its question under agent.read and binds a closed module', { skip: !cli }, async t => {
+  const dir = scratch(t);
+  fs.cpSync(path.join(examples, 'packing'), dir, { recursive: true });
+  const uri = p => pathToFileURL(path.join(dir, p)).href;
+  const original = p => fs.readFileSync(path.join(dir, p), 'utf8');
+  const exported = () => JSON.parse(execFileSync(cli, ['project', '.', '--agent'], { cwd: dir, windowsHide: true })).files;
+  assert.deepEqual(exported(), [{ path: 'packing.qw', source: original('packing.qw') }]);
+  const source = original('order.qw').replace(/\r?\n/g, '\r\n').replace('## Carriers', '## 🛒 Carriers');
+  const doc = { uri: uri('order.qw'), text: source };
+  const group = core.diskProject(dir, undefined, uri, [doc]);
+  await group.load(cli);
+  const index = await core.inspectProject(cli, group, doc.uri);
+  assert.ok(index.functions.find(f => f.name === 'quote').canDistinguish);
+  const local = { index, doc, source };
+  const request = (_, mode, arg) => core.projectRun(cli, index, mode, arg);
+  const a = await projectTrial(local, 9, 'packing.qw', 'if count == 0: 0 else: (count - 1) // capacity + 1');
+  const b = await projectTrial(local, 9, 'packing.qw', 'if count in 0..capacity: count else: (count - 1) // capacity + 1');
+  const pair = repair.pair(local, a, b);
+  const q = await repair.ask(pair, 'quote', request);
+  assert.equal(repair.questionText(q), 'quote(2, 7) => ?');
+  assert.ok(!repair.previewFiles(pair.left, pair.right, true).text.includes('Carriers'));
+  assert.deepEqual(await repair.decide(q, '6', request), { example: '(2, 7) => 6' });
+  await assert.rejects(repair.decide({ ...q, example: '(3, 7) => ?' }, '4', request), /stale_revision/);
+  for (const [price, side] of [['8', b], ['4', a]]) {
+    const result = await repair.decide(q, price, request);
+    assert.equal(result.fix, side.fix);
+    assert.equal(result.total, 14);
+    const { edit } = result;
+    const { caller } = edit;
+    assert.equal(edit.uri, uri('packing.qw'));
+    assert.equal(caller.uri, doc.uri);
+    assert.equal(caller.text, source.replace('\treturn boxes', '\t\t(2, 7) => ' + price + '\r\n\treturn boxes'));
+    assert.equal(caller.text, source.slice(0, caller.insert.at) + caller.insert.value + source.slice(caller.insert.at));
+    const files = repair.snapshot(local, edit);
+    assert.deepEqual(files, [{ path: 'order.qw', source: caller.text }, { path: 'packing.qw', source: edit.text }]);
+    const group = core.openProject(doc.uri, files.map(f => ({ uri: uri(f.path), text: f.source })));
+    repair.match({ index: { project: group } }, files);
+    const checked = await core.projectRun(cli, { project: group }, 'verify');
+    assert.equal(checked.passed, 14);
+    assert.equal(checked.total, 14);
+    if (price === '4') {
+      await index.project.confirmDisk(cli);
+      for (const f of files) fs.writeFileSync(path.join(dir, f.path), f.source);
+      await assert.rejects(index.project.confirmDisk(cli), /changed/);
+      assert.deepEqual(exported(), [{ path: 'packing.qw', source: edit.text }]);
+    }
+  }
+});
+
+test('a repair in the caller can compete with one in a dependency under a third entry', { skip: !cli }, async () => {
+  const root = { uri: 'file:///shop/main.qw', text:
+    'import shop.fee\nfn total(n: int) -> int:\n\texamples:\n\t\t80 => 0\n\treturn fee(n)\n' };
+  const doc = { uri: 'file:///shop/shop.qw', text:
+    'import rule.charge\npub fn fee(n: int) -> int:\n\texamples:\n\t\t50 => 0\n\t\t35 => 5\n\treturn charge(n)\n' };
+  const rule = { uri: 'file:///shop/rule.qw', text:
+    'pub fn charge(n: int) -> int:\n\tif n > 50:\n\t\treturn 0\n\treturn 5\n' };
+  const group = core.openProject(root.uri, [doc, rule, root]);
+  const index = await core.inspectProject(cli, group, doc.uri);
+  const local = { doc, source: doc.text, index };
+  const request = (_, mode, arg) => core.projectRun(cli, index, mode, arg);
+  const a = await projectTrial(local, 4, 'rule.qw', 'n >= 50');
+  const b = await projectTrial(local, 4, 'shop.qw', 'if n >= 49: 0 else: charge(n)');
+  const pair = repair.pair(local, a, b);
+  const view = repair.previewFiles(pair.left, pair.right, true);
+  assert.ok(view.before.includes('n >= 50') && view.before.includes('return charge(n)'));
+  assert.ok(view.text.includes('n > 50') && view.text.includes('n >= 49'));
+  const q = await repair.ask(pair, 'fee', request);
+  const result = await repair.decide(q, '0', request);
+  assert.equal(result.total, 4);
+  assert.equal(result.edit.caller, undefined);
+  assert.equal(result.edit.uri, doc.uri);
+  assert.equal(applied(result), result.edit.text);
+  assert.match(result.edit.text, /49 => 0/);
+  assert.equal((await repair.decide(q, '5', request)).edit.caller.uri, doc.uri);
+  for (const fix of [{ path: '../other.qw' }, { replacement: 'n >= 50\nmain.qw 1' }]) {
+    await assert.rejects(request('', 'distinguish', { line: 4, name: 'fee', fixes: [{ ...a.fix, ...fix }, b.fix] }),
+      /outside_slice|invalid_expression/);
+  }
+});
+
 test('a saved project edit names its module and binds every source, including unopened dependencies',
   { skip: !cli }, async t => {
     const dir = scratch(t);

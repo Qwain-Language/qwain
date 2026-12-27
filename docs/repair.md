@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the CLI from this source build with the matching VS Code extension (0.8.2). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the CLI from this source build with the matching VS Code extension (0.8.3). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -42,7 +42,7 @@ Enter `5` to keep free shipping at $50. The final diff changes the condition and
 
 Enter `0` instead and the threshold moves to $49. Enter `6` and both fixes fail. **Copy Example** lets you keep `49 => 6` for a new attempt. The file stays untouched.
 
-If the built-in search finds exactly two passing fixes, choose **Compare both fixes on a new input**. For several eligible functions or methods, choose where to look for a difference. The search works on a single file with scalar inputs. Each question asks for one integer, either a result or a field value. Qwain tries up to 256 probes. An unsuccessful search leaves the choice open.
+If the built-in search finds exactly two passing fixes, choose **Compare both fixes on a new input**. The editor looks for a difference in the file with the failing example. Choose a function or method if several qualify. The search accepts scalar inputs and asks for one integer, either a result or a field value. Qwain tries up to 256 probes. An unsuccessful search leaves the choice open.
 
 ### Ask in a terminal
 
@@ -93,13 +93,37 @@ Here is a version that handles zero separately and counts the first box before d
 1. Open `examples/packing` as a trusted folder. Select the matching CLI and open `order.qw`, where the failing example lives.
 2. Choose **Qwain: Review Saved Repair…** and select `box-review/review.json`. Paste the JSON above. A review that already contains a proposal goes straight to the diff.
 3. Read the **Unchecked proposal** diff. Close it to discard the edit or choose **Check Proposal** to execute the examples on a copy. Inspect agent code before this step. Qwain has no sandbox.
-4. The checked diff reports **13 passed in both interpreters**. **Apply Fix** changes just `packing.qw` and reruns the examples using the current buffers. The extension never calls Save. Your editor's Auto Save setting still applies.
+4. The checked diff reports **13 passed in both interpreters**. Keep it open to compare a second proposal below. To accept this fix alone, choose **Apply Fix**. The editor changes `packing.qw` and reruns the examples using the current buffers. The extension never calls Save. Your editor's Auto Save setting still applies.
 
 The editor ignores `candidate.qw` and any claimed pass count. It reconstructs the diff from the open project and replays the expression through Core. Changing another module can invalidate the preview even if the target text still matches. Start a new review after an edit. If you cancel the recheck after Apply, the edit stays in the buffer and you can undo it.
 
+### Ask the caller
+
+The agent can see how many boxes an order needs. Only the shop knows what it charges per box. Can we tell two packing rules apart by asking for a price?
+
+In the checked diff choose **Compare Fixes… → Paste a proposal…**. Paste this second rule.
+
+```json
+{"target":"packing.qw:e1","replace":"if count in 0..capacity: count else: (count - 1) // capacity + 1"}
+```
+
+Read the diff and choose **Check Proposal**. Both versions pass all 13 examples. Qwain runs the local caller with each version of the imported module and asks a question in `order.qw`.
+
+```text
+quote(2, 7) => ?
+```
+
+Two items fit in one box. The default price is $4 per box. Choose **Answer Question…** and enter `4`. The second rule would put each item in its own box for small orders.
+
+Review both changes before choosing **Apply Fix**. The first rule goes into `packing.qw`. The new example `(2, 7) => 4` goes into `quote` in `order.qw`. Both interpreters check all 14 examples. One Undo restores both buffers. Entering `8` would select the second rule. Entering `6` rejects both and leaves the buffers untouched.
+
+Both proposals must address the same failing example in the same project snapshot. They can change different modules. Qwain checks all reachable modules for the selected entry. A change to an open buffer or a closed dependency can invalidate the comparison.
+
+The question and the new example stay local. After saving, `qwain project examples/packing --agent` still exports only `packing.qw`. The export includes the chosen formula. Keep the review directory, the combined diff and the caller's examples private. The manifest controls this export only. Other tools with filesystem access can read the files.
+
 ### Check from a terminal
 
-After reading the proposed code, pass the target and expression as separate arguments. The CLI runs the check immediately. When building a tool, pass an argument array without a shell. Never interpolate a model's answer into a command string.
+To check the first proposal on its own, start from the original files. After reading the proposed code, pass the target and expression as separate arguments. The CLI runs the check immediately. When building a tool, pass an argument array without a shell. Never interpolate a model's answer into a command string.
 
 ```sh
 qwain repair examples/packing order.qw:9 --replace packing.qw:e1 'if count == 0: 0 else: (count - 1) // capacity + 1' --snapshot box-review --out box-checked --json

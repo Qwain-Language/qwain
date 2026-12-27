@@ -301,7 +301,7 @@ function activate(context) {
   const contents = {
     provideTextDocumentContent(uri) {
       const item = previews.get(uri.toString());
-      if (item) return item.left.toString() === uri.toString() ? item.edit.before : item.edit.text;
+      if (item) return item.left.toString() === uri.toString() ? item.view.before : item.view.text;
     }
   };
   for (const scheme of ['qwain-preview', 'qwain-proposal', 'qwain-choice']) {
@@ -362,7 +362,7 @@ function activate(context) {
     return { label: `${fix.path || 'L'}${fix.path ? ':' : ''}${fix.line}  ${fix.original} → ${fix.replacement}`, fix };
   }
   function canCompare(state) {
-    return !state.index.project && state.index.functions.some(f => f.canDistinguish);
+    return state.index.functions.some(f => f.canDistinguish);
   }
   async function preview(state, run, arg, saved, answer) {
     let report, fixes, line, sites;
@@ -429,7 +429,8 @@ function activate(context) {
     const comparable = options.report && canCompare(state);
     const uri = side => Uri.parse(`${scheme}:/${id}/${comparable ? 'repair-' : ''}${side}.qw`);
     const left = uri('before'), right = uri('proposed');
-    const item = { ...options, left, right, state, edit, fix, binary: cli() };
+    const view = edit.caller ? repair.previewFiles(edit, edit.caller, false) : edit;
+    const item = { ...options, left, right, state, edit, view, fix, binary: cli() };
     previews.set(left.toString(), item);
     previews.set(right.toString(), item);
     try {
@@ -485,7 +486,7 @@ function activate(context) {
     const { item } = activePreview(uri);
     sameEditor(item);
     const { state, report, binary } = item;
-    if (!report || !canCompare(state)) throw new Error('Start from a checked single-file repair with a supported function.');
+    if (!report || !canCompare(state)) throw new Error('Start from a checked repair with a supported function.');
     const line = report.failure.line;
     const first = { fix: item.fix, report };
     const alternatives = repair.candidates(state, report, line).filter(f => f !== item.fix);
@@ -508,19 +509,28 @@ function activate(context) {
     }
     if (!fix) return;
     sameEditor(item);
-    if (repair.resolve(state, fix).text === item.edit.text) throw new Error('Choose a different second fix.');
+    const next = repair.resolve(state, fix);
+    if (next.uri === item.edit.uri && next.text === item.edit.text) throw new Error('Choose a different second fix.');
     await closePreview(item);
     sameEditor(item);
     if (selected.fix) return comparePair(state, binary, first, { fix, report });
-    return showDiff(state, fix, 'Qwain · Second fix · Unchecked proposal', { line, first });
+    const where = fix.path ? fix.path + ':' + fix.line + ' · ' : '';
+    return showDiff(state, fix, 'Qwain · Second fix · ' + where + 'Unchecked proposal', { line, first });
   }
   async function compareRequest(state, binary, title, run) {
     sameEditor({ state, binary });
     const action = { doc: state.doc, controller: new AbortController() };
     actions.add(action);
     try {
-      const result = await progress(action.controller, title, () =>
-        run((source, mode, arg) => core.request(binary, source, mode, arg, action.controller.signal)));
+      const { signal } = action.controller;
+      const project = state.index.project;
+      const result = await progress(action.controller, title, async () => {
+        await project?.confirmDisk?.(binary, signal);
+        sameEditor({ state, binary });
+        const reply = await run((source, mode, arg) => core.request(binary, source, mode, arg, signal, project));
+        await project?.confirmDisk?.(binary, signal);
+        return reply;
+      });
       sameEditor({ state, binary });
       return result;
     } finally { actions.delete(action); }
@@ -538,8 +548,9 @@ function activate(context) {
     const question = await compareRequest(state, binary, 'Qwain · Looking for a distinguishing input',
       run => repair.ask(pair, name, run));
     const hint = [first, second].map(({ fix }) => repair.traceHint(fix)).find(Boolean);
-    await showDiff(state, null, 'Qwain · ' + repair.questionText(question), {
-      question, edit: { before: pair.left.text, text: pair.right.text }
+    const where = pair.caller ? pair.caller.path + ' · ' : '';
+    await showDiff(state, null, 'Qwain · ' + where + repair.questionText(question), {
+      question, edit: repair.previewFiles(pair.left, pair.right, true)
     });
     if (hint && current(state)) void window.showWarningMessage('Qwain · ' + hint);
   }
@@ -570,7 +581,8 @@ function activate(context) {
       return;
     }
     const hint = repair.traceHint(result.fix);
-    const title = `Qwain · ${question.name} · ${result.example.replace(/\s+/g, ' ')} · ${result.total} passed in both interpreters`;
+    const where = result.edit.caller ? result.edit.path + ' + ' + result.edit.caller.path + ' · ' : '';
+    const title = `Qwain · ${where}${question.name} · ${result.example.replace(/\s+/g, ' ')} · ${result.total} passed in both interpreters`;
     await showDiff(state, result.fix, title, { total: result.total, edit: result.edit });
     if (hint && current(state)) void window.showWarningMessage('Qwain · ' + hint);
   }
@@ -585,6 +597,12 @@ function activate(context) {
     assertCurrent(state);
     if (cli() !== binary) throw new Error(core.stale);
     if (command === 'check') return checkProposal(item);
+    // A watcher can lag behind a disk write. Avoid opening an outdated import
+    // at all, then check again once both editor buffers are ready.
+    if (!states.has(edit.uri) && state.index?.project?.confirmDisk) {
+      await state.index.project.confirmDisk(binary, state.controller.signal);
+      sameEditor(item);
+    }
     const doc = states.get(edit.uri)?.doc || await workspace.openTextDocument(Uri.parse(edit.uri));
     assertCurrent(state);
     if (!eligible(doc) || key(doc) !== edit.uri || doc.getText() !== edit.before) throw new Error(core.stale);
@@ -595,7 +613,16 @@ function activate(context) {
     assertCurrent(state);
     if (cli() !== binary || editor.document !== doc || !target.current()) throw new Error(core.stale);
     const range = new Range(doc.positionAt(edit.start), doc.positionAt(edit.end));
-    if (!await editor.edit(builder => {
+    if (edit.caller) {
+      const { caller } = edit;
+      if (key(state.doc) !== caller.uri || state.doc.getText() !== caller.before || state.doc === doc) {
+        throw new Error(core.stale);
+      }
+      const changes = new vscode.WorkspaceEdit();
+      changes.replace(doc.uri, range, fix.replacement);
+      changes.insert(state.doc.uri, state.doc.positionAt(caller.insert.at), caller.insert.value);
+      if (!await workspace.applyEdit(changes)) throw new Error(core.stale);
+    } else if (!await editor.edit(builder => {
       builder.replace(range, fix.replacement);
       if (edit.insert) builder.insert(doc.positionAt(edit.insert.at), edit.insert.value);
     })) throw new Error(core.stale);

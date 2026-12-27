@@ -63,6 +63,72 @@ fn editor_offers_only_supported_comparison_targets() {
 }
 
 #[test]
+fn a_threshold_in_an_import_reaches_a_caller_with_no_nearby_example() {
+    let order = "import rule.charge\nfn fee(n: int) -> int:\n\texamples:\n\t\t80 => 0\n\t\t35 => 5\n\treturn charge(n)\n";
+    let rule = "pub fn charge(n: int) -> int:\n\tif n > 100:\n\t\treturn 0\n\treturn 5\n";
+    let data = format!(
+        "fee\nrule.qw:e1 n >= 50\nrule.qw:e1 n >= 49\nshop.qw {}\n{order}rule.qw {}\n{rule}",
+        order.len(),
+        rule.len()
+    );
+    let question = ide(&["project", "distinguish", "shop.qw", "4"], &data, 0);
+    assert!(question.contains(r#""example":"49 => ?""#));
+}
+
+#[test]
+fn two_repairs_use_the_same_project_and_ask_only_the_caller() {
+    let order = include_str!("../../../examples/packing/order.qw").replace('\n', "\r\n");
+    let packing = include_str!("../../../examples/packing/packing.qw");
+    let files = format!(
+        "order.qw {}\n{order}packing.qw {}\n{packing}",
+        order.len(),
+        packing.len()
+    );
+    let first = "packing.qw:e1 if count == 0: 0 else: (count - 1) // capacity + 1";
+    let second = "packing.qw:e1 if count in 0..capacity: count else: (count - 1) // capacity + 1";
+    let query = |second: &str, code| {
+        ide(
+            &["project", "distinguish", "order.qw", "9"],
+            &format!("quote\n{first}\n{second}\n{files}"),
+            code,
+        )
+    };
+    let prompt = query(second, 0);
+    assert!(prompt.contains(r#""function":"quote","args":[2,7]"#));
+    assert!(prompt.contains(r#""example":"(2, 7) => ?""#));
+    assert!(!["votes", "selected", "source", "capacity", "Carriers"]
+        .iter()
+        .any(|key| prompt.contains(key)));
+    let check = |answer: &str, shown: &str, code| {
+        ide(
+            &["project", "confirm", "order.qw", "9"],
+            &format!(
+                "quote\n{first}\n{second}\n{answer} {}\n{shown}{files}",
+                shown.len()
+            ),
+            code,
+        )
+    };
+    for (answer, side) in [("4", "left"), ("8", "right")] {
+        let response = check(answer, "(2, 7) => ?", 0);
+        assert!(response.contains(&format!(r#""selected":"{side}""#)));
+        assert!(response.contains(&format!("(2, 7) => {answer}\\r\\n")));
+        assert!(response.contains("import packing.boxes") && response.contains(r#""total":14"#));
+        assert!(!response.contains("pub fn boxes"));
+    }
+    let neither = check("6", "(2, 7) => ?", 0);
+    assert!(neither.contains(r#""selected":null,"source":null,"total":0"#));
+    assert!(check("4", "(3, 7) => ?", 2).contains("question.stale_revision"));
+    assert!(query(first, 2).contains("behavior.no_witness"));
+    assert!(query("other.qw:e1 0", 2).contains("repair.outside_slice"));
+    assert!(
+        query("packing.qw:e1 (count + capacity - 1) // capacity", 2).contains("runtime.overflow")
+    );
+    assert!(query("packing.qw:e1 1", 2).contains("repair.example_failed"));
+    assert!(query("packing.qw:e1", 2).contains("behavior.invalid_frame"));
+}
+
+#[test]
 fn two_buffers_ask_blindly_and_confirm_one_checked_edit_or_neither() {
     let a = "# 🌌\r\n".to_owned() + &BOUNDARY.replace("> 50", ">= 50").replace('\n', "\r\n");
     let b = a.replace(">= 50", ">= 49");

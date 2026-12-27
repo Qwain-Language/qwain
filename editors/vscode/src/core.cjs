@@ -28,17 +28,36 @@ function parse(text) {
   return JSON.parse(safe);
 }
 
-function comparisonFrame(mode, left, { right, name, answer, example } = {}) {
+function proposalAddress(project, path, target, replacement) {
+  if (typeof target !== 'string' || !/^e[1-9]\d{0,6}$/.test(target) ||
+      (project ? ![...project.members.values()].some(m => m.path === path) : path !== '')) {
+    throw new Error('repair.outside_slice');
+  }
+  if (typeof replacement !== 'string' || !replacement || /[\r\n\0]/.test(replacement) ||
+      Buffer.byteLength(replacement) > 4096 || Buffer.from(replacement).toString('utf8') !== replacement) {
+    throw new Error('edit.invalid_expression');
+  }
+  return path ? path + ':' + target : target;
+}
+
+function comparisonFrame(mode, left, { right, name, answer, example, fixes } = {}, project) {
   const valid = s => typeof s === 'string' && s.length && Buffer.byteLength(s) <= maxSource &&
     Buffer.from(s).toString('utf8') === s;
-  if (!valid(left) || !valid(right)) throw new Error('limit.source');
   if (!valid(name) || /[\r\n\0]/.test(name) || Buffer.byteLength(name) > 4096) throw new Error(stale);
-  const header = `${name}\n${Buffer.byteLength(left)} ${Buffer.byteLength(right)}\n`;
-  if (mode === 'distinguish') return header + left + right;
-  if (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,20}$/.test(answer)) {
+  const confirm = mode === 'confirm';
+  if (confirm && (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,20}$/.test(answer))) {
     throw new Error('behavior.expected_integer');
   }
-  return header + answer + '\n' + left + right + example;
+  if (project) {
+    if (!Array.isArray(fixes) || fixes.length !== 2) throw new Error(stale);
+    const proposals = fixes.map(({ path, target, replacement }) =>
+      proposalAddress(project, path, target, replacement) + ' ' + replacement + '\n').join('');
+    const shown = confirm ? answer + ' ' + Buffer.byteLength(example) + '\n' + example : '';
+    return name + '\n' + proposals + shown + left;
+  }
+  if (!valid(left) || !valid(right)) throw new Error('limit.source');
+  const header = `${name}\n${Buffer.byteLength(left)} ${Buffer.byteLength(right)}\n`;
+  return confirm ? header + answer + '\n' + left + right + example : header + left + right;
 }
 
 function request(file, source, mode, argument, signal, project) {
@@ -59,32 +78,29 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--impact', argument.id);
         if (argument.param) args.push('--default', argument.param);
       } else if (mode !== 'inspect') {
-        if (!['test', 'why', 'call', 'views', 'compare', 'repair', 'verify'].includes(mode)) {
+        if (!['test', 'why', 'call', 'views', 'compare', 'repair', 'verify', 'distinguish', 'confirm'].includes(mode)) {
           throw new Error('Use single-file mode for this command.');
         }
         args.push(mode);
         if (mode !== 'verify') args.push(project.path);
       }
     } else args.push(mode);
-    if (['repair', 'verify'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
+    if (['repair', 'verify', 'distinguish', 'confirm'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
       throw new Error('The buffer contains invalid Unicode. Repair it before continuing.');
     }
     if (mode === 'distinguish' || mode === 'confirm') {
-      source = comparisonFrame(mode, source, argument);
+      if (project) {
+        if (!Number.isSafeInteger(argument?.line) || argument.line < 1) throw new Error('example.unknown');
+        args.push(String(argument.line));
+      }
+      source = comparisonFrame(mode, source, argument, project);
     } else if (mode === 'repair') {
       const { line, sites, target, replacement, path = '' } = argument || {};
       if (!Number.isSafeInteger(line) || line < 1) throw new Error('example.unknown');
       args.push(String(line));
       if (target !== undefined || replacement !== undefined) {
-        if (sites || typeof target !== 'string' || !/^e[1-9]\d{0,6}$/.test(target) ||
-            (project ? ![...project.members.values()].some(m => m.path === path) : path !== '')) {
-          throw new Error('repair.outside_slice');
-        }
-        if (typeof replacement !== 'string' || !replacement || /[\r\n\0]/.test(replacement) ||
-            Buffer.byteLength(replacement) > 4096 || Buffer.from(replacement).toString('utf8') !== replacement) {
-          throw new Error('edit.invalid_expression');
-        }
-        args.push('--replace', path ? path + ':' + target : target);
+        if (sites) throw new Error('repair.outside_slice');
+        args.push('--replace', proposalAddress(project, path, target, replacement));
         source = replacement + '\n' + source;
       } else if (sites) args.push('--sites');
     } else if (['call', 'views', 'compare'].includes(mode)) {

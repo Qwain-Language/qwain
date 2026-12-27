@@ -26,7 +26,7 @@ mod targets;
 pub mod typed;
 mod types;
 mod why;
-pub use behavior::{BehaviorDecision, BehaviorQuestion, BehaviorSide};
+pub use behavior::{BehaviorDecision, BehaviorQuestion, BehaviorSide, ProjectQuestion};
 pub use choices::{Alternative, ComparisonChoices, Probe};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
 use expr::expr;

@@ -102,13 +102,16 @@ pub(super) fn inspect(
                 quoted(&f.id),
                 f.public
             )
-        } else if !decl.examples.is_empty() {
-            format!(r#","canDistinguish":{}"#, script.can_distinguish(decl.name))
         } else {
             String::new()
         };
+        let comparison = if decl.examples.is_empty() {
+            String::new()
+        } else {
+            format!(r#","canDistinguish":{}"#, script.can_distinguish(decl.name))
+        };
         format!(
-            r#"{{"name":{},"line":{},"params":[{}],"result":{},"slots":[{}],"examples":[{}]{aggregate}{links}}}"#,
+            r#"{{"name":{},"line":{},"params":[{}],"result":{},"slots":[{}],"examples":[{}]{aggregate}{comparison}{links}}}"#,
             quoted(decl.name),
             decl.line,
             params,

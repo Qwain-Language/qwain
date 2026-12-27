@@ -10,7 +10,8 @@ function snapshot(state, edit) {
   if (!project) return [{ path: '', source: edit?.text ?? state.source }];
   const files = [];
   for (const [uri, member] of project.members) {
-    const item = { path: member.path, source: edit?.uri === uri ? edit.text : member.text };
+    const change = edit?.uri === uri ? edit : edit?.caller;
+    const item = { path: member.path, source: change?.uri === uri ? change.text : member.text };
     if (uri === project.entry) files.unshift(item);
     else files.push(item);
   }
@@ -42,7 +43,7 @@ function resolve(state, fix) {
   }
   const edit = core.change(member.text, fix);
   if (core.point(member.text, edit.start).line + 1 !== fix.line) throw new Error(core.stale);
-  return { ...edit, uri: member.uri, before: member.text };
+  return { ...edit, uri: member.uri, path: fix.path, before: member.text };
 }
 
 function candidates(state, report, line, allowSites = false) {
@@ -141,12 +142,34 @@ function traceHint(fix) {
 function pair(state, first, second) {
   const line = first.report.failure.line;
   for (const { report, fix } of [first, second]) {
-    if (state.index?.project || report.total !== first.report.total ||
+    if (report.total !== first.report.total ||
         !candidates(state, report, line).includes(fix)) throw new Error(core.stale);
   }
   const left = resolve(state, first.fix), right = resolve(state, second.fix);
-  if (left.text === right.text) throw new Error('Choose a different second fix.');
-  return { left, right, first, second };
+  if (left.uri === right.uri && left.text === right.text) throw new Error('Choose a different second fix.');
+  const project = state.index?.project;
+  const pair = { left, right, first, second };
+  if (project) {
+    const uri = state.doc.uri.toString();
+    const member = project.members.get(uri);
+    if (!member || member.path !== project.path || member.text !== state.source) throw new Error(core.stale);
+    pair.caller = { uri, path: member.path, before: member.text, text: member.text };
+    pair.proposals = { line, fixes: [first.fix, second.fix] };
+  }
+  return pair;
+}
+
+// Headings belong only to the read-only preview. Never parse this text back
+// into a workspace edit. Two candidates may change different modules.
+function previewFiles(first, second, comparing) {
+  const file = (edit, text) => '# ' + edit.path + '\n' + text;
+  if (!second || first.uri === second.uri) {
+    return { before: comparing ? first.text : first.before, text: second?.text ?? first.text };
+  }
+  return {
+    before: file(first, comparing ? first.text : first.before) + '\n\n' + file(second, second.before),
+    text: file(first, comparing ? first.before : first.text) + '\n\n' + file(second, second.text)
+  };
 }
 
 function answerError(text) {
@@ -157,7 +180,7 @@ function answerError(text) {
 
 async function ask(pair, name, request) {
   const { left, right } = pair;
-  const q = await request(left.text, 'distinguish', { name, right: right.text });
+  const q = await request(left.text, 'distinguish', { name, right: right.text, ...pair.proposals });
   if (q.function !== name || q.scope !== 'example' || typeof q.example !== 'string' ||
       q.example.split('?').length !== 2) throw new Error(core.stale);
   return { ...pair, name, example: q.example };
@@ -181,10 +204,13 @@ function withExample(edit, text, example) {
   const unit = value.startsWith('\t') ? '\t' : '    ';
   const eol = value.endsWith('\r\n') ? '\r\n' : '\n';
   const expected = example.split('\n').map(s => unit + unit + s.replaceAll('\t', unit) + eol).join('');
-  const delta = edit.text.length - edit.before.length;
-  if (value !== expected || edit.text.slice(at) !== text.slice(at + value.length) ||
-      at >= edit.start && at < edit.end + delta) throw new Error(core.stale);
-  return { ...edit, text, insert: { at: at < edit.start ? at : at - delta, value } };
+  if (value !== expected || edit.text.slice(at) !== text.slice(at + value.length)) throw new Error(core.stale);
+  let offset = at;
+  if (edit.start !== undefined && at >= edit.start) {
+    offset -= edit.text.length - edit.before.length;
+    if (offset < edit.end) throw new Error(core.stale);
+  }
+  return { ...edit, text, insert: { at: offset, value } };
 }
 
 async function decide(question, text, request) {
@@ -192,7 +218,7 @@ async function decide(question, text, request) {
   if (error) throw new Error(error);
   const { name, example, left, right, first, second } = question;
   const answer = BigInt(text.trim()).toString();
-  const decision = await request(left.text, 'confirm', { name, example, answer, right: right.text });
+  const decision = await request(left.text, 'confirm', { name, example, answer, right: right.text, ...question.proposals });
   if (decision.example !== example.replace('?', answer)) throw new Error(core.stale);
   if (decision.selected === null && decision.source === null && decision.total === 0) {
     return { example: decision.example };
@@ -200,9 +226,13 @@ async function decide(question, text, request) {
   if (!['left', 'right'].includes(decision.selected) ||
       decision.total !== first.report.total + 1) throw new Error(core.stale);
   const selected = decision.selected === 'left' ? first : second;
-  const edit = withExample(question[decision.selected], decision.source, decision.example);
+  const chosen = question[decision.selected];
+  const { caller } = question;
+  const edit = caller && caller.uri !== chosen.uri ?
+    { ...chosen, caller: withExample(caller, decision.source, decision.example) } :
+    withExample(chosen, decision.source, decision.example);
   return { fix: selected.fix, edit, example: decision.example, total: decision.total };
 }
 
 module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay, traceHint,
-  pair, ask, questionText, answerError, decide };
+  pair, previewFiles, ask, questionText, answerError, decide };

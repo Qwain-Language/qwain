@@ -282,6 +282,15 @@ pub(super) fn ide(args: &[String]) -> Result<bool> {
     }
     result(
         (|| {
+            if let [cmd, path, line] = args {
+                if matches!(cmd.as_str(), "distinguish" | "confirm") {
+                    println!(
+                        "{}",
+                        super::behavior::project_ide(path, line.parse()?, cmd == "confirm")?
+                    );
+                    return Ok(true);
+                }
+            }
             if let [cmd, rest @ ..] = args {
                 if cmd == "repair" {
                     println!("{}", super::repair::ide(rest, true)?);

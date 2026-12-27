@@ -326,6 +326,61 @@ exports.run = async function () {
     assert.ok(!order.isDirty);
     await commands.executeCommand('undo');
     await until(() => boxes.getText() === old, 'undo agent proposal');
+    const originalOrder = order.getText();
+    const formula = 'if count == 0: 0 else: (count - 1) // capacity + 1';
+    const alternative = 'if count in 0..capacity: count else: (count - 1) // capacity + 1';
+    execFileSync(process.env.QWAIN_BIN, ['repair', '.', 'order.qw:9', '--replace', 'packing.qw:e1',
+      alternative, '--snapshot', 'ask', '--out', 'other'], { cwd: packing, windowsHide: true });
+    const otherReview = vscode.Uri.file(path.join(packing, 'other', 'review.json'));
+    fs.writeFileSync(path.join(packing, 'other', 'candidate.qw'), 'Not a verified source');
+    async function quoteQuestion() {
+      await askToCheck(formula);
+      const first = await until(() => diffFor('qwain-preview'), 'first checked formula');
+      await commands.executeCommand('qwain.compareFixes', first.input.modified, otherReview);
+      const second = await until(() => diffFor('qwain-proposal'), 'second unchecked formula');
+      assert.equal((await workspace.openTextDocument(second.input.modified)).getText(),
+        old.replace('count // capacity', alternative));
+      await commands.executeCommand('qwain.checkProposal', second.input.modified);
+      const choice = await until(() => diffFor('qwain-choice'), 'question in private caller');
+      assert.match(choice.label, /order\.qw · quote\(2, 7\) => \?/);
+      assert.equal(order.getText(), originalOrder);
+      assert.equal(boxes.getText(), old);
+      return choice.input.modified;
+    }
+    await commands.executeCommand('qwain.answerQuestion', await quoteQuestion(), '6');
+    assert.ok(!diffFor('qwain-preview'));
+    assert.equal(order.getText(), originalOrder);
+    assert.equal(boxes.getText(), old);
+    const staleQuote = await quoteQuestion();
+    await window.showTextDocument(boxes, { preview: false });
+    const newer = new vscode.WorkspaceEdit();
+    newer.insert(boxes.uri, new Position(0, 0), '# newer\n');
+    assert.ok(await workspace.applyEdit(newer));
+    await commands.executeCommand('qwain.answerQuestion', staleQuote, '4');
+    assert.ok(!diffFor('qwain-preview'));
+    assert.equal(order.getText(), originalOrder);
+    assert.equal(boxes.getText(), '# newer\n' + old);
+    await commands.executeCommand('qwain.discardFix', staleQuote);
+    await window.showTextDocument(boxes);
+    await commands.executeCommand('undo');
+    await until(() => boxes.getText() === old, 'restore changed formula');
+    log('Two project repairs, forged saved source, reject both and stale dependency OK');
+    await commands.executeCommand('qwain.answerQuestion', await quoteQuestion(), '4');
+    const both = await until(() => diffFor('qwain-preview'), 'checked two-file edit');
+    const combined = (await workspace.openTextDocument(both.input.modified)).getText();
+    assert.ok(combined.includes('# packing.qw\n') && combined.includes(formula));
+    assert.ok(combined.includes('# order.qw\n') && combined.includes('(2, 7) => 4'));
+    assert.equal(order.getText(), originalOrder);
+    assert.equal(boxes.getText(), old);
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix', both.input.modified), { passed: 14, total: 14 });
+    assert.equal(boxes.getText(), old.replace('count // capacity', formula));
+    assert.equal(order.getText(), originalOrder.replace('\treturn boxes', '\t\t(2, 7) => 4\n\treturn boxes'));
+    assert.equal(fs.readFileSync(boxes.fileName, 'utf8'), old);
+    assert.equal(fs.readFileSync(order.fileName, 'utf8'), originalOrder);
+    log('Project answer and expression changed together, 14 examples and unchanged disk OK');
+    await commands.executeCommand('undo');
+    await until(() => boxes.getText() === old && order.getText() === originalOrder, 'undo both project edits');
+    log('One undo restores the project example and its imported expression OK');
     await commands.executeCommand('qwain.closeProject');
     log('Packing proposal checked with private caller cases, rejected overflow, 13 passed and undo OK');
     // The launcher optionally supplies a disposable copy of examples/league.

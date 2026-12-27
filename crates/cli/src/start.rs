@@ -34,6 +34,7 @@ Execution
   qwain ide inspect|test [LINE]|why LINE|call|views|compare|fixes   Read one editor snapshot from stdin.
   qwain ide repair LINE [--sites|--replace ID] | verify
   qwain ide distinguish | confirm   Compare two length-prefixed buffers from stdin.
+  qwain ide project distinguish|confirm PATH LINE   Compare two repairs in one project snapshot.
   qwain ide project repair PATH LINE [--sites|--replace PATH:ID] | verify
   qwain run FILE [--typed] [--module PATH]... [--profile] [--budget] [--allow-read PATH]... [--out NEW_DIR] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.

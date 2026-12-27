@@ -7,7 +7,9 @@ use super::{
     read_source, USAGE,
 };
 use qwain_core::{
-    script::{BehaviorDecision, BehaviorQuestion, BehaviorSide, Script},
+    script::{
+        BehaviorDecision, BehaviorQuestion, BehaviorSide, RepairMode, Script, MAX_MODULE_FILES,
+    },
     MAX_SOURCE,
 };
 use std::{
@@ -83,24 +85,96 @@ pub(super) fn ide(confirm: bool) -> Result<String> {
         return Err("question.stale_revision".into());
     }
     let decision = left.confirm(&right, &question, answer)?;
+    decision_json(decision, None)
+}
+
+fn decision_json(decision: BehaviorDecision, project_total: Option<usize>) -> Result<String> {
     let (selected, source, total) = match decision.candidate {
         None => ("null", "null".to_owned(), 0),
         Some((side, source)) => {
-            let rows = Script::parse(&source)?.test_typed_all()?;
-            if rows.iter().any(|r| !r.passed()) {
-                return Err("question.survivors_changed".into());
-            }
+            let total = if let Some(total) = project_total {
+                total
+            } else {
+                let rows = Script::parse(&source)?.test_typed_all()?;
+                if rows.iter().any(|r| !r.passed()) {
+                    return Err("question.survivors_changed".into());
+                }
+                rows.len()
+            };
             let selected = match side {
                 BehaviorSide::Left => r#""left""#,
                 BehaviorSide::Right => r#""right""#,
             };
-            (selected, quoted(&source), rows.len())
+            (selected, quoted(&source), total)
         }
     };
     Ok(format!(
         r#"{{"schema":"qwain.ide.decision.v1","example":{},"selected":{selected},"source":{source},"total":{total}}}"#,
         quoted(&decision.example)
     ))
+}
+
+// One local snapshot, two addresses and expressions. Do not accept candidate
+// files, module lists or pass counts from a saved review.
+pub(super) fn project_ide(path: &str, line: usize, confirm: bool) -> Result<String> {
+    let limit = (MAX_SOURCE + 270) * MAX_MODULE_FILES + MAX_SOURCE + 3 * 4096 + 640;
+    let mut input = String::new();
+    io::stdin()
+        .take(limit as u64 + 1)
+        .read_to_string(&mut input)?;
+    if input.len() > limit {
+        return Err("limit.project".into());
+    }
+    let invalid = "behavior.invalid_frame";
+    let (name, rest) = super::ide::split_query(&input, "call")?;
+    let (a, rest) = rest.split_once('\n').ok_or(invalid)?;
+    let (b, rest) = rest.split_once('\n').ok_or(invalid)?;
+    let (answer, data) = if confirm {
+        let (header, tail) = rest.split_once('\n').ok_or(invalid)?;
+        let (value, size) = header.split_once(' ').ok_or(invalid)?;
+        let value = value
+            .parse::<i64>()
+            .map_err(|_| "behavior.expected_integer")?;
+        let size = size
+            .parse::<usize>()
+            .ok()
+            .filter(|s| (1..=MAX_SOURCE).contains(s))
+            .ok_or(invalid)?;
+        let (shown, data) = tail.split_at_checked(size).ok_or(invalid)?;
+        (Some((value, shown)), data)
+    } else {
+        (None, rest)
+    };
+    let proposals = [proposal(a)?, proposal(b)?];
+    let base = super::project::snapshot(data, None)?;
+    let pair = base.compare_repairs(path, line, name, proposals)?;
+    let Some((value, shown)) = answer else {
+        return Ok(question_json(pair.question()).trim_end().to_owned());
+    };
+    if pair.question().example() != shown {
+        return Err("question.stale_revision".into());
+    }
+    let (decision, total) = pair.confirm(value)?;
+    decision_json(decision, Some(total))
+}
+
+fn proposal(text: &str) -> Result<RepairMode<'_>> {
+    let invalid = "behavior.invalid_frame";
+    let (address, replacement) = text.split_once(' ').ok_or(invalid)?;
+    let (path, target) = address.split_once(':').ok_or(invalid)?;
+    if path.len() > 262
+        || target.len() > 8
+        || replacement.is_empty()
+        || replacement.len() > 4096
+        || text.contains(['\0', '\r'])
+    {
+        return Err(invalid.into());
+    }
+    Ok(RepairMode::Check {
+        path,
+        target,
+        replacement,
+    })
 }
 
 fn show(q: &BehaviorQuestion) {

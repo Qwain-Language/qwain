@@ -25,7 +25,7 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 ## Two fixes pass. Which one would you keep?
 
-Use extension 0.8.2 and the CLI from the same source build. The published preview.8 predates the repair commands.
+Use extension 0.8.3 and the CLI from the same source build. The published preview.8 predates the repair commands.
 
 Undo the fix above and open **Preview fix…** again. Choose **Compare Fixes…** in the diff toolbar, then **Paste a proposal…**.
 
@@ -41,7 +41,7 @@ shipping(49) => ?
 
 Choose **Answer Question…**. Enter `5`. The final diff keeps `total >= 50` and adds `49 => 5`. **Apply Fix** reruns all four examples. One Undo removes both edits.
 
-Try `0` to pick the other fix. Try `6` to reject both and copy the new example. The comparison works on a single file. Qwain looks near existing examples and can miss a difference.
+Try `0` to pick the other fix. Try `6` to reject both and copy the new example. Qwain looks near existing examples and can miss a difference.
 
 ## Check an agent's proposal
 
@@ -53,11 +53,29 @@ Choose **Qwain: Review Saved Repair…**, open `ask/review.json` and paste this 
 {"target":"packing.qw:e1","replace":"if count == 0: 0 else: (count - 1) // capacity + 1"}
 ```
 
-Read the **Unchecked proposal** diff. **Check Proposal** runs the edited code on a copy. Inspect it first. Qwain has no sandbox. The checked diff shows that all 13 examples passed, including the orders the agent never saw. **Apply Fix** edits `packing.qw` and checks both files again. A change to either module can invalidate the preview. If you cancel the recheck after Apply, the edit stays in the buffer until you undo it.
+Read the **Unchecked proposal** diff. **Check Proposal** runs the edited code on a copy. Inspect it first. Qwain has no sandbox. The checked diff shows that all 13 examples passed, including the orders the agent never saw. Keep the diff open for the next step. A change to either module can invalidate the preview. If you cancel the recheck after Apply, the edit stays in the buffer until you undo it.
 
 If a review already contains a proposal, the editor opens the unchecked diff directly. It ignores `candidate.qw` and verifies the expression against your buffers. If the built-in search finds no match, choose **Try a proposal…** to paste JSON without creating any files.
 
 **Review inputs** means the result path changed in a way worth checking, or the edited recording exceeded its limit. For example, a function with only `8 => 8` could return 8 for every input. Both interpreters would agree. If the input disappears from the result path, try a second example before applying the edit.
+
+## Ask the shop about a packing rule
+
+Choose **Compare Fixes… → Paste a proposal…**. Try a second rule for the same failing order.
+
+```json
+{"target":"packing.qw:e1","replace":"if count in 0..capacity: count else: (count - 1) // capacity + 1"}
+```
+
+Read the diff and choose **Check Proposal**. Both rules pass. The question comes from the caller in `order.qw`.
+
+```text
+quote(2, 7) => ?
+```
+
+Two items fit in a single box at $4. Choose **Answer Question…** and enter `4`. Review the formula in `packing.qw` and the new example in `order.qw`. **Apply Fix** changes both buffers and checks 14 examples. One Undo restores both.
+
+The new example stays in the caller. In this project `qwain project . --agent` exports only `packing.qw`. Keep the review, question and combined diff private.
 
 ## Compare two calls
 
@@ -126,7 +144,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.8.2.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.8.3.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -155,7 +173,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.8.2.vsix
+npm run package -- --out qwain-vscode-0.8.3.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

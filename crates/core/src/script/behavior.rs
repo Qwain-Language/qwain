@@ -1,7 +1,8 @@
 //! Distinguish two implementations which already pass the same examples.
 //! Ask for one number, without exposing either candidate's vote.
 use super::{
-    with_stack, Block, ExampleResult, Expr, Function, Param, Result, Script, Stmt, Value, Vm,
+    project::Snapshot, with_stack, Block, ExampleResult, Expr, Function, Param, RepairMode, Result,
+    Script, Stmt, Value, Vm,
 };
 
 const PROBE_LIMIT: usize = 256;
@@ -72,6 +73,112 @@ struct Observation {
     receiver: Option<Value>,
 }
 
+/// Keep both dependency graphs with the question. The caller's source can
+/// be identical on both sides even when an imported function behaves differently.
+pub struct ProjectQuestion {
+    sides: [Snapshot; 2],
+    path: String,
+    question: BehaviorQuestion,
+    total: usize,
+}
+
+impl Snapshot {
+    /// Replay two single-expression repairs against one failing example.
+    /// Only the module containing that example can receive the new requirement.
+    pub fn compare_repairs(
+        &self,
+        path: &str,
+        line: usize,
+        function: &str,
+        proposals: [RepairMode<'_>; 2],
+    ) -> Result<ProjectQuestion> {
+        let mut guards = Vec::new();
+        let mut checked = |mode| {
+            let RepairMode::Check {
+                path: file,
+                target,
+                replacement,
+            } = mode
+            else {
+                return Err("repair.proposal_required".to_owned());
+            };
+            let report = self.repair(path, line, mode)?;
+            let revised = self.replace_expression(file, target, replacement)?;
+            // A caller can have no branches at all. Look at the edited
+            // function's parsed guards, even when it lives several imports away.
+            let site = report
+                .sites
+                .iter()
+                .find(|s| s.replacement.is_some())
+                .ok_or("repair.outside_slice")?;
+            let edited = revised
+                .file(file)?
+                .functions
+                .get(&site.function)
+                .ok_or("question.function")?;
+            with_stack(|| {
+                guard_literals(&edited.body, &mut guards);
+                Ok(())
+            })?;
+            Ok((revised, report.total))
+        };
+        let (left, total) = checked(proposals[0])?;
+        let (right, _) = checked(proposals[1])?;
+        let question = left
+            .file(path)?
+            .distinguish_with(right.file(path)?, function, guards)?;
+        Ok(ProjectQuestion {
+            sides: [left, right],
+            path: path.into(),
+            question,
+            total,
+        })
+    }
+}
+
+impl ProjectQuestion {
+    pub fn question(&self) -> &BehaviorQuestion {
+        &self.question
+    }
+
+    /// The returned sources are the caller only. The side identifies the
+    /// already checked expression to apply, possibly in a different module.
+    pub fn confirm(&self, answer: i64) -> Result<(BehaviorDecision, usize)> {
+        let [left, right] = &self.sides;
+        let path = self.path.as_str();
+        let check = |side, source: &str| {
+            let base = match side {
+                BehaviorSide::Left => left,
+                BehaviorSide::Right => right,
+            };
+            let files: Vec<_> = base
+                .files()
+                .map(|(p, s)| (p, if p == path { source } else { s.source() }))
+                .collect();
+            let revised = Snapshot::refresh(Some(base), base.entry(), &files)?;
+            let mut caller = Vec::new();
+            let mut total = 0;
+            for (file, script) in revised.files() {
+                let rows = script.test_typed_all().map_err(|e| format!("{file}:{e}"))?;
+                total += rows.len();
+                if file == path {
+                    caller = rows;
+                } else if rows.iter().any(|r| !r.passed()) {
+                    return Err("question.survivors_changed".into());
+                }
+            }
+            if total != self.total + 1 {
+                return Err("question.survivors_changed".into());
+            }
+            Ok(caller)
+        };
+        let decision =
+            left.file(path)?
+                .confirm_with(right.file(path)?, &self.question, answer, check)?;
+        Ok((decision, self.total + 1))
+    }
+}
+
 impl Script {
     /// Is this declaration eligible for a search? A search may still find no difference.
     pub fn can_distinguish(&self, name: &str) -> bool {
@@ -80,6 +187,15 @@ impl Script {
 
     /// Search near the existing examples, varying one argument or field.
     pub fn distinguish(&self, other: &Self, name: &str) -> Result<BehaviorQuestion> {
+        self.distinguish_with(other, name, Vec::new())
+    }
+
+    fn distinguish_with(
+        &self,
+        other: &Self,
+        name: &str,
+        mut guards: Vec<i64>,
+    ) -> Result<BehaviorQuestion> {
         let f = self.behavior_function(name)?;
         let g = other.behavior_function(name)?;
         let signature = |s: &Script, f: &Function| {
@@ -132,7 +248,6 @@ impl Script {
             let mut seen = Vec::new();
             // Exhaust the original local search first. Literal probes share
             // the same limit and VM budgets, even for long sequences of tests.
-            let mut guards = Vec::new();
             guard_literals(&f.body, &mut guards);
             guard_literals(&g.body, &mut guards);
             let probes = std::iter::once(None)
@@ -182,6 +297,18 @@ impl Script {
         question: &BehaviorQuestion,
         answer: i64,
     ) -> Result<BehaviorDecision> {
+        self.confirm_with(other, question, answer, |_, source| {
+            Script::parse(source)?.test()
+        })
+    }
+
+    fn confirm_with(
+        &self,
+        other: &Self,
+        question: &BehaviorQuestion,
+        answer: i64,
+        check: impl Fn(BehaviorSide, &str) -> Result<Vec<ExampleResult>>,
+    ) -> Result<BehaviorDecision> {
         if self.source != question.snapshots[0] || other.source != question.snapshots[1] {
             return Err("question.stale_revision".into());
         }
@@ -209,13 +336,13 @@ impl Script {
         .into_iter()
         .zip(question.votes)
         {
-            let revised = Script::parse(source)?;
-            let rows = revised.test()?;
+            let rows = check(side, source)?;
             let added = rows
                 .iter()
                 .rfind(|row| row.function == name)
                 .ok_or("behavior.missing_example")?;
-            if revised.functions[name].examples.len() != self.functions[name].examples.len() + 1
+            if rows.iter().filter(|row| row.function == name).count()
+                != self.functions[name].examples.len() + 1
                 || added.inputs != question.input.args
                 || added.receiver != question.input.receiver
                 || added.passed() != (answer == vote)
