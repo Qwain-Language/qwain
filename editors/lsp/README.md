@@ -16,7 +16,7 @@ The server accepts full document updates. It keeps up to 32 open buffers of up t
 
 ## Follow project imports
 
-With the [preview.6 editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6), append `--project /absolute/path/to/examples/league` to the server command. The directory must contain a saved `qwain.toml`. Append `--entry history` to use the archive. Choose a trusted folder when you start the server. Client requests cannot change this root.
+With the [preview.7 editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7), append `--project /absolute/path/to/examples/league` to the server command. The directory must contain a saved `qwain.toml`. Append `--entry history` to use the archive. Choose a trusted folder when you start the server. Client requests cannot change this root.
 
 The CLI reads the selected entry and declared modules. Unsaved source buffers override the matching files. Closing a buffer restores the saved version. To refresh after an external edit, have the client send `workspace/didChangeWatchedFiles` for `qwain.toml`, `*.qw` and `*.qwain` changes. The editor sees the full local project regardless of `agent.read`. The server keeps an analysis session for up to two idle minutes. Each update sends a complete snapshot. Core reuses unchanged modules and their index entries. The LSP server never starts a test session.
 
@@ -32,7 +32,9 @@ Open the entry and the imported Qwain files under its directory. The server send
 
 Try `examples/records.qw` in the bundle. Hover over `..person` in `debut` to see where each field comes from. Removing the plus before `score: 0` gives you a quick fix if Core can type check the entire corrected document. A conflict with an existing field requires a decision from the author.
 
-Document symbols list local declarations. It can rename unambiguous locals, private functions and their parameters in a fully typed document. Renaming a parameter from `team` to `club` expands `+team` to `+team: club`. Member lookup and cross-file rename are outside this preview. The server returns a versioned `WorkspaceEdit` for a quick fix or rename. Clients should discard edits for older versions.
+In `examples/stream.qw`, follow `add` in `runtime.files.fold_lines` to the function that handles a line. Rename it to `add_amount` and the editor updates both its declaration and its use in `main`. Hover over `create` to see the output requirement. These requests leave the input and output files untouched.
+
+Document symbols list local declarations. The server can rename unambiguous locals, private functions and their parameters in a fully typed document. Renaming a parameter from `team` to `club` expands `+team` to `+team: club`. Member lookup and cross-file rename are outside this preview. The server returns a versioned `WorkspaceEdit` for a quick fix or rename. Clients should discard edits for older versions.
 
 ## Build the editor kit
 

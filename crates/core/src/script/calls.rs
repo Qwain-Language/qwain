@@ -1,23 +1,26 @@
 //! Function frames, contracts, host calls and isolated executable examples.
 use super::*;
 use execute::{truth, Flow};
+use std::io::Read;
 
 impl<'a> Vm<'a> {
     pub(super) fn new(
         program: &'a Script,
         args: &'a [String],
-        host: Option<&'a mut Reader<'a>>,
+        host: Option<&'a mut dyn FileHost>,
     ) -> Self {
         Self {
             program,
             args,
             host,
+            streams: stream::Budget::default(),
+            usage: Usage::default(),
             output: String::new(),
             in_main: false,
             trace: None,
             dependencies: None,
-            steps: 2_000_000,
-            bytes_left: 64 * 1024 * 1024,
+            steps: stream::VM_STEPS,
+            bytes_left: stream::VM_BYTES,
             depth: 0,
             eval_depth: 0,
             line: 1,
@@ -55,18 +58,50 @@ impl<'a> Vm<'a> {
                 self.args.iter().cloned().map(Value::Str).collect(),
             )),
             ("runtime.files.read_lines", [(None, Value::Str(path))]) if permits("files.read") => {
-                let read = self.host.as_mut().ok_or("effect.files.read")?;
-                let text = match read(path) {
-                    Ok(data) => data,
-                    Err(message) => {
-                        return Ok(Value::Variant("Err".into(), vec![Value::Str(message)]))
+                let input = match self.host.as_mut().ok_or("effect.files.read")?.open(path) {
+                    Ok(input) => input,
+                    Err(message) => return Ok(stream::io_error(&message)),
+                };
+                // Check the byte cap before decoding. The lookahead byte can be
+                // the first byte of a valid multibyte character.
+                const INPUT_BYTES: usize = 1 << 20;
+                let mut bytes = Vec::new();
+                if let Err(e) = input.take((INPUT_BYTES + 1) as u64).read_to_end(&mut bytes) {
+                    return Ok(stream::io_error(&e.to_string()));
+                }
+                if bytes.len() > INPUT_BYTES {
+                    return Err("limit.input".into());
+                }
+                let text = match std::str::from_utf8(&bytes) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        let number = bytes[..e.valid_up_to()]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count()
+                            + 1;
+                        return Ok(stream::io_error(&format!("line {number} io.invalid_utf8")));
                     }
                 };
-                if text.len() > 1_048_576 || text.lines().count() > 65_536 {
+                if text.lines().count() > 65_536 {
                     return Err("limit.input".into());
                 }
                 let rows = text.lines().map(|s| Value::Str(s.into())).collect();
                 Ok(Value::Variant("Ok".into(), vec![Value::List(rows)]))
+            }
+            ("runtime.files.create", [(None, Value::Str(name)), (None, Value::Str(text))])
+                if permits("files.create") =>
+            {
+                self.streams.reserve_output(text.len())?;
+                match self
+                    .host
+                    .as_mut()
+                    .ok_or("effect.files.create")?
+                    .create(name, text)
+                {
+                    Ok(()) => Ok(eval::success(Value::Unit)),
+                    Err(e) => Ok(stream::io_error(&e)),
+                }
             }
             ("runtime.out.write", [(None, Value::Str(text))]) if permits("console.write") => {
                 if self.output.len() + text.len() > 1_048_576 {
@@ -120,8 +155,17 @@ impl<'a> Vm<'a> {
                 }
             };
             self.program.ensure(&p.ty, &v)?;
-            env.vars.insert(p.name.clone(), v.clone());
-            fields.push((p.name.clone(), v));
+            if function.is_some() {
+                if self.depth == 1 && self.graph().is_some() {
+                    // A later default can read this parameter while binding.
+                    self.trace_input(&p.name, &v, env);
+                }
+                self.usage.list_bindings += u64::from(matches!(v, Value::List(_)));
+                env.vars.insert(p.name.clone(), v);
+            } else {
+                env.vars.insert(p.name.clone(), v.clone());
+                fields.push((p.name.clone(), v));
+            }
         }
         Ok(fields)
     }
@@ -157,13 +201,18 @@ impl<'a> Vm<'a> {
             ));
         }
         if let Some(params) = self.program.records.get(name) {
-            if let Some(g) = self.graph() {
-                g.construct(params, &args);
+            // Defaults can use earlier fields. Seed their environment with
+            // explicit inputs and capture the complete map only after binding.
+            let traced = self
+                .graph()
+                .is_some_and(|g| g.record_args(params, &args, &mut env));
+            let fields = self.bind(params, args, &mut env, None)?;
+            if traced {
+                if let Some(g) = self.graph() {
+                    g.replace(why::graph::Origin::record(env.origins));
+                }
             }
-            return Ok(Value::Record(
-                name.into(),
-                self.bind(params, args, &mut env, None)?,
-            ));
+            return Ok(Value::Record(name.into(), fields));
         }
         if let Some((_, params)) = self.program.variants.get(name) {
             let fields = self.bind(params, args, &mut env, None)?;
@@ -200,7 +249,7 @@ impl<'a> Vm<'a> {
                 return Err("call.arity".into());
             }
             let p = &f.params[0];
-            for v in &items {
+            for v in items.iter() {
                 self.program.ensure(&p.ty, v)?;
             }
             self.program.check_items(f, items.iter())?;
@@ -210,7 +259,7 @@ impl<'a> Vm<'a> {
             if let Some(graph) = self.graph() {
                 let input = env.origins.get(&p.name).cloned().unwrap_or_default();
                 if f.empty_none {
-                    graph.add_control(input.bits);
+                    graph.add_control(input.sources.clone());
                 }
                 env.origins.insert("first".into(), input);
             }
@@ -230,7 +279,7 @@ impl<'a> Vm<'a> {
             return Err("call.receiver".into());
         }
         if self.depth == 1 && self.graph().is_some() {
-            self.trace_inputs(f, &mut env)?;
+            self.trace_receiver(&mut env);
         }
         let (value, changes) = if f.empty_none && !env.vars.contains_key("first") {
             let none = option_value(None);

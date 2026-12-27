@@ -378,7 +378,9 @@ impl Collector<'_> {
             Ok(())
         };
         emit(raw, offset, root, value, false)?;
-        if let (Expr::Index(_, key), Node::Index(_, key_ir)) = (root, &value.kind) {
+        if let (Expr::Index(_, key), Node::Index(_, key_ir) | Node::LocalIndex(_, key_ir)) =
+            (root, &value.kind)
+        {
             // Recover only the final bracket pair, without confusing a bracket
             // inside a string, a nested list or an earlier chained index.
             let mut depth = 0usize;

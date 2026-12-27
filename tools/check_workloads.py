@@ -1,0 +1,355 @@
+"""Check the execution budgets of a built CLI with generated, deterministic data."""
+import argparse
+import errno
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+# The two loops and their variables stay identical. Only the key changes.
+INDEX = """fn main() -> Result[Unit, IoError] uses [console.write]:
+	var xs: List[int] = []
+	for n in 0..SIZE:
+		xs.push!(n)
+	var total = 0
+	for k in 0..READS:
+		let i = k % (SIZE - 1)
+		let j = i + 1
+		total = total + xs[KEY]
+	return runtime.out.write("{total}\\n")
+"""
+
+STREAM = """fn restore(seed: int, line: str) -> Result[int, IoError]:
+	let n = line -> int else return Err("Bad checkpoint")
+	return Ok(n)
+
+fn advance(state: int, line: str) -> Result[int, IoError]:
+	let fields = split(line, ",") else return Err("Bad row")
+	let sample = fields[0] -> int else return Err("Bad sample")
+	return Ok((state * 31 + sample) % 1000003)
+
+fn main() -> Result[Unit, IoError] uses [files.read, files.create, console.write]:
+	let path = runtime.args.get(0) else "seed.txt"
+	let state = runtime.files.fold_lines(path, 0, restore) else return
+	let first = runtime.files.fold_lines("batch.csv", state, advance) else return
+	let saved = runtime.files.create("epoch.txt", "{first}\\n") else return
+	let second = runtime.files.fold_lines("batch.csv", first, advance) else return
+	return runtime.files.create("model.txt", "{second}\\n")
+"""
+
+
+def run(binary, folder, source, typed, *args, expected=b"", case=""):
+    mode = ["--typed"] if typed else []
+    result = subprocess.run(
+        [binary, "run", source, *mode, *args], cwd=folder, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=dict(os.environ, PATH="")
+    )
+    if result.returncode or result.stdout != expected:
+        reason = result.stderr.decode("utf-8", errors="replace").strip()
+        context = case or " ".join(args)
+        raise SystemExit(f"{source} {'typed' if typed else 'tree'} {context}: exit {result.returncode}, "
+                         f"expected {expected!r}, got {result.stdout[:120]!r} {reason[:300]}")
+
+
+def indices(binary, folder):
+    counts = [(1000, 1500), (1000, 9990)] + [(n, 10000) for n in (250, 500, 1000, 2000)]
+    keys = ["i + 1", "j", "j + 0", "(j)", "0 + 1", "1"]
+    for size, reads in counts:
+        # Sum complete cycles of 1..size-1 and the partial final cycle.
+        cycles, tail = divmod(reads, size - 1)
+        total = cycles * size * (size - 1) // 2 + tail * (tail + 1) // 2
+        for key in keys:
+            expected = reads if key in ("1", "0 + 1") else total
+            code = INDEX.replace("SIZE", str(size)).replace("READS", str(reads)).replace("KEY", key)
+            (folder / "read.qw").write_bytes(code.encode())
+            for typed in (False, True):
+                run(binary, folder, "read.qw", typed, expected=f"{expected}\n".encode(),
+                    case=f"xs[{key}], size {size}, reads {reads}")
+    print(f"Indexing passed for {len(keys) * len(counts)} cases in each interpreter.")
+
+
+def isolation(binary, folder):
+    example = Path(__file__).resolve().parents[1] / "examples/list-values.qw"
+    for mode in ([], ["--typed"]):
+        result = subprocess.check_output([binary, "test", example, *mode], cwd=folder, timeout=30)
+        if result.strip() != b"8/8 examples passed":
+            raise SystemExit(f"Unexpected isolation results for {mode}: {result[:120]!r}")
+    print("All 8 value isolation examples passed in both interpreters.")
+
+
+def snapshots(binary, folder):
+    # Check the result AND the original list after each class of operation.
+    program = """fn first(a: List[int]) -> int:
+	return a[1]
+
+fn pair(a: List[int], b: List[int]) -> int:
+	return a[1] + b[1] - 1
+
+fn identity(a: List[int]) -> List[int]:
+	return a
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	var src: List[int] = []
+	for n in 0..SIZE:
+		src.push!(n)
+	var saved = src
+	var total = 0
+	for k in 0..4096:
+		BODY
+	let a = src[0]
+	let b = src[1]
+	return runtime.out.write("{total} {a} {b}")
+"""
+    cases = {
+        "direct": "total = total + src[1]",
+        "saved": "total = total + saved[1]",
+        "scalar": "let b = src[1]\ntotal = total + b",
+        "letCopy": "let b = src\ntotal = total + b[1]",
+        "varCopy": "var b = src\ntotal = total + b[1]",
+        "chain": "let a = src\nlet b = a\ntotal = total + b[1]",
+        "writeCopy": "var b = src\nb[1] = 2\ntotal = total + b[1] - 1",
+        "writeSaved": "saved[1] = 2\ntotal = total + saved[1] - 1",
+        "pass": "total = total + first(src)",
+        "twoCalls": "total = total + first(src) + first(src) - 1",
+        "twoArgs": "total = total + pair(src, src)",
+        "roundTrip": "let b = identity(src)\ntotal = total + b[1]",
+        "unused": "let b = src\ntotal = total + src[1]",
+    }
+    for size in (256, 512, 1024):
+        for name, body in cases.items():
+            code = program.replace("SIZE", str(size)).replace("BODY", body.replace("\n", "\n\t\t"))
+            (folder / "copy.qw").write_bytes(code.encode())
+            for typed in (False, True):
+                run(binary, folder, "copy.qw", typed, expected=b"4096 0 1", case=f"{name} {size}")
+    print(f"Snapshot checks passed for {3 * len(cases)} cases in each interpreter.")
+
+
+def matrices(binary, folder):
+    program = """fn cell(m: List[List[int]], y: int, x: int) -> int:
+	return m[y][x]
+
+fn column(row: List[int], x: int) -> int:
+	return row[x]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	var m: List[List[int]] = []
+	for r in 0..HEIGHT:
+		var row: List[int] = []
+		for c in 0..WIDTH:
+			row.push!(r * WIDTH + c)
+		m.push!(row)
+	let before = m
+	let i = 0
+	let j = 0
+	let y = 1
+	let x = 1
+	var total = 0
+	WORK
+	let original = before[1][1]
+	return runtime.out.write("{total} {original}")
+"""
+    reads = {"direct": "m[y][x]", "outer": "m[i+1][x]", "inner": "m[y][j+1]",
+             "cached": "cached[x]", "matrixCall": "cell(m, y, x)", "rowCall": "column(m[y], x)"}
+    updates = {
+        "writeBack": "var selected = m[y]\nselected[x] = selected[x] + 1\nm[y] = selected",
+        "writeOnce": "selected[x] = selected[x] + 1",
+        "nested": "m[y][x] = m[y][x] + 1",
+    }
+    shapes = [(32, 32), (128, 32), (32, 128), (8, 512), (512, 8), (40, 36), (10, 41)]
+    for h, w in shapes:
+        for name in [*reads, *updates]:
+            work = {"cached": "let cached = m[y]\n", "writeOnce": "var selected = m[y]\n"}.get(name, "")
+            work += "for k in 0..4096:\n\t"
+            if name in reads:
+                work += "total = total + " + reads[name]
+                expected = (w + 1) * 4096
+            else:
+                work += updates[name].replace("\n", "\n\t")
+                if name == "writeOnce":
+                    work += "\nm[y] = selected"
+                work += "\ntotal = m[y][x]"
+                expected = w + 1 + 4096
+            code = program.replace("HEIGHT", str(h)).replace("WIDTH", str(w))
+            (folder / "matrix.qw").write_bytes(code.replace("WORK", work.replace("\n", "\n\t")).encode())
+            for typed in (False, True):
+                run(binary, folder, "matrix.qw", typed, expected=f"{expected} {w + 1}".encode(),
+                    case=f"{name} {h}x{w}")
+    print(f"Matrix checks passed for {len(shapes) * (len(reads) + len(updates))} cases in each interpreter.")
+
+
+def matrix_writes(binary, folder):
+    # All rows start by sharing the same list. Only the first write should
+    # detach a row. A copy at the end of one iteration dies before the next.
+    template = """fn main() -> Result[Unit, IoError] uses [console.write]:
+	var row: List[int] = []
+	for c in 0..128:
+		row.push!(c)
+	var grid: List[List[int]] = []
+	for r in 0..128:
+		grid.push!(row)
+	let before = grid
+	for i in 0..12000:
+		grid[64][63] = grid[64][63] + 1
+		COPY
+	let answer = grid[64][63]
+	let old = before[64][63]
+	let neighbor = grid[65][63]
+	return runtime.out.write("{answer} {old} {neighbor}")
+"""
+    for copy in ("", "let copy = grid"):
+        (folder / "writes.qw").write_bytes(template.replace("COPY", copy).encode())
+        for mode in ([], ["--typed"]):
+            result = subprocess.run(
+                [binary, "run", "writes.qw", *mode, "--budget"], cwd=folder, timeout=30,
+                env=dict(os.environ, PATH=""), capture_output=True, stdin=subprocess.DEVNULL,
+            )
+            if result.returncode or result.stdout != b"12063 63 63":
+                raise SystemExit(f"Wrong matrix update ({mode}, {copy!r}): {result!r}")
+            budget = json.loads(result.stderr)
+            # Leave room for page size changes without permitting a copy per write.
+            if (budget["schema"] != "qwain.budget.v1" or not 0 < budget["detach_bytes"] <= 65536
+                    or budget["detach_bytes"] > budget["main_bytes"] or budget["rows"] != 0):
+                raise SystemExit(f"Unexpected matrix copy charges ({mode}, {copy!r}): {budget}")
+    print("12,000 point updates preserved the snapshot and adjacent row with bounded copies.")
+
+
+def cumulative_budget(binary, folder):
+    # Repeatedly reading one large string exhausts cumulative charges even
+    # though only a handful of strings are live. Retaining 16 copies fits.
+    start = """fn main() -> Result[Unit, IoError] uses [console.write]:
+	var text = "x"
+	for k in 0..19:
+		text = text + text
+"""
+    hold = start + """	var rows: List[str] = []
+	for i in 0..16:
+		rows.push!(text)
+	if rows[15] != text:
+		return Err("Lost value")
+	return runtime.out.write("ok")
+"""
+    repeat = start + """	for i in 0..160:
+		let copy = text
+	return runtime.out.write("unexpected")
+"""
+    (folder / "hold.qw").write_bytes(hold.encode())
+    (folder / "repeat.qw").write_bytes(repeat.encode())
+    for typed in (False, True):
+        run(binary, folder, "hold.qw", typed, expected=b"ok")
+        mode = ["--typed"] if typed else []
+        result = subprocess.run(
+            [binary, "run", "repeat.qw", *mode, "--budget"], cwd=folder, timeout=30,
+            stdin=subprocess.DEVNULL, capture_output=True, env=dict(os.environ, PATH="")
+        )
+        if result.returncode != 2 or result.stdout or b"limit.memory" not in result.stderr:
+            raise SystemExit(f"Expected limit.memory for {mode}, got {result.stderr[:300]!r}")
+        report = json.loads(result.stderr.splitlines()[0])
+        if report["schema"] != "qwain.budget.v1" or not 63 * 2**20 <= report["main_bytes"] <= 64 * 2**20:
+            raise SystemExit(f"Unexpected operation charges for {mode}: {report}")
+    print("Both interpreters preserved the cumulative value limit and reported charges on failure.")
+
+
+def checkpoints(binary, folder):
+    # Exceed the whole-file read limit. Every row changes the next result.
+    samples = [i % 97 for i in range(8192)]
+    (folder / "batch.csv").write_bytes(b"".join(
+        str(n).encode() + b"," + b"x" * 128 + b"\r\n" for n in samples
+    ))
+    (folder / "train.qw").write_bytes(STREAM.encode())
+    (folder / "seed.txt").write_bytes(b"42\n")
+    state = 42
+    expected = []
+    for _ in range(3):
+        for sample in samples:
+            state = (state * 31 + sample) % 1_000_003
+        expected.append(f"{state}\n".encode())
+
+    for typed in (False, True):
+        start = "typed" if typed else "tree"
+        for offset, (out, seed) in enumerate([(start, "seed.txt"), (start + "-resume", start + "/epoch.txt")]):
+            run(binary, folder, "train.qw", typed, "--allow-read", "batch.csv",
+                "--allow-read", seed, "--out", out, "--", seed)
+            for i, name in enumerate(("epoch.txt", "model.txt")):
+                if (folder / out / name).read_bytes() != expected[offset + i]:
+                    raise SystemExit(f"Incorrect checkpoint in {out}/{name}")
+    print("Streaming and checkpoint resume passed in both interpreters.")
+
+
+def short_writes(binary, folder):
+    if not sys.platform.startswith("linux"):
+        return
+    # Cap only the child process. The filesystem itself has ample free space.
+    # A 16-byte partial write must never appear under the requested name.
+    launcher = """import os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+    header = "fn main() -> Result[Unit, IoError] uses [files.create]:\n"
+    first = '\tlet saved = runtime.files.create("first.txt", "42") else return\n'
+    last = '\treturn runtime.files.create("last.txt", "abcdefghijklmnopqrstuvwxyz")\n'
+    for mode in ([], ["--typed"]):
+        for earlier in ("", first):
+            (folder / "short.qw").write_bytes((header + earlier + last).encode())
+            dest = folder / f"short-{len(mode)}-{int(bool(earlier))}"
+            p = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", launcher, binary, "run", "short.qw",
+                 *mode, "--out", dest], cwd=folder, stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+            )
+            if p.returncode != 1 or p.stdout or f"os error {errno.EFBIG}".encode() not in p.stderr:
+                raise SystemExit(f"Expected a file size error, got {p.returncode} {p.stderr[:250]!r}")
+            if earlier:
+                if list(dest.iterdir()) != [dest / "first.txt"] or (dest / "first.txt").read_bytes() != b"42":
+                    raise SystemExit("A short write changed a completed checkpoint or left a partial file")
+            elif dest.exists():
+                raise SystemExit("A short first write left an output directory")
+    print("Short writes preserved complete checkpoints in both interpreters.")
+
+
+def why(binary, folder):
+    # Exercise the editor's complete trace on a long but bounded example.
+    request = b"""@3
+fn add(xs: List[int]) -> int:
+	examples:
+		[0, 1, 2, 3] => 4095
+	var total = 0
+	for k in 0..2048:
+		let i = k % 3
+		total = total + xs[i + 1]
+	return total
+"""
+    report = json.loads(subprocess.check_output(
+        [binary, "ide", "views"], cwd=folder, input=request, timeout=30, env=dict(os.environ, PATH="")
+    ))
+    if (report["status"] != "passed" or report["actual"] != 4095 or report["truncated"]
+            or not 128 < report["recorded"] == len(report["steps"])):
+        raise SystemExit("Incorrect or incomplete long Why trace")
+    print(f"Why explained the computed index in {report['recorded']} events.")
+
+
+def verify_workloads(binary):
+    binary = Path(binary).resolve()
+    if os.name == "nt" and not binary.suffix:
+        binary = binary.with_suffix(".exe")
+    if not binary.is_file():
+        raise SystemExit(f"Missing Qwain CLI: {binary}")
+    with TemporaryDirectory(prefix="qwain workloads ") as tmp:
+        isolation(binary, Path(tmp))
+        indices(binary, Path(tmp))
+        cumulative_budget(binary, Path(tmp))
+        snapshots(binary, Path(tmp))
+        matrices(binary, Path(tmp))
+        matrix_writes(binary, Path(tmp))
+        checkpoints(binary, Path(tmp))
+        short_writes(binary, Path(tmp))
+        why(binary, Path(tmp))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    verify_workloads(parser.parse_args().binary)

@@ -46,13 +46,13 @@ fn empty_skips_the_body_and_first_does_not_consume_the_item() {
     same(
         source,
         "total",
-        vec![List(vec![])],
+        vec![List(vec![].into())],
         Variant("None".into(), vec![]),
     );
     same(
         source,
         "total",
-        vec![List(vec![Int(2), Int(3)])],
+        vec![List(vec![Int(2), Int(3)].into())],
         Variant("Some".into(), vec![Int(10)]),
     );
     reject(
@@ -73,13 +73,13 @@ fn span(xs: List[int]) -> Option[int]:
     same(
         src,
         "span",
-        vec![List(vec![])],
+        vec![List(vec![].into())],
         Variant("None".into(), vec![]),
     );
     same(
         src,
         "span",
-        vec![List(vec![Int(8), Int(-2), Int(3)])],
+        vec![List(vec![Int(8), Int(-2), Int(3)].into())],
         Variant("Some".into(), vec![Int(10)]),
     );
 }
@@ -127,13 +127,13 @@ fn public_entry_points_check_untrusted_records_and_one_type_per_call() {
     both_reject(
         PODIUM,
         "champion",
-        vec![List(vec![team(101)])],
+        vec![List(vec![team(101)].into())],
         "type.expected Team",
     );
     both_reject(
         PODIUM,
         "champion",
-        vec![List(vec![team(99), player.clone()])],
+        vec![List(vec![team(99), player.clone()].into())],
         "type.generic_mismatch",
     );
     both_reject(
@@ -145,9 +145,59 @@ fn public_entry_points_check_untrusted_records_and_one_type_per_call() {
     both_reject(
         PODIUM,
         "champion",
-        vec![List(vec![Int(9)])],
+        vec![List(vec![Int(9)].into())],
         "contract.required",
     );
+}
+
+#[test]
+fn computed_list_keys_cost_the_same_list_reads_as_named_keys() {
+    let xs = List((0..1000).map(Int).collect());
+    for read in [
+        "total = total + xs[i + 1]",
+        "let j = i + 1\n\t\t\ttotal = total + xs[j]",
+        "total = total + xs[next(i)]",
+        "total = total + xs[(i * 2 + 2) // 2]",
+    ] {
+        let source = format!("fn next(i: int) -> int:\n\treturn i + 1\n\n\
+            fn sum(xs: List[int]) -> int:\n\tvar total = 0\n\tfor k in 0..10:\n\t\tfor i in 0..999:\n\t\t\t{read}\n\treturn total");
+        same(&source, "sum", vec![xs.clone()], Int(4_995_000));
+    }
+}
+
+#[test]
+fn an_index_that_mutates_the_list_runs_once_after_the_snapshot() {
+    let source = "fn first(ignored: Unit) -> int:
+    return 0
+
+fn read() -> int:
+    var xs = [3, 5]
+    let before = xs[first(xs.insert!(0, 7))]
+    return before * 100 + xs[0] * 10 + xs[1]";
+    same(source, "read", vec![], Int(373));
+    both_reject(
+        "fn read(xs: List[int]) -> int:\n\treturn xs[0 + 1]",
+        "read",
+        vec![List(vec![Int(2)].into())],
+        "bounds.index",
+    );
+}
+
+#[test]
+fn list_copies_and_nested_writes_are_isolated() {
+    let s = Script::parse(include_str!("../../../examples/list-values.qw")).unwrap();
+    for rows in [s.test().unwrap(), s.test_typed_all().unwrap()] {
+        assert_eq!(rows.len(), 8);
+        assert!(rows.iter().all(|row| row.passed()));
+    }
+    let src = "fn f(i: int, j: int) -> int:
+    var m: List[List[int in 0..5]] = [[1, 2], [3, 4]]
+    m[i][j] = 9
+    return m[1][1]";
+    both_reject(src, "f", vec![Int(0), Int(0)], "type.expected");
+    both_reject(src, "f", vec![Int(2), Int(0)], "bounds.index");
+    both_reject(src, "f", vec![Int(1), Int(2)], "bounds.index");
+    reject(&src.replace("var m:", "let m:"), "edit.immutable m");
 }
 
 #[test]
@@ -160,12 +210,12 @@ fn zero_and_last_tick_do_not_read_past_the_end() {
 \telse:
 \t\treturn i
 \treturn -1";
-    same(src, "read", vec![List(vec![]), Int(0)], Int(0));
-    same(src, "read", vec![List(vec![Int(1)]), Int(1)], Int(1));
+    same(src, "read", vec![List(vec![].into()), Int(0)], Int(0));
+    same(src, "read", vec![List(vec![Int(1)].into()), Int(1)], Int(1));
     both_reject(
         src,
         "read",
-        vec![List(vec![]), Int(-1)],
+        vec![List(vec![].into()), Int(-1)],
         "type.expected int in 0..",
     );
 }
@@ -221,7 +271,7 @@ fn pattern_copies_use_the_same_memory_budget() {
     both_reject(
         src,
         "f",
-        vec![List(vec![Str("a".repeat(10_000))])],
+        vec![List(vec![Str("a".repeat(10_000))].into())],
         "limit.memory",
     );
 }

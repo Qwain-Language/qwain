@@ -269,6 +269,37 @@ impl Script {
         }
     }
 
+    // The existing prefix was checked on store. Preserve the alias and depth
+    // checks of accepts when validating a single changed item or matrix cell.
+    pub(super) fn ensure_list_element(
+        &self,
+        declared: &str,
+        item: &Value,
+        levels: usize,
+    ) -> Result<()> {
+        let mut ty = declared;
+        let mut depth = 0;
+        for _ in 0..levels {
+            while let Some(alias) = self.aliases.get(ty) {
+                ty = alias;
+                depth += 1;
+            }
+            if ty == "T" {
+                return Ok(());
+            }
+            let Some(inner) = ty.strip_prefix("List[").and_then(|t| t.strip_suffix(']')) else {
+                return Err(format!("type.expected {declared}"));
+            };
+            // Declarations have already passed validate_type, including arity.
+            ty = inner.trim();
+            depth += 1;
+        }
+        if self.accepts(ty, item, depth) {
+            return Ok(());
+        }
+        Err(format!("type.expected {declared}"))
+    }
+
     fn accepts(&self, ty: &str, value: &Value, depth: usize) -> bool {
         if depth > 48 {
             return false;
@@ -285,6 +316,8 @@ impl Script {
                 ("Tuple", types, Value::Tuple(v)) => {
                     types.len() == v.len() && types.iter().zip(v).all(|(t, x)| fits(t, x))
                 }
+                ("List", ["int"], Value::List(v)) if depth < 48 => v.integers(),
+                ("List", ["List[int]"], Value::List(v)) if depth < 47 => v.matrix(),
                 ("List", [t], Value::List(v)) => v.iter().all(|x| fits(t, x)),
                 ("Dict", ["str", t], Value::Dict(v)) => v.iter().all(|(_, x)| fits(t, x)),
                 ("Result", [ok, err], Value::Variant(tag, v)) => match (tag.as_str(), v.as_slice())

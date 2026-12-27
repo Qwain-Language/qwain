@@ -241,7 +241,7 @@ fn function(header: &str, line: usize, mut body: &[Line], standard: bool) -> Res
             .ok_or("syntax.uses")?;
         let mut effects = vec![];
         for effect in split(actions, ",") {
-            if !matches!(effect, "files.read" | "console.write") {
+            if !matches!(effect, "files.read" | "files.create" | "console.write") {
                 return Err(format!("effect.unknown {effect}"));
             }
             effects.push(effect.into());

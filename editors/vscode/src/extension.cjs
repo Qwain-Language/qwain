@@ -53,11 +53,10 @@ function activate(context) {
     const problems = new Set(state.problems);
     if (state.runProblem) problems.add(state.runProblem);
     const items = [...problems].map(message => {
-      const match = /^(\d+):? (.+)$/.exec(message);
-      const raw = match?.[2] || message;
-      const d = diagnostic(state.doc, Number(match?.[1] || 1), core.explainError(raw), raw);
-      if (state.addition && raw.startsWith('call.add_required ')) d.range = asRange(state.addition.range);
-      if (d.message !== raw) d.code = raw.split(' ')[0];
+      const problem = core.diagnostic(message);
+      const d = diagnostic(state.doc, problem.line, problem.message, problem.raw);
+      if (state.addition && problem.code === 'call.add_required') d.range = asRange(state.addition.range);
+      if (d.message !== problem.raw) d.code = problem.code;
       return d;
     });
     for (const [line, failure] of state.results) {
@@ -67,7 +66,7 @@ function activate(context) {
     lenses.fire();
   }
   async function inspect(state) {
-    if (!state.current()) return;
+    if (!workspace.isTrusted || !state.current()) return;
     try {
       const index = state.group ? await core.inspectProject(cli(), state.group, key(state.doc), state.controller.signal) :
         await core.request(cli(), state.source, 'inspect', undefined, state.controller.signal);
@@ -147,10 +146,18 @@ function activate(context) {
     }
     lenses.fire();
   }
-  function refresh(doc) {
+  function refresh(doc, opened = false) {
     if (core.projectPath(entry, key(doc))) return restart();
     const folder = folderFor(doc.uri);
-    if (inFolder(folder, doc.uri) && (folders.has(key(folder)) || tracked(folder))) rebuild(folder);
+    const active = folder && folders.get(key(folder));
+    // A closed manifest module is already in the snapshot. Opening the
+    // same text adds a buffer without invalidating the caller's recording.
+    const member = opened && active?.members.get(key(doc));
+    if (member && workspace.isTrusted && !active.buffers.has(member.uri) && doc.getText() === member.text) {
+      active.buffers.set(member.uri, member);
+      return schedule(doc, active);
+    }
+    if (inFolder(folder, doc.uri) && (active || tracked(folder))) rebuild(folder);
     else schedule(doc);
   }
   function changed(uri) {
@@ -166,7 +173,7 @@ function activate(context) {
   const watcher = workspace.createFileSystemWatcher('**/{qwain.toml,*.qw,*.qwain}');
   subs.push(watcher, watcher.onDidCreate(changed), watcher.onDidDelete(changed), watcher.onDidChange(changed),
     workspace.onDidChangeWorkspaceFolders(() => restart()),
-    workspace.onDidOpenTextDocument(doc => { if (eligible(doc)) refresh(doc); }),
+    workspace.onDidOpenTextDocument(doc => { if (eligible(doc)) refresh(doc, true); }),
     workspace.onDidChangeTextDocument(e => { if (eligible(e.document) && e.contentChanges.length) refresh(e.document); }),
     workspace.onDidCloseTextDocument(doc => {
       if (doc.uri.scheme === 'qwain-preview') forget(previews.get(key(doc)));
@@ -243,11 +250,11 @@ function activate(context) {
   subs.push(languages.registerHoverProvider(selector, {
     provideHover(doc, pos) {
       const state = states.get(key(doc));
-      if (!state?.current()) return;
+      if (!state?.current() || !workspace.isTrusted) return;
       const index = state.index;
       const origin = core.originAt(index, state.source, doc.offsetAt(pos));
       if (origin) return new vscode.Hover(new vscode.MarkdownString().appendCodeblock(origin.label, 'text'), asRange(origin.range));
-      const info = core.projectHover(index, state.source, pos);
+      const info = core.symbolHover(index, core.symbolAt(index, state.source, pos));
       if (info) return new vscode.Hover(new vscode.MarkdownString().appendCodeblock(info.label, 'qwain'), asRange(info.range));
       const range = doc.getWordRangeAtPosition(pos);
       if (!range || !index) return;
@@ -384,10 +391,9 @@ function activate(context) {
     const report = compare ? await run('compare', [first, second]) : await run('views', first);
     const reports = compare ? [report.left, report.right] : [report];
     const steps = reports.flatMap(r => r.steps);
-    const trials = why.trials(report);
+    const { html, page, trials } = why.render(report, state.index?.project?.modules);
     const answers = new Map();
     let running = false;
-    const html = why.render(report, state.index?.project?.modules);
     panel?.view.dispose();
     const title = compare ? 'Why? · Compare · ' : 'Why? · ';
     const view = window.createWebviewPanel('qwain.why', title + reports[0].function,
@@ -398,7 +404,12 @@ function activate(context) {
       if (panel?.view === view) panel = undefined;
     });
     view.webview.onDidReceiveMessage(async i => {
-      if (!workspace.isTrusted || !state.current() || panel?.view !== view) return;
+      if (!current(state) || panel?.view !== view) return;
+      if (i?.page) {
+        const reply = page(i.page);
+        if (reply) await view.webview.postMessage(reply);
+        return;
+      }
       if (i === 'compare') return commands.executeCommand('qwain.compare', state.doc.uri, state.version, first);
       if (Number.isSafeInteger(i?.trial)) {
         const trial = i.trial;
@@ -412,15 +423,15 @@ function activate(context) {
           }
           result = answers.get(trial);
         } catch (e) {
-          result = e.message;
+          result = core.commandError(e.message);
         } finally { running = false; }
-        if (workspace.isTrusted && state.current() && panel?.view === view) {
+        if (current(state) && panel?.view === view) {
           await view.webview.postMessage({ trial, result });
         }
         return;
       }
       if (!Number.isSafeInteger(i)) return;
-      if (i === -1 && !compare && !state.group && report.status === 'failed') {
+      if (i === -1 && !compare && !state.index?.project && report.status === 'failed') {
         return commands.executeCommand('qwain.fix', state.doc.uri, state.version);
       }
       const step = steps[i];
@@ -435,12 +446,15 @@ function activate(context) {
     const member = state.group?.members.get(uri);
     if (uri !== key(state.doc) && !member) return;
     const target = states.get(uri)?.doc || await workspace.openTextDocument(Uri.parse(uri));
-    if (!workspace.isTrusted || target.getText() !== (member?.text ?? state.source) ||
+    if (!current(state) || target.isClosed || target.getText() !== (member?.text ?? state.source) ||
         line < 1 || line > target.lineCount) return;
     await window.showTextDocument(target, { viewColumn, selection: target.lineAt(line - 1).range });
   }
+  function current(state) {
+    return workspace.isTrusted && state.current() && states.get(key(state.doc)) === state;
+  }
   function assertCurrent(state) {
-    if (!workspace.isTrusted || !state.current() || states.get(key(state.doc)) !== state) throw new Error(core.stale);
+    if (!current(state)) throw new Error(core.stale);
   }
   function register(name, fn) {
     subs.push(commands.registerCommand('qwain.' + name, async (...args) => {
@@ -448,7 +462,8 @@ function activate(context) {
         if (!workspace.isTrusted) throw new Error('Qwain commands require a trusted workspace.');
         return await fn(...args);
       } catch (e) {
-        if (e.name !== 'AbortError') void window.showErrorMessage('Qwain · ' + e.message);
+        if (e.name === 'AbortError') return;
+        void window.showErrorMessage('Qwain · ' + core.commandError(e.message));
       }
     }));
   }

@@ -7,6 +7,366 @@ const HOLD: &str = "Stock(free: 10, held: 2).reserve!(3)";
 const REFUSED: &str = "Stock(free: 10, held: 2).reserve!(11)";
 
 #[test]
+fn list_and_matrix_writes_retain_the_decision_that_caused_them() {
+    for (initial, write, read) in [
+        ("[[0, 0]]", "m[0][i] = v", "m[0][i]"),
+        ("[0, 0]", "m[i] = v", "m[i]"),
+        ("[0]", "m.push!(v)", "m.get(i) else 0"),
+    ] {
+        let src = format!(
+            "fn choose(i: int, v: int, yes: bool) -> int:\n\tvar m = {initial}\n\tif yes:\n\t\t{write}\n\tlet answer = {read}\n\treturn answer\n"
+        );
+        let code = Script::parse(&src).unwrap();
+        let pair = code
+            .why_compare_views("choose(1,7,true)", "choose(1,7,false)", None)
+            .unwrap();
+        let (yes, no) = pair.decision.unwrap();
+        assert_eq!(pair.left.actual, Value::Int(7));
+        assert_eq!(pair.right.actual, Value::Int(0));
+        assert_eq!(pair.left.steps[yes - 1].value, Some(Value::Bool(true)));
+        assert_eq!(pair.right.steps[no - 1].value, Some(Value::Bool(false)));
+        let steps = pair.left.slice(Some("m")).unwrap();
+        let step = steps.last().unwrap();
+        assert_eq!(step.action, WhyAction::Update("m".into()));
+        assert!(step.node.as_ref().unwrap().control.contains(&yes));
+        assert!(steps
+            .iter()
+            .any(|s| s.action == WhyAction::Input("v".into())));
+        check_edges(&pair.left, None);
+    }
+}
+
+#[test]
+fn edit_traces_the_lookup_on_both_paths_and_preserves_a_shadowed_local() {
+    let code = Script::parse(concat!(
+        "fn change(i: int, value: int) -> int:\n",
+        "\tvar grid = [[0]]\n\tlet row = 99\n",
+        "\tedit grid[i] as row:\n\t\trow[0] = value\n",
+        "\telse:\n\t\treturn -1\n\treturn grid[0][0]\n",
+        "fn early(i: int, x: int) -> int:\n",
+        "\tvar m = [42]\n\tlet a = x\n",
+        "\tedit m[i] as a:\n\t\treturn a\n\telse:\n\t\treturn -1\n",
+    ))
+    .unwrap();
+    let pair = code
+        .why_compare_views("change(0,7)", "change(1,7)", None)
+        .unwrap();
+    let (found, missed) = pair.decision.unwrap();
+    for (r, id, answer) in [(&pair.left, found, 7), (&pair.right, missed, -1)] {
+        assert_eq!(r.actual, Value::Int(answer));
+        assert_eq!(r.steps[id - 1].action, WhyAction::Edit("row".into()));
+        assert!(r
+            .slice(None)
+            .unwrap()
+            .iter()
+            .any(|s| s.action == WhyAction::Input("i".into())));
+        check_edges(r, None);
+    }
+    let update = pair.left.slice(Some("grid")).unwrap();
+    assert_eq!(update.last().unwrap().line, 4);
+    assert!(update.iter().all(|s| s.value != Some(Value::Int(99))));
+    let early = code.why_view("early(0,17)").unwrap();
+    let alias = early.slice(Some("a")).unwrap();
+    assert_eq!(alias.last().unwrap().value, Some(Value::Int(42)));
+    assert!(alias.iter().all(|s| s.value != Some(Value::Int(17))));
+}
+
+#[test]
+fn record_writes_replace_just_the_changed_field_producer() {
+    let code = Script::parse(concat!(
+        "type Pair:\n\tleft: int\n\tright: int\n",
+        "fn assign(x: int, y: int) -> int:\n\tvar p = Pair(x, y)\n",
+        "\tp.left = 7\n\tlet other = p.right\n\treturn p.left\n",
+    ))
+    .unwrap();
+    let r = code.why_view("assign(10,20)").unwrap();
+    let changed = r.slice(None).unwrap();
+    assert_eq!(r.actual, Value::Int(7));
+    assert!(changed
+        .iter()
+        .any(|s| s.action == WhyAction::Assign("p.left".into())));
+    assert!(!changed
+        .iter()
+        .any(|s| matches!(s.action, WhyAction::Input(_))));
+    let other = r.slice(Some("other")).unwrap();
+    assert!(other
+        .iter()
+        .any(|s| s.action == WhyAction::Input("y".into())));
+    assert!(!other
+        .iter()
+        .any(|s| s.action == WhyAction::Input("x".into())));
+    check_edges(&r, None);
+}
+
+#[test]
+fn record_initializers_keep_only_the_selected_field_dependencies() {
+    for init in [
+        "let p = Pair(n, y, 0)",
+        "let p: Pair\n\t\tleft: n\n\t\tright: y\n\t\tz: 0",
+        "let p = Pair(right: y, left: n)",
+        "let p = Outer(Pair(n, y), 2).inner",
+        "let base = Pair(n, y)\n\tlet p = Pair(..base)",
+        "let base = Pair(n, y)\n\tlet p = Pair(..base, left: 3)",
+        "let base = Pair(n, y)\n\tlet p: Pair\n\t\t..base\n\t\tleft: 3",
+    ] {
+        let src = format!(
+            "type Pair:\n\tleft: int\n\tright: int\n\tz: int = 0\n\
+             type Outer:\n\tinner: Pair\n\tcount: int\n\
+             fn choose(flag: bool, y: int) -> int:\n\tlet n = if flag: 1 else: 2\n\
+             \t{init}\n\tvar q = p\n\tq.left = 7\n\treturn q.right\n"
+        );
+        let code = Script::parse(&src).unwrap();
+        let pair = code
+            .why_compare_views("choose(true,4)", "choose(false,9)", None)
+            .unwrap();
+        assert_eq!(pair.decision, None, "{init}");
+        for (report, answer) in [(&pair.left, 4), (&pair.right, 9)] {
+            assert_eq!(report.actual, Value::Int(answer));
+            let inputs: Vec<_> = report
+                .slice(None)
+                .unwrap()
+                .into_iter()
+                .filter_map(|s| match &s.action {
+                    WhyAction::Input(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(inputs, ["y"]);
+            check_edges(report, None);
+        }
+    }
+}
+
+#[test]
+fn omitted_record_parameters_trace_earlier_inputs_before_evaluating_defaults() {
+    let src = r#"type Pair:
+    left: int
+    right: int = left + 1
+
+fn choose(flag: bool, y: int, p: Pair = Pair(y)) -> int:
+    return p.right"#;
+    for (default, left, right) in [("Pair(y)", 5, 10), ("Pair(if flag: 1 else: 2, y)", 4, 9)] {
+        let code = Script::parse(&src.replace("Pair(y)", default)).unwrap();
+        let pair = code
+            .why_compare_views("choose(true,4)", "choose(false,9)", None)
+            .unwrap();
+        assert_eq!(pair.decision, None);
+        for (report, expected) in [(&pair.left, left), (&pair.right, right)] {
+            assert_eq!(report.actual, Value::Int(expected));
+            let slice = report.slice(None).unwrap();
+            assert!(slice
+                .iter()
+                .any(|s| s.action == WhyAction::Input("y".into())));
+            assert!(!slice
+                .iter()
+                .any(|s| s.action == WhyAction::Input("flag".into())));
+            check_edges(report, None);
+        }
+    }
+}
+
+#[test]
+fn selecting_a_record_keeps_the_guard_and_only_the_read_field() {
+    let src = r#"type Pair:
+    left: int
+    right: int
+fn choose(flag: bool, y: int) -> int:
+    let n = if flag: 1 else: 2
+    let p = if y > 0: Pair(n, y) else: Pair(2, 0)
+    return p.right"#;
+    let compare = |src: &str| {
+        Script::parse(src)
+            .unwrap()
+            .why_compare_views("choose(true,4)", "choose(false,9)", None)
+            .unwrap()
+    };
+    let pair = compare(src);
+    assert_eq!(pair.decision, None);
+    for report in [&pair.left, &pair.right] {
+        let slice = report.slice(None).unwrap();
+        assert!(slice
+            .iter()
+            .any(|s| s.action == WhyAction::Select && s.line == 6));
+        assert!(slice.iter().all(|s| s.line != 5));
+        assert!(!slice
+            .iter()
+            .any(|s| s.action == WhyAction::Input("flag".into())));
+    }
+    let pair = compare(&src.replace("y > 0", "flag"));
+    let (a, b) = pair.decision.unwrap();
+    assert_eq!(pair.left.steps[a - 1].line, 6);
+    assert_eq!(pair.right.steps[b - 1].line, 6);
+    for (report, answer) in [(&pair.left, 4), (&pair.right, 0)] {
+        assert_eq!(report.actual, Value::Int(answer));
+        let slice = report.slice(None).unwrap();
+        assert!(slice
+            .iter()
+            .any(|s| s.action == WhyAction::Input("flag".into())));
+        assert_eq!(
+            slice
+                .iter()
+                .any(|s| s.action == WhyAction::Input("y".into())),
+            answer == 4
+        );
+        check_edges(report, None);
+    }
+}
+
+#[test]
+fn a_record_from_an_if_block_keeps_the_branch_without_its_sibling_input() {
+    let src = r#"type Pair:
+    left: int
+    right: int
+fn choose(flag: bool, y: int) -> int:
+    let p: Pair
+        if flag:
+            Pair(0, y)
+        else:
+            Pair(y, 0)
+    return p.right"#;
+    let code = Script::parse(src).unwrap();
+    let pair = code
+        .why_compare_views("choose(true,4)", "choose(false,9)", None)
+        .unwrap();
+    let (a, b) = pair.decision.unwrap();
+    for (report, branch, expected) in [(&pair.left, a, 4), (&pair.right, b, 0)] {
+        assert_eq!(report.steps[branch - 1].line, 6);
+        assert_eq!(report.actual, Value::Int(expected));
+        let slice = report.slice(None).unwrap();
+        assert!(slice
+            .iter()
+            .any(|s| s.action == WhyAction::Input("flag".into())));
+        assert_eq!(
+            slice
+                .iter()
+                .any(|s| s.action == WhyAction::Input("y".into())),
+            expected == 4
+        );
+        check_edges(report, None);
+    }
+}
+
+#[test]
+fn nested_field_reads_retain_the_branch_and_the_default_input() {
+    let src = r#"type Pair:
+    left: int
+    right: int = left + 1
+
+type Outer:
+    pair: Pair
+
+fn build(flag: bool, y: int) -> Outer:
+    if flag:
+        return Outer(Pair(y))
+    else:
+        return Outer(Pair(0))
+
+fn choose(flag: bool, y: int) -> int:
+    let record = build(flag, y)
+    let copy = Outer(..record)
+    return copy.pair.right"#;
+    let code = Script::parse(src).unwrap();
+    let pair = code
+        .why_compare_views("choose(true,4)", "choose(false,9)", None)
+        .unwrap();
+    let (a, b) = pair.decision.unwrap();
+    for (report, branch, expected, reads_y) in
+        [(&pair.left, a, 5, true), (&pair.right, b, 1, false)]
+    {
+        assert_eq!(report.actual, Value::Int(expected));
+        assert_eq!(report.steps[branch - 1].action, WhyAction::Branch);
+        let selected = report.slice(None).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .any(|s| s.action == WhyAction::Input("y".into())),
+            reads_y
+        );
+        check_edges(report, None);
+    }
+}
+
+#[test]
+fn folded_assignments_pay_the_same_name_budget_as_plain_ones() {
+    let f = "f".repeat(100);
+    let x = "x".repeat(100);
+    for expression in ["i", "i + 1"] {
+        // 5,240 iterations leave room for a 75-byte name at exactly 1 MiB.
+        for length in [75, 76] {
+            let z = "z".repeat(length);
+            let src = format!(
+                "fn {f}(n: int) -> int:\n\tvar {x} = 0\n\tlet {z} = 0\n\tfor i in 0..n:\n\t\t{x} = {expression}\n\treturn {x}\n"
+            );
+            let r = Script::parse(&src)
+                .unwrap()
+                .why_view(&format!("{f}(5240)"))
+                .unwrap();
+            assert_eq!(r.truncated, length > 75);
+            if r.truncated {
+                assert_eq!(r.views(None).unwrap_err(), "why.incomplete_trace");
+            } else {
+                check_edges(&r, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn views_retain_long_loops_and_fail_closed_on_overflow() {
+    let code = Script::parse(
+        "fn total(n: int) -> int:\n\texamples:\n\t\t4200 => 4200\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\treturn x\n",
+    ).unwrap();
+    for r in [
+        code.why_selection("@3").unwrap(),
+        code.why_view("total(4200)").unwrap(),
+    ] {
+        assert_eq!(r.actual, Value::Int(4200));
+        assert!(!r.truncated && !r.failed());
+        let view = r.views(None).unwrap();
+        assert_eq!(view.roots, [r.steps.len()]);
+        assert!(view.selected.len() > 4200);
+        assert_eq!(r.views(Some("#4000")).unwrap().roots, [4000]);
+        check_edges(&r, None);
+    }
+    let r = code.why_view("total(9000)").unwrap();
+    assert_eq!(r.actual, Value::Int(9000));
+    assert!(r.truncated);
+    assert_eq!(r.views(None).unwrap_err(), "why.incomplete_trace");
+    assert_eq!(
+        code.why_compare_views("total(1)", "total(9000)", None)
+            .unwrap_err(),
+        "why.incomplete_trace"
+    );
+}
+
+#[test]
+fn comparisons_align_late_iterations_by_occurrence() {
+    let code = Script::parse(
+        "fn find(key: int) -> int:\n\tfor i in 0..400:\n\t\tif i == key:\n\t\t\treturn i\n\treturn -1\n",
+    ).unwrap();
+    let pair = code
+        .why_compare_views("find(330)", "find(350)", None)
+        .unwrap();
+    let (a, b) = pair.decision.unwrap();
+    assert!(a > 128 && b > 128);
+    assert_eq!(pair.left.steps[a - 1].value, Some(Value::Bool(true)));
+    assert_eq!(pair.right.steps[b - 1].value, Some(Value::Bool(false)));
+    assert_eq!(
+        pair.left.steps[a - 1].operation.as_ref().unwrap().left,
+        Some(Value::Int(330))
+    );
+    assert_eq!(
+        pair.right.steps[b - 1].operation.as_ref().unwrap().left,
+        Some(Value::Int(330))
+    );
+    // Each prior failed early return guards the remaining iterations.
+    // This dense path hits the edge budget well before the event budget.
+    let dense = code.why_view("find(390)").unwrap();
+    assert!(dense.steps.len() < 400 && dense.truncated);
+    assert_eq!(dense.views(None).unwrap_err(), "why.incomplete_trace");
+}
+
+#[test]
 fn views_keep_independent_decisions_and_original_ids_even_with_a_focus() {
     let report = Script::parse(CHECKOUT)
         .unwrap()

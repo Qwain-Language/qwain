@@ -2,8 +2,9 @@
 //! the import statement. A local name is linked only if it resolves to
 //! one typed slot and an identifiable declaration in this function.
 use super::super::Script;
-use super::records::{tokens, SourceTokens, Token};
+use super::records::{arguments, tokens, SourceTokens, Token};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 pub struct Reference {
     pub offset: usize,
@@ -49,6 +50,44 @@ fn interpolations(t: Token, mut visit: impl FnMut(&str, usize)) {
             );
         }
         body = after;
+    }
+}
+
+// A reducer names a function even when a local has the same spelling.
+// Reuse the balanced argument splitter for multiline calls and nested seeds.
+fn reducers(ts: &[Token]) -> BTreeSet<usize> {
+    let mut offsets = BTreeSet::new();
+    for (i, head) in ts.windows(6).enumerate() {
+        if head
+            .iter()
+            .map(|t| t.text)
+            .eq(["runtime", ".", "files", ".", "fold_lines", "("])
+        {
+            if let Some(args) = arguments(&ts[i + head.len()..]) {
+                if let [_, _, [step]] = args.as_slice() {
+                    offsets.insert(step.offset);
+                }
+            }
+        }
+    }
+    offsets
+}
+
+// Restrict declarations to the pattern. The source of a zip, the key
+// of an edit and the right side of a binding all refer to existing names.
+fn binding_tokens(ts: &[Token]) -> Range<usize> {
+    match ts.first().map(|t| t.text) {
+        Some("let" | "var") => {
+            1..ts
+                .iter()
+                .position(|t| matches!(t.text, ":" | "="))
+                .unwrap_or(1)
+        }
+        Some("for") => 1..ts.iter().position(|t| t.text == "in").unwrap_or(1),
+        Some("edit") if ts.len() >= 4 && ts[ts.len() - 3].text == "as" => {
+            ts.len() - 2..ts.len() - 1
+        }
+        _ => 0..0,
     }
 }
 
@@ -116,6 +155,7 @@ impl Script {
             let Some(f) = headers.get(&owner) else {
                 continue;
             };
+            let bindings = binding_tokens(ts);
             for (i, &t) in ts.iter().enumerate() {
                 if !unique.contains(t.text) {
                     continue;
@@ -123,7 +163,7 @@ impl Script {
                 let param = row.no == owner
                     && ts.get(i + 1).is_some_and(|t| t.text == ":")
                     && f.params.iter().any(|p| p.name == t.text);
-                let local = i == 1 && matches!(ts[0].text, "let" | "var" | "for");
+                let local = bindings.contains(&i);
                 if !(param || local) || locals.contains_key(&(owner, t.text)) {
                     continue;
                 }
@@ -144,6 +184,7 @@ impl Script {
             }
             let ts = &groups[&row.no];
             let at = |i| ts.get(i).map_or("", |t: &Token| t.text);
+            let reducers = reducers(ts);
             for (i, &t) in ts.iter().enumerate() {
                 if declarations.contains(&t.offset) {
                     continue;
@@ -168,7 +209,7 @@ impl Script {
                 if prev == "." && !short {
                     continue;
                 }
-                if next == "(" || prev == "each" {
+                if next == "(" || prev == "each" || reducers.contains(&t.offset) {
                     if let Some(&j) = globals.get(t.text) {
                         symbols[j].references.push(Reference {
                             offset: t.offset,
@@ -177,7 +218,7 @@ impl Script {
                     }
                     continue;
                 }
-                let colon = next == ":" && matches!(prev, "" | "+" | "," | "(");
+                let colon = next == ":" && i + 2 < ts.len() && matches!(prev, "" | "+" | "," | "(");
                 let form = if short {
                     if prev == "+" {
                         "add"

@@ -30,14 +30,14 @@ function range(line, start, end) {
   return { start: { line, character: start }, end: { line, character: end } };
 }
 function publish(doc, messages) {
-  const diagnostics = messages.map(raw => {
-    const m = /^(?:(\d+):? )?(.+)$/s.exec(raw);
-    const line = Math.max(0, Math.min(Number(m[1] || 1) - 1, doc.lines.length - 1));
+  const diagnostics = messages.map(message => {
+    const problem = core.diagnostic(message);
+    const line = Math.max(0, Math.min(problem.line - 1, doc.lines.length - 1));
     const text = doc.lines[line];
-    const field = m[2].startsWith('call.add_required ') && doc.addition;
-    return { source: 'Qwain', severity: 1, code: m[2].split(' ')[0],
-      range: field ? field.range : range(line, ...(core.fieldRange(m[2], text) || [text.length - text.trimStart().length, text.length])),
-      message: core.explainError(m[2]) };
+    const field = problem.code === 'call.add_required' && doc.addition;
+    return { source: 'Qwain', severity: 1, code: problem.code,
+      range: field ? field.range : range(line, ...(core.fieldRange(problem.raw, text) || [text.length - text.trimStart().length, text.length])),
+      message: problem.message };
   });
   send({ method: 'textDocument/publishDiagnostics', params: { uri: doc.uri, version: doc.version, diagnostics } });
 }
@@ -154,10 +154,12 @@ async function lookup(doc, index, params, method) {
   const line = doc.lines[pos.line];
   if (!line || pos.character < 0 || pos.character >= line.length) return null;
   if (method === 'textDocument/hover') {
-    const offset = doc.text.split('\n', pos.line).reduce((n, row) => n + row.length + 1, pos.character);
-    const origin = core.originAt(index, doc.text, offset);
-    if (origin) return { contents: { kind: 'plaintext', value: origin.label }, range: origin.range };
-    const info = core.projectHover(index, doc.text, pos);
+    if (index.origins?.length) {
+      const offset = doc.text.split('\n', pos.line).reduce((n, row) => n + row.length + 1, pos.character);
+      const origin = core.originAt(index, doc.text, offset);
+      if (origin) return { contents: { kind: 'plaintext', value: origin.label }, range: origin.range };
+    }
+    const info = core.symbolHover(index, hit);
     if (info) return { contents: { kind: 'plaintext', value: info.label }, range: info.range };
   }
   for (const match of line.matchAll(/[A-Za-z_][A-Za-z0-9_]*/g)) {

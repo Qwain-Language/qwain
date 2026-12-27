@@ -177,6 +177,16 @@ impl Lower<'_> {
     }
 
     pub(super) fn write(&mut self, base: &Expr, key: &Expr, value: &Expr) -> Result<Action> {
+        if let Expr::Index(matrix, row) = base {
+            let slot = self.variable(matrix, true)?;
+            let item = self.slots[slot].ty.element()?.element()?;
+            return Ok(Action::WriteCell(
+                slot,
+                self.expr_as(row, &Type::Int)?,
+                self.expr_as(key, &Type::Int)?,
+                self.expr_as(value, &item)?,
+            ));
+        }
         let slot = self.variable(base, true)?;
         let (key, ty) = self.index(&self.slots[slot].ty.clone(), key)?;
         Ok(Action::Write(slot, key, self.expr_as(value, &ty)?))

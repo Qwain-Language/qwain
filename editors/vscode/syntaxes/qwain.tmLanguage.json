@@ -5,6 +5,7 @@
     { "include": "#comments" },
     { "include": "#strings" },
     { "include": "#declarations" },
+    { "include": "#effects" },
     { "include": "#sigils" },
     { "include": "#keywords" },
     { "include": "#values" },
@@ -82,6 +83,34 @@
         },
         { "match": "\\b(?:pub|override|distinct)\\b", "name": "storage.modifier.qwain" },
         { "match": "\\b(?:let|var|const)\\b", "name": "storage.type.variable.qwain" }
+      ]
+    },
+    "effects": {
+      "patterns": [
+        {
+          "begin": "\\b(uses)\\s*(\\[)",
+          "beginCaptures": {
+            "1": { "name": "keyword.control.qwain" },
+            "2": { "name": "punctuation.section.brackets.qwain" }
+          },
+          "end": "\\]|$",
+          "endCaptures": { "0": { "name": "punctuation.section.brackets.qwain" } },
+          "patterns": [
+            { "include": "#comments" },
+            { "match": "\\b(?:files\\.(?:read|create)|console\\.write)\\b", "name": "support.constant.effect.qwain" },
+            { "match": ",", "name": "punctuation.separator.qwain" }
+          ]
+        },
+        {
+          "match": "(?<!\\.)\\b(runtime)(\\.)(files)(\\.)(fold_lines|read_lines|create)(?=\\s*\\()",
+          "captures": {
+            "1": { "name": "variable.language.qwain" },
+            "2": { "name": "punctuation.accessor.qwain" },
+            "3": { "name": "variable.other.property.qwain" },
+            "4": { "name": "punctuation.accessor.qwain" },
+            "5": { "name": "support.function.qwain" }
+          }
+        }
       ]
     },
     "sigils": {

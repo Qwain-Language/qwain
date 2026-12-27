@@ -71,6 +71,10 @@ impl Display for TypedExpr {
                 }
                 out.write_str(")")
             }
+            FoldLines(path, seed, step) => {
+                write!(out, "runtime.files.fold_lines({path}, {seed}, {step})")
+            }
+            Push(slot, arg) => write!(out, "%{slot}.push!({arg})"),
             Tuple(xs) | Text(xs) | Runtime(_, xs) | ListMethod(_, _, xs) => {
                 match &self.kind {
                     Text(_) => out.write_str("text(")?,
@@ -173,6 +177,7 @@ impl Display for TypedExpr {
                 out.write_str("]")
             }
             Sort(xs) => write!(out, "sort({xs})"),
+            LocalIndex(slot, i) => write!(out, "%{slot}[{i}]"),
             Index(xs, i) => write!(out, "{xs}[{i}]"),
             Negate(x) => write!(out, "(-{x})"),
             Not(x) => write!(out, "(not {x})"),
@@ -263,6 +268,7 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
             }
             Action::Store(slot, value) => writeln!(out, "%{slot} = {value}")?,
             Action::Write(i, k, v) => writeln!(out, "%{i}[{k}] = {v}")?,
+            Action::WriteCell(i, y, x, v) => writeln!(out, "%{i}[{y}][{x}] = {v}")?,
             Action::Eval(e) => writeln!(out, "{e}")?,
             Action::Edit(i, key, local, yes, no) => {
                 writeln!(out, "edit %{i}[{key}] as %{local}")?;

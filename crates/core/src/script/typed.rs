@@ -57,6 +57,7 @@ pub enum Action {
     Switch(TypedExpr, Vec<Arm<Vec<Instruction>>>),
     Store(usize, TypedExpr),
     Write(usize, TypedExpr, TypedExpr),
+    WriteCell(usize, TypedExpr, TypedExpr, TypedExpr),
     Edit(usize, TypedExpr, usize, Vec<Instruction>, Vec<Instruction>),
     Guard(Vec<usize>, Option<usize>, TypedExpr, Recovery),
     Unpack(Vec<usize>, TypedExpr),
@@ -127,8 +128,10 @@ pub enum Node {
     Sequence(Vec<Instruction>, Box<TypedExpr>),
     Collect(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>),
     ListMethod(usize, String, Vec<TypedExpr>),
+    Push(usize, Box<TypedExpr>),
     Spread(String, Box<TypedExpr>, Vec<(usize, TypedExpr)>),
     Runtime(&'static str, Vec<TypedExpr>),
+    FoldLines(Box<TypedExpr>, Box<TypedExpr>, String),
     Constant(Value),
     Load(usize),
     List(Vec<TypedExpr>),
@@ -153,6 +156,8 @@ pub enum Node {
     Each(String, Box<TypedExpr>),
     TryEach(String, Box<TypedExpr>),
     Sort(Box<TypedExpr>),
+    /// The key cannot mutate this local list during evaluation.
+    LocalIndex(usize, Box<TypedExpr>),
     Index(Box<TypedExpr>, Box<TypedExpr>),
     Negate(Box<TypedExpr>),
     Not(Box<TypedExpr>),
@@ -679,10 +684,13 @@ impl<'a> Lower<'a> {
                 let ty = self.annotation(declared)?;
                 if let [Statement {
                     kind: Stmt::While(spec),
-                    ..
+                    line,
                 }] = body.as_slice()
                 {
-                    return Ok((self.while_loop(spec, Some((name, declared, ty)))?, false));
+                    return Ok((
+                        self.while_loop(spec, Some((name, declared, ty, *line)))?,
+                        false,
+                    ));
                 }
                 let init = match body.as_slice() {
                     [Statement {
@@ -722,12 +730,13 @@ impl<'a> Lower<'a> {
             Stmt::Assign(Expr::Index(base, key), value) => self.write(base, key, value)?,
             Stmt::Edit(Expr::Index(base, key), name, body, missing) => {
                 let slot = self.variable(base, true)?;
-                let Type::Dict(item) = self.slots[slot].ty.clone() else {
-                    return Err("type.expected_dict".into());
+                let (index, item) = match &self.slots[slot].ty {
+                    Type::Dict(item) => (Type::Str, *item.clone()),
+                    list => (Type::Int, list.element()?),
                 };
-                let key = self.expr_as(key, &Type::Str)?;
+                let key = self.expr_as(key, &index)?;
                 self.scopes.push(BTreeMap::new());
-                let local = self.bind(name, *item, None, true)?;
+                let local = self.bind(name, item, None, true)?;
                 let (body, a) = self.block(body)?;
                 self.scopes.pop();
                 let (missing, b) = self.nested(missing)?;
@@ -775,14 +784,14 @@ impl<'a> Lower<'a> {
     fn while_loop(
         &mut self,
         spec: &super::While,
-        binding: Option<(&str, &str, Type)>,
+        binding: Option<(&str, &str, Type, usize)>,
     ) -> Result<Action> {
         let limit = spec
             .limit
             .as_ref()
             .map(|e| self.expr_as(e, &Type::Int))
             .transpose()?;
-        let test = self.expr(&spec.test)?;
+        let mut test = self.expr(&spec.test)?;
         self.scopes.push(BTreeMap::new());
         let pattern = spec
             .pattern
@@ -794,12 +803,15 @@ impl<'a> Lower<'a> {
         }
         let outer = std::mem::replace(
             &mut self.break_type,
-            binding.as_ref().map(|(_, _, ty)| ty.clone()),
+            binding.as_ref().map(|(_, _, ty, _)| ty.clone()),
         );
         let (body, _) = self.block(&spec.body)?;
         self.break_type = outer;
         self.scopes.pop();
-        let (destination, otherwise) = if let Some((name, declared, ty)) = binding {
+        let (destination, otherwise) = if let Some((name, declared, ty, line)) = binding {
+            // The instruction belongs to the binding. Keep the loop's own
+            // source location for its header, limit and repeated tests.
+            test.line = Some(line);
             let init = self.initializer(&spec.otherwise, ty.clone())?;
             let slot = self.bind(name, ty, Some(declared), false)?;
             (
@@ -1022,8 +1034,8 @@ impl<'a> Lower<'a> {
                     )
                 }
                 (Expr::Name(name), args) => self.call(name, args, expected)?,
-                (Expr::Field(base, method), [Arg::Pos(arg)]) if matches!(&**base,Expr::Field(root,service) if matches!(&**root,Expr::Name(n) if n=="runtime") && service!="args") => {
-                    self.runtime(base, method, arg)?
+                (Expr::Field(base, method), args) if matches!(&**base,Expr::Field(root,service) if matches!(&**root,Expr::Name(n) if n=="runtime") && service!="args") => {
+                    self.runtime(base, method, args)?
                 }
                 (Expr::Field(base, method), [Arg::Pos(key)]) if method == "get" => {
                     let base = self.expr(base)?;
@@ -1050,7 +1062,16 @@ impl<'a> Lower<'a> {
             Expr::Index(list, index) => {
                 let list = self.expr(list)?;
                 let (key, ty) = self.index(&list.ty, index)?;
-                (ty, Node::Index(Box::new(list), Box::new(key)))
+                let node = match list.kind {
+                    Node::Load(slot)
+                        if matches!(key.ty, Type::Int | Type::Range)
+                            && super::eval::stable_argument(index) =>
+                    {
+                        Node::LocalIndex(slot, Box::new(key))
+                    }
+                    _ => Node::Index(Box::new(list), Box::new(key)),
+                };
+                (ty, node)
             }
             Expr::Unary(op, inner) if op == "-" => (Int, Node::Negate(self.checked(inner, Int)?)),
             Expr::Unary(op, inner) if op == "not" => (Bool, Node::Not(self.checked(inner, Bool)?)),
@@ -1256,14 +1277,14 @@ mod tests {
         let plan = script.typed("f").unwrap();
         assert_eq!(plan.callees().next().unwrap().name(), "count");
         assert_eq!(
-            plan.call(vec![Value::List(vec![])]).unwrap(),
+            plan.call(vec![Value::List(vec![].into())]).unwrap(),
             Value::Int(999)
         );
         let s = Script::parse("import std.stats.count\nfn main() -> Unit:\n\treturn ()").unwrap();
         assert_eq!(
             s.typed("count")
                 .unwrap()
-                .call(vec![Value::List(vec![])])
+                .call(vec![Value::List(vec![].into())])
                 .unwrap(),
             Value::Int(0)
         );

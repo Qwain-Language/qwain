@@ -16,7 +16,7 @@ Only `current` relies on the default. Let's follow that call from the rule back 
 
 ## Open a project folder
 
-Start in `examples/league` from the [preview.6 download](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6) or the repository. The [manifest](../examples/league/qwain.toml) names two programs that share the same rules.
+Start in `examples/league` from the [preview.7 download](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) or the repository. The [manifest](../examples/league/qwain.toml) names two programs that share the same rules.
 
 ```toml
 [project]
@@ -89,9 +89,9 @@ The session keeps the previous snapshot and a bounded record of successful check
 
 ## Follow it in an editor
 
-In VS Code, open `examples/league` as a trusted folder and [select the matching CLI](../editors/vscode/README.md#connect-the-cli). Open just `main.qw`. Follow `current` to its definition, then `qualifies`. On `qualifies` choose **Qwain: Show Project Impact** and **Change default for passing**. Select a row to visit that declaration. To see the effect without saving, edit the threshold and run the first example in `invitation`. Why lets you follow the result back to the rule.
+In VS Code, open `examples/league` as a trusted folder and [select the matching CLI](https://github.com/Qwain-Language/qwain/blob/main/editors/vscode/README.md#connect-the-cli). Open just `main.qw`. Follow `current` to its definition, then `qualifies`. On `qualifies` choose **Qwain: Show Project Impact** and **Change default for passing**. Select a row to visit that declaration. To see the effect without saving, edit the threshold and run the first example in `invitation`. Why lets you follow the result back to the rule.
 
-Choose **Qwain: Run Project Examples** twice to see how many examples ran again. After a failure, pick a file and line to open the example. Choose **Qwain: Select Project Entry…** to switch to `history`. For [other editors](../editors/lsp/README.md#follow-project-imports), start the LSP server with `--project` and an absolute directory. Both integrations overlay unsaved Qwain buffers on the sources listed in the saved manifest. Close a buffer to use the file on disk again. Without a manifest you can still group open buffers manually.
+Choose **Qwain: Run Project Examples** twice to see how many examples ran again. After a failure, pick a file and line to open the example. Choose **Qwain: Select Project Entry…** to switch to `history`. For [other editors](https://github.com/Qwain-Language/qwain/blob/main/editors/lsp/README.md#follow-project-imports), start the LSP server with `--project` and an absolute directory. Both integrations overlay unsaved Qwain buffers on the sources listed in the saved manifest. Close a buffer to use the file on disk again. Without a manifest you can still group open buffers manually.
 
 ## Decide what an agent sees
 

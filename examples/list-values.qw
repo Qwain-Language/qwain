@@ -1,0 +1,74 @@
+## A saved list keeps its original values after a write and an append.
+fn saved(xs: List[int]) -> List[int]:
+	examples:
+		[1, 2] => [1, 2, 9, 2, 3]
+	var a = xs
+	let before = a
+	a[0] = 9
+	a.push!(3)
+	return [before[0], before[1], a[0], a[1], a[2]]
+
+fn change(left: List[int], right: List[int]) -> List[int]:
+	var row = left
+	row[0] = 9
+	return [row[0], right[0]]
+
+fn twice(xs: List[int]) -> List[int]:
+	examples:
+		[1] => [9, 1]
+	return change(xs, xs)
+
+fn repeated(row: List[int]) -> List[List[int]]:
+	examples:
+		[1, 2] => [[1, 8], [1, 2], [1, 2]]
+	var m = [row, row]
+	let before = m
+	m[0][1] = 8
+	return [m[0], m[1], before[0]]
+
+fn update(i: int) -> List[List[int]]:
+	examples:
+		1 => [[1, 2], [7, 4]]
+		2 => [[1, 2], [3, 4]]
+	var m = [[1, 2], [3, 4]]
+	edit m[i] as row:
+		row[0] = 7
+	else:
+		return m
+	return m
+
+fn slice(xs: List[int]) -> List[int]:
+	examples:
+		[2, 3, 4] => [2, 9, 4]
+	var middle = xs[0..2]
+	middle[0] = 9
+	return [xs[0], middle[0], xs[2]]
+
+fn labels(xs: List[int]) -> List[int]:
+	examples:
+		[1] => [1, 8]
+	var groups: Dict[str, List[int]] = {}
+	groups["a"] = xs
+	let before = groups
+	edit groups["a"] as row:
+		row[0] = 8
+	else:
+		return []
+	return [before["a"][0], groups["a"][0]]
+
+type Bag:
+	items: List[int]
+
+fn Bag.replace!(value: int) -> int:
+	var items = self.items
+	items[0] = value
+	return items[0]
+		items: items
+
+fn bag(xs: List[int]) -> List[int]:
+	examples:
+		[1] => [1, 9, 9]
+	let original = Bag(xs)
+	var copy = original
+	let n = copy.replace!(9)
+	return [original.items[0], copy.items[0], n]

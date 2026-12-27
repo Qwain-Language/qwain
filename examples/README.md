@@ -1,9 +1,11 @@
 # Qwain examples
 
-Run these examples from the root of the preview.6 archive or the repository with `qwain` on your PATH.
+Start in the root of the preview.7 archive or the repository with `qwain` on your PATH.
 
 | Program | Try changing one rule |
 | --- | --- |
+| [A file of payments](stream.qw) | Change the second number in [amounts.txt](amounts.txt) to `two`. [Run it again](../docs/quickstart.md#read-one-line-at-a-time) and see which line stops the fold. |
+| [A saved matrix](list-values.qw) | In `repeated`, change the first row and predict the two other rows. Check all eight examples with `qwain test examples/list-values.qw --typed`. |
 | [Picking a winner](podium.qw) | Change `>=` to `>` in `better`. Which participant wins a tie? |
 | [A search with a budget](countdown.qw) | For `[75, 42, 95]`, compare one attempt with two. The first score uses an attempt even though the loop skips it. |
 
@@ -20,7 +22,7 @@ The league raises its passing score. [This year's invitation](league/main.qw) de
 
 The [call graph analyzer](impact/main.qw) is written in Qwain. Try it on its own source. If you change [`graph.routes`](impact/graph.qw), which functions should you review?
 
-Start at the repository root with `qwain` on your PATH. A Rust helper writes direct calls to `self.txt`. Qwain follows them backwards. Use a fresh filename for each run.
+This exercise needs the [source repository](https://github.com/Qwain-Language/qwain) and Cargo. From its root, use the Rust helper to write direct calls to `self.txt`. Qwain follows them backwards. Use a fresh filename for each run.
 
 ```sh
 cd examples/impact

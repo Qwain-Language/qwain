@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -117,8 +119,7 @@ fn follows_only_the_supplied_modules() {
 
 #[test]
 fn review_is_explicit_and_never_overwrites_a_candidate() {
-    let dir = std::env::temp_dir().join(format!("qwain-why-test-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = common::temp_dir("why-test");
     let original = fs::read_to_string(BOUNDARY).unwrap();
     fs::write(dir.join("main.qwain"), &original).unwrap();
     let review = |answer: &str, status: i32| {
@@ -204,8 +205,7 @@ fn reserve_method_is_private_and_shows_field_origin_or_reason_for_retention() {
 }
 #[test]
 fn graph_output_retains_synthetic_state_but_escapes_control_characters() {
-    let root = std::env::temp_dir().join(format!("qwain-report-{}", std::process::id()));
-    fs::create_dir(&root).unwrap();
+    let root = common::temp_dir("report");
     let file = root.join("sample.qw");
     fs::write(&file,"type Item:\n\tn: int\n\tlabel: str\n\nfn Item.set!(n: int) -> int:\n\treturn n\n\t\tn: n\n").unwrap();
     let query = r#"Item(n: 1, label: "sample\nlabel").set!(2)"#;

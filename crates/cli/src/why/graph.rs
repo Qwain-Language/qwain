@@ -76,14 +76,21 @@ pub(crate) fn views_json(report: &Explanation, focus: Option<&str>, view: &str) 
             join(&views.layers, |row| ids(row))
         ));
     }
-    let steps = report.steps.iter().enumerate().filter_map(|(i, s)| {
-        let visible = match view {
-            "summary" => views.roots.contains(&(i + 1)) || views.decisions.contains(&(i + 1)),
-            "layers" => views.layers.iter().any(|row| row.contains(&(i + 1))),
-            _ => true,
-        };
-        visible.then_some(s)
-    });
+    let mut visible = vec![view == "trace"; report.steps.len() + 1];
+    if view == "summary" {
+        for &id in views.roots.iter().chain(&views.decisions) {
+            visible[id] = true;
+        }
+    } else if view == "layers" {
+        for &id in views.layers.iter().flatten() {
+            visible[id] = true;
+        }
+    }
+    let steps = report
+        .steps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| visible[i + 1].then_some(s));
     Ok(encode(
         report,
         focus,
@@ -142,7 +149,9 @@ fn show_view(report: &Explanation, focus: Option<&str>, view: &str) -> Result<()
     match view {
         "summary" => {
             for id in &views.selected {
-                if views.decisions.contains(id) || views.roots.contains(id) {
+                if views.decisions.binary_search(id).is_ok()
+                    || views.roots.binary_search(id).is_ok()
+                {
                     print_step(step(id));
                 }
             }
@@ -158,6 +167,7 @@ fn show_view(report: &Explanation, focus: Option<&str>, view: &str) -> Result<()
                             WhyAction::Input(k)
                             | WhyAction::Bind(k)
                             | WhyAction::Assign(k)
+                            | WhyAction::Update(k)
                             | WhyAction::Write(k) => k.clone(),
                             WhyAction::After(field) => format!("after.{}", field.name),
                             WhyAction::Return => "result".into(),
@@ -182,7 +192,7 @@ fn show_view(report: &Explanation, focus: Option<&str>, view: &str) -> Result<()
             for (i, s) in report.steps.iter().enumerate() {
                 print!(
                     "{}",
-                    if views.selected.contains(&(i + 1)) {
+                    if views.selected.binary_search(&(i + 1)).is_ok() {
                         "* "
                     } else {
                         "  "
@@ -328,15 +338,17 @@ pub(super) fn run(file: &str, query: &str, mut options: &[String], machine: bool
         return Err(USAGE.into());
     }
     if let Some(right) = other {
-        return compare(
-            program.why_compare(query, right, focus)?,
-            focus,
-            machine,
-            view,
-        );
+        let pair = if view.is_some() {
+            program.why_compare_views(query, right, focus)?
+        } else {
+            program.why_compare(query, right, focus)?
+        };
+        return compare(pair, focus, machine, view);
     }
     let extended = graph || focus.is_some() || view.is_some();
-    let report = if extended {
+    let report = if view.is_some() {
+        program.why_view(query)
+    } else if extended {
         program.why_graph(query)
     } else {
         program.why(query)

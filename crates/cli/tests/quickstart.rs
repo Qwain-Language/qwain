@@ -1,20 +1,15 @@
+mod common;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct Scratch(PathBuf);
 
 impl Scratch {
     fn new() -> Self {
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "qwain-start-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&dir).unwrap();
+        let dir = common::temp_dir("quickstart");
         Self(dir)
     }
 }
@@ -105,6 +100,17 @@ fn help_and_version_work_without_a_project() {
         assert!(summary.contains("qwain demo"));
     }
     let why = invoke(root, &["help", "why"], "", 0);
+    let run = invoke(root, &["help", "run"], "", 0);
+    assert_eq!(run, invoke(root, &["run", "--help"], "", 0));
+    for hint in [
+        "--budget",
+        "stderr",
+        "hard links",
+        "--allow-read",
+        "test --typed",
+    ] {
+        assert!(run.contains(hint), "missing {hint} in {run}");
+    }
     assert_eq!(why, invoke(root, &["why", "--help"], "", 0));
     assert!(why.contains("qwain why [FILE]"));
     assert!(!why.contains("qwain demo"));
@@ -303,7 +309,7 @@ fn installer_is_idempotent_and_refuses_to_replace_other_files() {
             .unwrap()
     };
     // A similarly named VSIX in the current folder cannot be installed.
-    fs::write(root.join("qwain-vscode-0.6.0.vsix"), b"other").unwrap();
+    fs::write(root.join("qwain-vscode-0.7.0.vsix"), b"other").unwrap();
     for invalid in [&["--vscode"], &["--no-path"], &["--force"]] {
         assert!(!run(invalid).status.success());
         assert!(!profile.exists());

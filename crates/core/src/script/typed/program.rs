@@ -72,19 +72,40 @@ impl Lower<'_> {
         &mut self,
         base: &Expr,
         method: &str,
-        arg: &Expr,
+        args: &[Arg],
     ) -> Result<(Type, Node)> {
         let Expr::Field(_, service) = base else {
             return Err("effect.runtime_scope".into());
         };
-        let (name, output) = match (service.as_str(), method) {
-            ("files", "read_lines") => ("runtime.files.read_lines", Type::Str.list()?),
-            ("out", "write") => ("runtime.out.write", Type::Unit),
+        let (name, output) = match (service.as_str(), method, args) {
+            (
+                "files",
+                "fold_lines",
+                [Arg::Pos(path), Arg::Pos(seed), Arg::Pos(Expr::Name(step))],
+            ) => {
+                let f = self.script.reducer(step)?;
+                let state = Type::declared(self.script, &f.params[0].ty)?;
+                let path = self.checked(path, Type::Str)?;
+                let seed = self.checked(seed, state)?;
+                self.dependency(step, &f.params, 0..2);
+                return Ok((
+                    Type::declared(self.script, &f.result)?,
+                    Node::FoldLines(path, seed, step.clone()),
+                ));
+            }
+            ("files", "read_lines", [_]) => ("runtime.files.read_lines", Type::Str.list()?),
+            ("files", "create", [_, _]) => ("runtime.files.create", Type::Unit),
+            ("out", "write", [_]) => ("runtime.out.write", Type::Unit),
             _ => return Err("effect.runtime_scope".into()),
         };
         Ok((
             Type::Result(Box::new(output), Box::new(Type::Str)),
-            Node::Runtime(name, vec![self.expr_as(arg, &Type::Str)?]),
+            Node::Runtime(
+                name,
+                args.iter()
+                    .map(|arg| self.expr_as(arg.value(), &Type::Str))
+                    .collect::<Result<_>>()?,
+            ),
         ))
     }
 
@@ -136,6 +157,9 @@ impl Lower<'_> {
     ) -> Result<(Type, Node)> {
         let item = self.slots[slot].ty.element()?;
         let parts = match (method, args) {
+            ("push!", [Arg::Pos(v)]) if eval::stable_argument(v) => {
+                return Ok((Type::Unit, Node::Push(slot, self.checked(v, item)?)));
+            }
             ("push!", [Arg::Pos(v)]) => vec![self.expr_as(v, &item)?],
             ("insert!", [Arg::Pos(index), Arg::Pos(v)]) => {
                 vec![self.expr_as(index, &Type::Int)?, self.expr_as(v, &item)?]

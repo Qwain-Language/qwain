@@ -1,8 +1,9 @@
 //! Host for the script interpreter. Paths from a program are never used
 //! directly to open files. Only an argument supplied by the user can be read.
 use super::manifest;
-use qwain_core::script::{Script, MAX_MODULE_FILES};
-use std::io::{Read, Write};
+use qwain_core::script::{FileHost, Script, Usage, MAX_MODULE_FILES};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -163,45 +164,54 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
         typed = true;
         options = &options[1..];
     }
-    let (permit, args) = match options {
-        [flag, path, rest @ ..] if flag == "--allow-read" => {
-            let args = match rest {
-                [separator, args @ ..] if separator == "--" => args,
-                _ => rest,
-            };
-            (Some(path), args)
+    let mut host = Files::default();
+    while let [flag, rest @ ..] = options {
+        match flag.as_str() {
+            "--budget" if !host.report => {
+                host.report = true;
+                options = rest;
+            }
+            "--" => {
+                options = rest;
+                break;
+            }
+            "--allow-read" | "--out" => {
+                let [path, tail @ ..] = rest else {
+                    return Err(super::USAGE.into());
+                };
+                if path.is_empty() || path.starts_with("--") {
+                    return Err(super::USAGE.into());
+                }
+                if flag == "--allow-read" {
+                    host.permits.push(path);
+                } else {
+                    if host.out.is_some() {
+                        return Err(super::USAGE.into());
+                    }
+                    let dir = Path::new(path);
+                    // A dangling link also occupies the requested directory name.
+                    match fs::symlink_metadata(dir) {
+                        Ok(_) => return Err("output.exists".into()),
+                        Err(e) if e.kind() == ErrorKind::NotFound => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                    host.out = Some(dir);
+                }
+                options = tail;
+            }
+            _ if flag.starts_with("--") => return Err(super::USAGE.into()),
+            _ => {
+                if !use_manifest && host.permits.is_empty() && host.out.is_none() {
+                    host.permits.push(flag);
+                }
+                break;
+            }
         }
-        [flag] if flag == "--allow-read" => return Err(super::USAGE.into()),
-        [flag, rest @ ..] if flag == "--" => (None, rest),
-        [flag, ..] if flag.starts_with("--") => return Err(super::USAGE.into()),
-        _ if use_manifest => (None, options),
-        _ => (options.first(), options),
-    };
-    let reader = |requested: &str| {
-        let path = permit
-            .filter(|p| p.as_str() == requested)
-            .ok_or("effect.read_denied")?;
-        let mut data = String::new();
-        if !std::fs::metadata(path)
-            .map_err(|e| e.to_string())?
-            .is_file()
-        {
-            return Err("io.not_file".into());
-        }
-        let input = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        if !input.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("io.not_file".into());
-        }
-        input
-            .take(1_048_577)
-            .read_to_string(&mut data)
-            .map_err(|e| e.to_string())?;
-        Ok(data)
-    };
+    }
     let result = if typed {
-        program.run_typed(args, reader)
+        program.run_typed_with_host(options, host)
     } else {
-        program.run(args, reader)
+        program.run_with_host(options, host)
     };
     match result {
         Ok(out) => {
@@ -214,4 +224,186 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
         }
         Err(e) => Err(format!("{file}:{e}").into()),
     }
+}
+
+#[derive(Default)]
+struct Files<'a> {
+    report: bool,
+    permits: Vec<&'a String>,
+    out: Option<&'a Path>,
+    output_dir: Option<File>,
+}
+
+impl FileHost for Files<'_> {
+    fn report_usage(&mut self, u: Usage) {
+        if self.report {
+            eprintln!(
+                r#"{{"schema":"qwain.budget.v1","main_bytes":{},"row_bytes":{},"rows":{},"steps":{},"shared_read_bytes":{},"list_bindings":{},"detach_bytes":{},"shared_return_bytes":{}}}"#,
+                u.main_bytes,
+                u.row_bytes,
+                u.rows,
+                u.steps,
+                u.shared_read_bytes,
+                u.list_bindings,
+                u.detach_bytes,
+                u.shared_return_bytes
+            );
+        }
+    }
+
+    fn open(&mut self, requested: &str) -> std::result::Result<Box<dyn BufRead>, String> {
+        let path = self
+            .permits
+            .iter()
+            .find(|p| p.as_str() == requested)
+            .ok_or("effect.read_denied")?;
+        if !fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+            return Err("io.not_file".into());
+        }
+        let input = File::open(path).map_err(|e| e.to_string())?;
+        if !input.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("io.not_file".into());
+        }
+        Ok(Box::new(BufReader::new(input)))
+    }
+
+    fn create(&mut self, name: &str, text: &str) -> std::result::Result<(), String> {
+        let dir = self.out.ok_or("effect.create_denied")?;
+        if !output_name(name) {
+            return Err("output.name".into());
+        }
+        if let Some(held) = &self.output_dir {
+            return publish(dir, held, name, text);
+        }
+        fs::create_dir(dir).map_err(|e| e.to_string())?;
+        let result = open_output_dir(dir)
+            .map_err(|e| e.to_string())
+            .and_then(|held| {
+                publish(dir, &held, name, text)?;
+                self.output_dir = Some(held);
+                Ok(())
+            });
+        // On failure the handle has closed, so even Windows can remove the
+        // empty directory for a retry. Never recurse or remove a checkpoint.
+        if result.is_err() {
+            let _ = fs::remove_dir(dir);
+        }
+        result
+    }
+}
+
+fn open_output_dir(dir: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        // Open the directory itself and deny renames while the host holds it.
+        options
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    options.read(true).open(dir)
+}
+
+// The parent must remain trusted. This check and publication are separate
+// path operations. On Unix the open handle also prevents inode reuse.
+fn is_original_output_dir(dir: &Path, held: &File) -> std::io::Result<bool> {
+    let current = fs::symlink_metadata(dir)?;
+    let original = held.metadata()?;
+    if !current.is_dir() || !original.is_dir() || current.is_symlink() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(current.dev() == original.dev() && current.ino() == original.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let attributes = current.file_attributes() | original.file_attributes();
+        Ok(attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    }
+    #[cfg(not(any(windows, unix)))]
+    Ok(true)
+}
+
+// Link only after a successful sync. A stopped process can leave a staging
+// file but never a partial checkpoint.
+fn publish(dir: &Path, held: &File, name: &str, text: &str) -> std::result::Result<(), String> {
+    if !is_original_output_dir(dir, held).map_err(|e| e.to_string())? {
+        return Err("output.directory".into());
+    }
+    let temp = dir.join(".qwain-partial");
+    let mut f = File::create_new(&temp).map_err(|e| e.to_string())?;
+    let result = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    let result = result.map_err(|e| e.to_string()).and_then(|_| {
+        fs::hard_link(&temp, dir.join(name)).map_err(|e| {
+            if e.kind() == ErrorKind::AlreadyExists {
+                "output.exists".into()
+            } else {
+                format!("output.publish {e}. Choose a new --out directory on a filesystem that supports hard links, such as NTFS.")
+            }
+        })
+    });
+    let cleaned = fs::remove_file(temp).map_err(|e| e.to_string());
+    result.and(cleaned)
+}
+
+fn output_name(name: &str) -> bool {
+    if name.len() > 128
+        || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || name.ends_with('.')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+        )
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn checkpoints_stay_in_the_original_output_directory() {
+    let root = std::env::temp_dir().join(format!("qwain-output-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("out");
+    let moved = root.join("moved");
+    let mut host = Files {
+        out: Some(&dir),
+        ..Files::default()
+    };
+    host.create("first", "saved").unwrap();
+    match fs::rename(&dir, &moved) {
+        Ok(()) => {
+            fs::create_dir(&dir).unwrap();
+            assert_eq!(
+                host.create("second", "new").unwrap_err(),
+                "output.directory"
+            );
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        Err(_) if cfg!(windows) => {
+            // The open directory handle denies renames until the host is dropped.
+            host.create("second", "new").unwrap();
+            drop(host);
+            fs::rename(&dir, &moved).unwrap();
+            assert_eq!(fs::read(moved.join("second")).unwrap(), b"new");
+        }
+        Err(e) => panic!("rename: {e}"),
+    }
+    assert_eq!(fs::read(moved.join("first")).unwrap(), b"saved");
+    fs::remove_dir_all(root).unwrap();
 }

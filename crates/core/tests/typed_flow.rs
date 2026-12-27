@@ -215,10 +215,10 @@ fn a_dictionary_keeps_first_key_order_and_last_value() {
     same(
         CUP,
         "positions",
-        vec![List(vec![row("B"), row("A"), row("B")])],
+        vec![List(vec![row("B"), row("A"), row("B")].into())],
         Dict(vec![("B".into(), Int(3)), ("A".into(), Int(2))]),
     );
-    same(CUP, "positions", vec![List(vec![])], Dict(vec![]));
+    same(CUP, "positions", vec![List(vec![].into())], Dict(vec![]));
 }
 
 #[test]
@@ -335,20 +335,20 @@ fn each_stops_at_the_first_err_only_with_propagation() {
     same(
         EACH,
         "guarded",
-        vec![List(vec![Int(1), Int(-4), Int(0)])],
+        vec![List(vec![Int(1), Int(-4), Int(0)].into())],
         err.clone(),
     );
     same(
         EACH,
         "guarded",
-        vec![List(vec![])],
-        Variant("Ok".into(), vec![List(vec![])]),
+        vec![List(vec![].into())],
+        Variant("Ok".into(), vec![List(vec![].into())]),
     );
     same(
         EACH,
         "plain",
-        vec![List(vec![Int(-4), Int(5)])],
-        List(vec![err, Variant("Ok".into(), vec![Int(2)])]),
+        vec![List(vec![Int(-4), Int(5)].into())],
+        List(vec![err, Variant("Ok".into(), vec![Int(2)])].into()),
     );
 }
 

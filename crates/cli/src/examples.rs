@@ -11,7 +11,7 @@ pub(super) fn json(v: &Value) -> String {
         Value::Int(n) => n.to_string(),
         Value::Bool(v) => v.to_string(),
         Value::Str(s) => quoted(s),
-        Value::List(items) => format!("[{}]", join(items, json)),
+        Value::List(items) => format!("[{}]", join(items.iter(), json)),
         Value::Tuple(items) => format!(r#"{{"tuple":[{}]}}"#, join(items, json)),
         Value::Dict(items) => format!(r#"{{"dict":{{{}}}}}"#, fields(items)),
         Value::Record(name, items) => format!(

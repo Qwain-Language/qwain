@@ -149,7 +149,7 @@ fn summarize(items: List[str], n: Chunk = 2) -> str:
     let s = Script::parse(&code.replace('\n', "\r\n")).unwrap();
     assert!(s.test().unwrap().iter().all(|r| r.passed()));
     assert!(s
-        .call("summarize", vec![Value::List(vec![]), Value::Int(5)])
+        .call("summarize", vec![Value::List(vec![].into()), Value::Int(5)])
         .unwrap_err()
         .contains("type.expected Chunk"));
 }
@@ -201,7 +201,7 @@ fn values(xs: List[str]) -> Result[List[int], ConvertError]:
 fn invalid_slice_assignments_fail_at_the_index_before_writing() {
     let code =
         "fn f(xs:List[int]) -> List[int]:\n\tvar copy = xs\n\tcopy[1..0] = []\n\treturn copy";
-    let args = vec![Value::List(vec![Value::Int(5)])];
+    let args = vec![Value::List(vec![Value::Int(5)].into())];
     let s = Script::parse(code).unwrap();
     assert_eq!(s.call("f", args.clone()).unwrap(), args[0]);
     for (range, err) in [

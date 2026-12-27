@@ -1,7 +1,8 @@
+mod common;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const CUP: &str = include_str!("../../../examples/quasimodo/tournament.qwain");
 
@@ -9,13 +10,7 @@ struct Trial(PathBuf);
 
 impl Trial {
     fn new(source: &str) -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("qwain-question-{}-{nonce}", std::process::id()));
-        fs::create_dir(&path).unwrap();
+        let path = common::temp_dir("question");
         fs::write(path.join("app.qw"), source).unwrap();
         Self(path)
     }

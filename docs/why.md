@@ -21,7 +21,7 @@ Line 7 excludes the exact amount the example promises to include. Execution skip
 
 ## How much of the run do I need?
 
-With the preview.6 build, start with the answer and follow a numbered event when you need more detail. These views use the same event numbers for the same execution. Each CLI command starts a new run. Switching views in VS Code uses the recording already open.
+Start with the answer and follow a numbered event when you need more detail. All three views use the same event numbers for a given execution. Each CLI command starts a new run. Switching views in VS Code uses the recording already open.
 
 | View | What you see |
 | --- | --- |
@@ -57,7 +57,7 @@ The same grouping works at checkout. Run `qwain why examples/shop/checkout.qw 'c
 
 ## Which line should I check first?
 
-With the preview.3 development build, you can start from the whole file. No call to type, no model to configure.
+If you don't know which call to inspect, start with the whole file.
 
 ```sh
 qwain why examples/shop/boundary.qw --rank
@@ -135,7 +135,7 @@ Read stdout even on exit 1. The `qwain.why.v1` report includes `function`, `inpu
 
 - Each step records an event in execution order. Lines and `match` arm numbers start at 1. The outer call has depth 0. `skip_right` means the right operand was never evaluated.
 - For supported statement roots, `target` refers to the same expression as `qwain targets` on **this exact source**. Regenerate the map after any change. An ID alone cannot authorize an edit.
-- The report keeps at most 128 events. A missing intermediate `value` means its preview was omitted. A present `null` means `Unit`. Full arguments, results, short strings and source expressions can contain private information. Review a trace before sharing it.
+- The plain report keeps at most 128 events. A missing intermediate `value` means its preview was omitted. A present `null` means `Unit`. Full arguments, results, short strings and source expressions can contain private information. Review a trace before sharing it.
 - A failed call with a complete trace can trigger up to eight trials. Each trial toggles equality in an executed integer comparison whose operands were equal. An edit must type-check and pass every local example in both engines, preserving each example's inputs, expected answer and expected state. No suggestions means this search found no verified candidate.
 - A request takes a pure local function and positional literals, including lists and tuples. Qwain compares inputs as supplied, before applying defaults. The function runs without file or console access. A runtime error ends the report. Use trusted code locally.
 
@@ -184,13 +184,37 @@ Append `--json` to any of these commands. Calls with `--graph`, `--focus` or a m
 
 Graph queries skip edit search. A `block_value` step points to the value selected by a block, including a one-line match arm. It can have a source line without an editable target. Postconditions still run, but their internal calculations do not consume graph events. A failed contract ends the request before any state is committed.
 
-If the run exceeds 128 events, graph queries return `why.incomplete_trace`. Collections can share one source, and some decisions have no counterpart when execution paths differ. Graphs show recorded dependencies. They cannot establish that a given line is the only possible cause.
+### Which row changed?
+
+The [list example](../examples/list-values.qw) has a two-row matrix. What happens when you ask for row 2?
+
+```sh
+qwain why examples/list-values.qw 'update(1)' vs 'update(2)' --view trace
+```
+
+The first decision is `edit found row`. Index 1 selects the second row, so Why shows `update row` and then `update m` as Qwain saves the change. Index 2 takes the `else` path and returns the original matrix.
+
+In the graph, `edit` records whether the lookup succeeded and `update` records a new version of the collection. Why tracks a list or dictionary as one value. A path can include earlier writes to other cells.
+
+For records, Why can follow a single field through a constructor, a copy and a write. In [`rescore`](../examples/records.qw), `Player(..player, score: points)` gets its new score from `points`. The player's name still comes from `player`. A decision about the new score alone doesn't explain the name.
+
+Some decisions have no counterpart when execution paths differ. Graphs show recorded dependencies. They cannot establish that a given line is the only possible cause.
+
+### Why did recording stop?
+
+`why.incomplete_trace` means Why ran out of room for evidence. Run `qwain test` to check the example itself. Even a small input can produce hundreds of steps when a loop examines every possible match.
+
+Try `--view summary` for a long loop. In preview.7, `--view` and the editor's Why panel can record up to 8,192 events and 65,536 dependency edges per call. Event names and source labels each have a separate 1 MiB budget. A comparison records each side independently. Plain reports, `--graph` and fix searches retain the 128-event limit.
+
+The VS Code extension pages long recordings. A single-file reply can be up to 4 MiB for one call or 8 MiB for a comparison. If a reply is too large for the editor, rerun the call with the CLI.
+
+Summary and Layers display less of the same recording. Selecting a focus also happens after recording. If a call exceeds any limit, try a smaller input or inspect one helper function. Why rejects incomplete graphs instead of drawing conclusions from missing steps.
 
 **Check the full report before sharing.** Focusing filters the steps. JSON still contains arguments, the full result and, for methods, the receiver before and after the call.
 
 ## Editor requests
 
-The [VS Code extension](../editors/vscode/README.md) uses a fresh local CLI process for each single-file request. [Project sessions](projects.md#keep-a-local-session-open) can reuse previous checks. For one document, send the UTF-8 buffer on stdin and close the stream. These commands accept no filename or permission flags. For imported functions, send [a complete project snapshot](projects.md#send-unsaved-files). Lines start at 1. Byte offsets start at 0 and refer to the exact input, including CRLF. Replies use one JSON object on stdout.
+The [VS Code extension](https://github.com/Qwain-Language/qwain/blob/main/editors/vscode/README.md) uses a fresh local CLI process for each single-file request. [Project sessions](projects.md#keep-a-local-session-open) can reuse previous checks. For one document, send the UTF-8 buffer on stdin and close the stream. These commands accept no filename or permission flags. For imported functions, send [a complete project snapshot](projects.md#send-unsaved-files). Lines start at 1. Byte offsets start at 0 and refer to the exact input, including CRLF. Replies use one JSON object on stdout.
 
 | Request | Reply |
 | --- | --- |
@@ -210,6 +234,6 @@ For `Player(..person, +team, +score: 0)`, find the `origins` entry whose half-op
 
 An inspection can include `fieldFix` alongside a `call.add_required` diagnostic, including in an error reply. Core checks that a single replacement makes the entire document type check. Verify the byte `offset` and `original` against the unchanged buffer before offering `replacement`. No examples ran during this check. A field with two possible sources gets no automatic choice.
 
-In `symbols`, `definition` is the byte offset of the name, `owner` is the one-based declaration line and each entry in `refs` is a pair of byte offset and spelling (`name`, `dot`, `add` or `colon`). Check `fullyTyped` and the symbol's `rename` flag before preparing a rename. The [editor bridge](../editors/vscode/src/core.cjs) expands shorthand, rechecks the candidate and compares the number of resolved uses before offering edits.
+In `symbols`, `definition` is the byte offset of the name, `owner` is the one-based declaration line and each entry in `refs` is a pair of byte offset and spelling (`name`, `dot`, `add` or `colon`). Check `fullyTyped` and the symbol's `rename` flag before preparing a rename. The [editor bridge](https://github.com/Qwain-Language/qwain/blob/main/editors/vscode/src/core.cjs) expands shorthand, rechecks the candidate and compares the number of resolved uses before offering edits.
 
 See [Your first Qwain program](quickstart.md) for setup and project creation.

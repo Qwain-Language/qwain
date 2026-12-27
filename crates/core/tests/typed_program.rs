@@ -306,7 +306,7 @@ fn spread_resolves_nested_aliases_and_equivalent_integer_bounds() {
     .unwrap();
     let expected = Record(
         "Dest".into(),
-        vec![("x".into(), List(vec![Int(0), Int(100)]))],
+        vec![("x".into(), List(vec![Int(0), Int(100)].into()))],
     );
     assert_eq!(script.call("copy", vec![]).unwrap(), expected);
     assert_eq!(script.call_typed("copy", vec![]).unwrap(), expected);
@@ -331,7 +331,7 @@ fn labels(values: List[str]) -> List[str]:
 \treturn labels",
     )
     .unwrap();
-    let args = vec![List(vec![Str("b".into())])];
+    let args = vec![List(vec![Str("b".into())].into())];
     let expected = List(["10. a", "11. b", "12. c"].map(|s| Str(s.into())).into());
     assert_eq!(s.call("labels", args.clone()).unwrap(), expected);
     assert_eq!(s.call_typed("labels", args).unwrap(), expected);

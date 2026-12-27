@@ -2,13 +2,20 @@
 
 How much should shipping cost on a $50 order? A one-character edit can change the answer and still pass every example. Try the edit with `qwain demo`, then write a program of your own.
 
-These commands use the current source tree. The [aggregate table](#pick-a-winner) distinguishes the current build from preview.4. Once you have the executable, you can run the demo and your program offline without a model, Rust or Python.
+The demo and your program run offline. All you need is the Qwain executable.
 
 ## Get the CLI
 
 If you already have `qwain` on your path, skip to [the shipping example](#who-pays-for-shipping).
 
-To **build from source**, run `cargo build --release --frozen --bin qwain` in the repository root. Add the build directory to your path for the current terminal session.
+The [preview.7 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
+
+To try Qwain without installing anything, open a terminal in the unpacked directory. Run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. For a permanent setup, [install the CLI](#install-a-local-build). To check the exact source revision, see `SOURCE_COMMIT` in the CLI archive or `build.json` in the kit.
+
+<details>
+<summary>Build from source with Rust and Cargo</summary>
+
+Run `cargo build --release --frozen --bin qwain` in the repository root. Add the build directory to your path for the current terminal session.
 
 PowerShell
 
@@ -22,13 +29,15 @@ Linux
 export PATH="$PWD/target/release:$PATH"
 ```
 
-If you have a **binary archive**, extract the ZIP on Windows or the tarball on Linux into an empty directory. Use that directory in place of `target/release` above. Run `qwain --version` to check your setup. Release archives include the full source revision in `SOURCE_COMMIT`.
+Run `qwain --version` to check your setup.
+
+</details>
 
 Run trusted programs locally. To pass an argument without granting file access, write `qwain run FILE -- ARG`. The shorthand `qwain run FILE PATH` also grants read access to that path.
 
 ## Install a local build
 
-Unpack a verified **preview.6** archive. To install both tools, use the editor kit and make sure the VS Code `code` command is available. Run one command from the unpacked directory.
+Choose one command to run from the unpacked directory. To install both tools, use the editor kit and make sure the VS Code `code` command is available. If you're upgrading, move your existing Qwain executable aside first. The installer will leave a different binary untouched.
 
 | Platform | CLI only | CLI and VS Code |
 | --- | --- | --- |
@@ -39,9 +48,9 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-You can also run the binary directly and use **Extensions: Install from VSIX…** followed by **Qwain: Select CLI…**. This works with preview.4 and requires no installation scripts.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.7.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
-To upgrade, move the previous binary aside first. To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
+To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
 ## Which command should I use?
 
@@ -151,13 +160,61 @@ agg total(value: int) -> int:
 	return sum
 ```
 
-From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module. In preview.4, use a single item parameter with a concrete type and no default.
+From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module.
+
+## Read one line at a time
+
+The [payments example](../examples/stream.qw) reads [three amounts](../examples/amounts.txt). Run it from the root of either archive or the repository. Choose a directory name that doesn't exist yet.
+
+```sh
+qwain run examples/stream.qw --typed --allow-read examples/amounts.txt --out payments
+```
+
+The program prints `42` and creates `payments/sum.txt`. It reads the three amounts in order, starting at zero. Only the running total passes from one row to the next.
+
+```qwain
+let total = runtime.files.fold_lines("examples/amounts.txt", 0, add) else return
+let saved = runtime.files.create("sum.txt", "{total}\n") else return
+```
+
+Try changing the second line to `two` and running again with a different output directory. The first `Err` stops the fold at `line 2 Expected an integer`. The program returns before creating a file. An empty input returns the initial value.
+
+The last argument names a function. It takes the current state and a UTF-8 line without its LF or CRLF and returns `Result[State, IoError]` or `Result[State, str]`. It has no access to the caller's files or console. Declare `files.read` in `main` and repeat `--allow-read PATH` for each input. Put program arguments after `--`. For a filename starting with `--`, use a path such as `./--sample` in the grant.
+
+Writing requires `files.create` and `--out NEW_DIR`. Choose a trusted parent directory on a filesystem that supports hard links. For example, on Windows you can read from an exFAT drive and write to an NTFS directory with `--out "$env:LOCALAPPDATA\qwain-payments"` in PowerShell.
+
+The CLI creates the directory on the first write and keeps it open until the run ends. You need permission to read and write that directory. Keep its parent path stable throughout the run. The CLI accepts simple filenames only and refuses overwrites.
+
+Each completed file survives a later error. Killing the process during a write can leave a temporary `.qwain-partial` file. To resume, grant read access to a completed checkpoint and choose a fresh `--out` directory.
+
+Across all folds, one run can attempt 128 opens and read up to 65,536 lines or 64 MiB, whichever comes first. Each line can hold 64 KiB of UTF-8 text. Line endings count towards the total. Qwain budgets up to 4 MiB for the carried value, including its nested values.
+
+Each row gets up to two million steps and 64 MiB of cumulative value charges. All rows together share a budget of one billion steps and 64 GiB of charges. These counters add up the sizes of values as Qwain evaluates them. Peak memory use can be much lower. Writes share a limit of 128 attempts and 4 MiB in total, with at most 1 MiB per string.
+
+## Inspect a list update
+
+After `let before = m`, writes to `m` leave `before` unchanged, even if two rows started as copies of the same list. A direct assignment such as `m[y][x] = 8` checks both indices. Use `edit m[y] as row:` with an `else:` branch when the row might be missing. See [eight examples](../examples/list-values.qw) and [compare the cost of list operations](benchmarks.md).
+
+Run `qwain run examples/total.qw --typed --budget` to see the program's answer on stdout and a JSON report on stderr. Put `--budget` before the first program argument or `--`. If execution fails, stderr can also contain a diagnostic.
+
+| Counter | What it measures |
+|---|---|
+| `main_bytes` | Cumulative charges in the main interpreter, including its function calls |
+| `row_bytes`, `rows` | Cumulative charges in line reducers and the number of input rows encountered |
+| `steps` | Interpreter steps across the run |
+| `shared_read_bytes`, `shared_return_bytes` | Charges for shared numeric list and matrix references on reads and returns |
+| `list_bindings` | List parameters bound by ordinary functions, counted in bindings |
+| `detach_bytes` | Charges for copying shared numeric pages and page references on writes |
+
+The last three rows explain parts of the work already counted above. Adding their byte counts to the first two would count the same charges twice. A `limit.memory` failure can occur while the process has a small working set. Read the OS counters separately to measure peak RAM.
+
+For Rust embedders, `script::Value::List` now holds `script::Items`. Construct it with `Value::List(values.into())` from a `Vec<Value>`, or collect an iterator directly. Calling `.iter()` borrows the elements. Cloning the list shares its storage until a write.
 
 ## Pick a winner
 
 A definition in `std/stats.qw` can describe a planned operation before the CLI can import it.
 
-| Feature | Preview.4 | Preview.5 |
+| Feature | Preview.4 | Preview.7 |
 | --- | --- | --- |
 | User-defined aggregate with one concrete item type | Yes | Yes |
 | User-defined `agg size[T]` in typed mode | No | Yes |
@@ -209,4 +266,6 @@ From the repository root on x86-64 Windows (MSVC) or Linux (GNU), run the packag
 python -B tools/package_cli.py --out target/cli-bundle
 ```
 
-The script builds for the host, unpacks the archive into a temporary directory and runs the new program and shipping example with an empty `PATH`. After those checks pass, it writes the archive and a SHA-256 checksum into the new output directory. Choose a fresh directory for each build.
+The script builds for the host and tests the unpacked executable with an empty `PATH`. It checks the shipping example, list indexing, checkpoint resume and a long Why trace. Once the checks pass, it writes the archive and a SHA-256 checksum to a new directory. Choose a fresh directory for each build.
+
+To run the workload checks on an existing build, use `python -B tools/check_workloads.py target/release/qwain` from the checkout. The script generates inputs in a temporary directory and compares both interpreters with known answers under their execution limits. It needs no training data.

@@ -13,11 +13,14 @@ pub mod editor;
 mod eval;
 mod execute;
 mod expr;
+mod list;
+pub use list::Items;
 mod modules;
 mod parse;
 mod predicate;
 pub mod project;
 mod question;
+mod stream;
 mod targets;
 pub mod typed;
 mod types;
@@ -48,7 +51,7 @@ pub enum Value {
     Int(i64),
     Bool(bool),
     Str(String),
-    List(Vec<Value>),
+    List(Items),
     Tuple(Vec<Value>),
     Dict(Fields),
     Record(String, Fields),
@@ -177,12 +180,12 @@ struct Env {
     mutable: std::collections::BTreeSet<String>,
     types: BTreeMap<String, String>,
     scopes: Vec<BTreeMap<String, Option<Binding>>>,
-    aggregate: Option<(String, Vec<Value>)>,
+    aggregate: Option<(String, Items)>,
 }
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
-type Reader<'a> = dyn FnMut(&str) -> Result<String> + 'a;
+pub use stream::{FileHost, Usage};
 
 struct Vm<'a> {
     program: &'a Script,
@@ -193,7 +196,9 @@ struct Vm<'a> {
     line: usize,
     args: &'a [String],
     output: String,
-    host: Option<&'a mut Reader<'a>>,
+    host: Option<&'a mut dyn FileHost>,
+    streams: stream::Budget,
+    usage: Usage,
     in_main: bool,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,
@@ -414,13 +419,17 @@ impl Script {
     pub fn run(
         &self,
         args: &[String],
-        mut reader: impl FnMut(&str) -> Result<String> + Send,
+        reader: impl FnMut(&str) -> Result<String> + Send,
     ) -> Result<String> {
+        self.run_with_host(args, reader)
+    }
+
+    pub fn run_with_host(&self, args: &[String], mut host: impl FileHost + Send) -> Result<String> {
         with_stack(move || {
-            let mut vm = Vm::new(self, args, Some(&mut reader));
-            let result = vm
-                .call("main", vec![], None)
-                .map_err(|e| format!("{} {e}", vm.location(self)))?;
+            let mut vm = Vm::new(self, args, Some(&mut host));
+            let result = vm.call("main", vec![], None);
+            vm.report_usage();
+            let result = result.map_err(|e| format!("{} {e}", vm.location(self)))?;
             finish_main(result, vm.output)
         })
     }
@@ -442,7 +451,7 @@ fn option_value(item: Option<Value>) -> Value {
     }
 }
 
-fn aggregate_first(items: &[Value], empty_none: bool) -> Option<Value> {
+fn aggregate_first(items: &Items, empty_none: bool) -> Option<Value> {
     let first = items.first().cloned();
     if empty_none {
         first
