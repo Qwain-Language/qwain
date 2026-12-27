@@ -202,6 +202,12 @@ impl<'a> Scope<'a> {
         let slice = rank::evidence(&failure, &trace.steps)?;
         let before_events = slice.len();
         let old_inputs = inputs(&slice);
+        let mut order = rank::ProbeOrder::default();
+        if matches!(mode, RepairMode::Probe) {
+            for step in &slice {
+                order.observe(step);
+            }
+        }
         for step in contributing_steps(slice, &trace.steps) {
             let Some(&(owner, script)) = files.iter().find(|(_, s)| s.module_name() == step.module)
             else {
@@ -325,7 +331,13 @@ impl<'a> Scope<'a> {
                 site.tried = 1;
                 report.probes = 1;
             }
-            RepairMode::Probe => report.search(check),
+            RepairMode::Probe => report.search(
+                |site| {
+                    let module = maps[site.path.as_str()].script.module_name();
+                    order.alternatives(module, &site.original, site.line)
+                },
+                check,
+            ),
         }
         Ok(report)
     }
@@ -340,14 +352,18 @@ fn located(path: &str, error: &str) -> String {
 }
 
 impl Repair {
-    fn search(&mut self, check: impl Fn(&RepairSite, &str) -> Result<Option<RepairTrace>>) {
+    fn search(
+        &mut self,
+        alternatives: impl Fn(&RepairSite) -> Vec<String>,
+        check: impl Fn(&RepairSite, &str) -> Result<Option<RepairTrace>>,
+    ) {
         let probes = self
             .sites
             .iter()
             .enumerate()
             // The same tokens are already tried on the enclosing expression.
             .filter(|(_, site)| site.parent.is_none())
-            .map(|(i, site)| (i, rank::alternatives(&site.original, site.line)))
+            .map(|(i, site)| (i, alternatives(site)))
             .collect();
         (self.probes, self.limited) = rank::search(probes, |i, text| {
             let site = &mut self.sites[i];

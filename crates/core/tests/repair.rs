@@ -2,6 +2,102 @@ use qwain_core::script::{project::Snapshot, RepairMode, Script, Value, WhyAction
 use RepairMode::{Inspect, Probe};
 
 #[test]
+fn a_tied_tournament_keeps_the_decisive_comparison_inside_the_probe_budget() {
+    let cup = include_str!("../../../examples/quasimodo/tournament.qwain");
+    let broken = cup.replace("peak > other_peak", "peak < other_peak");
+    let script = Script::parse(&broken).unwrap();
+    let result = script.repair(200, Probe).unwrap();
+    assert_eq!((result.total, result.failures), (28, 1));
+    let [site] = result.sites.as_slice() else {
+        panic!("{result:?}")
+    };
+    assert_eq!(site.line, 204);
+    assert!(site.tried <= 6 && !result.limited);
+    let fixed = site.replacement.as_ref().unwrap();
+    assert_eq!(broken.replacen(&site.original, fixed, 1), cup);
+    let rank = script
+        .expression_targets()
+        .unwrap()
+        .rank_examples(true)
+        .unwrap();
+    assert_eq!(rank.sites[0].witness.as_ref(), Some(fixed));
+    assert!(rank.probes <= 6 && !rank.limited);
+}
+
+#[test]
+fn equality_and_direction_are_distinct_hints_for_ordered_integers() {
+    for (before, left, want, after) in [
+        (">", 3, true, ">="),
+        (">", 1, true, "<"),
+        (">=", 3, false, ">"),
+        (">=", 1, true, "<="),
+        ("<", 3, true, "<="),
+        ("<", 4, true, ">"),
+        ("<=", 3, false, "<"),
+        ("<=", 4, true, ">="),
+    ] {
+        let src = format!(
+            "fn test(n: int) -> bool:\n\texamples:\n\t\t{left} => {want}\n\treturn n {before} 3"
+        );
+        let script = Script::parse(&src).unwrap();
+        let result = script.repair(3, Probe).unwrap();
+        assert_eq!(result.probes, 1, "{src}");
+        assert_eq!(result.sites[0].replacement, Some(format!("n {after} 3")));
+    }
+}
+
+#[test]
+fn identical_operator_and_line_in_two_modules_keep_their_own_observations() {
+    let main = "import thresholds.other
+fn rule(n: int) -> bool:
+    examples:
+        4 => true
+    return n > 4 or other(n)";
+    let module = "# imported
+# same operator
+# different operands
+pub fn other(n: int) -> bool:
+    return n > 5";
+    let snapshot =
+        Snapshot::parse("main.qw", &[("main.qw", main), ("thresholds.qw", module)]).unwrap();
+    let report = snapshot.repair("main.qw", 4, Probe).unwrap();
+    assert_eq!((report.sites.len(), report.probes), (2, 2));
+    for (path, expected) in [
+        ("main.qw", "n >= 4 or other(n)"),
+        ("thresholds.qw", "n < 5"),
+    ] {
+        let site = report.sites.iter().find(|s| s.path == path).unwrap();
+        assert_eq!((site.line, site.tried), (5, 1));
+        assert_eq!(site.replacement.as_deref(), Some(expected));
+    }
+}
+
+#[test]
+fn repeated_tokens_and_mixed_operands_keep_the_original_trial_order() {
+    let source = "fn either(a: int, b: int) -> bool:
+    examples:
+        (4, 1) => false
+    return a > 3 or b > 3";
+    let result = Script::parse(source).unwrap().repair(3, Probe).unwrap();
+    assert_eq!(result.probes, 2);
+    assert_eq!(
+        result.sites[0].replacement.as_deref(),
+        Some("a < 3 or b > 3")
+    );
+
+    let source = "fn above(n: int) -> bool:
+    return n > 3
+fn agrees(n: int) -> bool:
+    examples:
+        4 => true
+    return above(n) == above(3)";
+    let result = Script::parse(source).unwrap().repair(5, Probe).unwrap();
+    let site = result.sites.iter().find(|s| s.function == "above").unwrap();
+    assert_eq!((site.hits, site.tried), (2, 1));
+    assert_eq!(site.replacement.as_deref(), Some("n >= 3"));
+}
+
+#[test]
 fn selecting_a_record_field_keeps_its_producer_without_dragging_in_its_sibling() {
     let src = "type Pair:\n\tx: int\n\ty: int\n\
 fn make(n: int) -> Pair:\n\treturn Pair(x: n + 1, y: n + 7)\n\

@@ -59,6 +59,7 @@ impl ExpressionTargets<'_> {
             }
             let mut rows = vec![];
             let mut counts = BTreeMap::new();
+            let mut order = ProbeOrder::default();
             for f in self
                 .script
                 .local_functions()
@@ -73,6 +74,9 @@ impl ExpressionTargets<'_> {
                         // This file-local report has no project snapshot to replay.
                         if !step.module.is_empty() {
                             continue;
+                        }
+                        if probe && !passed {
+                            order.observe(step);
                         }
                         let target = step.target(self);
                         if target.is_none() && step.action != WhyAction::BlockValue {
@@ -110,7 +114,7 @@ impl ExpressionTargets<'_> {
                 sites: counts.into_values().filter(|s| s.failing > 0).collect(),
             };
             if probe && report.failures != 0 {
-                report.check(self, &rows);
+                report.check(self, &rows, &order);
             }
             report.sites.sort_by(RankedSite::compare);
             let mut start = 0;
@@ -158,7 +162,12 @@ fn field_differs(row: &ExampleResult, field: &str) -> bool {
 }
 
 impl WhyRanking {
-    fn check(&mut self, map: &ExpressionTargets<'_>, baseline: &[ExampleResult]) {
+    fn check(
+        &mut self,
+        map: &ExpressionTargets<'_>,
+        baseline: &[ExampleResult],
+        order: &ProbeOrder,
+    ) {
         let probes: Vec<_> = self
             .sites
             .iter()
@@ -167,7 +176,7 @@ impl WhyRanking {
                 let target = map.root_at(&site.function, site.line)?;
                 site.target
                     .as_ref()
-                    .map(|_| (i, alternatives(&target.expression, target.line)))
+                    .map(|_| (i, order.alternatives("", &target.expression, target.line)))
             })
             .collect();
         (self.probes, self.limited) = search(probes, |i, change| {
@@ -206,48 +215,109 @@ pub(super) fn search(
     (tried, false)
 }
 
-pub(super) fn alternatives(source: &str, line: usize) -> Vec<String> {
-    let mut out = vec![];
-    let Ok(tokens) = expr::lex(source, line) else {
-        return out;
-    };
-    for token in tokens {
-        let changes: &[&str] = match token {
-            ">" => &[">=", "<"],
-            ">=" => &[">", "<="],
-            "<" => &["<=", ">"],
-            "<=" => &["<", ">="],
-            "==" => &["!="],
-            "!=" => &["=="],
-            "+" => &["-", "*"],
-            "-" => &["+", "*"],
-            "*" => &["+", "//"],
-            "//" => &["*", "%"],
-            "%" => &["//"],
-            ".." => &["..="],
-            "..=" => &[".."],
-            "and" => &["or"],
-            "or" => &["and"],
-            _ => &[],
-        };
-        let offset = token.as_ptr() as usize - source.as_ptr() as usize;
-        let number = token.parse::<u64>().ok();
-        let numbers = number
-            .into_iter()
-            .flat_map(|n| [n.checked_sub(1), n.checked_add(1)])
-            .flatten();
-        for change in changes
-            .iter()
-            .map(|s| s.to_string())
-            .chain(numbers.map(|n| n.to_string()))
-        {
-            let mut variant = source.to_owned();
-            variant.replace_range(offset..offset + token.len(), &change);
-            out.push(variant);
-            if out.len() > PER_SITE {
-                return out;
-            }
+#[derive(Default)]
+struct Pairs {
+    equal: bool,
+    different: bool,
+}
+
+impl Pairs {
+    // Alternative zero toggles equality. Alternative one reverses direction.
+    // Defer an edit only if it preserves every recorded comparison.
+    fn deferred(&self) -> Option<usize> {
+        match (self.equal, self.different) {
+            (true, false) => Some(1),
+            (false, true) => Some(0),
+            _ => None,
         }
     }
-    out
+}
+
+/// Keep two flags per ordering operator on the paths to failed results.
+/// Only trial order changes. Every proposed edit still needs a full check.
+#[derive(Default)]
+pub(super) struct ProbeOrder {
+    lines: BTreeMap<(String, usize), BTreeMap<String, Pairs>>,
+}
+
+impl ProbeOrder {
+    pub(super) fn observe(&mut self, step: &WhyStep) {
+        let Some(WhyOperation {
+            operator,
+            left: Some(Value::Int(left)),
+            right: Some(Value::Int(right)),
+        }) = &step.operation
+        else {
+            return;
+        };
+        if matches!(operator.as_str(), "<" | "<=" | ">" | ">=") {
+            let seen = self
+                .lines
+                .entry((step.module.clone(), step.line))
+                .or_default()
+                .entry(operator.clone())
+                .or_default();
+            seen.equal |= left == right;
+            seen.different |= left != right;
+        }
+    }
+
+    pub(super) fn alternatives(&self, module: &str, source: &str, line: usize) -> Vec<String> {
+        let pairs = self.lines.get(&(module.to_owned(), line));
+        let mut out = vec![];
+        let mut later = vec![];
+        let Ok(tokens) = expr::lex(source, line) else {
+            return out;
+        };
+        for &token in &tokens {
+            let changes: &[&str] = match token {
+                ">" => &[">=", "<"],
+                ">=" => &[">", "<="],
+                "<" => &["<=", ">"],
+                "<=" => &["<", ">="],
+                "==" => &["!="],
+                "!=" => &["=="],
+                "+" => &["-", "*"],
+                "-" => &["+", "*"],
+                "*" => &["+", "//"],
+                "//" => &["*", "%"],
+                "%" => &["//"],
+                ".." => &["..="],
+                "..=" => &[".."],
+                "and" => &["or"],
+                "or" => &["and"],
+                _ => &[],
+            };
+            let offset = token.as_ptr() as usize - source.as_ptr() as usize;
+            let number = token.parse::<u64>().ok();
+            let numbers = number
+                .into_iter()
+                .flat_map(|n| [n.checked_sub(1), n.checked_add(1)])
+                .flatten();
+            // An operator that occurs twice has no unique event binding.
+            let deferred = pairs
+                .and_then(|m| m.get(token))
+                .and_then(Pairs::deferred)
+                .filter(|_| tokens.iter().filter(|&&t| t == token).count() == 1);
+            for (index, change) in changes
+                .iter()
+                .map(|s| s.to_string())
+                .chain(numbers.map(|n| n.to_string()))
+                .enumerate()
+            {
+                let mut variant = source.to_owned();
+                variant.replace_range(offset..offset + token.len(), &change);
+                if deferred == Some(index) {
+                    later.push(variant);
+                    continue;
+                }
+                out.push(variant);
+                if out.len() > PER_SITE {
+                    return out;
+                }
+            }
+        }
+        out.extend(later.into_iter().take(PER_SITE + 1 - out.len()));
+        out
+    }
 }

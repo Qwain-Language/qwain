@@ -87,6 +87,8 @@ An ID belongs to one source snapshot. Start again if the file changed. An event 
 - `--probe` tries nearby integers and variations of arithmetic, range, comparison and logical operators. A non-null `witness` is the first trial expression at that site that passes every example without changing the inputs, expected values or expected state. These sites come first. The examples can still miss a bug. Review the change before keeping it.
 - `tried` counts trials at one site and `probes` counts them across the file. The limits are six per site and 24 overall. A round runs only if there is room for every participating site. `limited` flags a round skipped for budget reasons. A missing witness gives no guarantee that the expression is correct.
 
+The order of trials can matter. In the [tournament](../examples/quasimodo/tournament.qwain), two players tie on 183 points. Their best rounds are 94 and 92. If a change turns `peak > other_peak` into `peak < other_peak`, adding equality cannot fix that comparison. Why has already seen that the two peaks differ. It tries reversing the direction before trying `<=`. The same rule guides `repair`. It applies to integer comparisons when the operator occurs once in the expression. Mixed observations keep the usual order.
+
 Ranking accepts a single file with up to 64 examples on pure local functions and methods. It stops on unsupported calls or incomplete traces. It never writes a candidate or invokes a model. Keep trial replacements out of prompts when evaluating whether a model can generate its own fix.
 
 ## Who decides what should happen?
