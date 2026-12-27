@@ -10,6 +10,7 @@ mod install;
 mod manifest;
 mod project;
 mod question;
+mod repair;
 mod script;
 mod session;
 mod start;
@@ -55,6 +56,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "new" => return start::new_project(rest),
         "demo" => return start::demo(rest),
         "why" => return why::run(rest),
+        "repair" => return repair::run(rest),
         "ide" => return ide::run(rest),
         "project" => return project::run(rest),
         "compare" => return compare::files(rest),

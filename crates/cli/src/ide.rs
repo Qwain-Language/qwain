@@ -188,7 +188,7 @@ fn fixes(script: &Script) -> Result<String> {
 fn query_lines(mode: &str) -> usize {
     match mode {
         "compare" => 2,
-        "views" | "call" => 1,
+        "views" | "call" | "replace" => 1,
         _ => 0,
     }
 }
@@ -233,11 +233,16 @@ fn selector_limit_counts_bytes_without_the_line_ending() {
 }
 
 fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String> {
+    if let [cmd, rest @ ..] = args {
+        if cmd == "repair" {
+            return super::repair::ide(rest, false);
+        }
+    }
     let (mode, line) = match args {
         [cmd]
             if matches!(
                 cmd.as_str(),
-                "inspect" | "call" | "views" | "compare" | "fixes" | "test"
+                "inspect" | "call" | "views" | "compare" | "fixes" | "test" | "verify"
             ) =>
         {
             (cmd.as_str(), None)
@@ -272,10 +277,11 @@ pub(super) fn execute(
 ) -> Result<String> {
     let fields = match mode {
         "inspect" => inspect(script, &script.function_info(), false),
-        "test" => {
-            let rows = match line {
-                Some(n) => vec![script.test_example(n)?],
-                None => script.test()?,
+        "test" | "verify" => {
+            let rows = match (mode, line) {
+                ("verify", _) => script.test_typed_all()?,
+                (_, Some(n)) => vec![script.test_example(n)?],
+                _ => script.test()?,
             };
             let passed = rows.iter().filter(|r| r.passed());
             let failed = rows.iter().filter(|r| !r.passed());

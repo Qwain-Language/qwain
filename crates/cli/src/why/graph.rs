@@ -346,8 +346,8 @@ pub(super) fn run(file: &str, query: &str, mut options: &[String], machine: bool
         return compare(pair, focus, machine, view);
     }
     let extended = graph || focus.is_some() || view.is_some();
-    let report = if view.is_some() {
-        program.why_view(query)
+    let report = if view.is_some() || query.starts_with('@') {
+        program.why_selection(query)
     } else if extended {
         program.why_graph(query)
     } else {

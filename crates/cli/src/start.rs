@@ -14,6 +14,7 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
+  qwain why FILE '@LINE' [--view summary|layers|trace] [--json]
   qwain why [DIR] 'FUNCTION(ARGS)' [--entry NAME] [--graph] [--json]
   qwain why [FILE] 'CALL' [vs 'CALL'] [--graph | --view summary|layers|trace] [--focus NAME] [--module PATH]... [--json]
   qwain why [FILE] 'FUNCTION(ARGS)' --review NEW_DIR
@@ -30,6 +31,8 @@ Execution
   qwain project FILE [--module PATH]... --test [--json]
   qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH]   Read a project from stdin.
   qwain ide inspect|test [LINE]|why LINE|call|views|compare|fixes   Read one editor snapshot from stdin.
+  qwain ide repair LINE [--sites|--replace ID] | verify
+  qwain ide project repair PATH LINE [--sites|--replace PATH:ID] | verify
   qwain run FILE [--typed] [--module PATH]... [--profile] [--budget] [--allow-read PATH]... [--out NEW_DIR] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
   qwain check FILE [--module PATH]...
@@ -39,6 +42,9 @@ Execution
   qwain fmt FILE [--comparisons FUNCTION]
 
 Edits and examples
+  qwain repair FILE LINE [--sites] [--out NEW_DIR] [--json]
+  qwain repair DIR [--entry NAME] PATH:LINE [--sites] [--out NEW_DIR] [--json]
+  qwain repair FILE|DIR [--entry NAME] [PATH:]LINE --replace [PATH:]ID EXPR --snapshot REVIEW [--out NEW_DIR] [--json]
   qwain targets FILE [--out NEW_DIR] [--json]
   qwain replace FILE ID EXPRESSION --snapshot SNAPSHOT_DIR --out NEW_DIR [--json]
   qwain distinguish LEFT RIGHT FUNCTION --out NEW_DIR [--json]
@@ -77,6 +83,14 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                  --budget writes JSON counters to stderr. Add --profile to include per-line costs.\n\
                  Byte charges accumulate during execution. Measure peak RAM separately.\n\
                  --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
+            );
+        }
+        if name == "repair" {
+            println!(
+                "\nChoose a failing example by its one-based source line. Use --sites to skip the search.\n\
+                 Each proposed edit must pass all reachable examples in both interpreters.\n\
+                 --out creates a private review with the source snapshot. It never updates your files.\n\
+                 Example: qwain repair examples/shop/boundary.qw 4 --out review"
             );
         }
     } else {

@@ -163,7 +163,7 @@ fn result(res: Result<bool>, json: bool) -> Result<bool> {
     res
 }
 
-fn parse(sources: &script::Sources) -> Result<Snapshot> {
+pub(super) fn parse(sources: &script::Sources) -> Result<Snapshot> {
     let files: Vec<_> = sources
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
@@ -249,7 +249,7 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
     )
 }
 
-fn snapshot(mut input: &str, prior: Option<&Snapshot>) -> Result<Snapshot> {
+pub(super) fn snapshot(mut input: &str, prior: Option<&Snapshot>) -> Result<Snapshot> {
     let mut files = Vec::new();
     while !input.is_empty() {
         if files.len() >= MAX_MODULE_FILES {
@@ -282,6 +282,12 @@ pub(super) fn ide(args: &[String]) -> Result<bool> {
     }
     result(
         (|| {
+            if let [cmd, rest @ ..] = args {
+                if cmd == "repair" {
+                    println!("{}", super::repair::ide(rest, true)?);
+                    return Ok(true);
+                }
+            }
             let mut input = String::new();
             let op = args.first().map_or("", String::as_str);
             let limit = (MAX_SOURCE + 270) * MAX_MODULE_FILES + ide::query_bytes(op);
@@ -293,6 +299,10 @@ pub(super) fn ide(args: &[String]) -> Result<bool> {
             }
             let (query, data) = ide::split_query(&input, op)?;
             let project = snapshot(data, None)?;
+            if args == ["verify"] {
+                tests(&project, true, true)?;
+                return Ok(true);
+            }
             let (mode, path, line) = match args {
                 [] => return report(&project, args, true),
                 [flag, ..] if flag == "--impact" => return report(&project, args, true),

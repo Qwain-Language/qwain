@@ -30,15 +30,19 @@ fn show(q: &ComparisonQuestion) {
 
 /// Use only fixed filenames. Never load a path from a question or decision.
 pub(super) fn read_record(path: &Path) -> Result<String> {
+    // A JSON list of decimal i64s may be longer than a source line.
+    read_limited(path, 4 * MAX_SOURCE)
+}
+
+pub(super) fn read_limited(path: &Path, limit: usize) -> Result<String> {
     if !path.symlink_metadata()?.is_file() {
         return Err("question.invalid_record".into());
     }
-    // A JSON list of decimal i64s may be longer than a source line.
     let mut text = String::new();
     File::open(path)?
-        .take(4 * MAX_SOURCE as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_string(&mut text)?;
-    if text.len() > 4 * MAX_SOURCE {
+    if text.len() > limit {
         return Err("question.invalid_record".into());
     }
     Ok(text)

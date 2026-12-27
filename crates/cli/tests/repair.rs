@@ -1,0 +1,290 @@
+mod common;
+
+use std::{fs, path::PathBuf, process::Command};
+
+const SOURCE: &str = "fn admit(age: int) -> bool:\r\n\texamples:\r\n\
+\t\t17 => false\r\n\t\t18 => true\r\n\t\t19 => true\r\n\
+\t# Проверка\r\n\treturn age > 18  # age > 18\r\n";
+
+struct Trial(PathBuf);
+
+impl Trial {
+    fn new(source: &str) -> Self {
+        let dir = Self(common::temp_dir("repair"));
+        dir.write("app.qw", source);
+        dir
+    }
+
+    fn write(&self, path: &str, text: &str) {
+        fs::write(self.0.join(path), text).unwrap();
+    }
+
+    fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.0.join(path)).unwrap()
+    }
+
+    fn run(&self, args: &[&str], code: i32) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_qwain"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        if code != 2 {
+            assert!(out.stderr.is_empty(), "{out:?}");
+        }
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn repair(&self, args: &[&str], code: i32) -> String {
+        let text = self.run(&[&["repair"][..], args, &["--json"]].concat(), code);
+        assert!(
+            text.starts_with(r#"{"schema":"qwain.repair.v1","#),
+            "{text}"
+        );
+        assert_eq!(text.lines().count(), 1);
+        assert_eq!(text.contains(r#""status":"error""#), code == 2, "{text}");
+        text
+    }
+
+    fn propose(&self, at: &[&str], target: &str, text: &str, code: i32) -> String {
+        let flags = [
+            "--replace",
+            target,
+            text,
+            "--snapshot",
+            "review",
+            "--out",
+            "change",
+        ];
+        self.repair(&[at, &flags].concat(), code)
+    }
+}
+
+impl Drop for Trial {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+#[test]
+fn probing_and_reviewing_preserve_the_original_and_never_overwrite_an_export() {
+    let dir = Trial::new(SOURCE);
+    let preview = dir.repair(&["app.qw", "4"], 0);
+    assert!(preview.contains(r#""status":"verified""#));
+    assert!(preview.contains(r#""replacement":"age >= 18""#));
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+    let args = ["app.qw", "4", "--out", "review"];
+    assert_eq!(dir.repair(&args, 0), preview);
+    assert_eq!(dir.read("review/review.json") + "\n", preview);
+    assert_eq!(
+        dir.read("review/snapshot.json"),
+        format!(
+            r#"{{"schema":"qwain.repair.snapshot.v1","path":"","line":4,"files":[{{"path":"","source":{SOURCE:?}}}]}}"#
+        ) + "\n"
+    );
+    assert_eq!(
+        dir.read("review/sites.txt"),
+        format!(
+            "e1 {} {}",
+            SOURCE.find("age > 18").unwrap(),
+            "age > 18".len()
+        )
+    );
+    let candidate = SOURCE.replacen("age > 18", "age >= 18", 1);
+    assert_eq!(dir.read("review/candidate.qw"), candidate);
+    dir.run(&["test", "review/candidate.qw", "--typed"], 0);
+    let checked = dir.propose(&["app.qw", "4"], "e1", "age > 17", 0);
+    assert!(checked.contains(r#""replacement":"age > 17""#));
+    assert_eq!(dir.read("change/review.json") + "\n", checked);
+    let alternate = SOURCE.replacen("age > 18", "age > 17", 1);
+    assert_eq!(dir.read("change/candidate.qw"), alternate);
+    dir.propose(&["app.qw", "4"], "e1", "age >= 18", 2);
+    assert_eq!(dir.read("change/candidate.qw"), alternate);
+    assert_eq!(dir.read("change/review.json") + "\n", checked);
+    assert_eq!(dir.read("app.qw"), SOURCE);
+}
+
+#[test]
+fn two_verified_sites_require_an_explicit_choice_before_exporting_a_candidate() {
+    let dir = Trial::new(
+        "fn add(n: int) -> int:\n\texamples:\n\t\t2 => 6\n\t\t3 => 7\n\
+\tlet x = n + 1\n\treturn x + 2\n",
+    );
+    let choices = dir.repair(&["app.qw", "3", "--out", "review"], 0);
+    for edit in ["n + 2", "x + 3"] {
+        assert!(
+            choices.contains(&format!(r#""replacement":"{edit}""#)),
+            "{choices}"
+        );
+    }
+    assert!(!dir.0.join("review/candidate.qw").exists());
+    let preview = dir.run(
+        &[
+            "repair",
+            "app.qw",
+            "3",
+            "--replace",
+            "e2",
+            "x + 3",
+            "--snapshot",
+            "review",
+        ],
+        0,
+    );
+    assert!(preview.contains("x + 3"));
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 2);
+    assert!(!dir.0.join("review/candidate.qw").exists());
+    dir.propose(&["app.qw", "3"], "e2", "x + 3", 0);
+    assert_eq!(
+        dir.read("change/candidate.qw"),
+        dir.read("app.qw").replace("x + 2", "x + 3")
+    );
+}
+
+#[test]
+fn invalid_proposals_and_stale_reviews_never_create_an_export() {
+    let dir = Trial::new(SOURCE);
+    let sites = dir.repair(&["app.qw", "4", "--sites", "--out", "review"], 0);
+    assert!(sites.contains(r#""status":"inspected""#));
+    assert!(sites.contains(r#""target":"e1","function":"admit""#));
+    assert!(!sites.contains(r#""replacement":"#));
+    assert!(!dir.0.join("review/candidate.qw").exists());
+    let at = &["app.qw", "4"];
+    for (id, expr, reason) in [
+        ("e9", "true", "repair.outside_slice"),
+        ("e1", "true", "repair.example_failed"),
+        ("e1", "age  > 18", "edit.unchanged"),
+        ("e1", "age\n\treturn true", "edit.invalid_expression"),
+    ] {
+        let error = dir.propose(at, id, expr, 2);
+        assert!(error.contains(reason), "{error}");
+    }
+    dir.propose(at, "e1", "0", 2);
+    dir.repair(
+        &[
+            "app.qw",
+            "4",
+            "--replace",
+            "e1",
+            "age >= 18",
+            "--out",
+            "change",
+        ],
+        2,
+    );
+    let stale = |line: &str| {
+        let error = dir.propose(&["app.qw", line], "e1", "age >= 18", 2);
+        assert!(error.contains("edit.stale_revision"), "{error}");
+    };
+    stale("3");
+    dir.write("app.qw", &SOURCE.replace("# age > 18", "# age > 19"));
+    stale("4");
+    dir.write("app.qw", SOURCE);
+    dir.write("review/sites.txt", "e1 0 8");
+    stale("4");
+    assert!(!dir.0.join("change").exists());
+    assert_eq!(dir.read("review/review.json") + "\n", sites);
+    assert_eq!(dir.read("app.qw"), SOURCE);
+}
+
+#[test]
+fn duplicate_inputs_select_the_exact_why_row_and_distinguish_no_match_from_errors() {
+    let dir =
+        Trial::new("fn size(n: int) -> int:\n\texamples:\n\t\t4 => 4\n\t\t4 => 5\n\treturn n\n");
+    let why = dir.run(&["why", "app.qw", "@4", "--view", "summary", "--json"], 1);
+    assert!(why.contains(r#""schema":"qwain.why.views.v1""#));
+    assert!(why.contains(
+        r#""inputs":[4],"actual":4,"status":"failed","example":{"line":4,"expected":5}"#
+    ));
+    let miss = dir.repair(&["app.qw", "4", "--out", "review"], 1);
+    assert!(miss.contains(r#""status":"no_match""#));
+    assert!(miss.contains(r#""function":"size","line":4"#));
+    assert!(miss.contains(r#""expected":5,"actual":4"#));
+    assert_eq!(dir.read("review/review.json") + "\n", miss);
+    assert!(!dir.0.join("review/candidate.qw").exists());
+    for (line, reason) in [("3", "repair.passed"), ("5", "example.unknown")] {
+        let error = dir.repair(&["app.qw", line, "--out", "change"], 2);
+        assert!(error.contains(reason), "{error}");
+        assert!(!dir.0.join("change").exists());
+    }
+}
+
+const ENTRY: &str = "import lib.bridge.minutes\nfn duration(n: int) -> int:\n\
+\texamples:\n\t\t2 => 120\n\t\t3 => 180\n\treturn minutes(n)\n";
+const BRIDGE: &str = "import lib.math.scale\npub fn minutes(n: int) -> int:\n\treturn scale(n)\n";
+const MATH: &str = "## Δ\r\npub fn scale(n: int) -> int:\r\n\texamples:\r\n\
+\t\t2 => 120\r\n\t\t0 => 0\r\n\treturn n  # n\r\n";
+
+fn project() -> Trial {
+    let dir = Trial::new(ENTRY);
+    dir.write(
+        "qwain.toml",
+        r#"[project]
+entry = "app.qw"
+modules = ["lib/bridge.qw", "lib/math.qwain"]
+[entries]
+other = "other.qw"
+"#,
+    );
+    dir.write("other.qw", ENTRY);
+    fs::create_dir(dir.0.join("lib")).unwrap();
+    dir.write("lib/bridge.qw", BRIDGE);
+    dir.write("lib/math.qwain", MATH);
+    dir
+}
+
+#[test]
+fn named_entry_can_fix_a_transitive_callee_with_the_same_local_target_id() {
+    let dir = project();
+    let at = [".", "--entry", "other", "other.qw:4"];
+    let sites = dir.repair(&[&at[..], &["--sites", "--out", "review"]].concat(), 0);
+    assert!(sites.contains(r#""files":3,"total":4,"failures":3"#));
+    for path in ["other.qw", "lib/bridge.qw", "lib/math.qwain"] {
+        assert!(
+            sites.contains(&format!(r#""path":"{path}","target":"e1""#)),
+            "{sites}"
+        );
+    }
+    assert!(dir
+        .propose(&at, "e1", "n * 60", 2)
+        .contains("repair.outside_slice"));
+    let veto = dir.propose(&at, "other.qw:e1", "n * 60", 2);
+    assert!(
+        veto.contains("lib/math.qwain:4 repair.example_failed"),
+        "{veto}"
+    );
+    assert!(!dir.0.join("change").exists());
+
+    let checked = dir.propose(&at, "lib/math.qwain:e1", "n * 60", 0);
+    assert!(checked.contains(r#""status":"verified","path":"other.qw""#));
+    assert!(checked.contains(r#""replacement":"n * 60""#));
+    assert_eq!(dir.read("change/review.json") + "\n", checked);
+    assert_eq!(
+        dir.read("change/candidate.qw"),
+        MATH.replace("return n", "return n * 60")
+    );
+    assert_eq!(
+        dir.read("change/snapshot.json"),
+        dir.read("review/snapshot.json")
+    );
+    assert_eq!(dir.read("lib/math.qwain"), MATH);
+    assert_eq!(dir.read("lib/bridge.qw"), BRIDGE);
+    assert_eq!(dir.read("other.qw"), ENTRY);
+}
+
+#[test]
+fn a_project_review_binds_the_entry_the_selected_path_and_every_module() {
+    let dir = project();
+    dir.repair(&[".", "lib/math.qwain:4", "--sites", "--out", "review"], 0);
+    let stale = |at: &[&str]| {
+        let error = dir.propose(at, "lib/math.qwain:e1", "n * 60", 2);
+        assert!(error.contains("edit.stale_revision"), "{error}");
+        assert!(!dir.0.join("change").exists());
+    };
+    stale(&[".", "app.qw:4"]);
+    stale(&[".", "--entry", "other", "lib/math.qwain:4"]);
+    dir.write("lib/bridge.qw", &format!("{BRIDGE}# changed\n"));
+    stale(&[".", "lib/math.qwain:4"]);
+    assert!(dir.repair(&[".", "4"], 2).contains("repair.example_path"));
+}
