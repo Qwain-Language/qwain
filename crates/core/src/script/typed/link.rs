@@ -259,7 +259,11 @@ impl Lower<'_> {
             };
             let parameter = params.get(index).ok_or("call.arity")?;
             let ty = Type::declared(self.script, &parameter.ty)?;
-            values.push((index, self.expr_as(value, &ty).map_err(|e| arg.located(e))?));
+            let mut expr = self.expr_as(value, &ty).map_err(|e| arg.located(e))?;
+            if let Arg::Named { line, .. } = arg {
+                expr.line = *line;
+            }
+            values.push((index, expr));
         }
         Ok(values)
     }

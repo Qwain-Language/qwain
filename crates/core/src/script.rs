@@ -140,6 +140,13 @@ struct Statement {
     line: usize,
     kind: Stmt,
 }
+/// An operand on its own source line, such as a match guard or an updated
+/// field. It belongs to its parent statement and costs no extra step.
+#[derive(Clone, Debug, PartialEq)]
+struct LocatedExpr {
+    line: usize,
+    expr: Expr,
+}
 #[derive(Clone, Debug, PartialEq)]
 struct While {
     pattern: Option<Pattern>,
@@ -160,13 +167,13 @@ enum Stmt {
     },
     BindBlock(String, String, Block),
     Assign(Expr, Expr),
-    Return(Expr, Vec<(String, Expr)>),
+    Return(Expr, Vec<(String, LocatedExpr)>),
     If(Expr, Block, Block),
     For(Vec<String>, Vec<Expr>, Block),
     While(Box<While>),
     Break(Option<Expr>),
     Continue,
-    Match(Expr, Vec<(Pattern, Option<Expr>, Block)>),
+    Match(Expr, Vec<(Pattern, Option<LocatedExpr>, Block)>),
     Edit(Expr, String, Block, Block),
     Expr(Expr),
     Fields(Vec<Arg>),
@@ -247,7 +254,7 @@ struct Example {
     receiver: Option<Expr>,
     args: Expr,
     expected: Expr,
-    changes: Vec<(String, Expr)>,
+    changes: Vec<(String, LocatedExpr)>,
 }
 
 /// One parsed module with the definitions needed by its imports.

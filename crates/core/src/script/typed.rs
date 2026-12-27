@@ -108,7 +108,8 @@ pub enum Recovery {
 pub struct TypedExpr {
     pub ty: Type,
     pub kind: Node,
-    /// Multi-line initializers override the enclosing instruction's source line.
+    /// Multi-line initializers and their operands can override the enclosing
+    /// instruction's source line. Only statement boundaries add a step.
     pub line: Option<usize>,
 }
 

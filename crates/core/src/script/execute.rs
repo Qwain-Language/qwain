@@ -284,12 +284,12 @@ impl Vm<'_> {
 
     pub(super) fn eval_fields(
         &mut self,
-        fields: &[(String, Expr)],
+        fields: &[(String, LocatedExpr)],
         env: &mut Env,
     ) -> Result<Fields> {
         fields
             .iter()
-            .map(|(key, e)| Ok((key.clone(), self.eval(e, env)?)))
+            .map(|(key, e)| Ok((key.clone(), self.eval_at(e.line, &e.expr, env)?)))
             .collect()
     }
 
@@ -492,11 +492,9 @@ impl Vm<'_> {
                 if self.graph().is_some() && !changes.is_empty() {
                     let mut fields = vec![];
                     let return_line = self.line;
-                    let mut lines = parse::lines(&self.program.source)?
-                        .into_iter()
-                        .skip_while(|row| row.no <= return_line);
-                    for (field, expr) in changes {
-                        self.line = lines.next().ok_or("why.field_location")?.no;
+                    for (field, change) in changes {
+                        self.line = change.line;
+                        let expr = &change.expr;
                         if let Some(g) = self.graph() {
                             g.begin(false);
                         }
@@ -761,7 +759,7 @@ impl Vm<'_> {
                     env.push();
                     if self.matches(pat, &v, env)?
                         && match guard {
-                            Some(e) => truth(&self.eval(e, env)?)?,
+                            Some(e) => truth(&self.eval_at(e.line, &e.expr, env)?)?,
                             None => true,
                         }
                     {

@@ -433,6 +433,14 @@ impl Vm<'_> {
         }
     }
 
+    pub(super) fn eval_at(&mut self, line: usize, e: &Expr, env: &mut Env) -> Result<Value> {
+        let parent = self.line;
+        self.line = line;
+        let value = self.eval(e, env)?;
+        self.line = parent;
+        Ok(value)
+    }
+
     pub(super) fn eval(&mut self, mut e: &Expr, env: &mut Env) -> Result<Value> {
         // Grouping fixes precedence (and stops a conversion chain) but doesn't
         // create a second runtime value. The typed plan erases it here too.
@@ -684,8 +692,11 @@ impl Vm<'_> {
         for (i, arg) in args.iter().enumerate() {
             match arg {
                 Arg::Pos(e) => out.push((None, self.eval(e, env)?)),
-                Arg::Named { key, value, .. } => {
-                    out.push((Some(key.clone()), self.eval(value, env)?))
+                Arg::Named {
+                    key, value, line, ..
+                } => {
+                    let v = self.eval_at(line.unwrap_or(self.line), value, env)?;
+                    out.push((Some(key.clone()), v))
                 }
                 Arg::Spread(e) => {
                     let target = target.ok_or("call.spread_target")?;

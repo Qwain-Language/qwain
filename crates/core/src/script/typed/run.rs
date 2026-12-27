@@ -375,7 +375,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 Action::Update(expr, changes) => {
                     let value = self.eval(expr)?;
                     for (field, e) in changes {
-                        let part = self.eval(e)?;
+                        let part = self.eval_operand(e)?;
                         self.changes.push((field.clone(), part));
                     }
                     return Ok(Some(Exit::Return(value)));
@@ -507,7 +507,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             let result = self.scoped(|s| {
                 if s.matches(&arm.pattern, &value)?
                     && match &arm.guard {
-                        Some(g) => s.condition(g)?,
+                        Some(g) => truth(&s.eval_operand(g)?)?,
                         None => true,
                     }
                 {
@@ -599,7 +599,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
     ) -> Result<()> {
         for (index, expr) in args {
             let slot = values.get_mut(*index).ok_or("call.arity")?;
-            if slot.replace(self.eval(expr)?).is_some() {
+            if slot.replace(self.eval_operand(expr)?).is_some() {
                 return Err("call.duplicate_argument".into());
             }
         }
@@ -708,6 +708,19 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             value = eval::numeric(eval::as_int(value)?, "-", eval::as_int(self.eval(right)?)?)?;
             self.budget.charge(&value)?;
         }
+        Ok(value)
+    }
+
+    // Arguments, guards and receiver updates are expressions even when they
+    // start a new source line. Only restore the caller's line on success.
+    fn eval_operand(&mut self, expr: &TypedExpr) -> Result<Value> {
+        let Some(line) = expr.line else {
+            return self.eval_expression(expr);
+        };
+        let parent = self.budget.line;
+        self.budget.line = line;
+        let value = self.eval_expression(expr)?;
+        self.budget.line = parent;
         Ok(value)
     }
 
@@ -1094,6 +1107,38 @@ mod tests {
         let actual = script.call_typed(name, args);
         assert_eq!(actual, expected, "{name}");
         actual
+    }
+
+    #[test]
+    fn a_guard_or_receiver_update_points_to_its_own_line() {
+        let script = Script::parse(
+            r#"type Pair:
+    left: int
+    right: int
+fn Pair.change!(n: int) -> int:
+    return n
+        left: n
+        # A comment need not count as an update.
+        right: 1 // n
+fn update(n: int) -> int:
+    var pair = Pair(1, 2)
+    return pair.change!(n)
+fn choose(n: int) -> int:
+    let result: int
+        match Some(n):
+            Some(.x) if 1 // x > 0 => 10
+            _ => 20
+    return result
+"#,
+        )
+        .unwrap();
+        for (f, line, expected) in [("update", 8, 1), ("choose", 15, 10)] {
+            assert_eq!(
+                same(&script, f, vec![Int(0)]).unwrap_err(),
+                format!("{line} runtime.division_by_zero")
+            );
+            assert_eq!(same(&script, f, vec![Int(1)]).unwrap(), Int(expected));
+        }
     }
 
     #[test]

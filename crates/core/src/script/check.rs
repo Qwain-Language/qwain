@@ -245,7 +245,7 @@ impl Scope<'_> {
         Ok(())
     }
 
-    fn fields(&self, owner: &str, fields: &[(String, Expr)]) -> Result<()> {
+    fn fields(&self, owner: &str, fields: &[(String, LocatedExpr)]) -> Result<()> {
         let params = self
             .script
             .records
@@ -256,8 +256,8 @@ impl Scope<'_> {
                 .iter()
                 .find(|p| p.name == *key)
                 .ok_or_else(|| format!("name.unknown_field {key}"))?;
-            self.value(value)?;
-            self.expected(value, &p.ty)?;
+            self.value(&value.expr)?;
+            self.expected(&value.expr, &p.ty)?;
         }
         Ok(())
     }
@@ -774,8 +774,8 @@ impl Scope<'_> {
                     let mut inner = self.nested();
                     inner.pattern(pat, false, None)?;
                     if let Some(e) = guard {
-                        inner.value(e)?;
-                        inner.expected(e, "bool")?;
+                        inner.value(&e.expr)?;
+                        inner.expected(&e.expr, "bool")?;
                     }
                     inner.block(body)?;
                 }
