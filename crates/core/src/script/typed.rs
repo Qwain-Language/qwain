@@ -510,23 +510,32 @@ impl<'a> Lower<'a> {
             dependencies: BTreeMap::new(),
             pending_fields: BTreeSet::new(),
         };
-        let mut defaults = Vec::with_capacity(f.params.len());
-        for p in f.typed_params().iter() {
+        // Callers pass arguments by declaration index. Reserve that prefix
+        // and the result before lowering defaults, since a comprehension
+        // inside a default can allocate its own temporary slots.
+        let params = f.typed_params();
+        for p in params.iter() {
             let ty = lower.annotation(&p.ty)?;
-            // A default can only refer to earlier parameters.
-            defaults.push(
-                p.default
-                    .as_ref()
-                    .map(|e| lower.expr_as(e, &ty))
-                    .transpose()?,
-            );
-            lower.bind(&p.name, ty, Some(&p.ty), false)?;
+            lower.reserve_slot(&p.name, ty, Some(&p.ty), false);
+        }
+        let result_slot =
+            lower.reserve_slot("result", lower.result.clone(), Some(&f.result), false);
+        let mut defaults = Vec::with_capacity(params.len());
+        for (index, p) in params.iter().enumerate() {
+            // Only earlier parameters are visible to a default expression.
+            let default = if let Some(expr) = &p.default {
+                let ty = lower.slots[index].ty.clone();
+                Some(lower.expr_as(expr, &ty)?)
+            } else {
+                None
+            };
+            defaults.push(default);
+            lower.expose_slot(index)?;
         }
 
-        // Arguments come first, even for methods. The receiver follows the
-        // result slot and is never part of the caller's positional arguments.
+        // The result and receiver are in scope for contracts.
         lower.scopes.push(BTreeMap::new());
-        let result_slot = lower.bind("result", lower.result.clone(), Some(&f.result), false)?;
+        lower.expose_slot(result_slot)?;
         if let Some((owner, _)) = f.name.split_once('.') {
             let ty = Type::declared(script, owner)?;
             if !matches!(ty, Type::Record(_)) {
@@ -603,18 +612,35 @@ impl<'a> Lower<'a> {
         declared: Option<&str>,
         mutable: bool,
     ) -> Result<usize> {
+        let index = self.reserve_slot(name, ty, declared, mutable);
+        self.expose_slot(index)?;
+        Ok(index)
+    }
+
+    fn reserve_slot(
+        &mut self,
+        name: &str,
+        ty: Type,
+        declared: Option<&str>,
+        mutable: bool,
+    ) -> usize {
         let index = self.slots.len();
-        let scope = self.scopes.last_mut().expect("function scope");
-        if name != "_" && scope.insert(name.to_owned(), index).is_some() {
-            return Err(format!("name.duplicate_variable {name}"));
-        }
         self.slots.push(Slot {
             name: name.into(),
             ty,
             declared: declared.map(str::to_owned),
             mutable,
         });
-        Ok(index)
+        index
+    }
+
+    fn expose_slot(&mut self, index: usize) -> Result<()> {
+        let name = &self.slots[index].name;
+        let scope = self.scopes.last_mut().expect("function scope");
+        if name != "_" && scope.insert(name.clone(), index).is_some() {
+            return Err(format!("name.duplicate_variable {name}"));
+        }
+        Ok(())
     }
 
     fn resolve(&self, name: &str) -> Result<usize> {

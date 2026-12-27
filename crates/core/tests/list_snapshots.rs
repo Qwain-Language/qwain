@@ -496,6 +496,60 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn default_comprehensions_never_overwrite_an_argument_or_result() {
+    let source = r#"fn pick(d: Dict[str, List[int]] = {for n in [7]: last "a" => [n]}, alt: Dict[str, List[int]] = {for m in [8]: last "a" => [m, m]}) -> int:
+    return d["a"][0]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let first = pick()
+    let named = pick(alt: {for x in [9]: last "a" => [x]})
+    let given = pick({for x in [4]: last "a" => [x]})
+    let both = pick(alt: {for x in [9]: last "a" => [x]}, d: {for x in [3]: last "a" => [x]})
+    return runtime.out.write("{first} {named} {given} {both}")"#;
+    run(source, "7 7 4 3");
+    let script = Script::parse(source).unwrap();
+    let plan = script.typed("pick").unwrap();
+    assert_eq!(plan.result_slot(), 2);
+    for (i, name) in ["d", "alt", "result"].iter().enumerate() {
+        assert_eq!(&plan.slots()[i].name, name);
+    }
+    assert_eq!(plan.call(vec![]).unwrap(), Value::Int(7));
+    let dict = Value::Dict(vec![]);
+    let error = plan
+        .call(vec![dict.clone(), dict.clone(), dict])
+        .unwrap_err();
+    assert!(error.ends_with("call.arity"), "{error}");
+}
+
+#[test]
+fn a_method_default_can_read_earlier_parameters_and_keep_its_receiver() {
+    let source = r#"type Seat:
+    value: int
+fn Seat.lookup(n: int, names: Dict[str, int] = {for i in [n]: last "key" => i}, extra: int = names["key"]) -> int where result > 0:
+    return self.value + extra
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let seat = Seat(10)
+    let first = seat.lookup(3)
+    let second = seat.lookup(4, extra: 7)
+    return runtime.out.write("{first} {second}")"#;
+    run(source, "13 17");
+}
+
+#[test]
+fn a_rejected_list_is_not_a_binding() {
+    let (result, usage) = measured(
+        r#"type Score = int in 0..=9
+fn firstValue(xs: List[Score]) -> int:
+    return xs[0]
+fn main() -> Unit:
+    let _ = firstValue([10])
+    return ()"#,
+    );
+    assert_eq!(result.unwrap_err(), "2 type.expected List[Score]");
+    assert_eq!(usage.list_bindings, 0);
+}
+
+#[test]
 fn failed_writeback_and_record_construction_point_to_the_same_source_line() {
     let update = r#"type Score = int in 0..=9
 type Board = List[List[Score]]

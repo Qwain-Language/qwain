@@ -175,10 +175,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 Some(input) => input,
                 None => self.eval(default.as_ref().ok_or("call.arity")?)?,
             };
-            if plan.first_slot.is_none() {
-                self.budget.usage.list_bindings += u64::from(matches!(value, Value::List(_)));
-            }
+            let list_binding = plan.first_slot.is_none() && matches!(value, Value::List(_));
             self.store(index, value)?;
+            self.budget.usage.list_bindings += u64::from(list_binding);
         }
 
         match (plan.receiver, receiver.as_deref()) {
