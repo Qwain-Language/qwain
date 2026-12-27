@@ -326,11 +326,30 @@ fn duplicate_constructor(name: &str, owner: &str) -> String {
     format!("name.duplicate_constructor {name} (record {name}, variant {owner}.{name})")
 }
 
+fn type_declared(script: &Script, name: &str) -> bool {
+    script.records.contains_key(name)
+        || script.aliases.contains_key(name)
+        || script.variants.values().any(|(owner, _)| owner == name)
+}
+
 // Check both declaration orders after linking imports. A call to a constructor
 // would otherwise hide the function, even when the host invokes main by name.
 fn check_function_names(script: &Script) -> Result<()> {
+    // Both interpreters resolve aliases before substituting the aggregate
+    // item. A type named T must not capture the parameter of agg name[T].
+    let concrete_t = type_declared(script, "T");
     for f in script.functions.values() {
         let name = &f.name;
+        if concrete_t && f.generic_item {
+            let location = if script.is_local(f) {
+                format!("{} ", f.line)
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "{location}name.duplicate_type T (aggregate {name}[T])"
+            ));
+        }
         let constructor = if script.records.contains_key(name) {
             format!("record {name}")
         } else if let Some(owner) = variant_owner(script, name) {
@@ -367,10 +386,7 @@ fn declare(
     if script.imports.contains_key(&ty) || script.field_contracts.contains_key(&ty) {
         return Err(format!("import.conflict {ty}"));
     }
-    if script.records.contains_key(&ty)
-        || script.aliases.contains_key(&ty)
-        || script.variants.values().any(|(t, _)| *t == ty)
-    {
+    if type_declared(script, &ty) {
         return Err(format!("name.duplicate_type {ty}"));
     }
     if let Some(alias) = alias {

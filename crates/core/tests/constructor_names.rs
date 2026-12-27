@@ -1,6 +1,34 @@
 use qwain_core::script::{Script, Value};
 
 #[test]
+fn concrete_types_cannot_capture_an_aggregate_item_parameter() {
+    let agg = "agg size[T](item: T) -> int:\n    return 0";
+    for declaration in ["type T = int", "type T:\n    n: int", "type T:\n    Small"] {
+        for src in [
+            format!("{agg}\n{declaration}"),
+            format!("{declaration}\n{agg}"),
+        ] {
+            let error = Script::parse(&src).unwrap_err();
+            assert!(
+                error.ends_with("name.duplicate_type T (aggregate size[T])"),
+                "{error}"
+            );
+        }
+    }
+    let src = "type T = int\nfn echo(n: T) -> T:\n    return n";
+    let program = Script::parse(src).unwrap();
+    assert_eq!(
+        program.call_typed("echo", vec![Value::Int(3)]),
+        Ok(Value::Int(3))
+    );
+    let imported = "import std.stats.count\ntype T = int\nfn size() -> int:\n    return count([1])";
+    assert_eq!(
+        Script::parse(imported).unwrap_err(),
+        "name.duplicate_type T (aggregate count[T])"
+    );
+}
+
+#[test]
 fn a_record_and_a_variant_cannot_share_a_constructor_in_either_order() {
     let record = "type A:\n\tn: int = 7";
     let event = "type Event:\n\tMiss\n\tA(n: int = 8)";
