@@ -290,3 +290,32 @@ impl Decoder<'_, '_, '_> {
         Ok(Value::Record(ty.into(), fields))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_work_is_charged_even_when_the_document_is_rejected() {
+        let script = Script::parse(
+            "type Numbers = List[int]\nfn read(s: str) -> Result[Numbers, str]:\n    return Numbers.from_json(s)",
+        ).unwrap();
+        let raw = "[1,2,]";
+        let decode = |vm: &mut Vm<'_>| vm.decode_json("Numbers", Value::Str(raw.into()));
+        let mut vm = Vm::new(&script, &[], None);
+        let before = vm.bytes_left;
+        assert!(matches!(decode(&mut vm).unwrap(), Value::Variant(tag, _) if tag == "Err"));
+        let cost = before - vm.bytes_left;
+        assert!(cost > raw.len());
+
+        vm.bytes_left = cost - 1;
+        assert_eq!(decode(&mut vm).unwrap_err(), "limit.memory");
+        let failure = vm.memory_failure.unwrap();
+        assert_eq!(failure.operation, "materialize");
+        assert_eq!(failure.component, "json");
+
+        let mut vm = Vm::new(&script, &[], None);
+        vm.steps = 1;
+        assert_eq!(decode(&mut vm).unwrap_err(), "limit.steps");
+    }
+}

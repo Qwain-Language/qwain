@@ -36,6 +36,13 @@ fn the_warehouse_example_runs_from_the_same_snapshot_in_both_engines() {
     let cases = program.test_typed_all().unwrap();
     assert_eq!(cases.len(), 6);
     assert!(cases.iter().all(|r| r.passed()), "{cases:?}");
+    let bad = cases
+        .iter()
+        .find(|r| matches!(&r.expected, Variant(tag, _) if tag == "Err"))
+        .unwrap();
+    let why = program.why_example(bad.line).unwrap();
+    assert_eq!(why.actual, bad.expected);
+    assert!(!why.truncated);
     assert!(program
         .typed("pick")
         .unwrap()
@@ -49,6 +56,45 @@ fn the_warehouse_example_runs_from_the_same_snapshot_in_both_engines() {
     };
     assert_eq!(program.run(&args, read).unwrap(), "Pick 5 units\n");
     assert_eq!(program.run_typed(&args, read).unwrap(), "Pick 5 units\n");
+}
+
+#[test]
+fn guarded_records_keep_their_type_in_dictionaries_and_across_modules() {
+    let source = r#"import model.Price
+fn read(raw: str) -> Result[int, str]:
+    let price = Price.from_json(raw) else return
+    var values = {}
+    values["p"] = price
+    return Ok(values["p"].amount)"#;
+    let schema = "pub type Price:\n    amount: int";
+    let script =
+        Script::parse_project("main.qw", &[("main.qw", source), ("model.qw", schema)]).unwrap();
+    assert_eq!(both(&script, r#"{"amount":42}"#), ok(Int(42)));
+    let incompatible = source.replace("return Ok", "values[\"q\"] = 1\n    return Ok");
+    let err = Script::parse_project(
+        "main.qw",
+        &[("main.qw", &incompatible), ("model.qw", schema)],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("type.dict_conflict values got int (line 5 wrote Price)"),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_local_with_the_same_name_as_a_type_keeps_its_instance_method() {
+    let source = r#"type Reader:
+    fallback: int
+
+fn Reader.from_json(raw: str) -> int:
+    return self.fallback
+
+fn read(raw: str) -> int:
+    let Reader = Reader(42)
+    return Reader.from_json(raw)"#;
+    let script = Script::parse(source).unwrap();
+    assert_eq!(both(&script, "not JSON"), Int(42));
 }
 
 #[test]
@@ -196,7 +242,10 @@ fn invalid_schemas_and_wrong_arguments_fail_before_execution() {
             "json.unsupported_type Result[int, str]",
         ),
     ] {
-        let source=format!("type Record:\n    n: int\ntype Bad = List[Result[int, str]]\nfn read(raw: str) -> int:\n    if false:\n        {call}\n    return 0");
+        let source = format!(
+            "type Record:\n    n: int\ntype Bad = List[Result[int, str]]\n\
+             fn read(raw: str) -> int:\n    if false:\n        {call}\n    return 0"
+        );
         let err = Script::parse(&source).unwrap_err();
         assert!(err.contains(reason), "{call} {err}");
     }

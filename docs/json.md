@@ -44,6 +44,16 @@ fn read_orders(text: str) -> Result[Orders, str]:
 
 Qwain string literals use doubled braces for literal braces. File contents use ordinary JSON, including single braces. Decoded strings stay data even if they contain interpolation syntax.
 
+The example on line 36 expects a missing `paid` field. Ask Qwain to explain it without opening an orders file.
+
+```sh
+qwain why examples/orders/pick.qw '@36' --view summary
+```
+
+Look for `json.missing $[0].paid`. The example passes because the program rejected the incomplete order as expected.
+
+## What can I decode?
+
 | Qwain type | JSON input |
 | --- | --- |
 | `int` or a bounded integer | A signed 64-bit integer within the declared range. Quoted digits, fractions and exponents are rejected. |

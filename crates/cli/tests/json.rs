@@ -25,6 +25,21 @@ fn failure(out: Output, reason: &str) {
 }
 
 #[test]
+fn why_can_replay_a_rejected_order_without_granting_a_file() {
+    let folder = common::temp_dir("order-why");
+    fs::write(folder.join("main.qw"), PICK).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_qwain"))
+        .current_dir(&folder)
+        .args(["why", "main.qw", "@36", "--view", "summary"])
+        .output()
+        .unwrap();
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    let answer = String::from_utf8(out.stdout).unwrap();
+    assert!(answer.contains("json.missing $[0].paid"), "{answer}");
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
 fn the_same_orders_can_arrive_in_a_document_or_one_per_line() {
     let folder = common::temp_dir("orders");
     fs::write(folder.join("main.qw"), PICK).unwrap();

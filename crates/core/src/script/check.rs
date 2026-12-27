@@ -366,6 +366,19 @@ impl Scope<'_> {
         }
     }
 
+    // After an early return, the local can only hold a successfully decoded
+    // value. A replacement supplied by an else expression needs its own check.
+    fn decoded_type<'a>(&'a self, value: &'a Expr) -> Option<&'a str> {
+        let Expr::Call(callee, _) = value.ungrouped() else {
+            return None;
+        };
+        let Expr::Field(base, method) = callee.as_ref() else {
+            return None;
+        };
+        let name = base.json_receiver(method, |n| self.locals.contains_key(n))?;
+        Some(self.canonical(name))
+    }
+
     fn hint<'a>(&'a self, e: &'a Expr) -> Option<&'a str> {
         use Expr::*;
         let ty = match e {
@@ -749,12 +762,12 @@ impl Scope<'_> {
                         self.expected(value, ty)?;
                     }
                 }
-                let hint = ty.clone().or_else(|| {
-                    if fallback.is_none() && names.len() == 1 && !mutable {
-                        self.hint(value).map(str::to_owned)
-                    } else {
-                        None
+                let hint = ty.clone().or_else(|| match (names.as_slice(), fallback) {
+                    ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
+                        self.decoded_type(value).map(str::to_owned)
                     }
+                    ([_], None) if !mutable => self.hint(value).map(str::to_owned),
+                    _ => None,
                 });
                 let evidence = match (names.as_slice(), ty, fallback) {
                     ([Pattern::Bind(name)], None, None) => self
