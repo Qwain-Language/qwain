@@ -110,7 +110,7 @@ impl Lower<'_> {
     }
 
     // Value blocks may have local computations before the last expression.
-    // Reject escaping returns here until expressions can carry control flow.
+    // A nested binding may contain a value loop that returns from the function.
     pub(super) fn sequence(
         &mut self,
         prefix: &[Statement],
