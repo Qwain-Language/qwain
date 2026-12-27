@@ -383,6 +383,28 @@ test('unchanged, malformed and failing answers share one three-attempt limit', s
   assert.equal(ui.tested.length, 0);
 });
 
+test('a syntax retry uses a fixed hint for the rejected expression and keeps the original site', setup, async () => {
+  const source = 'fn count(x: int) -> int:\n\texamples:\n\t\t2 => 1\n\treturn x\n';
+  const state = { doc: { uri: { scheme: 'untitled' } }, source, index: {} };
+  const report = await core.request(cli, source, 'repair', { line: 3, sites: true });
+  const [site] = await models.targets(state, cli, report, 3, signal);
+  const task = taskFor(site, report, 3);
+  for (const [expr, hint] of [
+    ['if x < 1: 0 elif x < 3: 1 else: secret', /else: if b:/],
+    ['1 if x > 0 else secret', /condition first/],
+    ['if x > 0 and x < 3 or x == 5: 1 else: secret', /parentheses/],
+    ['if x < 0: "elif" elif x == 2: 1 else: secret', /Check Qwain syntax/]
+  ]) {
+    const [row] = await models.collect(state, task, [stub('source', statement(expr))], signal);
+    const next = await models.retryTask(cli, task, row, signal);
+    assert.match(next.retry.hint, hint);
+    assert.doesNotMatch(next.retry.hint, /secret|syntax\.expected|syntax\.trailing/);
+    assert.equal(next.target, task.target);
+    assert.equal(next.retry.expression, expr);
+    await models.refresh(state, cli, next, signal);
+  }
+});
+
 test('public feedback uses short checked diagnostics, never the text of a compiler error', setup, async () => {
   const { state, task } = await shipping();
   for (const [expr, hint] of [['total > 60', /line 4 still fails\. Expected 0, got 5/],

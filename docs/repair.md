@@ -48,6 +48,14 @@ All three examples in `packing.qw` pass. An order for `9223372036854775807` item
 
 Choose **Retry with feedback** for the rejected formula. This runs the shared file on its own. Qwain checks its examples and tries a fixed boundary input. Here the original division works, but the proposed addition overflows on `boxes(9223372036854775807, 5)`. The new message includes that generated call, the shared source and the model's own formula. The order, price and other models' replies stay local.
 
+If a model writes `elif` inside a one-line expression, the parser can reject it before any example runs. The retry shows how to nest the second condition.
+
+```qwain
+if total >= 35: 10 else: if total >= 20: 6 else: 0
+```
+
+The editor can also suggest putting the condition first or grouping `and` and `or` with parentheses. It chooses a fixed hint from the local parse error. The raw diagnostic stays on your machine.
+
 Read the new tab before choosing **Send to Models…** again. The recipient stays the same. You can make two more requests after the first round, one model per retry. Each new reply needs your approval to run. Choose **Review Passing Proposals** to return to the fixes that already passed, even if you decide against sending the next request. Close the tab to stop.
 
 The boundary check covers eligible functions with one or two integer parameters. It tries the largest signed integer in each position and uses `5` for the other argument. The checker skips inputs that fail on the original. If the file needs private imports or Qwain cannot reproduce a problem, it prepares no feedback from the project report. An unchanged or malformed reply can get a reminder without running code.
