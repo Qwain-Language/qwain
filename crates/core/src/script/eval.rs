@@ -107,7 +107,8 @@ pub(super) fn template(
     line: usize,
     mut visit: impl FnMut(Fragment<'_>) -> Result<()>,
 ) -> Result<()> {
-    while let Some(i) = text.find(['{', '}']) {
+    // Both delimiters are ASCII. A match always starts a UTF-8 character.
+    while let Some(i) = text.bytes().position(|b| matches!(b, b'{' | b'}')) {
         if i > 0 {
             visit(Fragment::Text(&text[..i]))?;
         }
@@ -325,6 +326,20 @@ impl Vm<'_> {
         operation: Charge,
     ) -> Result<String> {
         let unit = size_of::<Value>();
+        // Debit a complete append at once when all checks pass. On a
+        // tight budget the slow path identifies the exact failing step.
+        if self.trace.is_none()
+            && self.eval_depth < 127
+            && self.steps >= 3
+            && prefix.len().saturating_add(suffix.len()) <= MAX_TEXT
+            && self.bytes_left >= unit * 3 + suffix.len() * 2
+        {
+            self.steps -= 3;
+            self.debit(unit, Charge::Read, 1);
+            self.debit(unit + suffix.len(), operation, 1);
+            self.debit(unit + suffix.len(), Charge::Value, 1);
+            return Ok(suffix.to_owned());
+        }
         self.expression_step()?;
         self.expression_frame(false, |vm| {
             vm.expression_step()?;
@@ -745,7 +760,9 @@ impl Vm<'_> {
     }
 
     fn interpolate(&mut self, text: &str, env: &mut Env) -> Result<Value> {
-        let mut out = String::new();
+        // A short template usually has about as many bytes as its result.
+        // Bound the initial reservation for long or mostly empty fields.
+        let mut out = String::with_capacity(text.len().min(256));
         template(text, self.line, |part| match part {
             Fragment::Text(s) => append(&mut out, s),
             Fragment::Local(name) => {
@@ -1271,5 +1288,42 @@ mod tests {
         vm.bytes_left = 1 << 20;
         let nested = (0..64).fold(Int(1), |v, _| List(vec![v].into()));
         assert_eq!(vm.charge(&nested).unwrap_err(), "limit.value_depth");
+    }
+
+    #[test]
+    fn append_reports_the_first_unpaid_operand_or_result() {
+        let script = Script::default();
+        let unit = size_of::<Value>();
+        let part = "🙂";
+        let field = unit + part.len();
+        let cost = unit + 2 * field;
+        for (paid, request, op) in [
+            (0, unit, "read"),
+            (unit, field, "read"),
+            (unit + field, field, "value"),
+        ] {
+            let mut vm = Vm::new(&script, &[], None);
+            vm.bytes_left = paid + request - 1;
+            let err = vm.append_suffix("π", part, Charge::Read).unwrap_err();
+            assert_eq!(err, "limit.memory");
+            let failure = vm.memory_failure.unwrap();
+            assert_eq!(failure.operation, op);
+            assert_eq!(failure.requested_bytes, request as u64);
+            assert_eq!(vm.bytes_left, request - 1);
+            assert_eq!(vm.eval_depth, 0);
+        }
+        let mut vm = Vm::new(&script, &[], None);
+        vm.steps = 2;
+        vm.bytes_left = cost;
+        let err = vm.append_suffix("π", part, Charge::Read).unwrap_err();
+        assert_eq!(err, "limit.steps");
+        assert_eq!(
+            (vm.steps, vm.bytes_left, vm.eval_depth),
+            (0, cost - unit, 0)
+        );
+        vm.steps = 3;
+        vm.bytes_left = cost;
+        assert_eq!(vm.append_suffix("π", part, Charge::Read).unwrap(), part);
+        assert_eq!((vm.steps, vm.bytes_left, vm.eval_depth), (0, 0, 0));
     }
 }
