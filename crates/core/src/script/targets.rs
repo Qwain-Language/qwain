@@ -161,7 +161,7 @@ fn locate(body: &mut Block, address: Address) -> Option<&mut Expr> {
                     | Stmt::Let { value: e, .. },
                     None,
                 ) => e,
-                (Stmt::Return(_, fields), Some(i)) => &mut fields.get_mut(i)?.1,
+                (Stmt::Return(_, fields), Some(i)) => &mut fields.get_mut(i)?.1.expr,
                 _ => return None,
             };
             if address.index {
@@ -261,13 +261,13 @@ impl Collector<'_> {
                                 self.positions.lines.get(i + 1 + j).ok_or("edit.location")?;
                             let (label, raw) =
                                 block::cut(&line.text, ":").ok_or("edit.location")?;
-                            if name != key || label != name {
+                            if name != key || label != name || line.no != root.line {
                                 return Err("edit.location".into());
                             }
                             self.root(
                                 i + 1 + j,
                                 raw,
-                                root,
+                                &root.expr,
                                 value,
                                 Address {
                                     field: Some(j),

@@ -15,6 +15,7 @@ impl<'a> Vm<'a> {
             host,
             streams: stream::Budget::default(),
             usage: Usage::default(),
+            memory_failure: None,
             output: String::new(),
             in_main: false,
             trace: None,
@@ -24,6 +25,7 @@ impl<'a> Vm<'a> {
             depth: 0,
             eval_depth: 0,
             line: 1,
+            standard_call: None,
         }
     }
 
@@ -33,10 +35,16 @@ impl<'a> Vm<'a> {
     }
 
     pub(super) fn location(&self, root: &Script) -> String {
+        let line = match self.standard_call {
+            Some((module, caller)) if self.memory_failure.is_some() => {
+                format!("{caller} {module}:{}", self.line)
+            }
+            _ => self.line.to_string(),
+        };
         if self.program.module_name() == root.module_name() {
-            self.line.to_string()
+            line
         } else {
-            format!("{}:{}", self.program.module_name(), self.line)
+            format!("{}:{line}", self.program.module_name())
         }
     }
 
@@ -230,6 +238,8 @@ impl<'a> Vm<'a> {
             .get(name)
             .ok_or_else(|| format!("name.unknown_function {name}"))?;
         let line = self.line;
+        let caller_standard = self.standard_call;
+        self.standard_call = f.standard.map(|module| (module, line));
         let outer = self.in_main;
         self.in_main = name == "main" && self.depth == 0 && self.host.is_some();
         self.line = f.line;
@@ -331,6 +341,7 @@ impl<'a> Vm<'a> {
             trace.leave();
         }
         self.program = caller;
+        self.standard_call = caller_standard;
         self.in_main = outer;
         self.depth -= 1;
         self.line = line;

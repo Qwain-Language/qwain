@@ -313,7 +313,7 @@ impl Vm<'_> {
 
     pub(super) fn charge_materialized(&mut self, value: &Value) -> Result<()> {
         if matches!(value, Value::List(items) if items.integers() || items.matrix()) {
-            self.charge(value)?;
+            self.charge_for(value, "materialize")?;
         }
         Ok(())
     }
@@ -365,12 +365,10 @@ impl Vm<'_> {
     }
 
     fn charge_snapshot(&mut self, value: &Value, returned: bool) -> Result<()> {
+        let operation = if returned { "return" } else { "read" };
         if let Value::List(items) = value {
             if items.integers() || items.matrix() {
-                self.bytes_left = self
-                    .bytes_left
-                    .checked_sub(size_of_val(value))
-                    .ok_or("limit.memory")?;
+                self.take_bytes(size_of_val(value), operation, || "list")?;
                 if returned {
                     self.usage.shared_return_bytes += size_of_val(value) as u64;
                 } else {
@@ -379,7 +377,7 @@ impl Vm<'_> {
                 return Ok(());
             }
         }
-        self.charge(value)
+        self.charge_for(value, operation)
     }
 
     fn detach_cost(
@@ -393,14 +391,14 @@ impl Vm<'_> {
         };
         let bytes = items.detach_cost(range, parent_shared);
         if bytes != 0 && !(items.integers() || items.matrix()) {
-            self.charge(target)?;
+            self.charge_for(target, "detach")?;
             return Ok(0);
         }
         Ok(bytes)
     }
 
     fn detach(&mut self, bytes: usize) -> Result<()> {
-        self.bytes_left = self.bytes_left.checked_sub(bytes).ok_or("limit.memory")?;
+        self.take_bytes(bytes, "detach", || "pages")?;
         self.usage.detach_bytes += bytes as u64;
         Ok(())
     }
@@ -467,6 +465,14 @@ mod tests {
                 .unwrap_err(),
             "limit.memory"
         );
+        let failure = vm.memory_failure.unwrap();
+        assert_eq!((failure.operation, failure.component), ("detach", "pages"));
+        assert_eq!(failure.remaining_bytes, 0);
+        assert_eq!(
+            failure.requested_bytes,
+            (3 * size_of::<Page>() + PAGE * size_of::<Value>()) as u64
+        );
+        assert_eq!(vm.usage.detach_bytes, 0);
         assert_eq!(target, original);
     }
 
@@ -551,11 +557,23 @@ mod tests {
         assert!(Arc::ptr_eq(&items.pages, &original.pages));
         let matrix: Items = [target].into();
         let mut grid = Value::List(matrix.clone());
+        // A cell write has to pay for both the outer and inner split.
+        // There is enough room to split only the outer page.
         vm.bytes_left = 3 * size_of::<Value>() + size_of::<Page>();
         assert_eq!(
             vm.write_cell(&mut grid, Value::Int(0), Value::Int(0), Value::Int(3), None)
                 .unwrap_err(),
             "limit.memory"
+        );
+        let failure = vm.memory_failure.unwrap();
+        assert_eq!((failure.operation, failure.component), ("detach", "pages"));
+        assert_eq!(
+            failure.requested_bytes,
+            ((1 + PAGE) * size_of::<Value>() + 4 * size_of::<Page>()) as u64
+        );
+        assert_eq!(
+            failure.remaining_bytes,
+            (size_of::<Value>() + size_of::<Page>()) as u64
         );
         let Value::List(items) = grid else {
             unreachable!()

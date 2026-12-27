@@ -97,6 +97,7 @@ fn failed_folds_report_only_encountered_rows_and_do_not_publish() {
             let budget = lines.next().unwrap();
             assert!(budget.starts_with(r#"{"schema":"qwain.budget.v1","#));
             assert!(budget.contains(r#""rows":4,"#), "{budget}");
+            assert!(!budget.contains("memory_failure"));
             assert!(!budget.contains(r#""row_bytes":0,"#), "{budget}");
             assert!(lines.next().unwrap().contains(message), "{err}");
             assert!(lines.next().is_none());
@@ -237,6 +238,7 @@ fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
         assert!(report.contains(r#""schema":"qwain.budget.v1""#));
         assert!(report.contains(r#""rows":2,"#));
         assert!(report.contains(r#""list_bindings":1,"#));
+        assert!(!report.contains("memory_failure"));
         for key in [
             "shared_read_bytes",
             "shared_return_bytes",
@@ -252,6 +254,101 @@ fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
         let plain = run(&dir, typed, &["--allow-read", "a", "--", "--budget"]);
         assert!(plain.status.success() && plain.stderr.is_empty());
         assert_eq!(plain.stdout, output.stdout);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_reducer_reports_the_input_line_in_its_own_file() {
+    let dir = common::temp_dir("row-failure");
+    let source = r#"fn count(n: int, row: str) -> Result[int, IoError]:
+    if row == "private-record":
+        var text = "x"
+        for k in 0..19:
+            text = text + text
+        for i in 0..160:
+            let copy = text
+    return Ok(n + 1)
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+    let first = runtime.files.fold_lines("file-a", 0, count) else return
+    let second = runtime.files.fold_lines("file-b", first, count) else return
+    return runtime.out.write("{second}")
+"#;
+    fs::write(dir.join("main.qw"), source).unwrap();
+    fs::write(dir.join("file-a"), "one\ntwo\n").unwrap();
+    fs::write(dir.join("file-b"), "example\nprivate-record\nunused\n").unwrap();
+    let args = ["--allow-read", "file-a", "--allow-read", "file-b"];
+    for typed in [false, true] {
+        let out = run(&dir, typed, &[&["--budget"][..], &args].concat());
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        let (report, diagnostic) = err.split_once('\n').unwrap();
+        for field in [
+            r#""rows":4,"#,
+            r#""memory_failure":{"scope":"row","#,
+            r#""operation":"read","component":"str","#,
+            r#""line":7,"input_line":2,"#,
+        ] {
+            assert!(report.contains(field), "{report}");
+        }
+        assert!(
+            diagnostic.contains("main.qw:12 line 2 7 count limit.memory"),
+            "{err}"
+        );
+        for hidden in ["file-a", "file-b", "private-record", "unused"] {
+            assert!(!err.contains(hidden), "{err}");
+        }
+        let plain = run(&dir, typed, &args);
+        assert_eq!(plain.status, out.status);
+        assert_eq!(plain.stderr, diagnostic.as_bytes());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_standard_function_reports_both_the_caller_and_the_library_line() {
+    let dir = common::temp_dir("std-failure");
+    let source = r#"import std.text.join
+type Report:
+    id: int
+    text: str
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var text = "personal-example,"
+    for i in 0..12:
+        text = text + text
+    let parts = split(text, ",") else return Err("invalid")
+    let merged: Report
+        id: 1
+        text: join(parts, ".")
+    return runtime.out.write(merged.text)
+"#;
+    fs::write(dir.join("main.qw"), source).unwrap();
+    for typed in [false, true] {
+        let out = run(&dir, typed, &["--budget"]);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let err = String::from_utf8(out.stderr).unwrap();
+        let (report, diagnostic) = err.split_once('\n').unwrap();
+        assert!(report.contains(r#""scope":"main""#));
+        assert!(
+            report.contains(r#""library":"std.text","caller_line":12,"input_line":null"#),
+            "{report}"
+        );
+        let location = diagnostic.split_once("main.qw:12 std.text:").unwrap().1;
+        let (line, _) = location.split_once(" limit.memory").unwrap();
+        assert!(report.contains(&format!(r#""line":{line},"#)), "{report}");
+        let statement = include_str!("../../../std/text.qw")
+            .lines()
+            .nth(line.parse::<usize>().unwrap() - 1)
+            .unwrap();
+        assert!(
+            statement.trim().starts_with("text = text + "),
+            "{statement}"
+        );
+        assert!(!err.contains("personal-example"));
+        assert_eq!(run(&dir, typed, &[]).stderr, diagnostic.as_bytes());
     }
     fs::remove_dir_all(dir).unwrap();
 }

@@ -9,6 +9,11 @@ pub(super) fn io_error(reason: &str) -> Value {
 
 pub trait FileHost {
     fn report_usage(&mut self, _usage: Usage) {}
+    /// Called once at the end of execution. Existing hosts still receive usage
+    /// on both success and failure without having to implement this method.
+    fn report_run(&mut self, usage: Usage, _memory_failure: Option<MemoryFailure>) {
+        self.report_usage(usage);
+    }
     fn open(&mut self, path: &str) -> Result<Box<dyn BufRead>>;
     fn create(&mut self, _name: &str, _text: &str) -> Result<()> {
         Err("effect.create_denied".into())
@@ -42,6 +47,25 @@ pub struct Usage {
     pub shared_return_bytes: u64,
     pub list_bindings: u64,
     pub detach_bytes: u64,
+}
+
+/// The first unpaid charge, in bytes of interpreter work. Labels are fixed by
+/// the VM. Never put source text, identifiers, path names or values in them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct MemoryFailure {
+    /// "main", "row" or "stream" (the shared work limit over all rows).
+    pub scope: &'static str,
+    pub operation: &'static str,
+    pub component: &'static str,
+    /// One-based source line within the module named by the diagnostic.
+    pub line: usize,
+    /// Built-in module and the source line that called it, if applicable.
+    pub standard_call: Option<(&'static str, usize)>,
+    /// One-based input line within this fold, independent of Usage::rows.
+    pub input_line: Option<usize>,
+    pub requested_bytes: u64,
+    pub remaining_bytes: u64,
 }
 
 #[derive(Default)]
@@ -120,6 +144,43 @@ impl Script {
 }
 
 impl<'a> Vm<'a> {
+    // Keep the successful path to a single subtraction. The component may
+    // depend on a value's shape, which we only need to inspect on failure.
+    #[inline]
+    pub(super) fn take_bytes(
+        &mut self,
+        bytes: usize,
+        operation: &'static str,
+        component: impl FnOnce() -> &'static str,
+    ) -> Result<()> {
+        if let Some(left) = self.bytes_left.checked_sub(bytes) {
+            self.bytes_left = left;
+            Ok(())
+        } else {
+            Err(self.refused_charge(bytes as u64, operation, component()))
+        }
+    }
+
+    #[cold]
+    pub(super) fn refused_charge(
+        &mut self,
+        bytes: u64,
+        operation: &'static str,
+        component: &'static str,
+    ) -> String {
+        self.memory_failure = Some(MemoryFailure {
+            scope: "main",
+            operation,
+            component,
+            line: self.line,
+            standard_call: self.standard_call,
+            input_line: None,
+            requested_bytes: bytes,
+            remaining_bytes: self.bytes_left as u64,
+        });
+        "limit.memory".into()
+    }
+
     // Validate the seed before opening a file and every result before reading
     // another line. Charge that full size once, when a reducer receives it.
     fn stream_state_size(&self, state: &Value) -> Result<usize> {
@@ -135,7 +196,7 @@ impl<'a> Vm<'a> {
         self.usage.rows = self.streams.rows;
         self.usage.steps = (VM_STEPS - self.steps) as u64 + self.streams.steps;
         if let Some(host) = &mut self.host {
-            host.report_usage(self.usage);
+            host.report_run(self.usage, self.memory_failure);
         }
     }
 
@@ -197,12 +258,14 @@ impl<'a> Vm<'a> {
             };
             let line = Value::Str(line);
             let mut row = Vm::new(self.program, &[], None);
+            // Before the reducer starts, the caller's fold owns the charge.
+            row.line = self.line;
             row.steps = (row.steps as u64).min(STREAM_STEPS - self.streams.steps) as usize;
             row.bytes_left = (row.bytes_left as u64).min(STREAM_WORK - self.streams.work) as usize;
             let (steps, bytes) = (row.steps, row.bytes_left);
             let result = (|| {
-                row.bytes_left = bytes.checked_sub(state_bytes).ok_or("limit.memory")?;
-                row.charge(&line)?;
+                row.take_bytes(state_bytes, "carry", || "state")?;
+                row.charge_for(&line, "input")?;
                 advance(&mut row, state, line)
             })();
             self.streams.steps += (steps - row.steps) as u64;
@@ -211,6 +274,11 @@ impl<'a> Vm<'a> {
             self.usage.shared_return_bytes += row.usage.shared_return_bytes;
             self.usage.list_bindings += row.usage.list_bindings;
             self.usage.detach_bytes += row.usage.detach_bytes;
+            if let Some(mut failure) = row.memory_failure {
+                failure.input_line = Some(number);
+                failure.scope = if bytes < VM_BYTES { "stream" } else { "row" };
+                self.memory_failure = Some(failure);
+            }
             let result = result.map_err(|e| {
                 format!("line {number} {} {reducer} {e}", row.location(self.program))
             })?;
@@ -231,5 +299,108 @@ impl<'a> Vm<'a> {
             }
         }
         Ok(eval::success(state))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_charge_may_spend_the_last_byte_but_the_next_one_must_fit_in_full() {
+        let program = Script::default();
+        let mut vm = Vm::new(&program, &[], None);
+        let cost = size_of::<Value>();
+        vm.bytes_left = cost;
+        vm.charge_read(&Value::Int(1)).unwrap();
+        assert_eq!(vm.bytes_left, 0);
+        assert!(vm.memory_failure.is_none());
+        vm.line = 17;
+        assert_eq!(
+            vm.charge_return(&Value::Int(1)).unwrap_err(),
+            "limit.memory"
+        );
+        let failure = vm.memory_failure.unwrap();
+        assert_eq!(failure.scope, "main");
+        assert_eq!(failure.line, 17);
+        assert_eq!((failure.operation, failure.component), ("return", "int"));
+        assert_eq!(
+            (failure.requested_bytes, failure.remaining_bytes),
+            (cost as u64, 0)
+        );
+        assert_eq!(failure.input_line, None);
+        assert_eq!(failure.standard_call, None);
+    }
+
+    #[test]
+    fn batched_scalar_charges_report_the_first_unpaid_element() {
+        let program = Script::default();
+        let mut vm = Vm::new(&program, &[], None);
+        let cost = size_of::<Value>();
+        let list = Value::List((0..32).map(Value::Int).collect());
+        vm.bytes_left = 4 * cost - 1;
+        assert_eq!(vm.charge_materialized(&list).unwrap_err(), "limit.memory");
+        let failure = vm.memory_failure.unwrap();
+        assert_eq!(vm.bytes_left, cost - 1);
+        assert_eq!(failure.component, "int");
+        assert_eq!(failure.operation, "materialize");
+        assert_eq!(failure.requested_bytes, cost as u64);
+        assert_eq!(failure.remaining_bytes, (cost - 1) as u64);
+    }
+
+    #[test]
+    fn a_nested_key_keeps_the_outer_operation_and_never_its_text() {
+        let program = Script::default();
+        let mut vm = Vm::new(&program, &[], None);
+        let dict = Value::Dict(vec![("sensitive".into(), Value::Int(42))]);
+        vm.bytes_left = size_of::<Value>() + 3;
+        assert_eq!(vm.charge_read(&dict).unwrap_err(), "limit.memory");
+        let failure = vm.memory_failure.unwrap();
+        assert_eq!((failure.operation, failure.component), ("read", "key"));
+        assert_eq!(failure.requested_bytes, (size_of::<String>() + 9) as u64);
+        assert_eq!(failure.remaining_bytes, 3);
+        assert!(!format!("{failure:?}").contains("sensitive"));
+    }
+
+    #[test]
+    fn shared_stream_budget_can_run_out_on_state_or_input_before_the_reducer() {
+        let src = r#"fn add(total: int, row: str) -> Result[int, IoError]:
+    return Ok(total + 1)
+
+fn main() -> Result[Unit, IoError] uses [files.read]:
+    let total = runtime.files.fold_lines("in", 0, add) else return
+    return Ok(())
+"#;
+        let program = Script::parse(src).unwrap();
+        let size = size_of::<Value>() as u64;
+        for (left, op, part, needed) in [
+            (0, "carry", "state", size),
+            (size, "input", "str", size + 3),
+        ] {
+            let mut reader = |_: &str| Ok("abc\n".to_owned());
+            let mut vm = Vm::new(&program, &[], Some(&mut reader));
+            vm.streams.work = STREAM_WORK - left;
+            vm.streams.rows = 7;
+            vm.in_main = true;
+            vm.depth = 1;
+            vm.line = 5;
+            let error = vm
+                .fold_lines(Value::Str("in".into()), Value::Int(0), "add", |_, _, _| {
+                    panic!("should fail before entering the reducer")
+                })
+                .unwrap_err();
+            assert!(error.ends_with("limit.memory"));
+            let failure = vm.memory_failure.unwrap();
+            assert_eq!(failure.scope, "stream");
+            assert_eq!(failure.input_line, Some(1));
+            assert_eq!(failure.line, 5);
+            assert_eq!((failure.operation, failure.component), (op, part));
+            assert_eq!(
+                (failure.requested_bytes, failure.remaining_bytes),
+                (needed, 0)
+            );
+            assert_eq!(vm.streams.rows, 8);
+            assert_eq!(vm.streams.work, STREAM_WORK);
+        }
     }
 }

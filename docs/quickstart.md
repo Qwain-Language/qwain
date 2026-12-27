@@ -8,7 +8,9 @@ The demo and your program run offline. All you need is the Qwain executable.
 
 If you already have `qwain` on your path, skip to [the shipping example](#who-pays-for-shipping).
 
-The [preview.7 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
+The [preview.8 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
+
+**Upgrading from preview.7?** Rerun any typed code that built a dictionary in a parameter's default expression. In preview.7 the loop variable could take a parameter's place. A call could read the wrong argument and still exit successfully. Preview.8 reserves each parameter's place before compiling its default.
 
 To try Qwain without installing anything, open a terminal in the unpacked directory. Run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. For a permanent setup, [install the CLI](#install-a-local-build). To check the exact source revision, see `SOURCE_COMMIT` in the CLI archive or `build.json` in the kit.
 
@@ -48,7 +50,7 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.7.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.8.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -209,6 +211,26 @@ Run `qwain run examples/total.qw --typed --budget` to see the program's answer o
 The last three rows explain parts of the work already counted above. Adding their byte counts to the first two would count the same charges twice. A `limit.memory` failure can occur while the process has a small working set. Read the OS counters separately to measure peak RAM.
 
 For Rust embedders, `script::Value::List` now holds `script::Items`. Construct it with `Value::List(values.into())` from a `Vec<Value>`, or collect an iterator directly. Calling `.iter()` borrows the elements. Cloning the list shares its storage until a write.
+
+## Find the operation that ran out of budget
+
+On `limit.memory`, the first stderr line from `qwain run FILE --budget` includes a `memory_failure` object. The next line locates the failure. For example, `main.qw:7 std.text:15 limit.memory` means line 7 called a library function that ran out of budget on line 15 of [std.text](../std/text.qw).
+
+```json
+{
+  "scope": "main", "operation": "read", "component": "str",
+  "line": 15, "library": "std.text", "caller_line": 7, "input_line": null,
+  "requested_bytes": 23499, "remaining_bytes": 18405
+}
+```
+
+Here a string read cost 23,499 bytes and the interpreter had 18,405 left. The counters include all earlier charges. The failed read cost nothing. Look for repeated work leading up to that line. The final read alone tells you little about which operation spent the most or how much the rest of the run would cost.
+
+- `scope` identifies the exhausted budget. `main` covers ordinary calls, `row` covers a single reducer invocation and `stream` covers the shared limit across rows. For a reducer, `input_line` counts from 1 in the current file. `rows` counts across all folds.
+- `operation` describes a value evaluation, read, return, list materialization, page copy, loop setup or a reducer's incoming state or text (`value`, `read`, `return`, `materialize`, `detach`, `iterate`, `carry` or `input`). `component` names the part that did not fit. For example, copying the pages for a matrix write gives `detach` and `pages`.
+- `line` uses the source file shown in the diagnostic. Only a standard library failure adds `library` and `caller_line`. The JSON contains no file paths, names from the program or input values.
+
+Successful runs and other errors omit `memory_failure`. Rust hosts can inspect the same detail in `FileHost::report_run`. Its default implementation forwards the totals to `report_usage`.
 
 ## Pick a winner
 

@@ -1,14 +1,20 @@
 //! Context-sensitive values, checked error exits and lexical mutation targets.
 use super::*;
-use crate::script::Fallback;
+use crate::script::{Fallback, LocatedExpr};
 
 impl Lower<'_> {
+    fn operand(&mut self, value: &LocatedExpr, ty: &Type) -> Result<TypedExpr> {
+        let mut expr = self.expr_as(&value.expr, ty)?;
+        expr.line = Some(value.line);
+        Ok(expr)
+    }
+
     // Both statement and value matches use the same exhaustiveness check.
     // Each tag owns a distinct set of lexical slots for its payload.
     pub(super) fn cases<T>(
         &mut self,
         ty: &Type,
-        arms: &[(Pattern, Option<Expr>, Block)],
+        arms: &[(Pattern, Option<LocatedExpr>, Block)],
         mut lower: impl FnMut(&mut Self, &Block) -> Result<T>,
     ) -> Result<Vec<Arm<T>>> {
         let mut cases = Vec::new();
@@ -17,7 +23,7 @@ impl Lower<'_> {
             let pattern = self.pattern(ty, pat)?;
             let guard = guard
                 .as_ref()
-                .map(|g| self.expr_as(g, &Type::Bool))
+                .map(|g| self.operand(g, &Type::Bool))
                 .transpose()?;
             let body = lower(self, body)?;
             self.scopes.pop();
@@ -92,7 +98,11 @@ impl Lower<'_> {
         })
     }
 
-    pub(super) fn returning(&mut self, e: &Expr, fields: &[(String, Expr)]) -> Result<Action> {
+    pub(super) fn returning(
+        &mut self,
+        e: &Expr,
+        fields: &[(String, LocatedExpr)],
+    ) -> Result<Action> {
         let out = self.expr_as(e, &self.result.clone())?;
         if fields.is_empty() {
             return Ok(Action::Return(out));
@@ -121,7 +131,7 @@ impl Lower<'_> {
                 .find(|p| p.name == *key)
                 .ok_or_else(|| format!("name.unknown_field {key}"))?;
             let ty = Type::declared(self.script, &p.ty)?;
-            changes.push((key.clone(), self.expr_as(value, &ty)?));
+            changes.push((key.clone(), self.operand(value, &ty)?));
         }
         Ok(Action::Update(out, changes))
     }

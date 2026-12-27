@@ -108,6 +108,8 @@ impl<'script> Plan<'script> {
             return Err("limit.calls".into());
         }
         let caller_line = budget.line;
+        let caller_standard = budget.standard_call;
+        budget.standard_call = self.standard.map(|module| (module, caller_line));
         let caller = budget.program;
         budget.program = self.script;
         budget.line = self.line;
@@ -127,6 +129,7 @@ impl<'script> Plan<'script> {
         if result.is_ok() {
             budget.program = caller;
             budget.line = caller_line;
+            budget.standard_call = caller_standard;
         }
         result
     }
@@ -172,10 +175,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 Some(input) => input,
                 None => self.eval(default.as_ref().ok_or("call.arity")?)?,
             };
-            if plan.first_slot.is_none() {
-                self.budget.usage.list_bindings += u64::from(matches!(value, Value::List(_)));
-            }
+            let list_binding = plan.first_slot.is_none() && matches!(value, Value::List(_));
             self.store(index, value)?;
+            self.budget.usage.list_bindings += u64::from(list_binding);
         }
 
         match (plan.receiver, receiver.as_deref()) {
@@ -372,7 +374,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 Action::Update(expr, changes) => {
                     let value = self.eval(expr)?;
                     for (field, e) in changes {
-                        let part = self.eval(e)?;
+                        let part = self.eval_operand(e)?;
                         self.changes.push((field.clone(), part));
                     }
                     return Ok(Some(Exit::Return(value)));
@@ -504,7 +506,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             let result = self.scoped(|s| {
                 if s.matches(&arm.pattern, &value)?
                     && match &arm.guard {
-                        Some(g) => s.condition(g)?,
+                        Some(g) => truth(&s.eval_operand(g)?)?,
                         None => true,
                     }
                 {
@@ -585,13 +587,22 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         args: &[(usize, TypedExpr)],
     ) -> Result<Vec<Option<Value>>> {
         let mut values = vec![None; size];
+        self.fill_arguments(&mut values, args)?;
+        Ok(values)
+    }
+
+    fn fill_arguments(
+        &mut self,
+        values: &mut [Option<Value>],
+        args: &[(usize, TypedExpr)],
+    ) -> Result<()> {
         for (index, expr) in args {
             let slot = values.get_mut(*index).ok_or("call.arity")?;
-            if slot.replace(self.eval(expr)?).is_some() {
+            if slot.replace(self.eval_operand(expr)?).is_some() {
                 return Err("call.duplicate_argument".into());
             }
         }
-        Ok(values)
+        Ok(())
     }
 
     fn constructor(&mut self) -> Result<()> {
@@ -615,17 +626,24 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         } else {
             script.records.get(name).ok_or("type.expected_record")?
         };
-        let copied = spread.map(|base| self.eval(base)).transpose()?;
-        let mut values = self.arguments(params.len(), args)?;
-        if let Some(Value::Record(_, fields)) = copied {
+        let mut values = vec![None; params.len()];
+        if let Some(base) = spread {
+            let Value::Record(_, fields) = self.eval(base)? else {
+                return Err("type.expected_record".into());
+            };
+            // Only keep the fields being copied. An overridden field must
+            // not force a page copy if a later argument updates its list.
             for (field, v) in fields {
                 let i = params
                     .iter()
                     .position(|p| p.name == field)
                     .ok_or("name.unknown_field")?;
-                values[i].get_or_insert(v);
+                if !args.iter().any(|(slot, _)| *slot == i) {
+                    values[i] = Some(v);
+                }
             }
         }
+        self.fill_arguments(&mut values, args)?;
         self.constructor()?;
         if values.iter().any(Option::is_none) {
             let defaults = self.plan.constructors.get(name).ok_or("call.arity")?;
@@ -689,6 +707,19 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             value = eval::numeric(eval::as_int(value)?, "-", eval::as_int(self.eval(right)?)?)?;
             self.budget.charge(&value)?;
         }
+        Ok(value)
+    }
+
+    // Arguments, guards and receiver updates are expressions even when they
+    // start a new source line. Only restore the caller's line on success.
+    fn eval_operand(&mut self, expr: &TypedExpr) -> Result<Value> {
+        let Some(line) = expr.line else {
+            return self.eval_expression(expr);
+        };
+        let parent = self.budget.line;
+        self.budget.line = line;
+        let value = self.eval_expression(expr)?;
+        self.budget.line = parent;
         Ok(value)
     }
 
@@ -1075,6 +1106,112 @@ mod tests {
         let actual = script.call_typed(name, args);
         assert_eq!(actual, expected, "{name}");
         actual
+    }
+
+    #[test]
+    fn a_guard_or_receiver_update_points_to_its_own_line() {
+        let script = Script::parse(
+            r#"type Pair:
+    left: int
+    right: int
+fn Pair.change!(n: int) -> int:
+    return n
+        left: n
+        # A comment need not count as an update.
+        right: 1 // n
+fn update(n: int) -> int:
+    var pair = Pair(1, 2)
+    return pair.change!(n)
+fn choose(n: int) -> int:
+    let result: int
+        match Some(n):
+            Some(.x) if 1 // x > 0 => 10
+            _ => 20
+    return result
+"#,
+        )
+        .unwrap();
+        for (f, line, expected) in [("update", 8, 1), ("choose", 15, 10)] {
+            assert_eq!(
+                same(&script, f, vec![Int(0)]).unwrap_err(),
+                format!("{line} runtime.division_by_zero")
+            );
+            assert_eq!(same(&script, f, vec![Int(1)]).unwrap(), Int(expected));
+        }
+    }
+
+    #[test]
+    fn both_engines_agree_at_every_memory_charge_in_a_small_program() {
+        let script = Script::parse(
+            r#"import std.text.join
+import std.stats.count
+type Bag:
+    items: List[int]
+    label: str = "old"
+fn copy(bag: Bag) -> Bag:
+    return Bag(..bag, label: "new")
+fn probe() -> int:
+    let parts = split("aa,bb,cc", ",") else return -1
+    let label = join(parts, "-")
+    let xs = [3, 5, 7]
+    let bag = copy(Bag(xs.sort()))
+    var rows = [bag.items, xs]
+    let before = rows
+    rows[0][1] = 9
+    let result: Result[List[int], str] = Ok(rows[0])
+    let row = result else return -1
+    let first = row.get(0) else return -1
+    var total = 0
+    for i, x in 0.., row:
+        total = total + i + x
+    return total + count(parts) + first + before[0][1]
+"#,
+        )
+        .unwrap();
+        let plan = script.typed("probe").unwrap();
+
+        // Pay exactly one more charge on each pass. This covers nested
+        // components and call boundaries without allocating a large input.
+        let mut available = 0;
+        let mut operations = std::collections::BTreeSet::new();
+        for _ in 0..512 {
+            let mut source = Vm::new(&script, &[], None);
+            let mut typed = Vm::new(&script, &[], None);
+            source.bytes_left = available;
+            typed.bytes_left = available;
+            let a = source.call("probe", vec![], None);
+            let b = plan.execute(vec![], &mut typed, None);
+            assert_eq!(a, b, "budget {available}");
+            assert_eq!(
+                source.memory_failure, typed.memory_failure,
+                "budget {available}"
+            );
+            assert_eq!(
+                (source.bytes_left, source.steps),
+                (typed.bytes_left, typed.steps),
+                "budget {available}"
+            );
+            assert_eq!(source.bytes_left, 0, "budget {available}");
+            let Some(failure) = source.memory_failure else {
+                assert_eq!(a.unwrap(), Int(33));
+                for op in [
+                    "read",
+                    "value",
+                    "return",
+                    "iterate",
+                    "detach",
+                    "materialize",
+                ] {
+                    assert!(operations.contains(op), "{op}");
+                }
+                return;
+            };
+            assert_eq!(a.unwrap_err(), "limit.memory");
+            assert!(failure.requested_bytes > 0);
+            operations.insert(failure.operation);
+            available += failure.requested_bytes as usize;
+        }
+        panic!("probe never finished");
     }
 
     #[test]

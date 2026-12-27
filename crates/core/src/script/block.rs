@@ -100,7 +100,7 @@ fn flat(line: &Line, children: &[Line]) -> Result<()> {
 }
 
 /// State updates and expected state never add fields or accept a spread.
-pub(super) fn fields(lines: &[Line]) -> Result<Vec<(String, Expr)>> {
+pub(super) fn fields(lines: &[Line]) -> Result<Vec<(String, LocatedExpr)>> {
     let mut seen = BTreeSet::new();
     let mut result = Vec::new();
     for row in lines {
@@ -112,7 +112,13 @@ pub(super) fn fields(lines: &[Line]) -> Result<Vec<(String, Expr)>> {
         if !seen.insert(key) {
             return Err(format!("{}: name.duplicate_field", row.no));
         }
-        result.push((name(key, row.no)?, expr(value, row.no)?));
+        result.push((
+            name(key, row.no)?,
+            LocatedExpr {
+                line: row.no,
+                expr: expr(value, row.no)?,
+            },
+        ));
     }
     Ok(result)
 }
@@ -178,7 +184,13 @@ fn matching(value: Expr, mut lines: &[Line]) -> Result<Stmt> {
             (head.trim(), block(children)?)
         };
         let (pat, guard) = if let Some((pat, condition)) = cut(header, " if ") {
-            (pat, Some(expr(condition, row.no)?))
+            (
+                pat,
+                Some(LocatedExpr {
+                    line: row.no,
+                    expr: expr(condition, row.no)?,
+                }),
+            )
         } else {
             (header, None)
         };

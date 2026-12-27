@@ -241,11 +241,14 @@ impl Vm<'_> {
         }
         let count = count as usize;
         let width = items.len() + items.iter().filter(|v| matches!(v, Value::Dict(_))).count();
-        let storage = count
-            .checked_mul(width)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<Value>()))
-            .ok_or("limit.memory")?;
-        self.bytes_left = self.bytes_left.checked_sub(storage).ok_or("limit.memory")?;
+        // Up to 65,536 rows. Compute the charge in u64 even on a 32-bit host.
+        let storage = (count as u64)
+            .saturating_mul(width as u64)
+            .saturating_mul(std::mem::size_of::<Value>() as u64);
+        if storage > self.bytes_left as u64 {
+            return Err(self.refused_charge(storage, "iterate", "bindings"));
+        }
+        self.bytes_left -= storage as usize;
         // Charge the same complete zip before running any user code. An
         // unbounded range may overflow before the shortest source ends.
         // Its first bad row still consumes a step, even with an early break.
@@ -281,12 +284,12 @@ impl Vm<'_> {
 
     pub(super) fn eval_fields(
         &mut self,
-        fields: &[(String, Expr)],
+        fields: &[(String, LocatedExpr)],
         env: &mut Env,
     ) -> Result<Fields> {
         fields
             .iter()
-            .map(|(key, e)| Ok((key.clone(), self.eval(e, env)?)))
+            .map(|(key, e)| Ok((key.clone(), self.eval_at(e.line, &e.expr, env)?)))
             .collect()
     }
 
@@ -489,11 +492,9 @@ impl Vm<'_> {
                 if self.graph().is_some() && !changes.is_empty() {
                     let mut fields = vec![];
                     let return_line = self.line;
-                    let mut lines = parse::lines(&self.program.source)?
-                        .into_iter()
-                        .skip_while(|row| row.no <= return_line);
-                    for (field, expr) in changes {
-                        self.line = lines.next().ok_or("why.field_location")?.no;
+                    for (field, change) in changes {
+                        self.line = change.line;
+                        let expr = &change.expr;
                         if let Some(g) = self.graph() {
                             g.begin(false);
                         }
@@ -553,10 +554,16 @@ impl Vm<'_> {
                 };
                 let bindings = match separated {
                     Some(v) => v,
+                    // The discarded payload can alias a mutable list. A
+                    // fallback may change that list, so release the payload
+                    // before evaluating it. Bare propagation needs it intact.
                     None => match fallback {
                         Some(Fallback::Return(ret)) => {
                             let returned = match ret {
-                                Some(e) => self.eval(e, env)?,
+                                Some(e) => {
+                                    drop(raw);
+                                    self.eval(e, env)?
+                                }
                                 None => raw,
                             };
                             if self.graph().is_some() {
@@ -566,6 +573,7 @@ impl Vm<'_> {
                             return Ok(Flow::Return(returned, vec![]));
                         }
                         Some(Fallback::Value(e)) => {
+                            drop(raw);
                             let alternative = self.eval(e, env)?;
                             self.unpack(names, alternative)?.ok_or("pattern.arity")?
                         }
@@ -751,7 +759,7 @@ impl Vm<'_> {
                     env.push();
                     if self.matches(pat, &v, env)?
                         && match guard {
-                            Some(e) => truth(&self.eval(e, env)?)?,
+                            Some(e) => truth(&self.eval_at(e.line, &e.expr, env)?)?,
                             None => true,
                         }
                     {

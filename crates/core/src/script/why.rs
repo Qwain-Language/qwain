@@ -127,7 +127,7 @@ pub(super) struct Recorder {
 
 impl Recorder {
     pub(super) fn enter(&mut self, f: &Function) {
-        self.frames.push((f.name.clone(), f.standard));
+        self.frames.push((f.name.clone(), f.standard.is_some()));
     }
 
     pub(super) fn leave(&mut self) {

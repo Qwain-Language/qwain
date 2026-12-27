@@ -140,6 +140,13 @@ struct Statement {
     line: usize,
     kind: Stmt,
 }
+/// An operand on its own source line, such as a match guard or an updated
+/// field. It belongs to its parent statement and costs no extra step.
+#[derive(Clone, Debug, PartialEq)]
+struct LocatedExpr {
+    line: usize,
+    expr: Expr,
+}
 #[derive(Clone, Debug, PartialEq)]
 struct While {
     pattern: Option<Pattern>,
@@ -160,13 +167,13 @@ enum Stmt {
     },
     BindBlock(String, String, Block),
     Assign(Expr, Expr),
-    Return(Expr, Vec<(String, Expr)>),
+    Return(Expr, Vec<(String, LocatedExpr)>),
     If(Expr, Block, Block),
     For(Vec<String>, Vec<Expr>, Block),
     While(Box<While>),
     Break(Option<Expr>),
     Continue,
-    Match(Expr, Vec<(Pattern, Option<Expr>, Block)>),
+    Match(Expr, Vec<(Pattern, Option<LocatedExpr>, Block)>),
     Edit(Expr, String, Block, Block),
     Expr(Expr),
     Fields(Vec<Arg>),
@@ -185,7 +192,7 @@ struct Env {
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
-pub use stream::{FileHost, Usage};
+pub use stream::{FileHost, MemoryFailure, Usage};
 
 struct Vm<'a> {
     program: &'a Script,
@@ -194,11 +201,13 @@ struct Vm<'a> {
     depth: usize,
     eval_depth: usize,
     line: usize,
+    standard_call: Option<(&'static str, usize)>,
     args: &'a [String],
     output: String,
     host: Option<&'a mut dyn FileHost>,
     streams: stream::Budget,
     usage: Usage,
+    memory_failure: Option<MemoryFailure>,
     in_main: bool,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,
@@ -225,7 +234,7 @@ struct Function {
     generic_item: bool,
     constraint: Option<String>,
     empty_none: bool,
-    standard: bool,
+    standard: Option<&'static str>,
     exported: bool,
 }
 
@@ -245,7 +254,7 @@ struct Example {
     receiver: Option<Expr>,
     args: Expr,
     expected: Expr,
-    changes: Vec<(String, Expr)>,
+    changes: Vec<(String, LocatedExpr)>,
 }
 
 /// One parsed module with the definitions needed by its imports.
@@ -303,7 +312,7 @@ impl Script {
     }
 
     fn is_local(&self, f: &Function) -> bool {
-        !f.standard && !self.imports.contains_key(&f.name)
+        f.standard.is_none() && !self.imports.contains_key(&f.name)
     }
 
     fn local_functions(&self) -> impl Iterator<Item = &Function> {

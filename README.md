@@ -44,7 +44,7 @@ Qwain keeps `>=` and adds **`50 => 0`** to the examples in `review/candidate.qw`
 
 ## Try it
 
-[Download the preview.7 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
+[Download the preview.8 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
 
 To install the CLI and VS Code extension together, run one command from the unpacked **editor kit**.
 
@@ -104,7 +104,7 @@ qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 
 Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 
-New in preview.7, you can [add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. Curious what it costs to keep a copy of a matrix? [Run the benchmarks](docs/benchmarks.md) or [browse the examples](examples/README.md).
+[Add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. If a run stops at `limit.memory`, use [`--budget`](docs/quickstart.md#find-the-operation-that-ran-out-of-budget) to see which operation ran out of room. You can also [measure the cost of copying a matrix](docs/benchmarks.md) or [browse the examples](examples/README.md).
 
 ## Preview limits
 

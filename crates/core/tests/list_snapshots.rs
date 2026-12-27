@@ -1,4 +1,4 @@
-use qwain_core::script::{FileHost, Script, Usage, Value};
+use qwain_core::script::{FileHost, MemoryFailure, Script, Usage, Value};
 use std::io::BufRead;
 
 struct Meter<'a>(&'a mut Usage);
@@ -394,6 +394,159 @@ fn a_slice_crossing_pages_detaches_each_affected_page_once() {
     let usage = run(source, "62 62 64");
     let two_pages_and_table = 128 * size_of::<Value>() + 3 * size_of::<usize>();
     assert_eq!(usage.detach_bytes, two_pages_and_table as u64);
+}
+
+#[test]
+fn records_and_variants_charge_their_contents_as_constructed_values() {
+    struct Capture<'a>(&'a mut Option<MemoryFailure>);
+    impl FileHost for Capture<'_> {
+        fn report_run(&mut self, usage: Usage, failure: Option<MemoryFailure>) {
+            assert!(self.0.is_none());
+            assert_eq!(
+                failure.unwrap().remaining_bytes + usage.main_bytes,
+                64 << 20
+            );
+            *self.0 = failure;
+        }
+        fn open(&mut self, _: &str) -> Result<Box<dyn BufRead>, String> {
+            unreachable!()
+        }
+    }
+
+    let template = r#"type Bag:
+    values: List[int]
+type Packet:
+    Empty
+    Packed(values: List[int])
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs: List[int] = []
+    for k in 0..1024:
+        xs.push!(k)
+    for i in 0..1300:
+        let item: CONSTRUCTOR
+    return runtime.out.write("unexpected")"#;
+    for constructor in [
+        "Bag = Bag(xs)",
+        "Bag\n            values: xs",
+        "Packet = Packed(xs)",
+        "Option[List[int]] = Some(xs)",
+        "Result[List[int], str] = Ok(xs)",
+        "Result[str, List[int]] = Err(xs)",
+    ] {
+        let program = Script::parse(&template.replace("CONSTRUCTOR", constructor)).unwrap();
+        let (mut interpreted, mut typed) = (None, None);
+        let a = program.run_with_host(&[], Capture(&mut interpreted));
+        let b = program.run_typed_with_host(&[], Capture(&mut typed));
+        assert_eq!(a, b, "{constructor}");
+        assert!(a.unwrap_err().ends_with("limit.memory"));
+        assert_eq!(interpreted, typed, "{constructor}");
+        let failure = interpreted.unwrap();
+        assert_eq!(failure.operation, "value", "{constructor}");
+        assert_eq!(failure.component, "int", "{constructor}");
+    }
+}
+
+#[test]
+fn rejected_payloads_and_overridden_fields_do_not_keep_a_list_alive() {
+    let recover = r#"fn fail(xs: List[int]) -> Result[Unit, List[int]]:
+    return Err(xs)
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = [0]
+    for i in 0..1080:
+        let _ = fail(xs) else xs.push!(i)
+    return runtime.out.write("ok")"#;
+    let early = r#"fn fail(xs: List[int]) -> Result[Unit, List[int]]:
+    return Err(xs)
+fn recover() -> Unit:
+    var xs = [0]
+    let _ = fail(xs) else return xs.push!(1)
+    return ()
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let _ = recover()
+    return runtime.out.write("ok")"#;
+    let replace = r#"type Bag:
+    values: List[int]
+fn fresh(dummy: Unit) -> List[int]:
+    return []
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = [0]
+    for i in 0..1520:
+        let _ = Bag(..Bag(xs), values: fresh(xs.push!(i)))
+    return runtime.out.write("ok")"#;
+    for code in [recover, early, replace] {
+        assert_eq!(run(code, "ok").detach_bytes, 0, "{code}");
+    }
+}
+
+#[test]
+fn a_retained_field_still_owns_its_snapshot_during_argument_evaluation() {
+    let code = r#"import std.stats.count
+type Bag:
+    values: List[int]
+    label: int
+fn label(dummy: Unit) -> int:
+    return 17
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = [0]
+    let bag = Bag(..Bag(xs, 0), label: label(xs.push!(1)))
+    let n = count(bag.values)
+    let m = count(xs)
+    return runtime.out.write("{n} {m}")"#;
+    assert!(run(code, "1 2").detach_bytes > 0);
+}
+
+#[test]
+fn default_comprehensions_never_overwrite_an_argument_or_result() {
+    let source = r#"fn pick(d: Dict[str, List[int]] = {for n in [7]: last "a" => [n]}, alt: Dict[str, List[int]] = {for m in [8]: last "a" => [m, m]}) -> int:
+    return d["a"][0]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let first = pick()
+    let named = pick(alt: {for x in [9]: last "a" => [x]})
+    let given = pick({for x in [4]: last "a" => [x]})
+    let both = pick(alt: {for x in [9]: last "a" => [x]}, d: {for x in [3]: last "a" => [x]})
+    return runtime.out.write("{first} {named} {given} {both}")"#;
+    run(source, "7 7 4 3");
+    let script = Script::parse(source).unwrap();
+    let plan = script.typed("pick").unwrap();
+    assert_eq!(plan.result_slot(), 2);
+    for (i, name) in ["d", "alt", "result"].iter().enumerate() {
+        assert_eq!(&plan.slots()[i].name, name);
+    }
+    assert_eq!(plan.call(vec![]).unwrap(), Value::Int(7));
+    let dict = Value::Dict(vec![]);
+    let error = plan
+        .call(vec![dict.clone(), dict.clone(), dict])
+        .unwrap_err();
+    assert!(error.ends_with("call.arity"), "{error}");
+}
+
+#[test]
+fn a_method_default_can_read_earlier_parameters_and_keep_its_receiver() {
+    let source = r#"type Seat:
+    value: int
+fn Seat.lookup(n: int, names: Dict[str, int] = {for i in [n]: last "key" => i}, extra: int = names["key"]) -> int where result > 0:
+    return self.value + extra
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let seat = Seat(10)
+    let first = seat.lookup(3)
+    let second = seat.lookup(4, extra: 7)
+    return runtime.out.write("{first} {second}")"#;
+    run(source, "13 17");
+}
+
+#[test]
+fn a_rejected_list_is_not_a_binding() {
+    let (result, usage) = measured(
+        r#"type Score = int in 0..=9
+fn firstValue(xs: List[Score]) -> int:
+    return xs[0]
+fn main() -> Unit:
+    let _ = firstValue([10])
+    return ()"#,
+    );
+    assert_eq!(result.unwrap_err(), "2 type.expected List[Score]");
+    assert_eq!(usage.list_bindings, 0);
 }
 
 #[test]

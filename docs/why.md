@@ -204,7 +204,7 @@ Some decisions have no counterpart when execution paths differ. Graphs show reco
 
 `why.incomplete_trace` means Why ran out of room for evidence. Run `qwain test` to check the example itself. Even a small input can produce hundreds of steps when a loop examines every possible match.
 
-Try `--view summary` for a long loop. In preview.7, `--view` and the editor's Why panel can record up to 8,192 events and 65,536 dependency edges per call. Event names and source labels each have a separate 1 MiB budget. A comparison records each side independently. Plain reports, `--graph` and fix searches retain the 128-event limit.
+Try `--view summary` for a long loop. Both `--view` and the editor's Why panel can record up to 8,192 events and 65,536 dependency edges per call. Event names and source labels each have a separate 1 MiB budget. A comparison records each side independently. Plain reports, `--graph` and fix searches retain the 128-event limit.
 
 The VS Code extension pages long recordings. A single-file reply can be up to 4 MiB for one call or 8 MiB for a comparison. If a reply is too large for the editor, rerun the call with the CLI.
 
