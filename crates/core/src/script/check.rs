@@ -4,6 +4,9 @@ use super::*;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+mod dictionaries;
+use dictionaries::Dictionaries;
+
 // A direct "each ... else" can either handle a failed call or a short list.
 // For an aggregate returning T the answer depends on the caller's element type.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,12 +18,14 @@ pub(super) enum EachMode {
 
 pub(super) type GuardSites = BTreeMap<usize, EachMode>;
 
-pub(super) fn check(script: &Script) -> Result<BTreeSet<usize>> {
+pub(super) fn check(script: &mut Script) -> Result<()> {
     let generic_guards = RefCell::new(BTreeMap::new());
-    let mut result_sites = BTreeSet::new();
+    let dict_types = RefCell::new(BTreeMap::new());
+    let mut pending = Vec::new();
     let empty = Scope {
         script,
         generic_guards: &generic_guards,
+        dictionaries: Dictionaries::new(&dict_types),
         function: None,
         loop_value: None,
         locals: BTreeMap::new(),
@@ -59,19 +64,25 @@ pub(super) fn check(script: &Script) -> Result<BTreeSet<usize>> {
         }
         scope.function = Some(f);
         scope.block(&f.body)?;
-        let mut guards = generic_guards.take();
+        let guards = generic_guards.take();
         if f.constraint.is_some() || !guards.is_empty() {
-            typed::check_body(script, f, &mut guards)?;
-            for (line, mode) in guards {
-                match mode {
-                    EachMode::Propagate => { result_sites.insert(line); }
-                    EachMode::Values => (),
-                    EachMode::Infer => return Err(format!("{line} type.each_source (annotate the source list or group the each expression)")),
-                }
+            pending.push((Arc::clone(f), guards));
+        }
+    }
+    // Guard discovery also lowers the body. Give it the same dictionary
+    // types as the ordinary interpreter and the executable typed plan.
+    script.inferred_dicts = dictionaries::finish(dict_types.into_inner());
+    for (f, mut guards) in pending {
+        typed::check_body(script, &f, &mut guards)?;
+        for (line, mode) in guards {
+            match mode {
+                EachMode::Propagate => { script.generic_result_sites.insert(line); }
+                EachMode::Values => (),
+                EachMode::Infer => return Err(format!("{line} type.each_source (annotate the source list or group the each expression)")),
             }
         }
     }
-    Ok(result_sites)
+    Ok(())
 }
 
 // Keep a receiver hint for declarations and direct record constructors. A loop
@@ -80,6 +91,7 @@ pub(super) fn check(script: &Script) -> Result<BTreeSet<usize>> {
 struct Scope<'a> {
     script: &'a Script,
     generic_guards: &'a RefCell<GuardSites>,
+    dictionaries: Dictionaries<'a>,
     // Only the function body can access runtime, never defaults, examples or contracts.
     function: Option<&'a Function>,
     loop_value: Option<bool>,
@@ -293,6 +305,7 @@ impl Scope<'_> {
         if !self.here.insert(name.into()) {
             return Err(format!("name.duplicate_variable {name}"));
         }
+        self.dictionaries.shadow(name);
         self.locals
             .insert(name.into(), (mutable, ty.map(str::to_owned)));
         Ok(())
@@ -557,6 +570,7 @@ impl Scope<'_> {
         for n in names {
             inner.bind(n, false, None)?;
         }
+        self.loop_evidence(&mut inner, names, sources);
         Ok(inner)
     }
 
@@ -733,8 +747,18 @@ impl Scope<'_> {
                         None
                     }
                 });
+                let evidence =
+                    if let ([Pattern::Bind(name)], None, None) = (names.as_slice(), ty, fallback) {
+                        self.dictionary_binding(value, *mutable, row.line, hint.is_some())
+                            .map(|fact| (name, fact))
+                    } else {
+                        None
+                    };
                 for pat in names {
                     self.pattern(pat, *mutable, hint.as_deref())?;
+                }
+                if let Some((name, fact)) = evidence {
+                    self.dictionaries.insert(name, fact);
                 }
             }
             Stmt::BindBlock(n, ty, init) => {
@@ -774,6 +798,7 @@ impl Scope<'_> {
                     _ => self.place(place)?,
                 }
                 self.value(value)?;
+                self.dictionary_write(place, value, row.line)?;
             }
             Stmt::Edit(place, key, yes, no) => {
                 if !matches!(place, Expr::Index(..)) {

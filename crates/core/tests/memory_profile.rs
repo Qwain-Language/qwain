@@ -186,6 +186,20 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn inferring_a_dictionary_preserves_the_explicit_budget_and_profile() {
+    let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var prices = {}
+    prices["coffee"] = 150
+    prices["tea"] = 90
+    let old = prices
+    prices["tea"] = prices["tea"] + 5
+    return runtime.out.write((old["coffee"] + prices["tea"]) -> str)"#;
+    let explicit = src.replace("var prices =", "var prices: Dict[str, int] =");
+    let run = |source| compare(&Script::parse(source).unwrap(), Ok("245"));
+    assert_eq!(run(src), run(&explicit));
+}
+
+#[test]
 fn record_writes_check_the_declared_field_even_when_the_local_type_is_inferred() {
     let src = r#"type Score = int in 0..=9
 type Person:

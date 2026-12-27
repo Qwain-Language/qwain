@@ -361,7 +361,22 @@ The caller's item type decides what the direct `each … else` handles, even for
 
 **Which declaration owns a name?** A record, variant and function or aggregate can no longer compete for the same constructor name. This check also covers built-in tags such as `Ok` and declarations the program never calls. Rename one of the declarations. In a module that defines or imports an aggregate with `[T]`, use a different name for a concrete type or alias called `T`.
 
-**Why does typed mode ask for an annotation?** An empty dictionary gives the checker no evidence for its value type. Declare it explicitly, for example `var prices: Dict[str, int] = {}`. At an aggregate call, check that each element satisfies the declared item type, including any integer range.
+**How does Qwain type an empty dictionary?** For a local `var`, Qwain checks writes in the whole scope before running the function. Save this as `prices.qw` and run `qwain test prices.qw --typed`.
+
+```qwain
+fn price(drink: str) -> int:
+	examples:
+		"coffee" => 150
+		"tea" => 90
+	var prices = {}
+	prices["coffee"] = 150
+	prices["tea"] = 90
+	return prices[drink]
+```
+
+Both writes tell Qwain that `prices` holds integers under string keys. Change `90` on line 7 to `"90"`. Both modes report `type.dict_conflict` on line 7 and point back to the integer on line 6. Writes in separate branches must agree, even when the examples take only one branch. A nested declaration with the same name starts a separate dictionary.
+
+Use `var prices: Dict[str, int] = {}` when no write establishes the value type. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
 
 Rust tools that inspect the typed plan should read the rest position from `Action::Unpack`. Statement loops use `Action::While`. A value loop now appears as `Node::While` inside its initializer, with the binding in `Action::Store`. `Loop::otherwise` holds the matching kind of fallback and the old `destination` field is gone. `Node::Statements` represents a branch that ends without a value or transfers control.
 

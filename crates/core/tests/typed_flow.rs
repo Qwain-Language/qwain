@@ -13,6 +13,128 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn dictionaries_collect_evidence_from_both_paths_before_execution() {
+    let src = r#"fn price(flag: bool, n: int) -> int:
+    var prices = {}
+    let before = prices
+    if flag:
+        prices["coffee"] = n + 1
+    else:
+        prices["coffee"] = 150
+    let saved = prices
+    prices["coffee"] = 90
+    if "coffee" in before:
+        return -1
+    return saved["coffee"] + prices["coffee"]"#;
+    for (flag, expected) in [(true, 98), (false, 240)] {
+        same(src, "price", vec![Bool(flag), Int(7)], Int(expected));
+    }
+    let program = Script::parse(src).unwrap();
+    let plan = program.typed("price").unwrap();
+    let slot = plan.slots().iter().find(|s| s.name == "prices").unwrap();
+    assert_eq!(slot.ty.to_string(), "Dict[str, int]");
+    assert!(plan.to_string().contains("Dict[str, int]"));
+    let err = Script::parse(&src.replace("= 150", "= true")).unwrap_err();
+    assert_eq!(
+        err,
+        "7 type.dict_conflict prices got bool (line 5 wrote int)"
+    );
+    let err = Script::parse(&src.replace("= n + 1", "= true")).unwrap_err();
+    assert_eq!(
+        err,
+        "7 type.dict_conflict prices got int (line 5 wrote bool)"
+    );
+}
+
+#[test]
+fn writes_to_shadowing_names_never_supply_an_outer_type() {
+    let src = r#"fn price(n: int) -> int:
+    var d = {}
+    if n > 0:
+        var d = {}
+        d["a"] = true
+        if not d["a"]:
+            return -1
+    d["a"] = n
+    return d["a"]"#;
+    same(src, "price", vec![Int(12)], Int(12));
+    let unused = src.replace("    d[\"a\"] = n\n    return d[\"a\"]", "    return n");
+    let program = Script::parse(&unused).unwrap();
+    assert_eq!(program.call("price", vec![Int(12)]).unwrap(), Int(12));
+    assert_eq!(
+        program.typed("price").unwrap_err(),
+        "2 typed.dict_annotation"
+    );
+}
+
+#[test]
+fn infer_dict_values_from_loops_records_and_empty_list_context() {
+    let src = r#"type Product:
+    price: int
+
+fn price(xs: List[int]) -> int:
+    var numbers = {}
+    var items = {}
+    var offers = {}
+    offers["empty"] = []
+    for i, x in 0.., xs:
+        numbers["last"] = x + i
+        items["last"] = Product(x)
+        offers["last"] = [x -> str]
+    if offers["last"][0] != "7":
+        return -1
+    let last = items["last"]
+    return last.price + numbers["last"]"#;
+    same(
+        src,
+        "price",
+        vec![List(vec![Int(4), Int(7)].into())],
+        Int(15),
+    );
+}
+
+#[test]
+fn context_dependent_writes_do_not_choose_a_default_element_type() {
+    let src = r#"fn lookup(n: int) -> int:
+    var d = {}
+    d["empty"] = None
+    d["full"] = Some(n)
+    let v = d["full"] else 0
+    return v"#;
+    same(src, "lookup", vec![Int(12)], Int(12));
+    let reversed = src
+        .replace("None", "Some(n)")
+        .replace("full\"] = Some(n)", "full\"] = None");
+    same(&reversed, "lookup", vec![Int(12)], Int(0));
+    for (empty, kind) in [("None", "Option"), ("[]", "List"), ("{}", "Dict")] {
+        let invalid = src.replace("None", empty).replace("Some(n)", "n");
+        assert_eq!(
+            Script::parse(&invalid).unwrap_err(),
+            format!("4 type.dict_conflict d got int (line 3 wrote {kind})")
+        );
+    }
+}
+
+#[test]
+fn dictionary_diagnostics_preserve_key_types_and_explicit_constraints() {
+    let src = r#"type Score = int in 0..=9
+fn score(n: int) -> int:
+    var d = {}
+    d["a"] = n
+    return d["a"]"#;
+    assert_eq!(
+        Script::parse(&src.replace("d[\"a\"] =", "d[0] =")).unwrap_err(),
+        "4 type.dict_key d expected str got int"
+    );
+    let annotated = src.replace("var d =", "var d: Dict[str, Score] =");
+    same(&annotated, "score", vec![Int(9)], Int(9));
+    let p = Script::parse(&annotated).unwrap();
+    let err = p.call("score", vec![Int(10)]).unwrap_err();
+    assert_eq!(err, "4 type.expected Dict[str, Score]");
+    assert_eq!(p.call_typed("score", vec![Int(10)]).unwrap_err(), err);
+}
+
+#[test]
 fn field_defaults_see_earlier_fields_in_a_fresh_scope() {
     let src = "type Seed:
 \tn: int

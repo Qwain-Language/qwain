@@ -710,7 +710,7 @@ impl<'a> Lower<'a> {
             // Always lower both branches and even unreachable statements.
             // Return coverage and static type errors are separate concerns.
             let depth = self.scopes.len();
-            let (kind, exits) = match self.statement(&row.kind) {
+            let (kind, exits) = match self.statement(row) {
                 Ok(instruction) => instruction,
                 Err(error) => {
                     // Executable plans and field contracts remain strict.
@@ -760,8 +760,8 @@ impl<'a> Lower<'a> {
         Ok((index, Type::declared(self.script, &field.ty)?))
     }
 
-    fn statement(&mut self, stmt: &Stmt) -> Result<(Action, bool)> {
-        let action = match stmt {
+    fn statement(&mut self, row: &Statement) -> Result<(Action, bool)> {
+        let action = match &row.kind {
             Stmt::Let {
                 mutable,
                 names,
@@ -769,6 +769,7 @@ impl<'a> Lower<'a> {
                 value,
                 fallback: None,
             } => {
+                let ty = self.script.binding_type(row.line, value, ty.as_deref());
                 let init = if let Some(t) = ty {
                     self.expr_as(value, &self.annotation(t)?)?
                 } else {
@@ -779,12 +780,11 @@ impl<'a> Lower<'a> {
                     if ty.is_some() && names.len() > 1 {
                         return Err("typed.unpack_annotation".into());
                     }
-                    let slots =
-                        self.pattern_slots(names, &init.ty, true, ty.as_deref(), *mutable)?;
+                    let slots = self.pattern_slots(names, &init.ty, true, ty, *mutable)?;
                     return Ok((Action::Unpack(slots, rest, init), false));
                 }
                 let name = binding(names.first().ok_or("typed.binding")?)?;
-                let slot = self.bind(name, init.ty.clone(), ty.as_deref(), *mutable)?;
+                let slot = self.bind(name, init.ty.clone(), ty, *mutable)?;
                 Action::Store(slot, init)
             }
             Stmt::BindBlock(name, declared, body) => {

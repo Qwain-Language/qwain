@@ -530,6 +530,7 @@ impl Vm<'_> {
                 value,
                 fallback,
             } => {
+                let ty = self.program.binding_type(self.line, value, ty.as_deref());
                 let mut raw = match (value, fallback) {
                     (Expr::Each(name, source), Some(_)) => {
                         self.expression_step()?;
@@ -597,7 +598,7 @@ impl Vm<'_> {
                                 }
                                 self.observe(|| WhyAction::Bind(k.clone()), &v, None);
                             }
-                            env.define(k, v, *mutable, ty.as_deref())?;
+                            env.define(k, v, *mutable, ty)?;
                             self.remember(env, k);
                         }
                         Pattern::Wild => (),

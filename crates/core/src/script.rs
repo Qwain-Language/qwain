@@ -286,6 +286,8 @@ pub struct Script {
     // Guarded each sites whose aggregate returns T and binds T to a Result.
     // A site belongs to this module, including when called via an import.
     generic_result_sites: std::collections::BTreeSet<usize>,
+    // Keyed by the declaration in this module, never by the local's spelling.
+    inferred_dicts: BTreeMap<usize, String>,
 }
 
 /// Script examples compare both the return value and the entire receiver.

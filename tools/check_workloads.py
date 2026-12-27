@@ -80,6 +80,36 @@ def isolation(binary, folder):
     print("All 8 value isolation examples passed in both interpreters.")
 
 
+def dictionaries(binary, folder):
+    source = """fn total(sale: bool) -> int:
+	var prices = {}
+	if sale:
+		prices["tea"] = 75
+	else:
+		prices["tea"] = 90
+	let saved = prices
+	prices["tea"] = prices["tea"] + 5
+	return saved["tea"] + prices["tea"]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	return runtime.out.write((total(true) + total(false)) -> str)
+"""
+    target = folder / "prices.qw"
+    target.write_bytes(source.encode())
+    for typed in (False, True):
+        run(binary, folder, target.name, typed, expected=b"340")
+    target.write_bytes(source.replace('= 90', '= "90"').encode())
+    for flags in ([], ["--typed"]):
+        result = subprocess.run(
+            [binary, "run", target.name, *flags], cwd=folder, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=dict(os.environ, PATH="")
+        )
+        if (result.returncode != 2 or result.stdout
+                or not result.stderr.strip().endswith(b"6 type.dict_conflict prices got str (line 4 wrote int)")):
+            raise SystemExit(f"Missed dictionary conflict {flags}: {result.stderr[:180]!r}")
+    print("Both interpreters preserved dictionary snapshots and reported both conflicting writes.")
+
+
 def snapshots(binary, folder):
     # Check the result AND the original list after each class of operation.
     program = """fn first(a: List[int]) -> int:
@@ -445,6 +475,7 @@ def verify_workloads(binary):
         raise SystemExit(f"Missing Qwain CLI: {binary}")
     with TemporaryDirectory(prefix="qwain workloads ") as tmp:
         isolation(binary, Path(tmp))
+        dictionaries(binary, Path(tmp))
         indices(binary, Path(tmp))
         orders(binary, Path(tmp))
         cumulative_budget(binary, Path(tmp))

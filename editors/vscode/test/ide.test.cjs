@@ -414,6 +414,20 @@ test('list edits keep earlier rows and expose the checked copy in Why', { skip: 
     error => core.diagnostic(error.message).code === 'edit.immutable' && /Use var/.test(core.commandError(error.message)));
 });
 
+test('a dictionary conflict points to both writes, including the unvisited branch', { skip: !cli }, async () => {
+  const source = 'fn tea(iced: bool) -> int:\n\tvar prices = {}\n\tif iced:\n\t\tprices["tea"] = 95\n' +
+    '\telse:\n\t\tprices["tea"] = "90"\n\treturn prices["tea"]';
+  await assert.rejects(core.request(cli, source, 'inspect'), error => {
+    const problem = core.diagnostic(error.message);
+    assert.equal(problem.line, 6);
+    assert.equal(problem.code, 'type.dict_conflict');
+    assert.match(problem.message, /prices receives str here and int on line 4/);
+    return true;
+  });
+  assert.match(core.explainError('typed.dict_annotation'), /Dict\[str, int\]/);
+  assert.match(core.explainError('type.dict_key d expected str got int'), /keys must be strings/);
+});
+
 test('budget errors keep the source line, function and diagnostic code', { skip: !cli }, async () => {
   const source = 'fn repeat(n: int) -> int:\n\texamples:\n\t\t160 => 1\n\tvar text = "x"\n' +
     '\tfor k in 0..19:\n\t\ttext = text + text\n\tfor i in 0..n:\n\t\tlet copy = text\n\treturn 1';
