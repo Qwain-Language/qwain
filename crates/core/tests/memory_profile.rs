@@ -74,6 +74,88 @@ fn paid(scope: &MemoryScope, line: usize, op: &str) -> u64 {
 }
 
 #[test]
+fn reductions_charge_the_original_operations_including_the_last_short_zip() {
+    let program = Script::parse(
+        r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let row = [7, -3, 5]
+    var total = 4
+    for i in [2, 0, 2]:
+        total = total + row[i]
+    for x, y in row, [3, 4]:
+        total = total + x * y
+    for n in row:
+        total = total + n
+    return runtime.out.write(total -> str)"#,
+    )
+    .unwrap();
+    let (p, _, _) = compare(&program, Ok("39"));
+    let size = size_of::<Value>() as u64;
+    for (line, reads, results) in [(5, 9, 3), (7, 6, 4), (9, 6, 3)] {
+        assert_eq!(paid(&p.main, line, "read"), reads * size);
+        assert_eq!(paid(&p.main, line, "value"), results * size);
+        let entry = p.main.lines.iter().find(|r| r.line == line).unwrap();
+        assert_eq!(entry.charges, reads + results);
+    }
+}
+
+#[test]
+fn reductions_stop_on_the_first_invalid_iteration() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let row = [1, 2, -2]
+    var total = 0
+    for i in [0, 1, 2]:
+        total = total + row[i]
+    return runtime.out.write(total -> str)"#;
+    let bad = source.replace("[0, 1, 2]", "[0, -1, 2]");
+    let (p, _, _) = compare(&Script::parse(&bad).unwrap(), Err("5 bounds.index"));
+    let size = size_of::<Value>() as u64;
+    assert_eq!(paid(&p.main, 5, "read"), 5 * size);
+    assert_eq!(paid(&p.main, 5, "value"), size);
+    let overflow = source.replace("total = 0", "total = 9223372036854775806");
+    compare(
+        &Script::parse(&overflow).unwrap(),
+        Err("5 runtime.overflow"),
+    );
+    let narrowed = format!(
+        "type Score = int in 0..=2\n{}",
+        source.replace("total = 0", "total: Score = 0")
+    );
+    compare(
+        &Script::parse(&narrowed).unwrap(),
+        Err("6 type.expected Score"),
+    );
+    let product = source
+        .replace(
+            "for i in [0, 1, 2]",
+            "for x, y in row, [1, 9223372036854775807]",
+        )
+        .replace("total + row[i]", "total + x * y");
+    compare(&Script::parse(&product).unwrap(), Err("5 runtime.overflow"));
+}
+
+#[test]
+fn string_appends_charge_utf8_bytes_and_keep_prior_values() {
+    let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var text = "Я"
+    let before = text
+    let suffix = "🙂"
+    text = text + suffix
+    text = text + "!"
+    text = text + text
+    let ok = true
+    let n = -17
+    return runtime.out.write("{{{before}}} {text} {n} {ok}")"#;
+    let (p, _, _) = compare(&Script::parse(src).unwrap(), Ok("{Я} Я🙂!Я🙂! -17 true"));
+    let size = size_of::<Value>() as u64;
+    assert_eq!(paid(&p.main, 5, "read"), 2 * size + 6);
+    assert_eq!(paid(&p.main, 5, "value"), size + 6);
+    assert_eq!(paid(&p.main, 6, "read"), size + 6);
+    assert_eq!(paid(&p.main, 6, "value"), 2 * size + 8);
+    assert_eq!(paid(&p.main, 7, "read"), 2 * size + 14);
+    assert_eq!(paid(&p.main, 7, "value"), size + 14);
+}
+
+#[test]
 fn module_numbers_follow_dotted_names_and_library_costs_stay_with_their_callers() {
     let app = "import z.last\nimport a.first\nfn main() -> Result[Unit, IoError] uses [console.write]:\n\treturn runtime.out.write((first() + last()) -> str)";
     let a = "import z.last\npub fn first() -> int:\n\treturn last() + 1";

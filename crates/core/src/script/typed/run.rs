@@ -320,6 +320,76 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         Ok(None)
     }
 
+    fn append_assignment(&mut self, slot: usize, expr: &TypedExpr) -> Option<()> {
+        use crate::script::Charge;
+        let Node::Add(left, right) = &expr.kind else {
+            return None;
+        };
+        if !matches!(left.kind, Node::Load(n) if n == slot)
+            || !matches!(self.layout[slot].declared.as_deref(), None | Some("str"))
+        {
+            return None;
+        }
+        let (suffix, operation) = match &right.kind {
+            Node::Constant(Value::Str(s)) => (s, Charge::Value),
+            Node::Load(n) => {
+                let Value::Str(s) = self.slots[*n].as_ref()? else {
+                    return None;
+                };
+                (s, Charge::Read)
+            }
+            _ => return None,
+        };
+        let part = self
+            .budget
+            .append_suffix(self.slots[slot].as_ref()?, suffix, operation)?;
+        let Some(Value::Str(text)) = &mut self.slots[slot] else {
+            unreachable!()
+        };
+        text.push_str(&part);
+        Some(())
+    }
+
+    fn sum_loop(
+        &mut self,
+        slots: &[usize],
+        inputs: &[Value],
+        body: &[Instruction],
+        count: usize,
+    ) -> Option<()> {
+        use crate::script::reduce::Sum;
+        let [stmt] = body else { return None };
+        let Action::Store(dst, expr) = &stmt.kind else {
+            return None;
+        };
+        let Node::Add(left, term) = &expr.kind else {
+            return None;
+        };
+        if !matches!(&left.kind, Node::Load(n) if n == dst) {
+            return None;
+        }
+        let sum = match (slots, &term.kind) {
+            ([x], Node::Load(n)) if n == x => Sum::Items,
+            ([x], Node::LocalIndex(row, key)) if matches!(&key.kind, Node::Load(i) if i == x) => {
+                Sum::Indexed(self.slots[*row].as_ref()?)
+            }
+            ([x, y], Node::Multiply(a, b)) if matches!((&a.kind, &b.kind), (Node::Load(l), Node::Load(r)) if l == x && r == y) => {
+                Sum::Product
+            }
+            _ => return None,
+        };
+        let result = sum.run(
+            self.budget,
+            stmt.line,
+            self.slots[*dst].as_ref()?,
+            self.layout[*dst].declared.as_deref(),
+            inputs,
+            count,
+        )?;
+        self.slots[*dst] = Some(result);
+        Some(())
+    }
+
     fn block(&mut self, block: &[Instruction]) -> Result<Option<Exit>> {
         for instruction in block {
             self.budget.line = instruction.line;
@@ -331,6 +401,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     }
                 }
                 Action::Store(index, expr) => {
+                    if expr.ty == Type::Str && self.append_assignment(*index, expr).is_some() {
+                        continue;
+                    }
                     if let Some(exit) = self.initialize(*index, expr)? {
                         return Ok(Some(exit));
                     }
@@ -475,7 +548,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         .iter()
                         .map(|s| self.eval(s))
                         .collect::<Result<Vec<_>>>()?;
-                    for row in self.budget.zip_rows(&inputs)? {
+                    let rows = self.budget.zip_rows(&inputs)?;
+                    if self.sum_loop(slots, &inputs, body, rows.len()).is_some() {
+                        continue;
+                    }
+                    for row in rows {
                         let flow = self.scoped(|s| {
                             s.bind(slots, row)?;
                             s.block(body)
@@ -884,7 +961,14 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         eval::append(&mut out, text)?;
                         continue;
                     }
-                    eval::append(&mut out, &eval::scalar_text(self.eval(part)?)?)?;
+                    if let Node::Load(slot) = part.kind {
+                        self.budget.expression_step()?;
+                        let value = self.slots[slot].as_ref().ok_or("typed.uninitialized")?;
+                        self.budget.charge_read(value)?;
+                        eval::append_scalar(&mut out, value)?;
+                    } else {
+                        eval::append_scalar(&mut out, &self.eval(part)?)?;
+                    }
                 }
                 Ok(Value::Str(out))
             }

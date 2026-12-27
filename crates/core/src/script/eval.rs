@@ -96,6 +96,7 @@ pub(super) fn str_sum(parts: impl Iterator<Item = Result<Value>>) -> Result<Valu
 
 pub(super) enum Fragment<'a> {
     Text(&'a str),
+    Local(&'a str),
     Field(String, Expr),
 }
 
@@ -117,6 +118,11 @@ pub(super) fn template(
         } else {
             let field = text.strip_prefix('{').ok_or("syntax.interpolation")?;
             let (source, rest) = field.split_once('}').ok_or("syntax.interpolation")?;
+            if expr::plain_name(source) {
+                visit(Fragment::Local(source))?;
+                text = rest;
+                continue;
+            }
             let path = expr(source, line)?;
             let mut root = &path;
             while let Expr::Field(base, _) = root {
@@ -150,6 +156,22 @@ pub(super) fn append(text: &mut String, more: &str) -> Result<()> {
     }
     text.push_str(more);
     Ok(())
+}
+
+// Template fields are reads. Format into the destination without cloning
+// a string or allocating a decimal buffer for every placeholder.
+pub(super) fn append_scalar(text: &mut String, value: &Value) -> Result<()> {
+    use std::fmt::Write;
+    match value {
+        Value::Str(s) => append(text, s),
+        Value::Bool(b) => append(text, if *b { "true" } else { "false" }),
+        Value::Int(n) if text.len() <= MAX_TEXT - 20 => {
+            write!(text, "{n}").expect("writing to a String cannot fail");
+            Ok(())
+        }
+        Value::Int(n) => append(text, &n.to_string()),
+        _ => Err("type.expected_scalar".into()),
+    }
 }
 
 pub(super) fn numeric(a: i64, op: &str, b: i64) -> Result<Value> {
@@ -241,14 +263,23 @@ pub(super) fn split_text(args: Args) -> Result<Value> {
     if separator.is_empty() {
         return Ok(failure("EmptySeparator"));
     }
-    let mut fields = Vec::new();
-    for field in raw.split(separator) {
-        if fields.len() == MAX_ITEMS {
+    // Let the list build its pages directly. Stop before allocating a
+    // string for the first field over the limit, including a trailing "".
+    fn collect_fields<'a>(mut fields: impl Iterator<Item = &'a str>) -> Result<Value> {
+        let items = fields
+            .by_ref()
+            .take(MAX_ITEMS)
+            .map(|s| Value::Str(s.into()))
+            .collect();
+        if fields.next().is_some() {
             return Err("limit.collection".into());
         }
-        fields.push(Value::Str(field.into()));
+        Ok(success(Value::List(items)))
     }
-    Ok(success(Value::List(fields.into())))
+    match separator.as_bytes() {
+        [byte] => collect_fields(raw.split(char::from(*byte))),
+        _ => collect_fields(raw.split(separator)),
+    }
 }
 
 // A method in an argument or index can change the receiver. Keep a snapshot
@@ -286,6 +317,35 @@ fn local_name(mut expr: &Expr) -> Option<&str> {
 }
 
 impl Vm<'_> {
+    // For s = s + part we can extend the existing buffer after paying for
+    // both operands and the result. Only the suffix needs a private copy
+    // (it can be s itself). Leave all refusals to normal evaluation.
+    pub(super) fn append_suffix(
+        &mut self,
+        current: &Value,
+        suffix: &str,
+        operation: Charge,
+    ) -> Option<String> {
+        let Value::Str(prefix) = current else {
+            return None;
+        };
+        let len = prefix.len().checked_add(suffix.len())?;
+        let unit = size_of::<Value>();
+        if self.trace.is_some()
+            || self.eval_depth >= 127
+            || self.steps < 3
+            || len > MAX_TEXT
+            || self.bytes_left < unit * 3 + len * 2
+        {
+            return None;
+        }
+        self.steps -= 3;
+        self.debit(unit + prefix.len(), Charge::Read, 1);
+        self.debit(unit + suffix.len(), operation, 1);
+        self.debit(unit + len, Charge::Value, 1);
+        Some(suffix.to_owned())
+    }
+
     pub(super) fn list_method(
         &mut self,
         items: &mut Vec<Value>,
@@ -692,11 +752,21 @@ impl Vm<'_> {
         let mut out = String::new();
         template(text, self.line, |part| match part {
             Fragment::Text(s) => append(&mut out, s),
+            Fragment::Local(name) => {
+                let value = env
+                    .vars
+                    .get(name)
+                    .ok_or_else(|| format!("name.unknown_variable {name}"))?;
+                self.expression_step()?;
+                self.charge_read(value)?;
+                self.trace_local(env, name);
+                append_scalar(&mut out, value)
+            }
             Fragment::Field(root, path) => {
                 if !env.vars.contains_key(&root) {
                     return Err(format!("name.unknown_variable {root}"));
                 }
-                append(&mut out, &scalar_text(self.eval(&path, env)?)?)
+                append_scalar(&mut out, &self.eval(&path, env)?)
             }
         })?;
         Ok(Value::Str(out))
@@ -1068,6 +1138,30 @@ mod tests {
         );
         assert!(evaluate("[3, 5][3..1]", &mut env).is_err());
         assert!(evaluate("[3, 5][1..=9223372036854775807]", &mut env).is_err());
+    }
+
+    #[test]
+    fn split_preserves_utf8_separators_empty_fields_and_the_last_paid_field() {
+        let split = |raw: &str, sep: &str| {
+            split_text(vec![
+                (None, Value::Str(raw.into())),
+                (None, Value::Str(sep.into())),
+            ])
+        };
+        for sep in ["|", "🙂", "::"] {
+            let raw = format!("{sep}Я{sep}{sep}");
+            let fields = ["", "Я", "", ""].map(|s| Value::Str(s.into()));
+            assert_eq!(
+                split(&raw, sep).unwrap(),
+                success(Value::List(fields.into()))
+            );
+        }
+        assert_eq!(split("x", "").unwrap(), failure("EmptySeparator"));
+        assert!(split(&"|".repeat(MAX_ITEMS - 1), "|").is_ok());
+        assert_eq!(
+            split(&"|".repeat(MAX_ITEMS), "|").unwrap_err(),
+            "limit.collection"
+        );
     }
 
     #[test]

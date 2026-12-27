@@ -54,6 +54,22 @@ Both cases must print `664576`. The timing for `sparse` assumes the caller alrea
 
 `state` carries a 40 × 36 matrix through 1,024 calls to a line reducer. Each call looks up one weight and passes the matrix on with an updated count and sum. The script grants read access to a temporary file containing 1,024 lines. The final sum must be `729696`. This measures the cost of passing state and reading a cell together. It leaves the weights unchanged.
 
+## Compare string operations
+
+How much does appending a four-byte string cost? Try four ASCII letters (`code`), two Cyrillic letters (`Яя`) and one emoji (`🙂`). Each case builds the same 12,800 bytes of output before the newline.
+
+```sh
+python -B tools/benchmark.py target/release/qwain --strings --rounds 12 --out strings.json
+```
+
+Each process reads 32 identical lines. For each line the append cases start with an empty string and add the input 3,200 times. The benchmark checks the last result byte for byte. It also times three other tasks separately.
+
+- `text-join` builds a list of 1,500 strings and calls `std.text.join` with a separator.
+- `text-template` formats `"{part}/{i}/{part}"` 3,200 times, keeping just the last value.
+- `text-split` splits a line into 1,024 fields and prints the first and last together.
+
+Use `--baseline path/to/older/qwain` to alternate two builds on identical inputs. Compare each row across builds. The rows use different amounts of work. Reusing an append buffer saves copying, but the memory budget still charges each intermediate string in full.
+
 ## Measure the cost of profiling
 
 Use the benchmark script and a [CLI built from the same checkout](quickstart.md#build-from-source).

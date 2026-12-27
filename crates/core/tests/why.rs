@@ -3,6 +3,38 @@ use qwain_core::script::{Script, Value, WhyAction};
 const SOURCE: &str = include_str!("../../../examples/shop/boundary.qw");
 
 #[test]
+fn why_keeps_each_accumulator_write_even_when_execution_can_batch_it() {
+    let src = r#"fn report(n: int) -> str:
+    let row = [n, -1]
+    var total = 0
+    for i in [0, 1, 0]:
+        total = total + row[i]
+    var text = ""
+    let mark = "!"
+    for i in 0..2:
+        text = text + mark
+    return "{total}{text}""#;
+    let why = Script::parse(src).unwrap().why("report(4)").unwrap();
+    assert_eq!(why.actual, Value::Str("7!!".into()));
+    let writes: Vec<_> = why
+        .steps
+        .iter()
+        .filter(|s| matches!(s.action, WhyAction::Assign(_)))
+        .map(|s| s.value.clone().unwrap())
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            Value::Int(4),
+            Value::Int(3),
+            Value::Int(7),
+            Value::Str("!".into()),
+            Value::Str("!!".into())
+        ]
+    );
+}
+
+#[test]
 fn the_failed_example_explains_the_taken_path_and_rechecks_the_edit() {
     let code = Script::parse(SOURCE).unwrap();
     let r = code.why("shipping(50)").unwrap();

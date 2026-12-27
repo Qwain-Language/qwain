@@ -427,6 +427,96 @@ impl Vm<'_> {
         Ok(())
     }
 
+    fn append_assignment(&mut self, env: &mut Env, name: &str, rhs: &Expr) -> Option<()> {
+        let Expr::Binary(left, op, right) = rhs else {
+            return None;
+        };
+        if op != "+"
+            || !matches!(&**right, Expr::Name(_) | Expr::Str(_))
+            || !matches!(&**left, Expr::Name(n) if n == name)
+        {
+            return None;
+        }
+        let current @ Value::Str(_) = env.vars.get(name)? else {
+            return None;
+        };
+        if !env.mutable.contains(name)
+            || !matches!(env.types.get(name).map(String::as_str), None | Some("str"))
+        {
+            return None;
+        }
+        let (suffix, operation) = match &**right {
+            Expr::Str(s) if !s.contains(['{', '}']) => (s, Charge::Value),
+            Expr::Name(n) => {
+                let Value::Str(s) = env.vars.get(n)? else {
+                    return None;
+                };
+                (s, Charge::Read)
+            }
+            _ => return None,
+        };
+        let part = self.append_suffix(current, suffix, operation)?;
+        let Some(Value::Str(text)) = env.vars.get_mut(name) else {
+            unreachable!()
+        };
+        text.push_str(&part);
+        Some(())
+    }
+
+    fn sum_loop(
+        &mut self,
+        env: &mut Env,
+        names: &[String],
+        inputs: &[Value],
+        body: &Block,
+        count: usize,
+    ) -> Option<()> {
+        use super::reduce::Sum;
+        use Expr::{Binary, Index, Name};
+        let [stmt] = body.as_slice() else { return None };
+        let Stmt::Assign(Name(dst), Binary(left, op, term)) = &stmt.kind else {
+            return None;
+        };
+        if op != "+"
+            || !matches!(&**left, Name(n) if n == dst)
+            || names.contains(dst)
+            || !env.mutable.contains(dst)
+            || names.iter().any(|n| n == "_")
+        {
+            return None;
+        }
+        let sum = match (names, &**term) {
+            ([x], Name(n)) if n == x => Sum::Items,
+            ([x], Index(base, key)) => {
+                let (Name(row), Name(i)) = (&**base, &**key) else {
+                    return None;
+                };
+                if i != x || row == x {
+                    return None;
+                }
+                Sum::Indexed(env.vars.get(row)?)
+            }
+            ([x, y], Binary(a, mul, b))
+                if mul == "*"
+                    && x != y
+                    && matches!((&**a, &**b), (Name(l), Name(r)) if l == x && r == y) =>
+            {
+                Sum::Product
+            }
+            _ => return None,
+        };
+        let result = sum.run(
+            self,
+            stmt.line,
+            env.vars.get(dst)?,
+            env.types.get(dst).map(String::as_str),
+            inputs,
+            count,
+        )?;
+        *env.vars.get_mut(dst).expect("live accumulator") = result;
+        Some(())
+    }
+
     pub(super) fn block(&mut self, block: &Block, env: &mut Env) -> Result<Flow> {
         self.run_block(block, env, false)
     }
@@ -516,6 +606,11 @@ impl Vm<'_> {
                 return Ok(Flow::Return(value, self.eval_fields(changes, env)?));
             }
             Stmt::Assign(lhs, rhs) => {
+                if let Expr::Name(name) = lhs {
+                    if self.append_assignment(env, name, rhs).is_some() {
+                        return Ok(Flow::Next(None));
+                    }
+                }
                 let value = self.eval(rhs, env)?;
                 if let Expr::Name(k) = lhs {
                     self.observe_root(|| WhyAction::Assign(k.clone()), rhs, &value);
@@ -716,6 +811,13 @@ impl Vm<'_> {
                 let mut out = Vec::new();
                 let inputs = self.loop_inputs(sources, env)?;
                 let mut rows = self.zip_rows(&inputs)?;
+                if !needs_value
+                    && self
+                        .sum_loop(env, names, &inputs, body, rows.len())
+                        .is_some()
+                {
+                    return Ok(Flow::Next(None));
+                }
                 let origin = self.graph().map(|g| g.current());
                 let control = self.graph().map(|g| g.push_control());
                 // A flat body cannot introduce locals or leave the loop. Keep

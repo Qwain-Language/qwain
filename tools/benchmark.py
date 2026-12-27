@@ -98,6 +98,45 @@ fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
 
 ROWS = 1024
 
+TEXT = r"""IMPORTSfn render(previous: str, part: str) -> Result[str, IoError]:
+	BODY
+	return Ok(text)
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+	let result = runtime.files.fold_lines("parts.txt", "", render) else return
+	return runtime.out.write("{result}\n")
+"""
+
+TEXT_ROWS = 32
+
+
+def text_cases():
+    # Each input line starts a new string. Keep the final result so we
+    # can check every byte, including separators and UTF-8 boundaries.
+    append = """var text = ""
+	for i in 0..3200:
+		text = text + part"""
+    for label, part in [("ascii", "code"), ("utf8", "Яя"), ("emoji", "🙂")]:
+        yield label, part, "", append, part * 3200
+    join = """var parts: List[str] = []
+	for i in 0..1500:
+		parts.push!(part)
+	let text = join(parts, "|")"""
+    yield "join", "Яя", "import std.text.join\n\n", join, "|".join(["Яя"] * 1500)
+    template = '''var text = ""
+	for i in 0..3200:
+		text = "{part}/{i}/{part}"'''
+    yield "template", "Яя", "", template, "Яя/3199/Яя"
+    split = """let parts = split(part, "|") else return Err("Invalid row")
+	let text = parts[0] + parts[1023]"""
+    yield "split", "a|" + "Яя|" * 1022 + "🙂", "", split, "a🙂"
+
+
+def string_workloads(folder):
+    for label, part, imports, body, answer in text_cases():
+        (folder / "parts.txt").write_bytes((part + "\n").encode() * TEXT_ROWS)
+        yield "text-" + label, TEXT.replace("IMPORTS", imports).replace("BODY", body), answer
+
 
 def workloads(training=False):
     # The checksums come from the inputs, independently of either CLI.
@@ -134,18 +173,25 @@ def measure(command, folder):
     return run, perf_counter_ns() - start
 
 
-def compare(binaries, rounds, folder, training=False):
+def compare(binaries, rounds, folder, training=False, strings=False):
     lanes = list(binaries)
     rng = random.Random(42)
     results = []
     if training:
         (folder / "rows.txt").write_bytes(b"x\n" * ROWS)
-    for case, source, answer in workloads(training):
+    cases = string_workloads(folder) if strings else workloads(training)
+    for case, source, answer in cases:
         (folder / "bench.qw").write_bytes(source.encode())
         grants = ["--allow-read", "rows.txt"] if case == "state" else []
+        if strings:
+            grants = ["--allow-read", "parts.txt"]
         expected = f"{answer}\n".encode()
         for engine, flags in (("source", []), ("typed", ["--typed"])):
-            row = {"case": case, "engine": engine, "answer": answer, "samples_ns": {}}
+            row = {"case": case, "engine": engine, "samples_ns": {}}
+            if strings:
+                row["stdout_sha256"] = hashlib.sha256(expected).hexdigest()
+            else:
+                row["answer"] = answer
             # Warm each CLI configuration once. Rotate the timed order so
             # every configuration runs first equally often in a full block.
             for iteration in range(rounds + 1):
@@ -171,7 +217,8 @@ def compare(binaries, rounds, folder, training=False):
                     elif run.stderr:
                         raise SystemExit(f"{case} {engine} {lane}: unexpected stderr {run.stderr!r}")
                     if run.returncode or run.stdout != expected:
-                        raise SystemExit(f"{case} {engine} {lane}: expected {expected!r}, got {run!r}")
+                        raise SystemExit(f"{case} {engine} {lane}: exit {run.returncode}, "
+                                         f"expected {expected[:80]!r}, got {run.stdout[:80]!r}")
                     if iteration:
                         samples.setdefault(lane, []).append(elapsed)
             results.append(row)
@@ -193,8 +240,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--baseline", type=Path, help="also measure an older CLI")
-    parser.add_argument("--training", action="store_true",
-                        help="include sparse weights and a matrix carried through fold_lines")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--training", action="store_true",
+                       help="include sparse weights and a matrix carried through fold_lines")
+    group.add_argument("--strings", action="store_true",
+                       help="run the UTF-8, join, interpolation and split cases only")
     parser.add_argument("--profile", action="store_true",
                         help="also time the candidate with the memory profile table enabled")
     parser.add_argument("--rounds", type=int, default=11, help="timed runs after one warm-up per case")
@@ -215,7 +265,7 @@ def main():
     if args.profile:
         report["binaries"]["profile"]["flags"] = ["--profile"]
     with TemporaryDirectory(prefix="qwain bench ") as folder:
-        report["results"] = compare(binaries, args.rounds, Path(folder), args.training)
+        report["results"] = compare(binaries, args.rounds, Path(folder), args.training, args.strings)
     if args.out:
         with args.out.open("x", encoding="utf-8", newline="\n") as out:
             json.dump(report, out, indent=2)

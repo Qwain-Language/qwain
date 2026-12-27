@@ -21,6 +21,7 @@ mod predicate;
 mod profile;
 pub mod project;
 mod question;
+mod reduce;
 mod stream;
 mod targets;
 pub mod typed;
