@@ -34,6 +34,26 @@ The [script tagged preview.8](https://github.com/Qwain-Language/qwain/blob/v0.1.
 
 Use the same machine and power settings for both programs. A run that stops before producing the answer cannot establish a speedup. Short runs include a substantial share of startup time. The [preview.7 measurements](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) include the hardware, sample sizes and results for the first version with shared numeric lists.
 
+## Follow a weight through a training loop
+
+With preview.9 or later, add `--training` to run two more cases. Both use generated integers. You can run them without a model or a dataset.
+
+```sh
+python -B tools/benchmark.py target/release/qwain --training --rounds 24 --out training.json
+```
+
+`sparse` uses the same 35 inputs and bias as `zipped`. Only 15 inputs are one. Given their positions, the inner loop reads just those weights.
+
+```qwain
+var score = weights[35]
+for pixel in active:
+	score = score + weights[pixel]
+```
+
+Both cases must print `664576`. The timing for `sparse` assumes the caller already knows the active positions.
+
+`state` carries a 40 × 36 matrix through 1,024 calls to a line reducer. Each call looks up one weight and passes the matrix on with an updated count and sum. The script grants read access to a temporary file containing 1,024 lines. The final sum must be `729696`. This measures the cost of passing state and reading a cell together. It leaves the weights unchanged.
+
 ## Measure the cost of profiling
 
 Use the benchmark script and a [CLI built from the same checkout](quickstart.md#build-from-source).

@@ -63,7 +63,43 @@ ZIPPED = r"""fn main() -> Result[Unit, IoError] uses [console.write]:
 """
 
 
-def workloads():
+SPARSE = r"""fn main() -> Result[Unit, IoError] uses [console.write]:
+	let active = ACTIVE
+	let weights = WEIGHTS
+	var total = 0
+	for i in 0..1024:
+		var score = weights[35]
+		for pixel in active:
+			score = score + weights[pixel]
+		total = total + score
+	return runtime.out.write("{total}\n")
+"""
+
+STATE = r"""type State:
+	weights: List[List[int]]
+	count: int
+	total: int
+
+fn update(state: State, line: str) -> Result[State, IoError]:
+	let i = state.count
+	let weight = state.weights[i % 40][i % 36]
+	return Ok(State(state.weights, i + 1, state.total + weight))
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+	var weights: List[List[int]] = []
+	for y in 0..40:
+		var row: List[int] = []
+		for x in 0..36:
+			row.push!(y * 36 + x)
+		weights.push!(row)
+	let result = runtime.files.fold_lines("rows.txt", State(weights, 0, 0), update) else return
+	return runtime.out.write("{result.total}\n")
+"""
+
+ROWS = 1024
+
+
+def workloads(training=False):
     # The checksums come from the inputs, independently of either CLI.
     yield "scalar", SCALAR, sum(range(25000))
     yield "matrix", MATRIX, sum((k % 32) * 32 + 1 for k in range(256))
@@ -83,6 +119,11 @@ def workloads():
     source = ZIPPED.replace("BITS", str(bits)).replace("WEIGHTS", str(weights))
     score = weights[-1] + sum(bit * weights[i] for i, bit in enumerate(bits))
     yield "zipped", source, score * 1024
+    if training:
+        active = [i for i, bit in enumerate(bits) if bit]
+        source = SPARSE.replace("ACTIVE", str(active)).replace("WEIGHTS", str(weights))
+        yield "sparse", source, score * 1024
+        yield "state", STATE, sum((i % 40) * 36 + i % 36 for i in range(ROWS))
 
 
 def measure(command, folder):
@@ -93,12 +134,15 @@ def measure(command, folder):
     return run, perf_counter_ns() - start
 
 
-def compare(binaries, rounds, folder):
+def compare(binaries, rounds, folder, training=False):
     lanes = list(binaries)
     rng = random.Random(42)
     results = []
-    for case, source, answer in workloads():
+    if training:
+        (folder / "rows.txt").write_bytes(b"x\n" * ROWS)
+    for case, source, answer in workloads(training):
         (folder / "bench.qw").write_bytes(source.encode())
+        grants = ["--allow-read", "rows.txt"] if case == "state" else []
         expected = f"{answer}\n".encode()
         for engine, flags in (("source", []), ("typed", ["--typed"])):
             row = {"case": case, "engine": engine, "answer": answer, "samples_ns": {}}
@@ -114,7 +158,7 @@ def compare(binaries, rounds, folder):
                     if samples.get(lane) == "limit.memory":
                         continue
                     extra = ["--profile"] if lane == "profile" else []
-                    run, elapsed = measure([binaries[lane], "run", "bench.qw", *flags, *extra], folder)
+                    run, elapsed = measure([binaries[lane], "run", "bench.qw", *flags, *extra, *grants], folder)
                     if (not iteration and lane == "baseline" and case.endswith("-9990")
                             and run.returncode == 2 and not run.stdout
                             and run.stderr.strip().endswith(b" limit.memory")):
@@ -149,6 +193,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--baseline", type=Path, help="also measure an older CLI")
+    parser.add_argument("--training", action="store_true",
+                        help="include sparse weights and a matrix carried through fold_lines")
     parser.add_argument("--profile", action="store_true",
                         help="also time the candidate with the memory profile table enabled")
     parser.add_argument("--rounds", type=int, default=11, help="timed runs after one warm-up per case")
@@ -169,7 +215,7 @@ def main():
     if args.profile:
         report["binaries"]["profile"]["flags"] = ["--profile"]
     with TemporaryDirectory(prefix="qwain bench ") as folder:
-        report["results"] = compare(binaries, args.rounds, Path(folder))
+        report["results"] = compare(binaries, args.rounds, Path(folder), args.training)
     if args.out:
         with args.out.open("x", encoding="utf-8", newline="\n") as out:
             json.dump(report, out, indent=2)

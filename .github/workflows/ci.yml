@@ -26,7 +26,7 @@ jobs:
       - name: Check list isolation, memory budgets, checkpoints and Why
         run: python -B tools/check_workloads.py target/release/qwain
       - name: Check benchmark answers without timing thresholds
-        run: python -B tools/benchmark.py target/release/qwain --rounds 1
+        run: python -B tools/benchmark.py target/release/qwain --training --rounds 1
       - name: Replay example repairs up to 32 files and 256 examples
         run: python -B tools/benchmark_repair.py target/release/qwain --rounds 1
       - name: Test the editor and language server with the release CLI
