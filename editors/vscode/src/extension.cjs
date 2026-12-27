@@ -108,20 +108,25 @@ function activate(context) {
       return !!fs.lstatSync(Uri.joinPath(folder.uri, 'qwain.toml').fsPath, { throwIfNoEntry: false });
     } catch { return false; }
   }
+  function under(folder, uri) {
+    return core.projectPath(Uri.joinPath(folder.uri, 'qwain.toml').toString(), uri.toString());
+  }
   function inFolder(folder, uri) {
-    return folder && folderFor(uri)?.uri.toString() === key(folder) &&
-      core.projectPath(Uri.joinPath(folder.uri, 'qwain.toml').toString(), uri.toString());
+    return folder && folderFor(uri)?.uri.toString() === key(folder) && under(folder, uri);
   }
   function rebuild(folder) {
     const id = key(folder);
     const previous = folders.get(id);
     previous?.controller.abort();
     folders.delete(id);
-    const docs = workspace.textDocuments.filter(d => eligible(d) && !group?.members.has(key(d)) && inFolder(folder, d.uri));
+    // VS Code assigns diagnostics to the closest folder. A parent manifest
+    // may still import a file that has an unsaved buffer in a nested folder.
+    const overlays = workspace.textDocuments.filter(d => eligible(d) && under(folder, d.uri));
+    const docs = overlays.filter(d => !group?.members.has(key(d)) && folderFor(d.uri)?.uri.toString() === id);
     let next;
     if (docs.length && tracked(folder)) {
       next = core.diskProject(folder.uri.fsPath, selections.get(id),
-        path => Uri.joinPath(folder.uri, path).toString(), buffers(docs));
+        path => Uri.joinPath(folder.uri, path).toString(), buffers(overlays));
       next.session = previous?.session || core.projectSession();
       folders.set(id, next);
     } else previous?.session.dispose();
@@ -148,9 +153,20 @@ function activate(context) {
     }
     lenses.fire();
   }
+  function refreshParents(uri, owner, opened) {
+    for (const folder of workspace.workspaceFolders || []) {
+      if (folder.uri.scheme !== 'file' || key(folder) === owner?.uri.toString()) continue;
+      const active = folders.get(key(folder));
+      if (!active || !under(folder, uri)) continue;
+      const member = active.members.get(uri.toString());
+      if (member && opened && opened.getText() === member.text) active.buffers.set(member.uri, member);
+      else if (member || !active.entries) rebuild(folder);
+    }
+  }
   function refresh(doc, opened = false) {
     if (core.projectPath(entry, key(doc))) return restart();
     const folder = folderFor(doc.uri);
+    refreshParents(doc.uri, folder, opened && doc);
     const active = folder && folders.get(key(folder));
     // A closed manifest module is already in the snapshot. Opening the
     // same text adds a buffer without invalidating the caller's recording.
@@ -165,6 +181,7 @@ function activate(context) {
   function changed(uri) {
     if (!workspace.isTrusted || !core.validPath(cli())) return;
     const folder = folderFor(uri);
+    refreshParents(uri, folder);
     if (!folder) return;
     const active = folders.get(key(folder));
     if (uri.toString() === Uri.joinPath(folder.uri, 'qwain.toml').toString() ||
@@ -185,7 +202,11 @@ function activate(context) {
         if (group?.members.has(key(doc))) {
           if (entry === key(doc)) entry = undefined;
           restart();
-        } else if (previous && folderFor(doc.uri)) rebuild(folderFor(doc.uri));
+        } else {
+          const owner = folderFor(doc.uri);
+          refreshParents(doc.uri, owner);
+          if (previous && owner) rebuild(owner);
+        }
       }
     }),
     workspace.onDidGrantWorkspaceTrust(() => restart()),
@@ -462,7 +483,7 @@ function activate(context) {
         await state.index.project?.confirmDisk?.(binary, action.controller.signal);
         assertCurrent(state);
         if (cli() !== binary) throw new Error(core.stale);
-        return repair.replay(state, line, fix, (mode, arg) =>
+        return repair.replaySaved(state, line, fix, (mode, arg) =>
           core.request(binary, state.source, mode, arg, action.controller.signal, state.index.project));
       });
       assertCurrent(state);
@@ -563,7 +584,7 @@ function activate(context) {
     const name = previousName ?? (choices.length === 1 ? choices[0].label : (await window.showQuickPick(choices, {
       title: 'Where should Qwain look for a different answer?', placeHolder: 'Choose a function or method with examples'
     }))?.label);
-    if (!name) return;
+    if (!name) return false;
     if (checked.length > 2) {
       const group = repair.group(state, checked, name);
       const round = await compareRequest(state, binary, 'Qwain · Comparing fixes',
@@ -966,7 +987,7 @@ function activate(context) {
       const selected = checked.length === 1 ? checked[0] :
         (await window.showQuickPick(checked.map(item => ({ ...option(item.fix), item })),
           { title: 'No supported comparison function. Choose a checked proposal to review.' }))?.item;
-      if (!selected) return;
+      if (!selected) return false;
       sameEditor({ state, binary });
       await checkedDiff(state, selected.fix, selected.report, selected.origin);
     }

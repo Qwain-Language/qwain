@@ -263,12 +263,28 @@ test('a saved repair requires exact sources and a new trial, even with a passing
   const read = () => repair.saved(state(boundary), file);
   const run = (mode, arg) => core.request(cli, boundary, mode, arg);
   const { fixes, line } = await read();
-  assert.equal((await repair.replay(state(boundary), line, fixes[0], run)).report.total, 3);
+  assert.equal((await repair.replaySaved(state(boundary), line, fixes[0], run)).report.total, 3);
   await assert.rejects(repair.saved(state(boundary + ' '), file), /changed/);
   await assert.rejects(repair.saved(state(boundary), path.join(dir, 'review/candidate.qw')), /review\.json/);
   const record = JSON.parse(fs.readFileSync(file, 'utf8'));
-  record.sites[0].replacement = 'true';
   const write = () => fs.writeFileSync(file, JSON.stringify(record));
+  const sites = path.join(dir, 'review/sites.txt');
+  const original = fs.readFileSync(sites, 'utf8');
+  // Both saved files point e1 at the return value instead of the condition.
+  const first = record.sites[0];
+  record.sites[0] = { ...first, offset: Buffer.byteLength(boundary.slice(0, boundary.lastIndexOf('5'))),
+    original: '5', line: 9 };
+  write();
+  fs.writeFileSync(sites, record.sites.map(s => s.target + ' ' + s.offset + ' ' + Buffer.byteLength(s.original)).join(','));
+  const calls = [];
+  await assert.rejects(repair.replaySaved(state(boundary), line, (await read()).fixes[0], (mode, arg) => {
+    calls.push(arg);
+    return run(mode, arg);
+  }), /changed/);
+  assert.deepEqual(calls, [{ line, sites: true }]);
+  fs.writeFileSync(sites, original);
+  record.sites[0] = first;
+  first.replacement = 'true';
   write();
   await assert.rejects(repair.replay(state(boundary), line, (await read()).fixes[0], run), /example_failed/);
   record.sites[0].path = '../other.qw';

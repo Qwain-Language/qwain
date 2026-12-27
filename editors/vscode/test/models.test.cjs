@@ -229,7 +229,10 @@ function editor() {
     subs:[], register: (name, fn) => { commands[name] = fn; }, cli: () => cli, actions: new Set(),
     sameEditor({state, binary}) { assert.equal(binary, cli); assert.ok(!state.controller.signal.aborted); },
     progress: (_, title, fn) => fn(),
-    async present(_, __, checked) { tested.push(...checked); }
+    async present(_, __, checked) {
+      if (controls.dismiss) return false;
+      tested.push(...checked);
+    }
   });
   return { start, controls };
 }
@@ -257,6 +260,12 @@ test('editor sends the visible message once per model, and runs only the proposa
   await commands.checkModels();
   assert.equal(tested.length,0);
   controls.execute = true;
+  controls.dismiss = true;
+  await commands.checkModels();
+  assert.equal(tested.length, 0);
+  // Dismissing the function picker must not require another execution.
+  controls.execute = false;
+  controls.dismiss = false;
   await commands.checkModels();
   assert.deepEqual(tested.map(c => c.fix.replacement), ['total >= 50','total >= 49','total >= 48']);
   await assert.rejects(commands.checkModels(), /changed/);

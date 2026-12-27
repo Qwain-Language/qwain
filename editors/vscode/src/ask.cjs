@@ -167,11 +167,11 @@ function install(vscode, { subs, register, cli, actions, sameEditor, progress, p
     const { state, binary, task } = page;
     await models.refresh(state, binary, task, page.controller.signal);
     active(page);
-    forget(page);
-    await present(state, binary, checked);
+    page.checked = checked;
+    if (await present(state, binary, checked) !== false) forget(page);
   }
 
-  action('reviewPassing', undefined, page => review(page, page.retained));
+  action('reviewPassing', undefined, page => review(page, page.checked ?? page.retained));
 
   async function offerRetry(page, controller, failed, retained) {
     const { state, binary, task } = page;
@@ -214,6 +214,7 @@ function install(vscode, { subs, register, cli, actions, sameEditor, progress, p
   }
 
   action('checkModels', true, async (page, controller) => {
+    if (page.checked) return review(page, page.checked);
     const { state, binary, task, rows, retained } = page;
     const { signal } = controller;
     if (page.resume) {

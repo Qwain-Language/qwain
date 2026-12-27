@@ -16,9 +16,12 @@ function frame(packet) {
   const body = Buffer.from(JSON.stringify(packet));
   return Buffer.concat([Buffer.from('Content-Length: ' + body.length + '\r\n\r\n'), body]);
 }
-function host(t, extra = []) {
+function host(t, extra = [], setup) {
   assert.ok(process.env.QWAIN_BIN, 'Set QWAIN_BIN to the absolute path of a local CLI');
-  const child = spawn(process.execPath, [path.join(__dirname, 'server.cjs'), '--cli', process.env.QWAIN_BIN, ...extra], { windowsHide: true });
+  const args = [path.join(__dirname, 'server.cjs'), '--cli', process.env.QWAIN_BIN, ...extra];
+  if (setup) args.unshift('-e', '(' + setup + ')(require(' +
+    JSON.stringify(require.resolve('../vscode/src/core.cjs')) + ')); require(process.argv[1])');
+  const child = spawn(process.execPath, args, { windowsHide: true });
   const exit = once(child, 'exit');
   t.after(() => { if (child.exitCode === null) child.kill(); });
   const output = child.stdout[Symbol.asyncIterator]();
@@ -198,6 +201,61 @@ test('references and rename preserve field names and reject a collision or stale
   assert.equal((await next()).error.code, -32801);
   assert.equal((await next()).params.version, 2);
   await stop();
+});
+
+test('cancel interrupts a running rename and the next one can start immediately', { timeout: 10000 }, async t => {
+  const { child, start, write, next, stop } = host(t, [], core => {
+    const rename = core.rename;
+    core.rename = (...args) => new Promise((_, reject) => {
+      core.rename = rename;
+      args.at(-1).addEventListener('abort', () => {
+        process.stderr.write('aborted');
+        reject(new Error('cancelled'));
+      });
+      process.stderr.write('started');
+    });
+  });
+  await start();
+  write(open());
+  assert.deepEqual((await next()).params.diagnostics, []);
+  const rename = id => rpc('textDocument/rename', { ...at(2, 9), newName: 'price' }, id);
+  const started = once(child.stderr, 'data');
+  write(rename(2));
+  assert.equal(String((await started)[0]), 'started');
+  const aborted = once(child.stderr, 'data');
+  write(rpc('$/cancelRequest', { id: 2 }), rename(3));
+  assert.equal((await next()).error.code, -32800);
+  assert.equal(String((await aborted)[0]), 'aborted');
+  const result = await next();
+  assert.equal(result.id, 3);
+  assert.equal(result.result.documentChanges[0].edits.length, 2);
+  await stop();
+});
+
+test('EOF interrupts a pending manifest load before a project session can start', { timeout: 5000 }, async t => {
+  const { child, start, write, exit } = host(t, ['--project', __dirname], core => {
+    const disk = core.diskProject;
+    core.diskProject = (...args) => {
+      const group = disk(...args);
+      group.load = () => new Promise((_, reject) => {
+        const timer = setTimeout(() => process.exit(2), 3000);
+        group.controller.signal.addEventListener('abort', () => {
+          clearTimeout(timer);
+          reject(new Error('closed'));
+        });
+        process.stderr.write('loading');
+      });
+      return group;
+    };
+  });
+  await start();
+  const packet = open();
+  packet.params.textDocument.uri = require('node:url').pathToFileURL(path.join(__dirname, 'main.qw')).href;
+  const loading = once(child.stderr, 'data');
+  write(packet);
+  assert.equal(String((await loading)[0]), 'loading');
+  child.stdin.end();
+  assert.equal((await exit)[0], 0);
 });
 
 test('a change to the source type points to the conflicting addition', { timeout: 10000 }, async t => {

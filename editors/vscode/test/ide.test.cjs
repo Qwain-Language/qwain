@@ -224,20 +224,22 @@ test('Restricted Mode skips analysis and blocks every extension command before r
 
 // Exercise the real manifest and CLI with in-memory editor tabs. Never write
 // the unsaved scratch file or the changed module into the example directory.
-async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirst = false, broken = false } = {}) {
+async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirst = false, broken = false, nested = false } = {}) {
   const { pathToFileURL, fileURLToPath } = require('node:url');
   const dir = path.resolve(__dirname, '../../../examples/league');
   const file = fsPath => ({ scheme: 'file', fsPath, toString: () => pathToFileURL(fsPath).href });
   const folder = { uri: file(dir) };
+  const cup = { uri: file(path.join(dir, 'cup')) };
   const document = (uri, text = fs.readFileSync(uri.fsPath, 'utf8')) => ({
     uri, languageId: 'qwain', version: 1, getText: () => text, lineCount: text.split('\n').length,
     lineAt: n => ({ range: { start: { line: n } } })
   });
   const doc = scratch ? document(file(path.join(dir, 'scratch.qw')), boundary) : document(file(path.join(dir, 'main.qw')));
   const docs = [doc], replies = [], visits = [], diffs = [];
-  if (broken) {
+  if (broken || nested) {
     const rules = file(path.join(dir, 'cup/rules.qw'));
-    docs.push(document(rules, fs.readFileSync(rules.fsPath, 'utf8').replace('>= passing', '> passing')));
+    const source = fs.readFileSync(rules.fsPath, 'utf8');
+    docs.push(document(rules, nested ? source.replace('= 70', '= 75') : source.replace('>= passing', '> passing')));
   }
   let receive, closed = false, dispose;
   const providers = new Map();
@@ -252,7 +254,8 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirs
     },
     ViewColumn: { One: 1, Beside: 2 },
     workspace: {
-      isTrusted: true, workspaceFolders: [folder], textDocuments: docs, getWorkspaceFolder: () => folder,
+      isTrusted: true, workspaceFolders: nested ? [folder, cup] : [folder], textDocuments: docs,
+      getWorkspaceFolder: uri => nested && path.dirname(uri.fsPath) === cup.uri.fsPath ? cup : folder,
       getConfiguration: () => ({ inspect: () => ({ globalValue: cli }) }),
       registerTextDocumentContentProvider: (scheme, p) => providers.set(scheme, p),
       async openTextDocument(uri) {
@@ -282,8 +285,16 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirs
     target.version++;
     host.changed({ document: target, contentChanges: [{}] });
   }
-  return { doc, html: panel.webview.html, receive, replies, visits, diffs, edit, messages: host.messages, closed: () => closed };
+  return { doc, rules: docs[1], html: panel.webview.html, receive, replies, visits, diffs, edit, messages: host.messages, closed: () => closed };
 }
+
+test('a nested workspace folder supplies unsaved imports and invalidates the parent recording', { skip: !cli }, async t => {
+  const view = await leagueWhy(t, { nested: true });
+  assert.match(view.html, /data-index="-1"/);
+  assert.match(view.html, /75/);
+  view.edit(view.rules);
+  assert.equal(view.closed(), true);
+});
 
 test('Why previews a single-file fix outside the manifest and rejects it after an edit', { skip: !cli }, async t => {
   const view = await leagueWhy(t, { scratch: true });

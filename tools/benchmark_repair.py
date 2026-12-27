@@ -150,9 +150,10 @@ def main():
     args = parser.parse_args()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
-    binaries = {"current": args.binary.resolve(strict=True)}
+    from benchmark import executable
+    binaries = {"current": executable(args.binary)}
     if args.baseline:
-        binaries["baseline"] = args.baseline.resolve(strict=True)
+        binaries["baseline"] = executable(args.baseline)
     from package_cli import verify_repair
     verify_repair(binaries["current"], EXAMPLES)
     results = {}

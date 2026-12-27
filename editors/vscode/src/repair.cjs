@@ -116,6 +116,17 @@ async function saved(state, file) {
   return { line, fixes, sites: report.sites };
 }
 
+// Both files in a saved review can agree on the wrong address. Check the
+// preview range against the unmodified program before running a replacement.
+async function replaySaved(state, line, chosen, run) {
+  const report = await run('repair', { line, sites: true });
+  candidates(state, report, line, true);
+  const matches = report.sites.filter(s => s.path === chosen.path && s.target === chosen.target);
+  if (report.status !== 'inspected' || matches.length !== 1 ||
+      !['offset', 'line', 'original'].every(k => matches[0][k] === chosen[k])) throw new Error(core.stale);
+  return replay(state, line, chosen, run);
+}
+
 async function replay(state, line, chosen, run) {
   const { path, target, replacement } = chosen;
   const report = await run('repair', { line, path, target, replacement });
@@ -294,5 +305,5 @@ async function narrow(state, round, text, request) {
   return { ...round, remaining, answers, examples, example: question };
 }
 
-module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay, traceHint,
+module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay, replaySaved, traceHint,
   pair, previewFiles, ask, questionText, answerError, decide, group, comparisons, narrow };

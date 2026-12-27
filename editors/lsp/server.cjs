@@ -42,6 +42,12 @@ function publish(doc, messages) {
   send({ method: 'textDocument/publishDiagnostics', params: { uri: doc.uri, version: doc.version, diagnostics } });
 }
 
+function cancelRename(request) {
+  if (request.doc.renaming !== request) return;
+  request.doc.renaming = undefined;
+  request.controller.abort();
+}
+
 function invalidate(uri) {
   const doc = docs.get(uri);
   if (!doc) return;
@@ -50,6 +56,7 @@ function invalidate(uri) {
   doc.controller.abort();
   for (const [id, request] of pending) {
     if (request.doc !== doc) continue;
+    cancelRename(request);
     pending.delete(id);
     error(id, -32801, 'Document changed');
   }
@@ -124,7 +131,8 @@ function actions(doc, params) {
 const methods = ['hover', 'definition', 'codeAction', 'references', 'prepareRename', 'rename', 'documentSymbol']
   .map(name => 'textDocument/' + name);
 
-async function lookup(doc, index, params, method) {
+async function lookup(request, index, params, method) {
+  const { doc } = request;
   if (method === 'textDocument/codeAction') return actions(doc, params);
   if (method === 'textDocument/documentSymbol') {
     return core.symbols(index, doc.text).filter(s => !s.imported).map(s => ({
@@ -145,11 +153,12 @@ async function lookup(doc, index, params, method) {
   if (method === 'textDocument/rename') {
     if (!hit?.canRename) return null;
     if (doc.renaming) throw new Error('Another rename is being checked.');
-    doc.renaming = true;
+    request.controller = new AbortController();
+    doc.renaming = request;
     try {
-      const edits = await core.rename(cli, doc.text, index, hit, params.newName, doc.controller.signal);
+      const edits = await core.rename(cli, doc.text, index, hit, params.newName, request.controller.signal);
       return { documentChanges: [{ textDocument: { uri: doc.uri, version: doc.version }, edits }] };
-    } finally { doc.renaming = false; }
+    } finally { if (doc.renaming === request) doc.renaming = undefined; }
   }
   const line = doc.lines[pos.line];
   if (!line || pos.character < 0 || pos.character >= line.length) return null;
@@ -172,14 +181,18 @@ async function lookup(doc, index, params, method) {
   return null;
 }
 
+function dispose() {
+  project?.controller.abort();
+  session.dispose();
+  for (const uri of docs.keys()) invalidate(uri);
+}
+
 function handle(packet) {
   if (packet?.jsonrpc !== '2.0' || typeof packet.method !== 'string') return error(null, -32600, 'Invalid request');
   const { id, method, params } = packet;
   const request = id !== undefined;
   if (method === 'exit' && !request) {
-    project?.controller.abort();
-    session.dispose();
-    for (const uri of docs.keys()) invalidate(uri);
+    dispose();
     process.exitCode = phase === 'stopped' ? 0 : 1;
     stdin.destroy();
     return;
@@ -204,9 +217,7 @@ function handle(packet) {
   }
   if (method === 'shutdown' && request) {
     phase = 'stopped';
-    project?.controller.abort();
-    session.dispose();
-    for (const uri of docs.keys()) invalidate(uri);
+    dispose();
     return reply(id, null);
   }
   const file = params?.textDocument, uri = file?.uri;
@@ -236,9 +247,15 @@ function handle(packet) {
         if (doc) { invalidate(uri); publish(doc, []); }
         if (doc && core.projectPath(entry, uri)) regroup(0);
         break;
-      case '$/cancelRequest':
-        if (pending.delete(params?.id)) error(params.id, -32800, 'Request cancelled');
+      case '$/cancelRequest': {
+        const request = pending.get(params?.id);
+        if (request) {
+          cancelRename(request);
+          pending.delete(params.id);
+          error(params.id, -32800, 'Request cancelled');
+        }
         break;
+      }
     }
     return;
   }
@@ -251,7 +268,7 @@ function handle(packet) {
   inspect(doc).then(async index => {
     if (pending.get(id) !== item) return;
     try {
-      const result = await lookup(doc, index, params, method);
+      const result = await lookup(item, index, params, method);
       if (pending.get(id) === item) reply(id, result);
     } catch (e) {
       if (pending.get(id) === item) error(id, -32803, e.message);
@@ -292,4 +309,4 @@ stdin.on('data', chunk => {
     console.error('Invalid Qwain LSP message');
   }
 });
-stdin.on('close', () => { session.dispose(); for (const uri of docs.keys()) invalidate(uri); });
+stdin.on('close', dispose);
