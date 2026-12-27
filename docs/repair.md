@@ -54,7 +54,7 @@ If a model writes `elif` inside a one-line expression, the parser can reject it 
 if total >= 35: 10 else: if total >= 20: 6 else: 0
 ```
 
-The editor can also suggest putting the condition first or grouping `and` and `or` with parentheses. It chooses a fixed hint from the local parse error. The raw diagnostic stays on your machine.
+For `a if test else b`, the retry shows how to write `if test: a else: b`. When `and` and `or` share an expression, it suggests grouping them with parentheses. If a dictionary write changes the value type, the hint asks for a value that matches the other entries. Qwain selects a fixed hint locally. The raw diagnostic stays on your machine.
 
 Read the new tab before choosing **Send to Models…** again. The recipient stays the same. You can make two more requests after the first round, one model per retry. Each new reply needs your approval to run. Choose **Review Passing Proposals** to return to the fixes that already passed, even if you decide against sending the next request. Close the tab to stop.
 

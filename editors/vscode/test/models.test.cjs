@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const http = require('node:http');
 const { pathToFileURL } = require('node:url');
 const core = require('../src/core.cjs');
+const feedback = require('../src/feedback.cjs');
 const models = require('../src/models.cjs');
 const repair = require('../src/repair.cjs');
 const providers = require('../src/providers.cjs');
@@ -18,6 +19,18 @@ const setup = { skip: !cli };
 const statement = (replace, target = 'e1') => JSON.stringify({ target, replace });
 const stub = (id, text) => ({ id, label: id, send: async () => text });
 const taskFor = (choice, report, line) => ({ ...choice, report, line, prompt: models.prompt(choice) });
+
+test('dictionary hints keep local names and diagnostics out of the advice', setup, async () => {
+  const source = 'fn tea(n: int) -> int:\n\tvar privatePrices = {}\n\tprivatePrices["hot"] = n\n' +
+    '\tprivatePrices["cold"] = 90\n\treturn privatePrices["cold"]';
+  for (const [original, replacement, expected] of [
+    ['90', 'true', 'Use the same value type as the other writes to this dictionary.'],
+    ['"hot"', '1', 'Use a string key for a Qwain dictionary.']
+  ]) {
+    const edit = { original, replacement, offset: source.indexOf(original), line: original === '90' ? 4 : 3 };
+    assert.equal(await feedback.explain(cli, source, edit, signal), expected);
+  }
+});
 
 async function shipping() {
   const source = fs.readFileSync(path.join(examples, 'shop/boundary.qw'), 'utf8');
@@ -391,7 +404,10 @@ test('a syntax retry uses a fixed hint for the rejected expression and keeps the
   const task = taskFor(site, report, 3);
   for (const [expr, hint] of [
     ['if x < 1: 0 elif x < 3: 1 else: secret', /else: if b:/],
-    ['1 if x > 0 else secret', /condition first/],
+    ['1 if x > 0 else secret', /"value if test else other" to "if test: value else: other"/],
+    ['x * 2 if x < 3 else x', /condition first\. Change/],
+    ['if x > 0: 1 else if x < 0: 2 else: 3', /condition first\. Write/],
+    ['"if" if x > 0 else secret', /Check Qwain syntax/],
     ['if x > 0 and x < 3 or x == 5: 1 else: secret', /parentheses/],
     ['if x < 0: "elif" elif x == 2: 1 else: secret', /Check Qwain syntax/]
   ]) {

@@ -28,8 +28,13 @@ function syntaxHint(message, expression) {
     if (message === 'syntax.expected else' && /\belif\b/.test(expression)) {
       return prefix + 'In one expression, replace elif with a nested if: if a: first else: if b: second else: last.';
     }
-    if (/\bif\b/.test(expression) && /\belse\b/.test(expression) &&
+    const condition = expression.search(/\bif\b/);
+    const fallback = expression.search(/\belse\b/);
+    if (condition >= 0 && fallback > condition &&
         ['syntax.trailing', 'syntax.expected else', 'syntax.expected :', 'syntax.expected ,'].includes(message)) {
+      if (message === 'syntax.trailing' && !expression.includes(':') && condition > 0) {
+        return prefix + 'Put the condition first. Change "value if test else other" to "if test: value else: other". Use both colons.';
+      }
       return prefix + 'Put the condition first. Write if condition: value else: other. Use both colons.';
     }
   }
@@ -61,6 +66,8 @@ async function explain(binary, source, edit, signal) {
     // Do not echo arbitrary text, paths or model-controlled diagnostics.
     const msg = e.message.replace(/^(?:\d+:? )+(?:[\w.]+!? (?=(?:type|syntax|name)\.))?/, '');
     if (msg.startsWith('syntax.')) return syntaxHint(msg, edit.replacement);
+    if (msg.startsWith('type.dict_conflict ')) return 'Use the same value type as the other writes to this dictionary.';
+    if (msg.startsWith('type.dict_key ')) return 'Use a string key for a Qwain dictionary.';
     if (msg === 'type.arithmetic') return 'Invalid arithmetic. Qwain cannot add a boolean to an integer. ' +
       'Use matching numeric types and an explicit if condition: value else: other.';
     if (msg.startsWith('name.unknown_function')) return 'Unknown function. Use the functions defined in the file or basic operators.';
