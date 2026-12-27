@@ -7,6 +7,7 @@ pub(super) enum Evidence {
     Empty(usize),
     Value(String),
     Range,
+    WrappedRange,
 }
 
 // An empty list reveals the outer kind, but guessing its element type
@@ -104,40 +105,62 @@ impl Scope<'_> {
         }
     }
 
+    fn wrapped_range(&self, value: &Expr) -> bool {
+        match value.ungrouped() {
+            Expr::Name(n) => matches!(
+                self.dictionaries.locals.get(n),
+                Some(Evidence::WrappedRange)
+            ),
+            Expr::Call(base, args) if matches!(base.as_ref(), Expr::Name(n) if n == "Some" || n == "Ok") => {
+                args.first().is_some_and(|arg| self.is_range(arg.value()))
+            }
+            _ => false,
+        }
+    }
+
+    // Both xs[i] and xs.get(i) preserve the list type for slices.
+    // Only a known integer index identifies a single list element.
+    fn indexed_type(&self, base: &Expr, idx: &Expr) -> Option<String> {
+        let ty = self.evidence(base)?;
+        let (kind, parts) = types::components(&ty)?;
+        let item = match (kind, parts.as_slice()) {
+            ("List", [_]) if self.is_range(idx) => return Some(ty),
+            ("List", [item]) if self.evidence(idx)? == "int" => *item,
+            ("Dict", ["str", item]) => *item,
+            _ => return None,
+        };
+        Some(self.canonical(item).to_owned())
+    }
+
     // An else value must match the success payload. An else return
     // leaves only the payload, so the return expression is never evidence.
     pub(super) fn guard_index(&self, value: &Expr, recovery: &Fallback) -> Option<Evidence> {
         let integer = || Evidence::Value("int".to_owned());
-        let index = match (value.ungrouped(), recovery) {
-            (Expr::Call(base, args), _) if matches!(base.as_ref(), Expr::Name(n) if n == "Some" || n == "Ok") => {
-                args.first()?.value()
-            }
-            (_, Fallback::Value(default)) => default,
-            (Expr::Call(base, _), _) if matches!(base.as_ref(), Expr::Field(_, m) if m == "get") => {
-                let Expr::Field(list, _) = base.as_ref() else {
-                    return None;
-                };
-                let ty = self.evidence(list)?;
-                let (kind, parts) = types::components(&ty)?;
-                let item = match (kind, parts.as_slice()) {
-                    ("List", [item]) | ("Dict", ["str", item]) => *item,
-                    _ => return None,
-                };
-                return (self.canonical(item) == "int").then(integer);
-            }
-            (Expr::Cast(_, t), _) if t == "int" => return Some(integer()),
-            _ => {
-                let ty = self.evidence(value)?;
-                let (kind, parts) = types::components(&ty)?;
-                return (matches!(kind, "Option" | "Result")
-                    && self.canonical(parts.first()?) == "int")
-                    .then(integer);
-            }
-        };
-        if self.is_range(index) {
+        if self.wrapped_range(value) {
             return Some(Evidence::Range);
         }
-        (self.evidence(index)? == "int").then(integer)
+        if let Expr::Call(base, args) = value.ungrouped() {
+            if let Expr::Field(list, method) = base.as_ref() {
+                if method == "get" {
+                    if let Some(ty) = self.indexed_type(list, args.first()?.value()) {
+                        return Some(Evidence::Value(ty));
+                    }
+                }
+            }
+        }
+        if let Some(ty) = self.evidence(value) {
+            let (kind, parts) = types::components(&ty)?;
+            return (matches!(kind, "Option" | "Result")
+                && self.canonical(parts.first()?) == "int")
+                .then(integer);
+        }
+        if matches!(value.ungrouped(), Expr::Cast(_, t) if t == "int") {
+            return Some(integer());
+        }
+        let Fallback::Value(default) = recovery else {
+            return None;
+        };
+        (self.evidence(default)? == "int").then(integer)
     }
 
     pub(super) fn dictionary_binding(
@@ -157,6 +180,9 @@ impl Scope<'_> {
         }
         if self.is_range(value) {
             return Some(Evidence::Range);
+        }
+        if self.wrapped_range(value) {
+            return Some(Evidence::WrappedRange);
         }
         let ty = self.evidence(value)?;
         (!mutable || matches!(ty.as_str(), "int" | "str" | "bool")).then_some(Evidence::Value(ty))
@@ -182,7 +208,7 @@ impl Scope<'_> {
                 // A slice may exclude the first element. A heterogeneous
                 // literal supplies no reliable element type to its slices.
                 for other in rest {
-                    if self.evidence(other)? != item {
+                    if self.evidence(other).is_some_and(|ty| ty != item) {
                         return None;
                     }
                 }
@@ -209,17 +235,7 @@ impl Scope<'_> {
                 let left = self.evidence(a)?;
                 return (self.evidence(b)? == left).then_some(left);
             }
-            Expr::Index(base, idx) => {
-                let ty = self.evidence(base)?;
-                let (kind, parts) = types::components(&ty)?;
-                let item = match (kind, parts.as_slice()) {
-                    ("List", [_]) if self.is_range(idx) => return Some(ty),
-                    ("List", [item]) if self.evidence(idx)? == "int" => *item,
-                    ("Dict", ["str", item]) => *item,
-                    _ => return None,
-                };
-                return Some(self.canonical(item).to_owned());
-            }
+            Expr::Index(base, idx) => return self.indexed_type(base, idx),
             Expr::Cast(_, t) if t == "str" => return Some(t.clone()),
             _ => {}
         }

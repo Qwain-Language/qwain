@@ -110,6 +110,35 @@ fn guarded_integer_indices_and_ranges_keep_their_shape() {
 }
 
 #[test]
+fn get_and_subscript_agree_on_slice_types_in_dictionary_writes() {
+    let src = r#"fn pick() -> int:
+    let xs = [2, 3, 4]
+    let span = 0..2
+    let part = xs.get(span) else return 0
+    var groups = {}
+    groups["b"] = xs
+    groups["a"] = part
+    return groups["a"][1]"#;
+    for index in ["span", "0..2"] {
+        let case = src.replace("get(span)", &format!("get({index})"));
+        same(&case, "pick", vec![], Int(3));
+    }
+    let nested = r#"fn pick() -> int:
+    var groups = {}
+    groups["a"] = [[1], []]
+    return groups["a"][0][0]"#;
+    same(nested, "pick", vec![], Int(1));
+    let wrapped = src.replace(
+        "let part = xs.get(span) else return 0",
+        "let saved = Some(span)\n    let i = saved else 0\n    let part = xs[i]",
+    );
+    let script = Script::parse(&wrapped).unwrap();
+    assert_eq!(script.call("pick", vec![]).unwrap(), Int(3));
+    // The fallback is an integer, so it cannot replace a range in typed code.
+    assert!(script.typed("pick").is_err());
+}
+
+#[test]
 fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
     let src = r#"fn pick() -> str:
     let xs = [0, "a", "b"]
