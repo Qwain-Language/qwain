@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the CLI from this source build with the matching VS Code extension (0.8.4). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the CLI from this source build with the matching VS Code extension (0.8.5). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -26,6 +26,27 @@ There are three numbers to keep straight. Line **4** records the promise. Event 
 The search tries `total >= 50`. Both interpreters now agree on all three orders. Replacing `5` with `0` would fix this order too, but the $35 order would fail. You can run `qwain test shipping-review/candidate.qw --typed` to check the copy.
 
 In VS Code, open the original `boundary.qw`. Click **Why?** above `50 => 0`, then **Preview fix…**. Inspect the diff and choose **Apply Fix**. The editor changes the buffer and checks all three examples again. Undo restores the original condition. Closing the diff discards the suggestion.
+
+## Ask models from VS Code
+
+Open the folder `examples/packing` in a trusted VS Code window. Open `order.qw` and run the examples. The order on line 9 needs two boxes. Qwain traces the undercharge to `count // capacity` in `packing.qw`.
+
+1. Click **Ask models…** above the failing example. The [manifest](../examples/packing/qwain.toml) lists only `packing.qw` under `agent.read`. The message includes the full saved module, its comments, the target `packing.qw:e1` and instructions for returning one expression. Check that you can share all of it.
+2. Choose **Send to Models…**, pick the services and models, then confirm the recipients. Choose up to eight. Each gets one copy of the message. There are no tools attached and no follow-up requests with test results. A service can store the request, use a remote model or charge for it.
+3. Review the replies. **Check Proposals…** runs only the expressions you select, on local copies. Qwain has no sandbox. This step can reject a plausible formula even when it passes every example the model saw.
+4. If several edits pass, [ask the caller](#ask-the-caller) to tell them apart. If one passes, review its diff. You can still compare it with another proposal. Only **Apply Fix** edits the buffers.
+
+For example, one local model returned
+
+```json
+{"target":"packing.qw:e1","replace":"if count == 0: 0 else: (count + capacity - 1) // capacity"}
+```
+
+All three examples in `packing.qw` pass. An order for `9223372036854775807` items overflows during the addition. The private example in `order.qw` catches it. The model never needed the price or the order history.
+
+Qwain checks the export again before sending. Save the selected module first. If you changed the manifest, reopen the request. A manual project made from open buffers has no export list. Open the manifest folder to use this command. A standalone file outside a manifest project can be sent in full, including a new untitled buffer.
+
+The editor accepts a single JSON object with the selected target and a one-line `replace` string. It groups identical proposals, ignores malformed replies and stops waiting after 90 seconds per model. Closing a request or canceling a pending comparison cannot recall a message already sent. [Model selection and local Ollama setup](../editors/vscode/README.md#ask-models-for-a-fix).
 
 ## What if two fixes pass?
 

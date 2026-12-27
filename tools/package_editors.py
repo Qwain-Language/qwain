@@ -26,7 +26,8 @@ def check_vsix(package):
                     "extension/images/icon.png", "extension/images/on-dark.svg", "extension/images/on-light.svg",
                     "extension/snippets/qwain.json", "extension/syntaxes/qwain.tmLanguage.json",
                     "extension/src/core.cjs", "extension/src/extension.cjs", "extension/src/why.cjs",
-                    "extension/src/repair.cjs"}
+                    "extension/src/repair.cjs", "extension/src/ask.cjs", "extension/src/models.cjs",
+                    "extension/src/providers.cjs"}
         if sorted(members) != sorted(expected):
             raise ValueError(f"Unexpected VSIX contents: {members}")
         for path in members:
@@ -65,7 +66,8 @@ def main():
         package(cli_out, args.commit, host, cli_version, binary)
     extension = json.loads((EDITOR / "package.json").read_bytes())["version"]
     env = dict(os.environ, QWAIN_BIN=str(binary))
-    subprocess.run(["node", "--test", "test/grammar.test.cjs", "test/ide.test.cjs", "test/repair.test.cjs"],
+    subprocess.run(["node", "--test", "test/grammar.test.cjs", "test/ide.test.cjs", "test/repair.test.cjs",
+                    "test/models.test.cjs"],
                    env=env, cwd=EDITOR, check=True)
     with TemporaryDirectory() as working:
         tmp = Path(working)

@@ -75,13 +75,17 @@ function request(file, source, mode, argument, signal, project) {
   return new Promise((resolve, reject) => {
     if (!validPath(file)) throw new Error(setup);
     if (!project && Buffer.byteLength(source) > maxSource) throw new Error('limit.source');
-    const disk = mode === 'workspace';
+    const agent = mode === 'agent';
+    const disk = mode === 'workspace' || agent;
     const args = disk ? ['project'] : ['ide'];
     if (disk) {
       if (!path.isAbsolute(argument.dir)) throw new Error('Choose an absolute project folder.');
       args.push(path.join(argument.dir, 'qwain.toml'));
-      if (argument.name) args.push('--entry', argument.name);
-      args.push(argument.list ? '--list' : '--sources', '--json');
+      if (agent) args.push('--agent');
+      else {
+        if (argument.name) args.push('--entry', argument.name);
+        args.push(argument.list ? '--list' : '--sources', '--json');
+      }
     } else if (project) {
       args.push('project');
       source = frame(project);
@@ -141,7 +145,7 @@ function request(file, source, mode, argument, signal, project) {
       if (error?.killed) return reject(new Error('The Qwain request timed out after ' + seconds + ' seconds.'));
       let reply;
       try { reply = disk ? JSON.parse(stdout) : parse(stdout); } catch { /* Older builds may print usage. */ }
-      const schema = disk ? (argument.list ? 'qwain.manifest.v1' : 'qwain.workspace.v1') :
+      const schema = agent ? 'qwain.agent.v1' : disk ? (argument.list ? 'qwain.manifest.v1' : 'qwain.workspace.v1') :
         project && ['inspect', 'impact'].includes(mode) ? 'qwain.project.v1' :
         project && mode === 'verify' ? 'qwain.project.tests.v1' :
         mode === 'distinguish' ? 'qwain.behavior-question.v1' :
@@ -159,6 +163,9 @@ function request(file, source, mode, argument, signal, project) {
           return reject(new Error('This CLI does not support example repairs. Use Qwain: Select CLI… to choose the executable from the same build as the extension.'));
         }
         return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix }));
+      }
+      if (agent && (error || reply?.error || reply?.schema !== schema)) {
+        return reject(new Error('Cannot read agent.read. Check the saved manifest and the selected CLI.'));
       }
       if (error || reply?.schema !== schema) {
         return reject(new Error('Cannot run qwain ide. Check the CLI path and build with Qwain: Select CLI…'));
@@ -354,6 +361,13 @@ function diskProject(dir, name, uriFor, documents) {
     if (!members.has(group.entry)) throw new Error(stale);
     group.members = members;
     group.entries = snapshot.entries;
+    // Permission to inspect the project never grants permission to share it.
+    // Read the saved export again at send time, even if the file watcher is late.
+    group.agentFiles = async (cli, signal) => {
+      const reply = await request(cli, '', 'agent', { dir }, signal);
+      if (group.controller.signal.aborted || !Array.isArray(reply.files)) throw new Error(stale);
+      return reply.files;
+    };
     // A watcher notification can arrive after Apply. Check the original disk
     // inputs too, including a module that has since opened in an editor.
     group.confirmDisk = async (cli, signal) => {

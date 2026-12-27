@@ -102,6 +102,8 @@ qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 
 Already have a failing example? In a source build, run `qwain repair boundary.qw 4`. [Follow the $5 back to the condition](docs/repair.md). If two fixes pass, [compare them in VS Code](docs/repair.md#ask-in-vs-code) and turn your answer into a fourth example.
 
+In the source build, [ask several models for a fix in VS Code](docs/repair.md#ask-models-from-vs-code). Review one message, choose the recipients and decide which replies to run. When several pass, Qwain asks about an input where they disagree.
+
 What if the agent only sees one module? [Let the shop choose between two packing rules](docs/repair.md#ask-the-caller). The agent can see the box count. The price and its new example stay with the shop.
 
 ## Explore Qwain

@@ -45,6 +45,20 @@ exports.run = async function () {
     const fix = await until(async () => (await lenses()).find(b => b.command.command === 'qwain.fix'), 'failed lens');
     assert.equal(fix.command.arguments[2], 4);
     log('Single and full runs OK');
+    assert.ok((await lenses()).some(l => l.command.command === 'qwain.askModels' && l.command.arguments[2] === 4));
+    const modelSource = 'fn plus(n: int) -> int:\n\texamples:\n\t\t4 => 5\n\treturn n - 1\n';
+    const modelDoc = await workspace.openTextDocument({ language: 'qwain', content: modelSource });
+    await window.showTextDocument(modelDoc, { preview: false });
+    await commands.executeCommand('qwain.askModels', modelDoc.uri, modelDoc.version, 3);
+    const requestDoc = await until(() => window.activeTextEditor?.document.uri.scheme === 'qwain-request' &&
+      window.activeTextEditor.document, 'model message');
+    assert.ok(requestDoc.getText().includes(modelSource));
+    assert.match(requestDoc.getText(), /Failing example on line 3: 4 => 5/);
+    assert.ok(!requestDoc.getText().includes('wrong_result'));
+    await commands.executeCommand('workbench.action.closeActiveEditor');
+    assert.equal(modelDoc.getText(), modelSource);
+    await window.showTextDocument(doc, { preview: false });
+    log('Read-only model message opened and discarded without sending OK');
     await commands.executeCommand('qwain.why', doc.uri, doc.version, 4);
     const tabs = () => window.tabGroups.all.flatMap(g => g.tabs);
     await until(() => tabs().some(t => t.label.includes('Why?')), 'trace');

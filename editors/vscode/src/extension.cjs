@@ -291,7 +291,10 @@ function activate(context) {
           const failed = state.results.get(line);
           add(line, failed ? '$(error) Failed · Run' : state.results.has(line) ? '$(pass) Passed · Run' : '$(play) Run', 'test', line);
           add(line, 'Why?', 'why', line);
-          if (failed) add(line, 'Preview fix…', 'fix', line);
+          if (failed) {
+            add(line, 'Preview fix…', 'fix', line);
+            add(line, 'Ask models…', 'askModels', line);
+          }
         }
       }
       return result;
@@ -410,11 +413,12 @@ function activate(context) {
     }
     return checkedDiff(state, fix, report);
   }
-  async function checkedDiff(state, fix, report) {
+  const credit = origin => origin ? ' · #' + origin.number + ' ' + origin.label : '';
+  async function checkedDiff(state, fix, report, origin) {
     const location = fix.path ? fix.path + ':' + fix.line : 'L' + fix.line;
     const hint = repair.traceHint(fix);
     const title = `Qwain · ${hint ? 'Review inputs · ' : ''}${report.failure.function} L${report.failure.line} → ${location} · ${report.total} passed in both interpreters`;
-    await showDiff(state, fix, title, { total: report.total, report });
+    await showDiff(state, fix, title + credit(origin), { total: report.total, report, origin });
     if (hint && current(state)) void window.showWarningMessage('Qwain · ' + hint);
   }
   async function showDiff(state, fix, title, options = {}) {
@@ -492,7 +496,7 @@ function activate(context) {
     const { state, binary, question } = item;
     if (!!question !== adding || question?.answers?.length ||
         question?.checked.length >= core.maxRepairs) throw new Error(core.stale);
-    const checked = question?.checked ?? [{ fix: item.fix, report: item.report }];
+    const checked = question?.checked ?? [{ fix: item.fix, report: item.report, origin: item.origin }];
     const { report } = checked[0];
     if (!report || !canCompare(state)) throw new Error('Start from a checked repair with a supported function.');
     const line = report.failure.line;
@@ -528,7 +532,7 @@ function activate(context) {
     const resume = () => {
       sameEditor(item);
       return question ? showDiff(state, null, item.title, { question, edit: item.edit }) :
-        checkedDiff(state, item.fix, report);
+        checkedDiff(state, item.fix, report, item.origin);
     };
     return showDiff(state, fix, `Qwain · Fix ${checked.length + 1} · ${where}Unchecked proposal`,
       { line, checked, name: question?.name, resume });
@@ -628,7 +632,7 @@ function activate(context) {
     const hint = repair.traceHint(result.fix);
     const where = result.edit.caller ? result.edit.path + ' + ' + result.edit.caller.path + ' · ' : '';
     const title = `Qwain · ${where}${question.name} · ${result.example.replace(/\s+/g, ' ')} · ${result.total} passed in both interpreters`;
-    await showDiff(state, result.fix, title, { total: result.total, edit: result.edit });
+    await showDiff(state, result.fix, title + credit(result.origin), { total: result.total, edit: result.edit });
     if (hint && current(state)) void window.showWarningMessage('Qwain · ' + hint);
   }
   async function finish(uri, command) {
@@ -954,14 +958,27 @@ function activate(context) {
     if (!picked) return;
     await connect(picked[0].fsPath);
   });
-  for (const name of ['test', 'why', 'compare', 'fix', 'reviewRepair']) {
+  const ask = require('./ask.cjs').install(vscode, {
+    subs, register, cli, actions, sameEditor, progress,
+    async present(state, binary, checked) {
+      sameEditor({ state, binary });
+      if (checked.length > 1 && canCompare(state)) return compareChecked(state, binary, checked);
+      const selected = checked.length === 1 ? checked[0] :
+        (await window.showQuickPick(checked.map(item => ({ ...option(item.fix), item })),
+          { title: 'No supported comparison function. Choose a checked proposal to review.' }))?.item;
+      if (!selected) return;
+      sameEditor({ state, binary });
+      await checkedDiff(state, selected.fix, selected.report, selected.origin);
+    }
+  });
+  for (const name of ['test', 'why', 'compare', 'fix', 'reviewRepair', 'askModels']) {
     register(name, async (uri, version, line, answer) => {
       const doc = uri ? workspace.textDocuments.find(d => key(d) === uri.toString()) : window.activeTextEditor?.document;
       if (!eligible(doc)) throw new Error('Open a .qw or .qwain document first.');
       if (!core.validPath(cli())) throw new Error(core.setup);
       const state = states.get(key(doc));
       if (!state || version !== undefined && state.version !== version) throw new Error(core.stale);
-      const reviewing = name === 'fix' || name === 'reviewRepair';
+      const reviewing = name === 'fix' || name === 'reviewRepair' || name === 'askModels';
       if (state.group || reviewing) {
         await analyze(state);
         assertCurrent(state);
@@ -979,6 +996,11 @@ function activate(context) {
         return result;
       }
       try {
+        if (name === 'askModels') {
+          const failure = line ?? await failedLine(state, run);
+          if (failure !== undefined) await ask(state, failure, run, action.controller.signal);
+          return;
+        }
         if (reviewing) return await preview(state, run, line, name === 'reviewRepair', answer);
         if (name === 'why' || name === 'compare') {
           return await explain(state, line, run, name === 'compare', action.controller);

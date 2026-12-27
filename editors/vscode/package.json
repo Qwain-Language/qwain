@@ -2,7 +2,7 @@
   "name": "qwain",
   "displayName": "Qwain",
   "description": "Test inline examples, trace a result with Why and review edits checked by Qwain Core.",
-  "version": "0.8.4",
+  "version": "0.8.5",
   "main": "./src/extension.cjs",
   "activationEvents": ["onLanguage:qwain", "workspaceContains:qwain.toml"],
   "capabilities": {
@@ -47,6 +47,9 @@
       { "command": "qwain.why", "category": "Qwain", "title": "Why?" },
       { "command": "qwain.compare", "category": "Qwain", "title": "Compare Two Calls…" },
       { "command": "qwain.fix", "category": "Qwain", "title": "Preview Fix" },
+      { "command": "qwain.askModels", "category": "Qwain", "title": "Ask Models for Fixes…" },
+      { "command": "qwain.sendModels", "category": "Qwain", "title": "Send to Models…", "icon": "$(send)" },
+      { "command": "qwain.checkModels", "category": "Qwain", "title": "Check Proposals…", "icon": "$(beaker)" },
       { "command": "qwain.reviewRepair", "category": "Qwain", "title": "Review Saved Repair…" },
       { "command": "qwain.checkProposal", "category": "Qwain", "title": "Check Proposal", "icon": "$(beaker)" },
       { "command": "qwain.compareFixes", "category": "Qwain", "title": "Compare Fixes…", "icon": "$(diff-multiple)" },
@@ -58,6 +61,8 @@
     ],
     "menus": {
       "editor/title": [
+        { "command": "qwain.sendModels", "when": "resourceScheme == qwain-request", "group": "navigation@1" },
+        { "command": "qwain.checkModels", "when": "resourceScheme == qwain-replies", "group": "navigation@1" },
         { "command": "qwain.checkProposal", "when": "resourceScheme == qwain-proposal", "group": "navigation@1" },
         { "command": "qwain.compareFixes", "when": "resourceScheme == qwain-preview && resourceFilename =~ /^repair-/", "group": "navigation@0" },
         { "command": "qwain.answerQuestion", "when": "resourceScheme == qwain-choice", "group": "navigation@1" },
@@ -67,6 +72,8 @@
         { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview || resourceScheme == qwain-proposal", "group": "navigation@2" }
       ],
       "commandPalette": [
+        { "command": "qwain.sendModels", "when": "resourceScheme == qwain-request" },
+        { "command": "qwain.checkModels", "when": "resourceScheme == qwain-replies" },
         { "command": "qwain.checkProposal", "when": "resourceScheme == qwain-proposal" },
         { "command": "qwain.compareFixes", "when": "resourceScheme == qwain-preview && resourceFilename =~ /^repair-/" },
         { "command": "qwain.answerQuestion", "when": "resourceScheme == qwain-choice" },
@@ -118,7 +125,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/grammar.test.cjs test/ide.test.cjs test/repair.test.cjs",
+    "test": "node --test test/grammar.test.cjs test/ide.test.cjs test/repair.test.cjs test/models.test.cjs",
     "package": "vsce package --pre-release --no-dependencies"
   },
   "devDependencies": {

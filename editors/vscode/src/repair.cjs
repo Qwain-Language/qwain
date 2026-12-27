@@ -227,14 +227,14 @@ async function decide(question, text, request) {
       decision.total !== first.report.total + 1) throw new Error(core.stale);
   const selected = decision.selected === 'left' ? first : second;
   const chosen = question[decision.selected];
-  return winner(selected.fix, chosen, question.caller, decision.source, decision.example, decision.total);
+  return winner(selected, chosen, question.caller, decision.source, decision.example, decision.total);
 }
 
-function winner(fix, chosen, caller, source, example, total) {
+function winner({ fix, origin }, chosen, caller, source, example, total) {
   const edit = caller && caller.uri !== chosen.uri ?
     { ...chosen, caller: withExample(caller, source, example) } :
     withExample(chosen, source, example);
-  return { fix, edit, example, total };
+  return { fix, edit, example, total, origin };
 }
 
 function group(state, checked, name) {
@@ -256,8 +256,9 @@ function comparisons({ remaining, checked, examples }) {
   const view = field => [
     ...examples.map(example => '# Confirmed · ' + example.replace(/\n\t+/g, '  ')),
     ...remaining.map(i => {
-      const { fix } = checked[i];
-      return `# Fix ${i + 1} · ${fix.path || fix.function} L${fix.line} · ${fix.target}\n${fix[field]}`;
+      const { fix, origin } = checked[i];
+      const heading = origin ? 'Proposal ' + origin.number : 'Fix ' + (i + 1);
+      return `# ${heading} · ${fix.path || fix.function} L${fix.line} · ${fix.target}\n${fix[field]}`;
     })
   ].join('\n\n');
   return { before: view('original'), text: view('replacement') };
@@ -286,7 +287,7 @@ async function narrow(state, round, text, request) {
   if (remaining.length === 1) {
     if (question !== null) throw new Error(core.stale);
     const i = remaining[0];
-    return winner(fixes[i], edits[i], caller, source, examples.join('\n'), total);
+    return winner(checked[i], edits[i], caller, source, examples.join('\n'), total);
   }
   if (source !== null || question !== null && (!remaining.length || typeof question !== 'string' ||
       question.split('?').length !== 2 || answers.some(a => a.example === question))) throw new Error(core.stale);

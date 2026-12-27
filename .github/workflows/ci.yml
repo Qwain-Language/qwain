@@ -32,7 +32,7 @@ jobs:
       - name: Test the editor and language server with the release CLI
         env:
           QWAIN_BIN: ${{ github.workspace }}/target/release/qwain${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: node --test editors/vscode/test/grammar.test.cjs editors/vscode/test/ide.test.cjs editors/vscode/test/repair.test.cjs editors/lsp/server.test.cjs
+        run: node --test editors/vscode/test/grammar.test.cjs editors/vscode/test/ide.test.cjs editors/vscode/test/repair.test.cjs editors/vscode/test/models.test.cjs editors/lsp/server.test.cjs
       - run: cargo test --frozen -p qwain-core --example score_repairs
       - run: cargo test --frozen -p qwain-core --example export_calls
       - run: cargo run --quiet --frozen -- test examples/impact/main.qw --typed --module examples/impact/graph.qw

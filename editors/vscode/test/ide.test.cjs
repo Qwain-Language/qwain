@@ -239,7 +239,8 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirs
     const rules = file(path.join(dir, 'cup/rules.qw'));
     docs.push(document(rules, fs.readFileSync(rules.fsPath, 'utf8').replace('>= passing', '> passing')));
   }
-  let receive, closed = false, dispose, provider;
+  let receive, closed = false, dispose;
+  const providers = new Map();
   const panel = {
     webview: { onDidReceiveMessage: fn => { receive = fn; }, postMessage: reply => replies.push(reply) },
     onDidDispose: fn => { dispose = fn; }, dispose() { closed = true; dispose(); }
@@ -253,7 +254,7 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirs
     workspace: {
       isTrusted: true, workspaceFolders: [folder], textDocuments: docs, getWorkspaceFolder: () => folder,
       getConfiguration: () => ({ inspect: () => ({ globalValue: cli }) }),
-      registerTextDocumentContentProvider: (_, p) => { provider = p; },
+      registerTextDocumentContentProvider: (scheme, p) => providers.set(scheme, p),
       async openTextDocument(uri) {
         const text = fs.readFileSync(uri.fsPath, 'utf8');
         const target = document(uri, changedOnOpen ? '# new version\n' + text : text);
@@ -269,7 +270,7 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirs
       }}),
       setStatusBarMessage() {} },
     commands: { executeCommand(id, ...args) {
-      if (id === 'vscode.diff') return diffs.push(provider.provideTextDocumentContent(args[1]));
+      if (id === 'vscode.diff') return diffs.push(providers.get(args[1].protocol.slice(0,-1)).provideTextDocumentContent(args[1]));
       return host.handlers.get(id)(...args);
     } }
   });

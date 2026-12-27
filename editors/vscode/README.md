@@ -23,11 +23,24 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 **Qwain: Why?** in the Command Palette follows the example under the cursor. Elsewhere you can choose an example or type a call such as `shipping(51)`. A call without an example shows what happened without declaring the result correct.
 
+## Ask models for a fix
+
+The following repair commands need extension 0.8.5 and the CLI from the same source build. The published preview.8 predates them.
+
+Undo the change above, save the file, and run the examples. Click **Ask models…** above the failing order or run **Qwain: Ask Models for Fixes…**. Pick `e1`, the expression `total > 50`.
+
+1. Read the message in the new tab. It includes the full file and its comments. Close the tab to stop here.
+2. Choose **Send to Models…**. Select VS Code models, Ollama or both. Choose up to eight models, check the recipients and confirm. Each gets the same message once. A provider may process the message remotely, keep a copy or charge for the request.
+3. Read the proposed expressions. Choose **Check Proposals…** and select only the ones you trust. This step runs code on local copies. Qwain has no sandbox.
+4. If one passes, review its diff. If several pass, answer the question in the comparison. **Apply Fix** is the only step that edits your buffers.
+
+For a project, open the folder containing `qwain.toml`. Only targets in a saved file listed in `agent.read` are available. Qwain sends the selected file. It keeps the other modules, test report and your answers local. For a standalone file, review the entire saved file or untitled buffer before sending.
+
+The VS Code option uses the editor's [Language Model API](https://code.visualstudio.com/api/extension-guides/ai/language-model) when available. For [Ollama](https://docs.ollama.com/api/chat), start a local service with an installed model before choosing it. Qwain reads `OLLAMA_HOST` from the extension host or tries `127.0.0.1:11434`. Use a local IPv4 address or `localhost`. Check the displayed address and trust the service before sending. Qwain never downloads a model.
+
 ## Two fixes pass. Which one would you keep?
 
-Use extension 0.8.4 and the CLI from the same source build. The published preview.8 predates the repair commands.
-
-Undo the fix above and open **Preview fix…** again. Choose **Compare Fixes…** in the diff toolbar, then **Paste a proposal…**.
+To try the same review offline, start from the original failing order and open **Preview fix…**. Choose **Compare Fixes…** in the diff toolbar, then **Paste a proposal…**.
 
 ```json
 {"target":"e1","replace":"total >= 49"}
@@ -156,7 +169,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.8.4.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.8.5.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -185,7 +198,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.8.4.vsix
+npm run package -- --out qwain-vscode-0.8.5.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.
