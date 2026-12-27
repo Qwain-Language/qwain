@@ -6,6 +6,7 @@ use super::{types, BTreeMap, BTreeSet, Expr, RefCell, Result, Scope, Script};
 pub(super) enum Evidence {
     Empty(usize),
     Value(String),
+    Range,
 }
 
 // An empty list reveals the outer kind, but guessing its element type
@@ -92,6 +93,17 @@ impl Script {
 }
 
 impl Scope<'_> {
+    // Ranges can name slices, but the language has no range annotation.
+    // Keep this fact separate from the types allowed in Dict[str, T].
+    fn is_range(&self, value: &Expr) -> bool {
+        match value.ungrouped() {
+            Expr::Range(..) => true,
+            Expr::Name(n) => matches!(self.dictionaries.locals.get(n), Some(Evidence::Range)),
+            Expr::If(_, yes, no) => self.is_range(yes) && self.is_range(no),
+            _ => false,
+        }
+    }
+
     pub(super) fn dictionary_binding(
         &self,
         value: &Expr,
@@ -106,6 +118,9 @@ impl Scope<'_> {
         // scalar kind is stable, but a list need not keep its item type.
         if known {
             return None;
+        }
+        if self.is_range(value) {
+            return Some(Evidence::Range);
         }
         let ty = self.evidence(value)?;
         (!mutable || matches!(ty.as_str(), "int" | "str" | "bool")).then_some(Evidence::Value(ty))
@@ -150,11 +165,13 @@ impl Scope<'_> {
                 let left = self.evidence(a)?;
                 return (self.evidence(b)? == left).then_some(left);
             }
-            Expr::Index(base, idx) if !matches!(idx.ungrouped(), Expr::Range(..)) => {
+            Expr::Index(base, idx) => {
                 let ty = self.evidence(base)?;
                 let (kind, parts) = types::components(&ty)?;
                 let item = match (kind, parts.as_slice()) {
-                    ("List", [item]) | ("Dict", ["str", item]) => *item,
+                    ("List", [_]) if self.is_range(idx) => return Some(ty),
+                    ("List", [item]) if self.evidence(idx)? == "int" => *item,
+                    ("Dict", ["str", item]) => *item,
                     _ => return None,
                 };
                 return Some(self.canonical(item).to_owned());
@@ -177,7 +194,7 @@ impl Scope<'_> {
     pub(super) fn loop_evidence(&self, inner: &mut Self, names: &[String], sources: &[Expr]) {
         let mut types = Vec::new();
         for src in sources {
-            if matches!(src.ungrouped(), Expr::Range(..)) {
+            if self.is_range(src) {
                 types.push("int".to_owned());
                 continue;
             }

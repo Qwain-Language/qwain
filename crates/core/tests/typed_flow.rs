@@ -47,6 +47,45 @@ fn dictionaries_collect_evidence_from_both_paths_before_execution() {
 }
 
 #[test]
+fn dictionary_writes_distinguish_slices_from_elements_by_index_type() {
+    let src = r#"fn pick() -> int:
+    let xs = [2, 3, 4]
+    let span = 0..2
+    var groups = {}
+    groups["b"] = xs
+    groups["a"] = xs[span]
+    return groups["a"][1]"#;
+    for index in ["span", "(span)", "0..2", "0..=1"] {
+        let case = src.replace("xs[span]", &format!("xs[{index}]"));
+        same(&case, "pick", vec![], Int(3));
+        let only_slice = case.replace("    groups[\"b\"] = xs\n", "");
+        same(&only_slice, "pick", vec![], Int(3));
+    }
+    let conflict = src.replace("= xs[span]", "= xs[1]");
+    assert_eq!(
+        Script::parse(&conflict).unwrap_err(),
+        "6 type.dict_conflict groups got int (line 5 wrote List[int])"
+    );
+}
+
+#[test]
+fn range_aliases_follow_scope_and_loop_bindings_in_dictionary_writes() {
+    let src = r#"fn pick(flag: bool) -> int:
+    let xs = [2, 3, 4]
+    let span = if flag: 0..2 else: 1..3
+    let window = span
+    var groups = {}
+    var last = {}
+    for span in window:
+        last["x"] = xs[span]
+    groups["a"] = xs[span]
+    groups["b"] = xs[window]
+    return groups["a"][0] + groups["b"][1] + last["x"]"#;
+    same(src, "pick", vec![Bool(true)], Int(8));
+    same(src, "pick", vec![Bool(false)], Int(11));
+}
+
+#[test]
 fn writes_to_shadowing_names_never_supply_an_outer_type() {
     let src = r#"fn price(n: int) -> int:
     var d = {}
