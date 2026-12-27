@@ -262,14 +262,70 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     );
     run(&grouped, "220");
 
-    // The unannotated dictionary keeps this function outside the typed
-    // subset. Never guess from the first element (or from an empty list).
+    // An unrelated unannotated dictionary is outside the typed subset.
+    // The known return type of box still determines this guard.
     let dynamic = source.replace("let rows = each", "let unused = {}\n    let rows = each");
-    let ambiguous = Script::parse(&dynamic).unwrap_err();
-    assert!(ambiguous.contains("type.each_source"), "{ambiguous}");
+    let program = Script::parse(&dynamic).unwrap();
+    assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
+    assert!(program
+        .run_typed(&[], |_| unreachable!())
+        .unwrap_err()
+        .contains("typed.dict_annotation"));
     let explicit = dynamic.replace("let rows = each", "let rows: List[List[Outcome]] = each");
     let program = Script::parse(&explicit).unwrap();
     assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
+}
+
+#[test]
+fn each_substitutes_the_callers_item_across_source_only_locals() {
+    let src = r#"import std.stats.count
+type Item = T
+type Row = List[Result[int, str]]
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+agg nest[T](x: T) -> List[List[Item]]:
+    var out: List[List[T]] = []
+    each:
+        out.push!([x])
+    return out
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let input: Row = [Err("bad"), Ok(3)]
+    let first, ..rest = each head in nest(input) else [0]
+    let n = count(rest)
+    return runtime.out.write(n -> str)"#;
+    run(src, "0");
+    for expr in ["nest(input)", "rows"] {
+        let body = src
+            .replace(
+                "let first, ..rest",
+                "let unused = {}\n    let rows = nest(input)\n    let first, ..rest",
+            )
+            .replace("in nest(input) else", &format!("in {expr} else"));
+        for (input, expected) in [
+            (r#"[Err("bad"), Ok(3)]"#, "0"),
+            ("[]", "0"),
+            ("[Ok(2), Ok(3)]", "1"),
+        ] {
+            let source = body.replace(r#"[Err("bad"), Ok(3)]"#, input);
+            let program = Script::parse(&source).unwrap();
+            assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), expected);
+        }
+    }
+
+    // An unknown inner variable must not resolve to the outer list. A
+    // declaration is needed when the source really has no static shape.
+    let shadowed = src
+        .replace(
+            "let first, ..rest",
+            "if true:\n        let input = {}\n        let first, ..rest",
+        )
+        .replace("let n = count(rest)", "let n = 0");
+    let error = Script::parse(&shadowed).unwrap_err();
+    assert!(error.contains("type.each_source"), "{error}");
 }
 
 #[test]

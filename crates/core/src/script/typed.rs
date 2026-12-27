@@ -672,15 +672,46 @@ impl<'a> Lower<'a> {
         result
     }
 
+    // During guard discovery an independent untyped local (e.g. let x = {})
+    // must not prevent inference at later sites. A reference to the skipped
+    // name must fail to resolve, never silently select an outer declaration.
+    fn independent_local(&self, stmt: &Stmt) -> bool {
+        let Stmt::Let {
+            names,
+            fallback: None,
+            ty: None,
+            ..
+        } = stmt
+        else {
+            return false;
+        };
+        match names.as_slice() {
+            [Pattern::Wild] => true,
+            [Pattern::Bind(n)] => !self.script.variants.contains_key(n) && self.resolve(n).is_err(),
+            _ => false,
+        }
+    }
+
     fn block(&mut self, body: &[Statement]) -> Result<(Vec<Instruction>, bool)> {
         let mut code = Vec::with_capacity(body.len());
         let mut returns = false;
         for row in body {
             // Always lower both branches and even unreachable statements.
             // Return coverage and static type errors are separate concerns.
-            let (kind, exits) = self
-                .statement(&row.kind)
-                .map_err(|e| located(row.line, e))?;
+            let depth = self.scopes.len();
+            let (kind, exits) = match self.statement(&row.kind) {
+                Ok(instruction) => instruction,
+                Err(error) => {
+                    // Executable plans and field contracts remain strict.
+                    if self.generic_guards.is_some() && self.constraint.is_none() {
+                        self.scopes.truncate(depth);
+                        if self.independent_local(&row.kind) {
+                            continue;
+                        }
+                    }
+                    return Err(located(row.line, error));
+                }
+            };
             if let (Some(guards), Action::Guard(_, _, init, _)) = (&mut self.generic_guards, &kind)
             {
                 if let Some(mode) = guards.get_mut(&row.line) {

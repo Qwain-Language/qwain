@@ -676,6 +676,11 @@ impl Scope<'_> {
             let item = ty.strip_prefix("List[")?.strip_suffix(']')?.trim();
             ty = self.script.resolve_alias(item);
         }
+        // hint(Call) can still contain the callee's unbound T. Only
+        // lowering the call can determine the caller's concrete item.
+        if ty == "T" {
+            return None;
+        }
         Some(if ty.starts_with("Result[") {
             EachMode::Propagate
         } else {
