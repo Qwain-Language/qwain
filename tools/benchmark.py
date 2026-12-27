@@ -50,6 +50,18 @@ SCALAR = """fn main() -> Result[Unit, IoError] uses [console.write]:
 	return runtime.out.write("{total}\\n")
 """
 
+ZIPPED = r"""fn main() -> Result[Unit, IoError] uses [console.write]:
+	let bits = BITS
+	let weights = WEIGHTS
+	var total = 0
+	for i in 0..1024:
+		var score = weights[35]
+		for bit, weight in bits, weights:
+			score = score + bit * weight
+		total = total + score
+	return runtime.out.write("{total}\n")
+"""
+
 
 def workloads():
     # The checksums come from the inputs, independently of either CLI.
@@ -65,6 +77,12 @@ def workloads():
     ]:
         source = LIST.replace("SIZE", str(size)).replace("READS", str(count))
         yield label, source.replace("BODY", expression), sum(k % (size - 1) + 1 for k in range(count))
+    # The last weight is the bias. Only the other 35 enter the dot product.
+    bits = [(i * 5 % 7) % 2 for i in range(35)]
+    weights = [13 * i - 226 for i in range(35)] + [919]
+    source = ZIPPED.replace("BITS", str(bits)).replace("WEIGHTS", str(weights))
+    score = weights[-1] + sum(bit * weights[i] for i, bit in enumerate(bits))
+    yield "zipped", source, score * 1024
 
 
 def measure(command, folder):

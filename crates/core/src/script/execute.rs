@@ -11,35 +11,43 @@ pub(super) enum Flow {
     Break(Option<Value>),
 }
 
-// Most loops bind one variable. Keep its value inline, with space for
-// additional columns only when zipping sources or visiting a dictionary.
-pub(super) struct Row {
-    first: Option<Value>,
-    rest: Vec<Value>,
+// Borrow the loop's original snapshots. Clone only the binding being
+// consumed, without allocating a row for every pair in a zip.
+pub(super) struct Row<'s> {
+    sources: std::slice::Iter<'s, Value>,
+    index: usize,
+    pending: Option<&'s Value>,
+    remaining: usize,
 }
 
-impl Row {
-    fn push(&mut self, value: Value) {
-        if self.first.is_none() {
-            self.first = Some(value);
-        } else {
-            self.rest.push(value);
-        }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        usize::from(self.first.is_some()) + self.rest.len()
-    }
-}
-
-impl IntoIterator for Row {
+impl Iterator for Row<'_> {
     type Item = Value;
-    type IntoIter = std::iter::Chain<std::option::IntoIter<Value>, std::vec::IntoIter<Value>>;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.first.into_iter().chain(self.rest)
+    fn next(&mut self) -> Option<Value> {
+        let value = if let Some(value) = self.pending.take() {
+            value.clone()
+        } else {
+            match self.sources.next()? {
+                Value::List(items) => items[self.index].clone(),
+                Value::Dict(fields) => {
+                    let (key, value) = &fields[self.index];
+                    self.pending = Some(value);
+                    Value::Str(key.clone())
+                }
+                Value::Range(start, _, _) => Value::Int(start + self.index as i64),
+                _ => unreachable!(),
+            }
+        };
+        self.remaining -= 1;
+        Some(value)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
     }
 }
+
+impl ExactSizeIterator for Row<'_> {}
 
 pub(super) fn loop_limit(value: Option<Value>) -> Result<usize> {
     match value {
@@ -62,7 +70,7 @@ impl Env {
     pub(super) fn with_row<T>(
         &mut self,
         names: &[String],
-        row: Row,
+        row: Row<'_>,
         origin: Option<&why::graph::Origin>,
         body: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
@@ -195,11 +203,7 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn rows(
-        &mut self,
-        sources: &[Expr],
-        env: &mut Env,
-    ) -> Result<impl ExactSizeIterator<Item = Row>> {
+    pub(super) fn loop_inputs(&mut self, sources: &[Expr], env: &mut Env) -> Result<Vec<Value>> {
         let mut items = Vec::with_capacity(sources.len());
         for e in sources {
             let item = self.eval(e, env)?;
@@ -209,18 +213,18 @@ impl Vm<'_> {
             }
             items.push(item);
         }
-        self.zip_rows(items)
+        Ok(items)
     }
 
     /// The script VM and the typed runner evaluate their own loop sources.
     /// This primitive only sees values, and shares range, zip and budget rules.
-    pub(super) fn zip_rows(
+    pub(super) fn zip_rows<'s>(
         &mut self,
-        items: Vec<Value>,
-    ) -> Result<impl ExactSizeIterator<Item = Row>> {
+        items: &'s [Value],
+    ) -> Result<impl ExactSizeIterator<Item = Row<'s>> + 's> {
         let mut count = i128::MAX;
         let mut largest_start = 0;
-        for item in &items {
+        for item in items {
             let n = match item {
                 Value::List(xs) => xs.len() as i128,
                 Value::Dict(xs) => xs.len() as i128,
@@ -263,24 +267,11 @@ impl Vm<'_> {
             self.tick()?;
             return Err("range.integer".into());
         }
-        // Own the original snapshots, but construct just the current row.
-        Ok((0..count).map(move |i| {
-            let mut row = Row {
-                first: None,
-                rest: Vec::with_capacity(width - 1),
-            };
-            for source in &items {
-                match source {
-                    Value::List(xs) => row.push(xs[i].clone()),
-                    Value::Dict(fields) => {
-                        row.push(Value::Str(fields[i].0.clone()));
-                        row.push(fields[i].1.clone());
-                    }
-                    Value::Range(start, _, _) => row.push(Value::Int(start + i as i64)),
-                    _ => unreachable!(),
-                }
-            }
-            row
+        Ok((0..count).map(move |index| Row {
+            sources: items.iter(),
+            index,
+            pending: None,
+            remaining: width,
         }))
     }
 
@@ -712,7 +703,8 @@ impl Vm<'_> {
             Stmt::For(names, sources, body) => {
                 let header = self.line;
                 let mut out = Vec::new();
-                let rows = self.rows(sources, env)?;
+                let inputs = self.loop_inputs(sources, env)?;
+                let rows = self.zip_rows(&inputs)?;
                 let origin = self.graph().map(|g| g.current());
                 let control = self.graph().map(|g| g.push_control());
                 for row in rows {

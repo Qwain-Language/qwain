@@ -878,7 +878,8 @@ impl Vm<'_> {
         value: &Expr,
         env: &mut Env,
     ) -> Result<Value> {
-        let rows = self.rows(sources, env)?;
+        let inputs = self.loop_inputs(sources, env)?;
+        let rows = self.zip_rows(&inputs)?;
         if rows.len() > MAX_ITEMS {
             return Err("limit.collection".into());
         }

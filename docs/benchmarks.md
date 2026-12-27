@@ -11,7 +11,7 @@ Try one line at a time, with `j = i + 1`. The preview.6 CLI exhausted its cumula
 
 ## Compare two releases
 
-Download the [preview.6](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6) and [preview.8](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) archives for your system. Extract them into separate directories called `v6` and `v8` in the source checkout. The [benchmark script](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.8/tools/benchmark.py) uses Python 3.11 or later and its standard library. Run it from the checkout root.
+Download the [preview.6](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6) and [preview.8](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) archives for your system. Extract them into separate directories called `v6` and `v8` in the source checkout. Run this command from the checkout root with Python 3.11 or later. The script uses only the standard library.
 
 ```sh
 python -B tools/benchmark.py v8/qwain --baseline v6/qwain --rounds 21 --out timings.json
@@ -28,6 +28,9 @@ Each case runs once to warm up each binary, then once per round in a fresh proce
 | `copy`, `lookup` | Build the same list. Read 500 elements through a fresh local binding or a function parameter. |
 | `matrix` | Build a 32 × 32 matrix and pass it to a function 256 times to read a cell. |
 | `named-9990`, `computed-9990` | Read the 1,000-item list from the opening example. A baseline that hits `limit.memory` gets a status and no time. |
+| `zipped` | Score 35 inputs with 36 weights, 1,024 times. The final weight supplies the bias. The paired loop stops after the 35th input. |
+
+The [script tagged preview.8](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.8/tools/benchmark.py) predates the `zipped` case. Use the script from this checkout to include it. Both preview.6 and preview.8 should print `664576` in either mode.
 
 Use the same machine and power settings for both programs. A run that stops before producing the answer cannot establish a speedup. Short runs include a substantial share of startup time. The [preview.7 measurements](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) include the hardware, sample sizes and results for the first version with shared numeric lists.
 

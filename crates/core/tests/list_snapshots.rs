@@ -965,3 +965,39 @@ fn update() -> int:
         }
     }
 }
+
+#[test]
+fn zipped_dictionaries_preserve_key_value_pairs_between_other_columns() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let first = {for n in [2, 1]: last "a{n}" => n}
+    let second = {for n in [9, 7, 5]: last "b{n}" => [n, n + 1]}
+    var text = ""
+    for i, key, value, add, name, pair in 1.., first, [11, 13, 17], second:
+        let end = pair[1]
+        text = text + "{i} {key} {value} {add} {name} {end}."
+    return runtime.out.write(text)"#;
+    run(source, "1 a2 2 11 b9 10.2 a1 1 13 b7 8.");
+}
+
+#[test]
+fn collected_rows_bind_adjacent_dictionaries_and_stop_at_an_empty_source() {
+    let source = r#"import std.stats.count
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let left = {for n in [2, 1]: last "a{n}" => n}
+    let right = {for n in [9, 7, 5]: last "b{n}" => [n, n + 1]}
+    let sums: List[int]
+        for name, x, key, row in left, right:
+            x + row[0]
+    let totals = {for key, value, i in left, 10..: last key => value + i}
+    let empty: List[int] = []
+    let none: List[int]
+        for name, a, b, key, c in left, empty, right:
+            a + b + c[0]
+    let size = count(none)
+    let first = sums[0]
+    let second = sums[1]
+    let a = totals["a1"]
+    return runtime.out.write("{first} {second} {a} {size}")"#;
+    run(source, "11 8 12 0");
+}

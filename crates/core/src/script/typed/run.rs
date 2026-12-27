@@ -468,8 +468,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     let inputs = sources
                         .iter()
                         .map(|s| self.eval(s))
-                        .collect::<Result<_>>()?;
-                    for row in self.budget.zip_rows(inputs)? {
+                        .collect::<Result<Vec<_>>>()?;
+                    for row in self.budget.zip_rows(&inputs)? {
                         let flow = self.scoped(|s| {
                             s.bind(slots, row)?;
                             s.block(body)
@@ -786,9 +786,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 let inputs = sources
                     .iter()
                     .map(|s| self.eval(s))
-                    .collect::<Result<_>>()?;
+                    .collect::<Result<Vec<_>>>()?;
                 let mut out = vec![];
-                for row in self.budget.zip_rows(inputs)? {
+                for row in self.budget.zip_rows(&inputs)? {
                     match self.scoped(|s| {
                         s.bind(slots, row)?;
                         s.initializer(item)
@@ -969,10 +969,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 let inputs = sources
                     .iter()
                     .map(|s| self.eval(s))
-                    .collect::<Result<_>>()?;
+                    .collect::<Result<Vec<_>>>()?;
                 let mut entries = Fields::new();
                 let mut indices = std::collections::BTreeMap::<String, usize>::new();
-                for row in self.budget.zip_rows(inputs)? {
+                for row in self.budget.zip_rows(&inputs)? {
                     self.budget.tick()?;
                     let (k, value) = self.scoped(|s| {
                         s.bind(slots, row)?;
