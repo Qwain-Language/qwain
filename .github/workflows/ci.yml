@@ -27,10 +27,12 @@ jobs:
         run: python -B tools/check_workloads.py target/release/qwain
       - name: Check benchmark answers without timing thresholds
         run: python -B tools/benchmark.py target/release/qwain --rounds 1
+      - name: Replay example repairs up to 32 files and 256 examples
+        run: python -B tools/benchmark_repair.py target/release/qwain --rounds 1
       - name: Test the editor and language server with the release CLI
         env:
           QWAIN_BIN: ${{ github.workspace }}/target/release/qwain${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: node --test editors/vscode/test/grammar.test.cjs editors/vscode/test/ide.test.cjs editors/lsp/server.test.cjs
+        run: node --test editors/vscode/test/grammar.test.cjs editors/vscode/test/ide.test.cjs editors/vscode/test/repair.test.cjs editors/lsp/server.test.cjs
       - run: cargo test --frozen -p qwain-core --example score_repairs
       - run: cargo test --frozen -p qwain-core --example export_calls
       - run: cargo run --quiet --frozen -- test examples/impact/main.qw --typed --module examples/impact/graph.qw
