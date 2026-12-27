@@ -25,7 +25,7 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 ## Ask models for a fix
 
-The following repair commands need extension 0.8.6 and the CLI from the same source build. The published preview.8 predates them.
+Use extension 0.9.0 with the preview.9 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
 
 Undo the change above, save the file, and run the examples. Click **Ask models…** above the failing order or run **Qwain: Ask Models for Fixes…**. Pick `e1`, the expression `total > 50`.
 
@@ -107,7 +107,7 @@ The new example stays in the caller. In this project `qwain project . --agent` e
 
 ## Compare two calls
 
-Open `examples/why-xor/xor.qw` from the preview.8 kit. Click **Why?** above the first example in `predict`. Choose **Compare…**, then the last example of the same function. The inputs are still 1 and 1. The weights changed, and the answer went from 1 to 0.
+Open `examples/why-xor/xor.qw` from the preview.9 kit. Click **Why?** above the first example in `predict`. Choose **Compare…**, then the last example of the same function. The inputs are still 1 and 1. The weights changed, and the answer went from 1 to 0.
 
 Select **Try only a**, then **Try only b**. Each button runs the first call with one input from the second. Changing just `a` leaves the class at 1. Changing just `b` flips it to 0. Trials are available for pure functions with fully supplied integer or Boolean arguments and at least two changed inputs. Methods, strings, collections and omitted defaults stay available for comparison without trials.
 
@@ -125,7 +125,7 @@ In `update`, compare `update(1)` with `update(2)`. The first call finds a row to
 
 Open `examples/stream.qw`. Run the two examples in `add`. The line `"2"` brings the total to 42. The line `"two"` returns an error. Neither example reads a file.
 
-In `main`, put the cursor on `add` inside `runtime.files.fold_lines` and use **Go to Definition**. Hover over `fold_lines` and `create` to see which effects they require. To read the sample amounts and create `sum.txt`, follow [Read one line at a time](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.8/docs/quickstart.md#read-one-line-at-a-time) in the terminal.
+In `main`, put the cursor on `add` inside `runtime.files.fold_lines` and use **Go to Definition**. Hover over `fold_lines` and `create` to see which effects they require. To read the sample amounts and create `sum.txt`, follow [Read one line at a time](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.9/docs/quickstart.md#read-one-line-at-a-time) in the terminal.
 
 ## Follow a field
 
@@ -172,7 +172,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.8.6.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.9.0.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -180,7 +180,7 @@ The extension ignores workspace overrides for the executable. It sends the curre
 
 The preview accepts up to 32 UTF-8 documents of 64 KiB each in project mode. Single-file mode supports built-in standard modules. Type hints cover function signatures and unambiguous local names where Core can lower the function. Repair accepts up to 256 examples and 64 contributing targets. Search tries up to 24 edits. A failed search leaves the document alone.
 
-Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.8/docs/why.md#why-did-recording-stop) per call. The editor accepts up to 4 MiB for one recording or 8 MiB for a comparison. If a call exceeds a limit, run its example separately and try inspecting a helper function.
+Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.9/docs/why.md#why-did-recording-stop) per call. The editor accepts up to 4 MiB for one recording or 8 MiB for a comparison. If a call exceeds a limit, run its example separately and try inspecting a helper function.
 
 `limit.memory` means the cumulative cost of values reached the execution budget. Repeated copies can use up this budget even if the program holds little data at once. For a program with `main`, use `qwain run FILE --budget` in the terminal to see the counters.
 
@@ -201,7 +201,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.8.6.vsix
+npm run package -- --out qwain-vscode-0.9.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

@@ -61,7 +61,7 @@ To inspect your own program, use [`qwain run FILE --budget`](quickstart.md#inspe
 
 ## How long does a repair take?
 
-Build the CLI from this checkout. From the repository root, run `python -B tools/benchmark_repair.py target/release/qwain --rounds 6`. Add `.exe` on Windows. The script first checks that the [packing example](repair.md) rejects an overflow. It then measures the shipping example, a broken league rule and a generated project with 32 files, 256 examples and 48,000 additions.
+Build the CLI from this checkout. From the repository root, run `python -B tools/benchmark_repair.py target/release/qwain --rounds 6`. The script first checks that the [packing example](repair.md) rejects an overflow. It then measures the shipping example, a broken league rule and a generated project with 32 files, 256 examples and 48,000 additions.
 
 Each timed cycle starts four fresh CLI processes. It runs the failing examples in the active file, reads the Why recording, looks for a repair and checks the edited buffers in both interpreters. `cycle_median_ms` is the median of those four-step totals, including process startup and pipe traffic. `samples` gives each step's wall time in nanoseconds and its input and output sizes in bytes. `proposal` times a supplied expression separately. The benchmark excludes VS Code rendering and the time a person spends reading the diff.
 

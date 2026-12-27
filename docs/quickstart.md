@@ -8,7 +8,7 @@ The demo and your program run offline. All you need is the Qwain executable.
 
 If you already have `qwain` on your path, skip to [the shipping example](#who-pays-for-shipping).
 
-The [preview.8 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
+The [preview.9 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.9) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
 
 **Upgrading from preview.7?** Rerun any typed code that built a dictionary in a parameter's default expression. In preview.7 the loop variable could take a parameter's place. A call could read the wrong argument and still exit successfully. Preview.8 reserves each parameter's place before compiling its default.
 
@@ -45,9 +45,9 @@ Choose one command to run from the unpacked directory. To install both tools, us
 
 Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folder to your user Path. Use `--no-path` to skip that change. Open a new terminal. If your Windows account uses an expandable Path, you may need to sign out and back in. On Linux, add `$HOME/.local/bin` to your PATH if needed. Run `qwain --version` and `qwain demo`.
 
-Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
+Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.8.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.9.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -65,7 +65,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
-If you're moving a program from preview.8 to a build of this checkout, [check your loops, aggregates and constructor names](#moving-a-program-from-preview8).
+If you're moving a program from preview.8 to preview.9, [check your loops, aggregates and constructor names](#moving-a-program-from-preview8).
 
 ## Who pays for shipping?
 
@@ -213,7 +213,7 @@ For Rust embedders, `script::Value::List` now holds `script::Items`. Construct i
 
 ## Which line spent the budget?
 
-How many of 512 orders were above average? Both programs say **257**. Try them with a [build from this checkout](#build-from-source). The preview.8 downloads predate `--profile`.
+How many of 512 orders were above average? Both programs say **257**.
 
 ```sh
 qwain run examples/orders/before.qw --profile -- 512

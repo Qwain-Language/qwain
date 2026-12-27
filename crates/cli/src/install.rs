@@ -137,7 +137,7 @@ fn enable_path(bin: &Path) -> Result<()> {
 
 fn editor(source: &Path) -> Result<Command> {
     // Look only beside the running CLI. Never install an arbitrary VSIX from cwd.
-    let vsix = source.with_file_name("qwain-vscode-0.8.6.vsix");
+    let vsix = source.with_file_name("qwain-vscode-0.9.0.vsix");
     if !fs::symlink_metadata(&vsix).is_ok_and(|m| m.is_file()) {
         return Err("Run install --vscode from the extracted Qwain editor kit.".into());
     }
