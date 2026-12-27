@@ -751,6 +751,12 @@ impl<'frame, 'script> Frame<'frame, 'script> {
     // A nested value loop can return from the enclosing function. Forward that
     // exit through every enclosing initializer without evaluating its tail.
     fn initializer(&mut self, expr: &TypedExpr) -> Result<ControlFlow<Exit, Value>> {
+        if let Node::SkipItem(body) = &expr.kind {
+            // No synthetic expression step for a missing else or statement
+            // tail. Preserve an explicit break or return from the body.
+            let exit = self.scoped(|s| s.block(body))?.unwrap_or(Exit::Continue);
+            return Ok(ControlFlow::Break(exit));
+        }
         if let Node::Sequence(prefix, last) = &expr.kind {
             return self.scoped(|s| match s.block(prefix)? {
                 Some(exit) => Ok(ControlFlow::Break(exit)),
@@ -778,7 +784,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             // A statement if has initializer branches. An inline if has
             // expression operands and pays for a read of the selected value.
             Node::If(test, yes, no)
-                if yes.line.is_some() || matches!(yes.kind, Node::Sequence(..)) =>
+                if yes.line.is_some()
+                    || matches!(yes.kind, Node::Sequence(..) | Node::SkipItem(..)) =>
             {
                 let branch = if self.condition(test)? { yes } else { no };
                 self.initializer(branch)
@@ -904,7 +911,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 self.store(*slot, Value::List(list.into()))?;
                 Ok(result)
             }
-            Node::Sequence(..) | Node::Collect(..) | Node::Select(..) | Node::Match(..) => {
+            Node::Sequence(..)
+            | Node::Collect(..)
+            | Node::SkipItem(..)
+            | Node::Select(..)
+            | Node::Match(..) => {
                 unreachable!("block expressions are handled by initializer")
             }
             Node::Constant(value) => Ok(value.clone()),

@@ -130,6 +130,8 @@ pub enum Node {
     Text(Vec<TypedExpr>),
     Sequence(Vec<Instruction>, Box<TypedExpr>),
     Collect(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>),
+    /// Run a collection branch that produces no element, even for List[Unit].
+    SkipItem(Vec<Instruction>),
     ListMethod(usize, String, Vec<TypedExpr>),
     Push(usize, Box<TypedExpr>),
     Spread(String, Box<TypedExpr>, Vec<(usize, TypedExpr)>),
@@ -670,7 +672,7 @@ impl<'a> Lower<'a> {
         result
     }
 
-    fn block(&mut self, body: &Block) -> Result<(Vec<Instruction>, bool)> {
+    fn block(&mut self, body: &[Statement]) -> Result<(Vec<Instruction>, bool)> {
         let mut code = Vec::with_capacity(body.len());
         let mut returns = false;
         for row in body {
@@ -767,7 +769,7 @@ impl<'a> Lower<'a> {
                             line: Some(*line),
                         }
                     }
-                    _ => self.initializer(body, ty.clone())?,
+                    _ => self.initializer(body, ty.clone(), false)?,
                 };
                 let slot = self.bind(name, ty, Some(declared), false)?;
                 Action::Store(slot, init)
@@ -873,7 +875,7 @@ impl<'a> Lower<'a> {
             // The instruction belongs to the binding. Keep the loop's own
             // source location for its header, limit and repeated tests.
             test.line = Some(line);
-            let init = self.initializer(&spec.otherwise, ty.clone())?;
+            let init = self.initializer(&spec.otherwise, ty.clone(), false)?;
             let slot = self.bind(name, ty, Some(declared), false)?;
             (
                 Some(slot),
@@ -902,25 +904,56 @@ impl<'a> Lower<'a> {
         Ok(Action::For(slots, sources, body))
     }
 
-    fn initializer(&mut self, body: &Block, ty: Type) -> Result<TypedExpr> {
-        let (row, prefix) = body.split_last().ok_or("typed.initializer")?;
-        if !prefix.is_empty() {
-            return self.sequence(prefix, row, ty);
+    fn initializer(&mut self, body: &Block, ty: Type, collecting: bool) -> Result<TypedExpr> {
+        if collecting
+            && matches!(
+                body.last().map(|row| &row.kind),
+                None | Some(
+                    Stmt::Assign(..)
+                        | Stmt::Let { .. }
+                        | Stmt::BindBlock(..)
+                        | Stmt::Return(..)
+                        | Stmt::Continue
+                        | Stmt::Break(None)
+                )
+            )
+        {
+            return Ok(TypedExpr {
+                ty,
+                kind: Node::SkipItem(self.nested(body)?.0),
+                line: None,
+            });
         }
+        let (row, prefix) = body.split_last().ok_or("typed.initializer")?;
+        let code = if prefix.is_empty() {
+            None
+        } else {
+            self.scopes.push(BTreeMap::new());
+            Some(self.block(prefix)?.0)
+        };
         let mut expr = self
-            .init_value(&row.kind, ty)
+            .init_value(&row.kind, ty, collecting)
             .map_err(|error| located(row.line, error))?;
         expr.line = Some(row.line);
-        Ok(expr)
+        if let Some(code) = code {
+            self.scopes.pop();
+            Ok(TypedExpr {
+                ty: expr.ty.clone(),
+                kind: Node::Sequence(code, Box::new(expr)),
+                line: None,
+            })
+        } else {
+            Ok(expr)
+        }
     }
 
-    fn init_value(&mut self, stmt: &Stmt, ty: Type) -> Result<TypedExpr> {
+    fn init_value(&mut self, stmt: &Stmt, ty: Type, collecting: bool) -> Result<TypedExpr> {
         match stmt {
             Stmt::Expr(e) => self.expr_as(e, &ty),
             Stmt::For(names, sources, body) => {
                 let (slots, sources) = self.iteration(names, sources)?;
                 let item = ty.element()?;
-                let value = self.initializer(body, item)?;
+                let value = self.initializer(body, item, true)?;
                 self.scopes.pop();
                 Ok(TypedExpr {
                     ty,
@@ -930,8 +963,8 @@ impl<'a> Lower<'a> {
             }
             Stmt::If(test, yes, no) => TypedExpr::conditional(
                 self.expr(test)?,
-                self.initializer(yes, ty.clone())?,
-                self.initializer(no, ty)?,
+                self.initializer(yes, ty.clone(), collecting)?,
+                self.initializer(no, ty, collecting)?,
             ),
             Stmt::Match(subject, arms) => {
                 let subject = self.expr(subject)?;
@@ -939,8 +972,9 @@ impl<'a> Lower<'a> {
                     subject.ty,
                     Type::Result(..) | Type::Option(_) | Type::Enum(_)
                 ) {
-                    let cases =
-                        self.cases(&subject.ty, arms, |this, b| this.initializer(b, ty.clone()))?;
+                    let cases = self.cases(&subject.ty, arms, |this, b| {
+                        this.initializer(b, ty.clone(), collecting)
+                    })?;
                     return Ok(TypedExpr {
                         ty,
                         line: None,
@@ -950,7 +984,7 @@ impl<'a> Lower<'a> {
                 let Some(((Pattern::Wild, None, fallback), branches)) = arms.split_last() else {
                     return Err("typed.match_else".into());
                 };
-                let fallback = self.initializer(fallback, ty.clone())?;
+                let fallback = self.initializer(fallback, ty.clone(), collecting)?;
                 let mut cases = Vec::with_capacity(branches.len());
                 for branch in branches {
                     let (Pattern::Literal(key), None, body) = branch else {
@@ -960,7 +994,7 @@ impl<'a> Lower<'a> {
                     else {
                         return Err("typed.match_pattern".into());
                     };
-                    cases.push((key, self.initializer(body, ty.clone())?));
+                    cases.push((key, self.initializer(body, ty.clone(), collecting)?));
                 }
                 Ok(TypedExpr {
                     ty,

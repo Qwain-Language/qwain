@@ -84,11 +84,46 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
             n = n + 1
     let total = 10 * n + count(xs)
     return runtime.out.write(total -> str)"#;
-    // The source interpreter accepts assignment tails and loop exits.
-    for (suffix, expected) in [("", "20"), ("\n            ()", "22")] {
-        let program = Script::parse(&source.replace("n + 1", &format!("n + 1{suffix}"))).unwrap();
-        assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), expected);
+    for (tail, expected) in [
+        ("n = n + 1", "20"),
+        ("n = n + 1\n            ()", "22"),
+        ("let seen = i", "0"),
+        ("continue", "0"),
+        ("break", "0"),
+        ("if i == 1:\n                ()", "1"),
+        (
+            "if i == 1:\n                n = n + 1\n            else:\n                ()",
+            "11",
+        ),
+    ] {
+        run(&source.replace("n = n + 1", tail), expected);
     }
+}
+
+#[test]
+fn filtering_and_return_from_an_initializer_leave_no_partial_list() {
+    let src = r#"import std.stats.sum
+fn total(stop: int) -> int:
+    let values: List[int]
+        for i in 0..10:
+            if i == stop:
+                return 42
+            if i % 2 == 0:
+                i
+    return sum(values)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let done = total(10)
+    let cutoff = total(4)
+    return runtime.out.write("{done} {cutoff}")"#;
+    run(src, "20 42");
+    let nested = src.replace("if i == stop:\n                return 42", "let value: int\n                if i == stop:\n                    return 42\n                i");
+    run(&nested, "20 42");
+    let guarded = src.replace(
+        "if i == stop:\n                return 42",
+        "let k: Option[int] = if i == stop: None else: Some(i)\n            let value = k else return 42",
+    );
+    run(&guarded, "20 42");
 }
 
 #[test]

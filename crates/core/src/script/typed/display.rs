@@ -95,6 +95,11 @@ impl Display for TypedExpr {
                 block(code, out, 4)?;
                 write!(out, "          {last} }}")
             }
+            SkipItem(code) => {
+                writeln!(out, "{{")?;
+                block(code, out, 4)?;
+                out.write_str("          skip item }")
+            }
             Collect(ids, sources, body) => {
                 out.write_str("collect ")?;
                 slots(ids, out)?;

@@ -109,46 +109,6 @@ impl Lower<'_> {
         ))
     }
 
-    // Value blocks may have local computations before the last expression.
-    // A nested binding may contain a value loop that returns from the function.
-    pub(super) fn sequence(
-        &mut self,
-        prefix: &[Statement],
-        last: &Statement,
-        ty: Type,
-    ) -> Result<TypedExpr> {
-        self.scopes.push(BTreeMap::new());
-        let mut code = Vec::new();
-        for row in prefix {
-            if !matches!(
-                row.kind,
-                Stmt::Let { fallback: None, .. }
-                    | Stmt::Assign(..)
-                    | Stmt::BindBlock(..)
-                    | Stmt::Expr(_)
-            ) {
-                return Err(format!("{} typed.initializer_prefix", row.line));
-            }
-            let (kind, _) = self
-                .statement(&row.kind)
-                .map_err(|e| located(row.line, e))?;
-            code.push(Instruction {
-                line: row.line,
-                kind,
-            });
-        }
-        let mut tail = self
-            .init_value(&last.kind, ty.clone())
-            .map_err(|e| located(last.line, e))?;
-        tail.line = Some(last.line);
-        self.scopes.pop();
-        Ok(TypedExpr {
-            ty,
-            kind: Node::Sequence(code, Box::new(tail)),
-            line: None,
-        })
-    }
-
     pub(super) fn list_method(
         &mut self,
         slot: usize,
