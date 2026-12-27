@@ -186,6 +186,26 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn record_writes_check_the_declared_field_even_when_the_local_type_is_inferred() {
+    let src = r#"type Score = int in 0..=9
+type Person:
+    score: Score
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var person = Person(1)
+    person.score = 10
+    return runtime.out.write(person.score -> str)"#;
+    for local in ["var person", "var person: Person"] {
+        let body = src.replace("var person", local);
+        compare(&Script::parse(&body).unwrap(), Err("7 type.expected Score"));
+        compare(
+            &Script::parse(&body.replace("= 10", "= 9")).unwrap(),
+            Ok("9"),
+        );
+    }
+}
+
+#[test]
 fn field_assignment_charges_the_record_once_and_preserves_earlier_snapshots() {
     let src = r#"type Pair:
     left: int

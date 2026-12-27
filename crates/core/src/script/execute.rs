@@ -404,7 +404,17 @@ impl Vm<'_> {
                     return Err("limit.collection".into());
                 }
             }
-            (Value::Record(_, fields), Value::Str(k)) => {
+            (Value::Record(owner, fields), Value::Str(k)) => {
+                // Inferred locals have no binding annotation to recheck on
+                // store. The record's own field type still applies, including
+                // aliases and integer ranges erased by typed lowering.
+                let field = self
+                    .program
+                    .records
+                    .get(owner)
+                    .and_then(|params| params.iter().find(|p| p.name == k))
+                    .ok_or("name.unknown_field")?;
+                self.program.ensure(&field.ty, &value)?;
                 let (_, v) = fields
                     .iter_mut()
                     .find(|(key, _)| *key == k)
