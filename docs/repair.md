@@ -27,6 +27,26 @@ The search tries `total >= 50`. Both interpreters now agree on all three orders.
 
 In VS Code, open the original `boundary.qw`. Click **Why?** above `50 => 0`, then **Preview fix…**. Inspect the diff and choose **Apply Fix**. The editor changes the buffer and checks all three examples again. Undo restores the original condition. Closing the diff discards the suggestion.
 
+## What if two fixes pass?
+
+An agent proposes `total >= 49`. All three orders still cost the right amount. Both fixes use `total`, so looking for a dropped input won't tell them apart.
+
+Use the unchanged `boundary.qw` and the `shipping-review` directory from the previous step. Ask Qwain to compare the two checked copies.
+
+```sh
+qwain repair examples/shop/boundary.qw 4 --replace e1 "total >= 49" --snapshot shipping-review --out other-review
+qwain distinguish shipping-review/candidate.qw other-review/candidate.qw shipping --out question
+```
+
+Qwain asks `shipping(49) => ?`. The sign says free shipping starts at $50. An order for $49 costs $5 to ship.
+
+```sh
+qwain confirm shipping-review/candidate.qw other-review/candidate.qw question 5 --out decided
+qwain test decided/candidate.qw --typed
+```
+
+The new copy keeps `total >= 50` and adds `49 => 5`. All four examples pass. This comparison searches a bounded set of inputs. It can miss a difference. If you change the original examples, start a new review.
+
 ## Give an agent one module
 
 An order contains eight items. A box holds seven and costs $4 to ship. [The quote](../examples/packing/order.qw) charges $4 for one box. [The packing rule](../examples/packing/packing.qw) dropped the last item.
@@ -83,7 +103,9 @@ Add `--json` last. For a named project entry put `--entry NAME` immediately afte
 | `no_match` | 1 | The bounded search found no passing edit. Read `sites` and `limited` before proposing a change. |
 | `error` | 2 | The request failed. Examples include a passing row, unsupported typed code, stale input and a rejected proposal. |
 
-`failure.line` identifies the selected example even when two rows have identical arguments. `failure.fields` lists mismatched receiver fields. `failures` counts **original** failures. A site's `event` refers to the first contributing event in the matching Why trace. `hits` counts occurrences, `tried` counts trials and `parent` links an editable index to its enclosing expression. Use `path` and `target` to propose the edit. The preview value can be omitted for large results.
+`failure.line` identifies the selected example even when two rows have identical arguments. `failure.fields` lists mismatched receiver fields. `failures` counts **original** failures. The optional `expected` and `actual` previews can include small values such as `Ok(8)`. For a large list, the text diagnostic points to the first differing index or length. Use `test --json` to inspect the full values.
+
+A site's `event` refers to the first contributing event in the matching Why trace. `hits` counts occurrences, `tried` counts trials and `parent` links an editable index to its enclosing expression. Use `path` and `target` to propose the edit. The preview value can be omitted for large results.
 
 Only `--out` writes a new directory. `snapshot.json` and `sites.txt` bind the inputs and target locations. `review.json` describes the result. Exactly one verified edit also produces `candidate.qw`. Use a fresh directory each time. The CLI refuses to overwrite an existing one.
 

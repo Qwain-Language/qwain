@@ -103,8 +103,8 @@ def verify_stream(binary):
 
 
 def verify_repair(binary, examples):
-    """Run the agent walkthrough against a new copy. No model or network is needed."""
-    with TemporaryDirectory(prefix="qwain packing ") as folder:
+    """Run the review walkthroughs on new copies. No model or network is needed."""
+    with TemporaryDirectory(prefix="qwain repair ") as folder:
         root = Path(folder)
         for name in ("order.qw", "packing.qw", "qwain.toml"):
             shutil.copyfile(examples / "packing" / name, root / name)
@@ -148,6 +148,35 @@ def verify_repair(binary, examples):
         (root / "order.qw").write_bytes(original["order.qw"] + b"\n# edited\n")
         if check(expr, 2)["error"] != "edit.stale_revision":
             raise SystemExit("A changed caller must invalidate the review")
+
+        # Two passing repairs can still disagree on an untested order.
+        original_shop = (examples / "shop/boundary.qw").read_bytes()
+        shop = root / "boundary.qw"
+        shop.write_bytes(original_shop)
+        first = request("repair", shop.name, "4", "--out", "first", "--json")
+        second = request("repair", shop.name, "4", "--replace", "e1", "total >= 49",
+                         "--snapshot", "first", "--out", "second", "--json")
+        if any(r["status"] != "verified" or r["total"] != 3 for r in (first, second)):
+            raise SystemExit("Both shipping edits should pass the initial examples")
+        pair = ["first/candidate.qw", "second/candidate.qw"]
+        question = request("distinguish", *pair, "shipping", "--out", "fee", "--json")
+        if question["args"] != [49]:
+            raise SystemExit("Expected shipping(49) to separate the two edits")
+        choice = request("confirm", *pair, "fee", "5", "--out", "decided", "--json")
+        reviewed = request("test", "decided/candidate.qw", "--typed", "--json")
+        if (choice["selected"] != "left" or choice["example"] != "49 => 5"
+                or reviewed["passed"] != 4 or shop.read_bytes() != original_shop):
+            raise SystemExit("The answer should preserve the original and strengthen the selected copy")
+
+        # The last comparison used to fall outside the six trials per site.
+        cup = (examples / "quasimodo/tournament.qwain").read_bytes()
+        broken = cup.replace(b"peak > other_peak", b"peak < other_peak")
+        (root / "tie.qwain").write_bytes(broken)
+        tie = request("repair", "tie.qwain", "200", "--out", "winner", "--json")
+        if (tie["total"] != 28 or tie["probes"] > 6 or tie["limited"]
+                or (root / "winner/candidate.qw").read_bytes() != cup
+                or (root / "tie.qwain").read_bytes() != broken):
+            raise SystemExit("Unexpected repair for a tie on points")
 
 
 def verify(binary, version):
