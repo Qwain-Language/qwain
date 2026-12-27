@@ -100,7 +100,7 @@ qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 
 `patch/candidate.qw` now matches `edit.qw`. For this snapshot, `e1` has to be a `bool`. Change the source and Qwain will reject the stale edit. Both commands accept `--json`.
 
-Already have a failing example? In a source build, run `qwain repair boundary.qw 4`. [Follow the $5 back to the condition](docs/repair.md), then try an agent's proposal on a two-file order. A formula that works on every example the agent sees can still overflow in the caller.
+Already have a failing example? In a source build, run `qwain repair boundary.qw 4`. [Follow the $5 back to the condition](docs/repair.md). If two fixes pass, [compare them in VS Code](docs/repair.md#ask-in-vs-code) and turn your answer into a fourth example.
 
 ## Explore Qwain
 

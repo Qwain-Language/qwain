@@ -12,6 +12,124 @@ const examples = path.resolve(__dirname, '../../../examples');
 const boundary = fs.readFileSync(path.join(examples, 'shop/boundary.qw'), 'utf8');
 const state = source => ({ doc: { uri: 'untitled:case.qw' }, source });
 
+const request = (source, mode, arg) => core.request(cli, source, mode, arg);
+async function trial(source, line, target, replacement) {
+  const report = await request(source, 'repair', { line, target, replacement });
+  const [fix] = repair.candidates(state(source), report, line);
+  return { fix, report };
+}
+
+function applied(result) {
+  const { before, insert, start, end } = result.edit;
+  const changes = [[insert.at, insert.at, insert.value], [start, end, result.fix.replacement]];
+  return changes.sort((a, b) => b[0] - a[0])
+    .reduce((text, [from, to, into]) => text.slice(0, from) + into + text.slice(to), before);
+}
+
+test('a blind shipping question can select either checked repair or reject both', { skip: !cli }, async () => {
+  const source = '# 🌌\r\n' + boundary.replace(/\r?\n/g, '\r\n').trimEnd();
+  const first = await trial(source, 5);
+  const second = await trial(source, 5, 'e1', 'total >= 49');
+  const pair = repair.pair(state(source), first, second);
+  const q = await repair.ask(pair, 'shipping', request);
+  assert.equal(repair.questionText(q), 'shipping(49) => ?');
+  for (const [answer, price] of [['5', '50'], ['0', '49']]) {
+    const result = await repair.decide(q, answer, request);
+    const text = applied(result);
+    assert.equal(text, source.replace('> 50', '>= ' + price).replace('80 => 0', '80 => 0\r\n\t\t49 => ' + answer));
+    assert.equal(result.edit.text, text);
+    assert.equal(result.total, 4);
+    assert.equal((await request(text, 'verify')).passed.length, 4);
+  }
+  assert.deepEqual(await repair.decide(q, '6', request), { example: '49 => 6' });
+  assert.throws(() => repair.pair(state(source), first, first), /different second/);
+  assert.throws(() => repair.pair(state(source), first, {
+    ...second, report: { ...second.report, failure: { line: 6 } }
+  }), /changed/);
+  await assert.rejects(repair.decide({ ...q, example: '50 => ?' }, '5', request), /stale_revision/);
+  const same = await trial(source, 5, 'e1', 'total > 49');
+  await assert.rejects(repair.ask(repair.pair(state(source), first, same), 'shipping', request), /no_witness/);
+  const mismatch = { selected: 'left', total: 4, example: '49 => 5' };
+  for (const bad of [q.left.text, q.right.text, q.left.text.replace('80 => 0','80 => 0\r\n\t\t49 => 9')]) {
+    await assert.rejects(repair.decide(q, '5', async () => ({ ...mismatch, source: bad })), /changed/);
+  }
+});
+
+test('one automatic search can supply both sides of a comparison', { skip: !cli }, async () => {
+  const source = 'fn fee(total: int) -> int:\n\texamples:\n\t\t50 => 0\n\tif total > 50:\n\t\treturn 0\n\treturn 1\n';
+  const report = await request(source, 'repair', { line: 3 });
+  const fixes = repair.candidates(state(source), report, 3);
+  assert.equal(fixes.length, 2);
+  const pair = repair.pair(state(source), ...fixes.map(fix => ({ fix, report })));
+  const q = await repair.ask(pair, 'fee', request);
+  const result = await repair.decide(q, '1', request);
+  assert.equal(result.fix.replacement, 'total >= 50');
+  assert.equal((await request(applied(result), 'verify')).passed.length, 2);
+});
+
+test('XOR keeps the question in predict when the failing example is in train', { skip: !cli }, async () => {
+  const source = fs.readFileSync(path.join(examples, 'why-xor/xor.qw'), 'utf8')
+    .replace('b * both + bias', 'b * both - bias');
+  const first = await trial(source, 23, 'e14', 'bias - delta');
+  const second = await trial(source, 23, 'e6', 'a * either + b * both + bias');
+  const pair = repair.pair(state(source), first, second);
+  await assert.rejects(repair.ask(pair, 'train', request), /unsupported_type/);
+  const q = await repair.ask(pair, 'predict', request);
+  assert.equal(repair.questionText(q), 'predict(1, 1, 0, 1, 1) => ?');
+  const result = await repair.decide(q, '1', request);
+  assert.equal(result.fix.target, 'e6');
+  assert.equal(result.edit.text, applied(result));
+  assert.match(result.edit.text, /b \* both \+ bias/);
+  assert.match(result.edit.text, /\(1, 1, 0, 1, 1\) => 1/);
+  assert.equal((await request(result.edit.text, 'verify')).passed.length, 9);
+});
+
+test('example insertion after a length-changing fix, spaces and an exact i64', { skip: !cli }, async () => {
+  const big = '9223372036854775807';
+  const source = [
+    'fn price(x: int) -> int:', '    if x > 50:', '        return 0', '    return 5', '',
+    'fn checkout(x: int) -> int:', '    examples:', '        50 => 0', '        35 => 5',
+    '    # Keep me here.', '    return price(x)', ''
+  ].join('\n');
+  const a = await trial(source, 8, 'e1', 'x >= 50');
+  const b = await trial(source, 8, 'e1', 'x >= 49');
+  const q = await repair.ask(repair.pair(state(source), a, b), 'checkout', request);
+  const result = await repair.decide(q, '+05', request);
+  assert.equal(result.edit.text, applied(result));
+  assert.match(applied(result), /\n        49 => 5\n    # Keep me/);
+  assert.deepEqual(await repair.decide(q, big, request), { example: '49 => ' + big });
+  assert.deepEqual(await repair.decide(q, '-9223372036854775808', request), { example: '49 => -9223372036854775808' });
+});
+
+test('method questions insert the full receiver and unchanged context with one new field value', { skip: !cli }, async () => {
+  const source = 'type Stock:' + fs.readFileSync(path.join(examples, 'quasimodo/repairs.qw'), 'utf8')
+    .split('type Stock:')[1].replace('self.held + amount', 'self.held + 1');
+  const line = source.split('\n').findIndex(s => s.includes('3 => true')) + 1;
+  const index = await request(source, 'inspect');
+  assert.ok(index.functions.find(f => f.name === 'Stock.reserve!').canDistinguish);
+  const sites = (await request(source, 'repair', { line, sites: true })).sites;
+  const { target } = sites.find(s => s.original === 'self.held + 1');
+  const a = await trial(source, line, target, 'self.held + amount');
+  const b = await trial(source, line, target, 'self.held + 3');
+  const q = await repair.ask(repair.pair(state(source), a, b), 'Stock.reserve!', request);
+  assert.match(repair.questionText(q), /Stock.*free: 9.*held: \?/);
+  const result = await repair.decide(q, '3', request);
+  assert.equal(applied(result), result.edit.text);
+  assert.equal((await request(result.edit.text, 'verify')).passed.length, 3);
+});
+
+test('answer validation and menu visibility keep an undecided pair read-only', () => {
+  for (const n of ['-9223372036854775808', '9223372036854775807', ' 0 ', '+1']) assert.equal(repair.answerError(n), undefined);
+  for (const n of ['9223372036854775808', '-9223372036854775809', '1e3', '1.0', '5\n6', '', 42, null]) assert.ok(repair.answerError(n));
+  const menus = require('../package.json').contributes.menus;
+  for (const items of Object.values(menus)) {
+    const when = id => items.find(i => i.command === 'qwain.' + id).when;
+    assert.equal(when('answerQuestion'), 'resourceScheme == qwain-choice');
+    assert.equal(when('applyFix'), 'resourceScheme == qwain-preview');
+    assert.match(when('compareFixes'), /repair-/);
+  }
+});
+
 function scratch(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qwain-repair-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -69,6 +69,95 @@ exports.run = async function () {
     await commands.executeCommand('undo');
     await until(() => doc.getText() === input, 'single undo');
     log('Discard, apply, rerun and undo OK');
+    const diffFor = scheme => tabs().find(t => t.input instanceof vscode.TabInputTextDiff &&
+      t.input.modified.scheme === scheme);
+    async function compare(doc, line, second) {
+      const before = doc.getText();
+      await commands.executeCommand('qwain.fix', doc.uri, doc.version, line);
+      const first = await until(() => diffFor('qwain-preview'), 'first checked fix');
+      assert.match(first.input.modified.path, /\/repair-proposed\.qw$/);
+      await commands.executeCommand('qwain.compareFixes', first.input.modified, second);
+      const unchecked = await until(() => diffFor('qwain-proposal'), 'second proposal');
+      assert.ok(!diffFor('qwain-preview') && !diffFor('qwain-choice'));
+      await commands.executeCommand('qwain.checkProposal', unchecked.input.modified);
+      const q = await until(() => diffFor('qwain-choice'), 'blind question');
+      assert.ok(!diffFor('qwain-preview'));
+      assert.equal(doc.getText(), before);
+      return q;
+    }
+    const review = fs.mkdtempSync(path.join(path.dirname(process.env.QWAIN_TEST_LOG), 'review-'));
+    const competitor = JSON.stringify({ target: 'e1', replace: 'total >= 49' });
+    const shipping = () => compare(doc, 4, competitor);
+    const question = await shipping();
+    assert.match(question.label, /shipping\(49\) => \?/);
+    assert.equal((await workspace.openTextDocument(question.input.original)).getText(), input.replace('> 50', '>= 50'));
+    assert.equal((await workspace.openTextDocument(question.input.modified)).getText(), input.replace('> 50', '>= 49'));
+    await commands.executeCommand('qwain.applyFix', question.input.modified);
+    assert.equal(doc.getText(), input);
+    await commands.executeCommand('qwain.answerQuestion', question.input.modified, '9223372036854775808');
+    assert.ok(diffFor('qwain-choice'));
+    await commands.executeCommand('qwain.answerQuestion', question.input.modified, '5');
+    const chosen = await until(() => diffFor('qwain-preview'), 'selected fix and new example');
+    const expected = input.replace('> 50', '>= 50').replace('80 => 0', '80 => 0\n\t\t49 => 5');
+    assert.equal((await workspace.openTextDocument(chosen.input.modified)).getText(), expected);
+    assert.equal(doc.getText(), input);
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix', chosen.input.modified), { passed: 4, total: 4 });
+    assert.equal(doc.getText(), expected);
+    await commands.executeCommand('undo');
+    await until(() => doc.getText() === input, 'undo example and expression together');
+    fs.writeFileSync(path.join(review, 'boundary.qw'), input);
+    const save = (...args) => execFileSync(process.env.QWAIN_BIN, ['repair', 'boundary.qw', '4', ...args],
+      { cwd: review, windowsHide: true });
+    save('--sites', '--out', 'shipping-sites');
+    save('--replace', 'e1', 'total >= 49', '--snapshot', 'shipping-sites', '--out', 'shipping');
+    fs.writeFileSync(path.join(review, 'shipping', 'candidate.qw'), 'untrusted text');
+    const savedQuestion = await compare(doc, 4, vscode.Uri.file(path.join(review, 'shipping', 'review.json')));
+    await commands.executeCommand('qwain.answerQuestion', savedQuestion.input.modified, '0');
+    const right = await until(() => diffFor('qwain-preview'), 'second fix from disk');
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix', right.input.modified), { passed: 4, total: 4 });
+    assert.equal(doc.getText(), input.replace('> 50', '>= 49').replace('80 => 0', '80 => 0\n\t\t49 => 0'));
+    await commands.executeCommand('undo');
+    await until(() => doc.getText() === input, 'undo saved decision');
+    log('Second fix from a saved review ignores candidate.qw OK');
+    const reject = await shipping();
+    await commands.executeCommand('qwain.answerQuestion', reject.input.modified, '6');
+    assert.equal(doc.getText(), input);
+    assert.ok(!diffFor('qwain-choice') && !diffFor('qwain-preview'));
+    const canceled = await shipping();
+    await commands.executeCommand('qwain.discardFix', canceled.input.modified);
+    await commands.executeCommand('qwain.answerQuestion', canceled.input.modified, '0');
+    assert.ok(!diffFor('qwain-preview'));
+    assert.equal(doc.getText(), input);
+    log('Blind question, invalid number, confirmed example, one Undo, reject both and discard OK');
+    const staleQuestion = await shipping();
+    const alter = new vscode.WorkspaceEdit();
+    alter.insert(doc.uri, new Position(0, 0), '# newer\n');
+    assert.ok(await workspace.applyEdit(alter));
+    await commands.executeCommand('qwain.answerQuestion', staleQuestion.input.modified, '0');
+    assert.equal(doc.getText(), '# newer\n' + input);
+    assert.ok(!diffFor('qwain-preview'));
+    await commands.executeCommand('qwain.discardFix', staleQuestion.input.modified);
+    await window.showTextDocument(doc);
+    await commands.executeCommand('undo');
+    await until(() => doc.getText() === input, 'undo source change');
+    log('Stale question rejected OK');
+    const xorSource = fs.readFileSync(path.resolve(__dirname, '../../../examples/why-xor/xor.qw'), 'utf8')
+      .replace('b * both + bias', 'b * both - bias');
+    const xor = await workspace.openTextDocument({ language: 'qwain', content: xorSource });
+    await window.showTextDocument(xor, { preview: false });
+    const other = JSON.stringify({ target: 'e6', replace: 'a * either + b * both + bias' });
+    const predict = await compare(xor, 23, other);
+    assert.match(predict.label, /predict\(1, 1, 0, 1, 1\) => \?/);
+    await commands.executeCommand('qwain.answerQuestion', predict.input.modified, '1');
+    const selectedXor = await until(() => diffFor('qwain-preview'), 'XOR decision');
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix', selectedXor.input.modified), { passed: 9, total: 9 });
+    assert.match(xor.getText(), /\(1, 1, 0, 1, 1\) => 1/);
+    assert.match(xor.getText(), /b \* both \+ bias/);
+    assert.match(xor.getText(), /bias \+ delta/);
+    await commands.executeCommand('undo');
+    await until(() => xor.getText() === xorSource, 'undo XOR decision');
+    log('XOR decision through predict and nine examples OK');
+    await window.showTextDocument(doc);
     await commands.executeCommand('qwain.fix', doc.uri, doc.version);
     const stale = await until(() => tabs().find(t => t.input instanceof vscode.TabInputTextDiff), 'old preview');
     const change = new vscode.WorkspaceEdit();
@@ -108,7 +197,6 @@ exports.run = async function () {
     assert.deepEqual(rename.get(sample.uri).map(e => e.newText), ['club', 'team: club']);
     assert.equal(sample.getText(), records);
     log('Definition and checked rename preserve the field label OK');
-    const review = fs.mkdtempSync(path.join(path.dirname(process.env.QWAIN_TEST_LOG), 'review-'));
     const agent = await workspace.openTextDocument({ language: 'qwain', content:
       '# ⏱\nfn seconds(minutes: int, extra: int) -> int:\n\texamples:\n\t\t(2, 3) => 123\n\t\t(0, 7) => 7\n\treturn minutes + extra\n' });
     await window.showTextDocument(agent, { preview: false });
@@ -121,8 +209,6 @@ exports.run = async function () {
     fs.writeFileSync(path.join(review, 'proposal', 'candidate.qw'), 'untrusted text');
     const proposal = vscode.Uri.file(path.join(review, 'proposal', 'review.json'));
     const sites = vscode.Uri.file(path.join(review, 'sites', 'review.json'));
-    const diffFor = scheme => tabs().find(t => t.input instanceof vscode.TabInputTextDiff &&
-      t.input.modified.scheme === scheme);
     async function unchecked(file, text) {
       await commands.executeCommand('qwain.reviewRepair', agent.uri, agent.version, file, text);
       const tab = await until(() => diffFor('qwain-proposal'), 'unchecked proposal');

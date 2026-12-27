@@ -54,6 +54,54 @@ fn ide(args: &[&str], source: &str, code: i32) -> String {
 }
 
 #[test]
+fn editor_offers_only_supported_comparison_targets() {
+    let xor = include_str!("../../../examples/why-xor/xor.qw");
+    let index = ide(&["inspect"], xor, 0);
+    assert!(index.contains(r#""examples":[9,10,11,12,13],"canDistinguish":true"#));
+    assert!(index.contains(r#""examples":[22,23,24],"canDistinguish":false"#));
+    assert_eq!(index.matches("canDistinguish").count(), 2);
+}
+
+#[test]
+fn two_buffers_ask_blindly_and_confirm_one_checked_edit_or_neither() {
+    let a = "# 🌌\r\n".to_owned() + &BOUNDARY.replace("> 50", ">= 50").replace('\n', "\r\n");
+    let b = a.replace(">= 50", ">= 49");
+    let frame = format!("shipping\n{} {}\n", a.len(), b.len());
+    let query = ide(&["distinguish"], &format!("{frame}{a}{b}"), 0);
+    assert!(query.contains(r#""example":"49 => ?""#));
+    assert!(!query.contains("selected") && !query.contains("votes") && !query.contains("total >"));
+    let check = |answer: &str, shown: &str, code| {
+        ide(
+            &["confirm"],
+            &format!("{frame}{answer}\n{a}{b}{shown}"),
+            code,
+        )
+    };
+    for (answer, side, condition) in [("5", "left", ">= 50"), ("0", "right", ">= 49")] {
+        let json = check(answer, "49 => ?", 0);
+        assert!(json.contains(&format!(r#""selected":"{side}""#)));
+        assert!(json.contains(&format!("49 => {answer}\\r\\n")));
+        assert!(json.contains(condition) && json.contains(r#""total":4"#));
+    }
+    let neither = check("6", "49 => ?", 0);
+    assert!(neither.contains(r#""example":"49 => 6","selected":null,"source":null,"total":0"#));
+    assert!(check("5", "50 => ?", 2).contains("question.stale_revision"));
+    assert!(check("9223372036854775808", "49 => ?", 2).contains("behavior.expected_integer"));
+    assert!(ide(&["distinguish"], &format!("{frame}{a}{a}"), 2).contains("behavior.no_witness"));
+    assert!(
+        ide(&["distinguish"], &format!("{frame}{a}{b}extra"), 2).contains("behavior.invalid_frame")
+    );
+    for frame in [
+        "shipping\n3 2\n# 🌌",
+        "shipping\n0 3\nabc",
+        "shipping\n65537 4\n",
+        "shipping\n1 2\na",
+    ] {
+        assert!(ide(&["distinguish"], frame, 2).contains("behavior.invalid_frame"));
+    }
+}
+
+#[test]
 fn inspect_links_the_reducer_to_the_function_and_the_seed_to_the_local() {
     let src = concat!(
         "fn add(state: int, line: str) -> Result[int, IoError]:\n",

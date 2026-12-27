@@ -136,4 +136,73 @@ function traceHint(fix) {
     `(${trace.before_events} → ${trace.after_events} events). Try another input before accepting.`;
 }
 
-module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay, traceHint };
+// Neither side is reconstructed from a saved candidate.qw. Both reports have
+// already passed repair on the same live document and failing example.
+function pair(state, first, second) {
+  const line = first.report.failure.line;
+  for (const { report, fix } of [first, second]) {
+    if (state.index?.project || report.total !== first.report.total ||
+        !candidates(state, report, line).includes(fix)) throw new Error(core.stale);
+  }
+  const left = resolve(state, first.fix), right = resolve(state, second.fix);
+  if (left.text === right.text) throw new Error('Choose a different second fix.');
+  return { left, right, first, second };
+}
+
+function answerError(text) {
+  if (typeof text !== 'string' || !/^[+-]?\d{1,19}$/.test(text.trim())) return 'Enter a signed 64-bit integer.';
+  const n = BigInt(text.trim());
+  if (BigInt.asIntN(64, n) !== n) return 'Enter a signed 64-bit integer.';
+}
+
+async function ask(pair, name, request) {
+  const { left, right } = pair;
+  const q = await request(left.text, 'distinguish', { name, right: right.text });
+  if (q.function !== name || q.scope !== 'example' || typeof q.example !== 'string' ||
+      q.example.split('?').length !== 2) throw new Error(core.stale);
+  return { ...pair, name, example: q.example };
+}
+
+function questionText({ name, example }) {
+  if (example.includes('\n')) return name + ' · ' + example.replace(/\n\t+/g, '  ');
+  const args = example.split(' => ')[0];
+  return name + (args.startsWith('(') ? args : '(' + args + ')') + ' => ?';
+}
+
+// Convert the single extra example in the checked source to an insertion
+// in the original document. The expression can be before or after it.
+function withExample(edit, text, example) {
+  if (typeof text !== 'string' || Buffer.byteLength(text) > core.maxSource ||
+      text.length <= edit.text.length) throw new Error(core.stale);
+  let i = 0;
+  while (i < edit.text.length && edit.text[i] === text[i]) i++;
+  const at = text.lastIndexOf('\n', i - 1) + 1;
+  const value = text.slice(at, at + text.length - edit.text.length);
+  const unit = value.startsWith('\t') ? '\t' : '    ';
+  const eol = value.endsWith('\r\n') ? '\r\n' : '\n';
+  const expected = example.split('\n').map(s => unit + unit + s.replaceAll('\t', unit) + eol).join('');
+  const delta = edit.text.length - edit.before.length;
+  if (value !== expected || edit.text.slice(at) !== text.slice(at + value.length) ||
+      at >= edit.start && at < edit.end + delta) throw new Error(core.stale);
+  return { ...edit, text, insert: { at: at < edit.start ? at : at - delta, value } };
+}
+
+async function decide(question, text, request) {
+  const error = answerError(text);
+  if (error) throw new Error(error);
+  const { name, example, left, right, first, second } = question;
+  const answer = BigInt(text.trim()).toString();
+  const decision = await request(left.text, 'confirm', { name, example, answer, right: right.text });
+  if (decision.example !== example.replace('?', answer)) throw new Error(core.stale);
+  if (decision.selected === null && decision.source === null && decision.total === 0) {
+    return { example: decision.example };
+  }
+  if (!['left', 'right'].includes(decision.selected) ||
+      decision.total !== first.report.total + 1) throw new Error(core.stale);
+  const selected = decision.selected === 'left' ? first : second;
+  const edit = withExample(question[decision.selected], decision.source, decision.example);
+  return { fix: selected.fix, edit, example: decision.example, total: decision.total };
+}
+
+module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay, traceHint,
+  pair, ask, questionText, answerError, decide };

@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the CLI from this source build with the matching VS Code extension (0.8.1). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the CLI from this source build with the matching VS Code extension (0.8.2). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -30,6 +30,21 @@ In VS Code, open the original `boundary.qw`. Click **Why?** above `50 => 0`, the
 ## What if two fixes pass?
 
 An agent proposes `total >= 49`. All three orders still cost the right amount. Both fixes use `total`, so looking for a dropped input won't tell them apart.
+
+### Ask in VS Code
+
+1. Start with the original `boundary.qw`. Undo the previous fix if you applied it. Run the examples and choose **Preview fix…** above `50 => 0`.
+2. In the checked diff, choose **Compare Fixes…**, then **Paste a proposal…**. Paste `{"target":"e1","replace":"total >= 49"}`. You can also open a saved `review.json` for the same failing example.
+3. Read the second diff. **Check Proposal** runs the edited program on a copy. Inspect it first. Qwain has no sandbox.
+4. The two versions appear side by side. Qwain asks `shipping(49) => ?`. Choose **Answer Question…** and enter what the shop should charge.
+
+Enter `5` to keep free shipping at $50. The final diff changes the condition and adds `49 => 5`. **Apply Fix** makes both edits and runs all four examples again. One Undo restores the original file.
+
+Enter `0` instead and the threshold moves to $49. Enter `6` and both fixes fail. **Copy Example** lets you keep `49 => 6` for a new attempt. The file stays untouched.
+
+If the built-in search finds exactly two passing fixes, choose **Compare both fixes on a new input**. For several eligible functions or methods, choose where to look for a difference. The search works on a single file with scalar inputs. Each question asks for one integer, either a result or a field value. Qwain tries up to 256 probes. An unsuccessful search leaves the choice open.
+
+### Ask in a terminal
 
 Use the unchanged `boundary.qw` and the `shipping-review` directory from the previous step. Ask Qwain to compare the two checked copies.
 

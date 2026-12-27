@@ -28,6 +28,19 @@ function parse(text) {
   return JSON.parse(safe);
 }
 
+function comparisonFrame(mode, left, { right, name, answer, example } = {}) {
+  const valid = s => typeof s === 'string' && s.length && Buffer.byteLength(s) <= maxSource &&
+    Buffer.from(s).toString('utf8') === s;
+  if (!valid(left) || !valid(right)) throw new Error('limit.source');
+  if (!valid(name) || /[\r\n\0]/.test(name) || Buffer.byteLength(name) > 4096) throw new Error(stale);
+  const header = `${name}\n${Buffer.byteLength(left)} ${Buffer.byteLength(right)}\n`;
+  if (mode === 'distinguish') return header + left + right;
+  if (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,20}$/.test(answer)) {
+    throw new Error('behavior.expected_integer');
+  }
+  return header + answer + '\n' + left + right + example;
+}
+
 function request(file, source, mode, argument, signal, project) {
   return new Promise((resolve, reject) => {
     if (!validPath(file)) throw new Error(setup);
@@ -56,7 +69,9 @@ function request(file, source, mode, argument, signal, project) {
     if (['repair', 'verify'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
       throw new Error('The buffer contains invalid Unicode. Repair it before continuing.');
     }
-    if (mode === 'repair') {
+    if (mode === 'distinguish' || mode === 'confirm') {
+      source = comparisonFrame(mode, source, argument);
+    } else if (mode === 'repair') {
       const { line, sites, target, replacement, path = '' } = argument || {};
       if (!Number.isSafeInteger(line) || line < 1) throw new Error('example.unknown');
       args.push(String(line));
@@ -102,11 +117,16 @@ function request(file, source, mode, argument, signal, project) {
       const schema = disk ? (argument.list ? 'qwain.manifest.v1' : 'qwain.workspace.v1') :
         project && ['inspect', 'impact'].includes(mode) ? 'qwain.project.v1' :
         project && mode === 'verify' ? 'qwain.project.tests.v1' :
+        mode === 'distinguish' ? 'qwain.behavior-question.v1' :
+        mode === 'confirm' ? 'qwain.ide.decision.v1' :
         mode === 'repair' ? 'qwain.repair.v1' :
         mode === 'views' ? 'qwain.why.views.v1' :
         mode === 'compare' ? 'qwain.why.views.compare.v1' :
         ['why', 'call'].includes(mode) ? 'qwain.why.graph.v1' : 'qwain.ide.v1';
       if (['qwain.ide.v1', 'qwain.project.v1'].includes(reply?.schema) && typeof reply.error === 'string') {
+        if (['distinguish', 'confirm'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
+          return reject(new Error('This CLI cannot compare repairs in the editor. Choose the matching CLI with Qwain: Select CLI…'));
+        }
         if (['repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
           return reject(new Error('This CLI does not support example repairs. Use Qwain: Select CLI… to choose the executable from the same build as the extension.'));
         }
@@ -652,6 +672,12 @@ function explainError(message) {
     case 'repair.example_limit': return 'Check a smaller project. Repair accepts up to 256 examples.';
     case 'repair.site_limit': return 'More than 64 expressions contributed. Start with a failing helper example.';
     case 'repair.value_limit': case 'repair.reply_limit': return 'The review is too large. Try a smaller example.';
+    case 'behavior.no_witness': return 'No difference found within the search limit. The fixes may still disagree. Try another function or add an example.';
+    case 'behavior.ambiguous': return 'Several results differ at once. Add an explicit example for the expected result and fields.';
+    case 'behavior.unsupported': case 'behavior.unsupported_type': case 'behavior.width':
+      return 'Choose a supported pure function or method with examples and scalar inputs. Qwain needs one integer result or changed field to compare.';
+    case 'behavior.expected_integer': return 'Enter a signed 64-bit integer.';
+    case 'question.stale_revision': return stale;
     case 'edit.invalid_expression': return 'Enter one expression of up to 4096 UTF-8 bytes.';
     case 'edit.unchanged': return 'That expression already has the same syntax tree.';
     case 'why.incomplete_trace': return 'Why reached its recording limit. Try a smaller input or explain one helper function. ' +

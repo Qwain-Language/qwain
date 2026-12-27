@@ -1,4 +1,4 @@
-//! One immutable stdin snapshot per request. No source path, imports from
+//! Immutable stdin snapshots only. No source path, imports from
 //! disk, host permissions, background execution of examples or journal.
 use super::{
     answer::quoted,
@@ -102,6 +102,8 @@ pub(super) fn inspect(
                 quoted(&f.id),
                 f.public
             )
+        } else if !decl.examples.is_empty() {
+            format!(r#","canDistinguish":{}"#, script.can_distinguish(decl.name))
         } else {
             String::new()
         };
@@ -233,6 +235,11 @@ fn selector_limit_counts_bytes_without_the_line_ending() {
 }
 
 fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String> {
+    if let [cmd] = args {
+        if matches!(cmd.as_str(), "distinguish" | "confirm") {
+            return super::behavior::ide(cmd == "confirm");
+        }
+    }
     if let [cmd, rest @ ..] = args {
         if cmd == "repair" {
             return super::repair::ide(rest, false);

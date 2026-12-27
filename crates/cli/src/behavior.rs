@@ -6,8 +6,14 @@ use super::{
     question::{read_record, require_current, save},
     read_source, USAGE,
 };
-use qwain_core::script::{BehaviorDecision, BehaviorQuestion, BehaviorSide, Script};
-use std::path::Path;
+use qwain_core::{
+    script::{BehaviorDecision, BehaviorQuestion, BehaviorSide, Script},
+    MAX_SOURCE,
+};
+use std::{
+    io::{self, Read},
+    path::Path,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -24,6 +30,77 @@ fn question_json(q: &BehaviorQuestion) -> String {
         q.field().map_or_else(|| "null".into(), quoted),
         quoted(q.example())
     )
+}
+
+// UTF-8 byte lengths keep CRLF, embedded newlines and a missing final
+// newline unambiguous. Neither source nor the answer goes into argv.
+pub(super) fn ide(confirm: bool) -> Result<String> {
+    let mut input = String::new();
+    let limit = 3 * MAX_SOURCE + 4096 + 64;
+    io::stdin()
+        .take(limit as u64 + 1)
+        .read_to_string(&mut input)?;
+    if input.len() > limit {
+        return Err("limit.source".into());
+    }
+    let invalid = "behavior.invalid_frame";
+    let (name, rest) = input.split_once('\n').ok_or(invalid)?;
+    let (lengths, rest) = rest.split_once('\n').ok_or(invalid)?;
+    let (first, second) = lengths.split_once(' ').ok_or(invalid)?;
+    let size = |s: &str| {
+        s.parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MAX_SOURCE).contains(n))
+            .ok_or(invalid)
+    };
+    if name.is_empty() || name.len() > 4096 || name.contains(['\r', '\0']) {
+        return Err(invalid.into());
+    }
+    let (answer, pair) = if confirm {
+        let (answer, tail) = rest.split_once('\n').ok_or(invalid)?;
+        (
+            Some(
+                answer
+                    .parse::<i64>()
+                    .map_err(|_| "behavior.expected_integer")?,
+            ),
+            tail,
+        )
+    } else {
+        (None, rest)
+    };
+    let (a, rest) = pair.split_at_checked(size(first)?).ok_or(invalid)?;
+    let (b, shown) = rest.split_at_checked(size(second)?).ok_or(invalid)?;
+    if shown.len() > MAX_SOURCE || shown.is_empty() == confirm {
+        return Err(invalid.into());
+    }
+    let (left, right) = (Script::parse(a)?, Script::parse(b)?);
+    let question = left.distinguish(&right, name)?;
+    let Some(answer) = answer else {
+        return Ok(question_json(&question).trim_end().to_owned());
+    };
+    if shown != question.example() {
+        return Err("question.stale_revision".into());
+    }
+    let decision = left.confirm(&right, &question, answer)?;
+    let (selected, source, total) = match decision.candidate {
+        None => ("null", "null".to_owned(), 0),
+        Some((side, source)) => {
+            let rows = Script::parse(&source)?.test_typed_all()?;
+            if rows.iter().any(|r| !r.passed()) {
+                return Err("question.survivors_changed".into());
+            }
+            let selected = match side {
+                BehaviorSide::Left => r#""left""#,
+                BehaviorSide::Right => r#""right""#,
+            };
+            (selected, quoted(&source), rows.len())
+        }
+    };
+    Ok(format!(
+        r#"{{"schema":"qwain.ide.decision.v1","example":{},"selected":{selected},"source":{source},"total":{total}}}"#,
+        quoted(&decision.example)
+    ))
 }
 
 fn show(q: &BehaviorQuestion) {

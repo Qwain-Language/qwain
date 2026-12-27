@@ -73,6 +73,11 @@ struct Observation {
 }
 
 impl Script {
+    /// Is this declaration eligible for a search? A search may still find no difference.
+    pub fn can_distinguish(&self, name: &str) -> bool {
+        self.behavior_function(name).is_ok()
+    }
+
     /// Search near the existing examples, varying one argument or field.
     pub fn distinguish(&self, other: &Self, name: &str) -> Result<BehaviorQuestion> {
         let f = self.behavior_function(name)?;
