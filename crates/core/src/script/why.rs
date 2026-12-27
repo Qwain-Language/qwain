@@ -587,17 +587,19 @@ fn same_example(a: &ExampleResult, b: &ExampleResult) -> bool {
 }
 
 impl WhyStep {
+    fn statement_root(&self) -> bool {
+        matches!(
+            self.action,
+            WhyAction::Branch
+                | WhyAction::Return
+                | WhyAction::Write(_)
+                | WhyAction::Bind(_)
+                | WhyAction::Assign(_)
+        )
+    }
+
     fn target<'t>(&self, targets: &'t ExpressionTargets<'_>) -> Option<&'t ExpressionTarget> {
-        if self.module == targets.script.module_name()
-            && matches!(
-                self.action,
-                WhyAction::Branch
-                    | WhyAction::Return
-                    | WhyAction::Write(_)
-                    | WhyAction::Bind(_)
-                    | WhyAction::Assign(_)
-            )
-        {
+        if self.module == targets.script.module_name() && self.statement_root() {
             targets.root_at(&self.function, self.line)
         } else {
             None

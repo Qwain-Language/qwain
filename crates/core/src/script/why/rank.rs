@@ -5,8 +5,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 const MAX_EXAMPLES: usize = 64;
-pub(super) const MAX_PROBES: usize = 24;
-pub(super) const PER_SITE: usize = 6;
+const MAX_PROBES: usize = 24;
+const PER_SITE: usize = 6;
 
 #[derive(Debug)]
 pub struct WhyRanking {
@@ -70,10 +70,12 @@ impl ExpressionTargets<'_> {
                     let steps = evidence(&row, &trace.steps)?;
                     let mut seen = BTreeSet::new();
                     for step in steps {
+                        // This file-local report has no project snapshot to replay.
+                        if !step.module.is_empty() {
+                            continue;
+                        }
                         let target = step.target(self);
-                        if target.is_none()
-                            && !(step.module.is_empty() && step.action == WhyAction::BlockValue)
-                        {
+                        if target.is_none() && step.action != WhyAction::BlockValue {
                             continue;
                         }
                         if !seen.insert(step.line) {
@@ -165,42 +167,43 @@ impl WhyRanking {
                 let target = map.root_at(&site.function, site.line)?;
                 site.target
                     .as_ref()
-                    .map(|_| (i, target, alternatives(&target.expression, target.line)))
+                    .map(|_| (i, alternatives(&target.expression, target.line)))
             })
             .collect();
-        // Never spend the last partial round on the first lines of the file.
-        for round in 0..=PER_SITE {
-            let ready = probes
-                .iter()
-                .filter(|(i, _, v)| self.sites[*i].witness.is_none() && round < v.len())
-                .count();
-            if ready == 0 {
-                break;
-            }
-            if self.probes + ready > MAX_PROBES || round == PER_SITE {
-                self.limited = true;
-                break;
-            }
-            for (i, t, variants) in &probes {
-                let site = &mut self.sites[*i];
-                let Some(change) = variants.get(round) else {
-                    continue;
-                };
-                if site.witness.is_some() {
-                    continue;
-                }
-                site.tried += 1;
-                self.probes += 1;
-                site.witness = map
-                    .replace_checked(&t.id, change)
-                    .and_then(|candidate| candidate.test_typed_all())
-                    .is_ok_and(|new| {
-                        same_examples(baseline, &new) && new.iter().all(ExampleResult::passed)
-                    })
-                    .then(|| change.clone());
-            }
-        }
+        (self.probes, self.limited) = search(probes, |i, change| {
+            let site = &mut self.sites[i];
+            site.tried += 1;
+            site.witness = map
+                .replace_checked(site.target.as_deref().unwrap(), change)
+                .and_then(|candidate| candidate.test_typed_all())
+                .is_ok_and(|new| {
+                    same_examples(baseline, &new) && new.iter().all(ExampleResult::passed)
+                })
+                .then(|| change.to_owned());
+            site.witness.is_some()
+        });
     }
+}
+
+// Each site gets one trial per round until its first success. Never spend the
+// last partial round on just the first lines of a file or the first module.
+pub(super) fn search(
+    mut probes: Vec<(usize, Vec<String>)>,
+    mut check: impl FnMut(usize, &str) -> bool,
+) -> (usize, bool) {
+    let mut tried = 0;
+    for round in 0..=PER_SITE {
+        probes.retain(|(_, variants)| round < variants.len());
+        if probes.is_empty() {
+            break;
+        }
+        if tried + probes.len() > MAX_PROBES || round == PER_SITE {
+            return (tried, true);
+        }
+        tried += probes.len();
+        probes.retain(|(index, variants)| !check(*index, &variants[round]));
+    }
+    (tried, false)
 }
 
 pub(super) fn alternatives(source: &str, line: usize) -> Vec<String> {

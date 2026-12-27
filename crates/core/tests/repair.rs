@@ -1,6 +1,91 @@
 use qwain_core::script::{project::Snapshot, RepairMode, Script, Value, WhyAction};
 use RepairMode::{Inspect, Probe};
 
+#[test]
+fn selecting_a_record_field_keeps_its_producer_without_dragging_in_its_sibling() {
+    let src = "type Pair:\n\tx: int\n\ty: int\n\
+fn make(n: int) -> Pair:\n\treturn Pair(x: n + 1, y: n + 7)\n\
+fn first(n: int) -> int:\n\texamples:\n\t\t3 => 5\n\t\t4 => 6\n\tlet a = make(n)\n\treturn a.x";
+    let script = Script::parse(src).unwrap();
+    let fix = "Pair(x: n + 2, y: n + 7)";
+    let report = script.repair(8, check("", "e1", fix)).unwrap();
+    let site = &report.sites[0];
+    assert_eq!(site.replacement.as_deref(), Some(fix));
+    assert_eq!(site.function, "make");
+    assert_eq!(site.hits, 1);
+    let why = script.why_example(8).unwrap();
+    let step = &why.steps[site.event - 1];
+    assert_eq!(step.action, WhyAction::Compute);
+    assert_eq!(step.value, Some(Value::Int(4)));
+    assert!(!why
+        .slice(None)
+        .unwrap()
+        .iter()
+        .any(|s| s.value == Some(Value::Int(10))));
+}
+
+#[test]
+fn an_index_can_be_changed_independently_on_the_selected_lookup_only() {
+    let src = "fn item(xs: List[int], i: int) -> int:
+    examples:
+        ([8, 5, 6], 1) => 8
+        ([8, 5, 6], 2) => 5
+    let ignored = xs[i]
+    return xs[i]";
+    let script = Script::parse(src).unwrap();
+    let report = script.repair(3, check("", "e4", "i - 1")).unwrap();
+    let [root, index] = report.sites.as_slice() else {
+        panic!("{report:?}")
+    };
+    assert_eq!(index.parent.as_ref(), Some(&root.target));
+    assert_eq!(index.event, root.event);
+    assert_eq!(index.original, "i");
+    assert_eq!(index.offset, src.rfind("[i]").unwrap() + 1);
+    assert!(root.replacement.is_none());
+    assert_eq!(
+        script.repair(3, check("", "e2", "i - 1")).unwrap_err(),
+        "repair.outside_slice"
+    );
+}
+
+#[test]
+fn whole_probe_rounds_and_complete_suites_have_separate_limits() {
+    let chain = |n| {
+        format!(
+            "fn f(x: int) -> int:\n\texamples:\n\t\t1 => 99\n\tvar y = x + 1\n{}\treturn y\n",
+            "\ty = y + 1\n".repeat(n)
+        )
+    };
+    let script = Script::parse(&chain(24)).unwrap();
+    let report = script.repair(3, Probe).unwrap();
+    assert!(report.limited);
+    assert_eq!(report.probes, 0);
+    assert_eq!(
+        script.repair(3, check("", "e1", "x + 74")).unwrap().probes,
+        1
+    );
+    assert_eq!(
+        Script::parse(&chain(63))
+            .unwrap()
+            .repair(3, Inspect)
+            .unwrap_err(),
+        "repair.site_limit"
+    );
+    let many = format!(
+        "fn f(x: int) -> int:\n\texamples:\n{}\treturn x\n",
+        "\t\t1 => 2\n".repeat(257)
+    );
+    assert_eq!(
+        Script::parse(&many).unwrap().repair(3, Probe).unwrap_err(),
+        "repair.example_limit"
+    );
+    let long = "fn f(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tvar n = 0\n\tfor i in 0..9000:\n\t\tn = n + 1\n\treturn n\n";
+    assert_eq!(
+        Script::parse(long).unwrap().repair(3, Probe).unwrap_err(),
+        "why.incomplete_trace"
+    );
+}
+
 fn check<'a>(path: &'a str, target: &'a str, replacement: &'a str) -> RepairMode<'a> {
     RepairMode::Check {
         path,

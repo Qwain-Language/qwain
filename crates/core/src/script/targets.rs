@@ -91,6 +91,16 @@ impl ExpressionTargets<'_> {
             .find(|t| !t.address.index && t.function == function && t.line == line)
     }
 
+    pub(super) fn index_of(&self, root: &ExpressionTarget) -> Option<&ExpressionTarget> {
+        let address = Address {
+            index: true,
+            ..root.address
+        };
+        self.items
+            .iter()
+            .find(|t| t.function == root.function && t.address == address)
+    }
+
     pub fn items(&self) -> &[ExpressionTarget] {
         &self.items
     }

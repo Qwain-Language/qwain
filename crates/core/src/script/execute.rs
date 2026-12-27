@@ -641,7 +641,11 @@ impl Vm<'_> {
             Stmt::If(test, yes, no) => {
                 let flag = truth(&self.eval(test, env)?)?;
                 self.observe_root(|| WhyAction::Branch, test, &Value::Bool(flag));
-                let control = self.graph().map(|g| g.push_control());
+                let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
+                let control = self.graph().map(|g| {
+                    g.guard_skipped_writes(skipped, env);
+                    g.push_control()
+                });
                 // A value block can produce a record. Retain the chosen
                 // fields separately while the branch guards all of them.
                 let guard = if needs_value {
@@ -649,7 +653,6 @@ impl Vm<'_> {
                 } else {
                     None
                 };
-                let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
                 let flow = self.nested(taken, env, needs_value)?;
                 self.finish_branch(control, &flow, skipped);
                 if let (Some(guard), Some(g)) = (guard, self.graph()) {

@@ -2,6 +2,7 @@
 //! A proposal carries no range, test result or authority to write.
 use super::*;
 use project::Snapshot;
+use std::collections::BTreeSet;
 
 const MAX_EXAMPLES: usize = 256;
 const MAX_SITES: usize = 64;
@@ -35,6 +36,8 @@ pub struct Repair {
 pub struct RepairSite {
     pub path: String,
     pub target: String,
+    /// An independently editable index shares its enclosing expression's event.
+    pub parent: Option<String>,
     pub function: String,
     pub line: usize,
     pub offset: usize,
@@ -73,6 +76,33 @@ enum Scope<'a> {
 }
 
 type Suite = BTreeMap<(String, usize), ExampleResult>;
+
+fn contributing_steps<'a>(
+    failure: &ExampleResult,
+    steps: &'a [WhyStep],
+) -> Result<Vec<&'a WhyStep>> {
+    let slice = rank::evidence(failure, steps)?;
+    // Selecting one field of a returned record deliberately skips the whole
+    // record in Why. A computation that supplied that field can still identify
+    // its enclosing expression. Keep sibling fields out of the slice.
+    let key = |step: &WhyStep| (step.node.as_ref().map(|n| n.call), step.line);
+    let mut projected: BTreeSet<_> = steps
+        .iter()
+        .filter(|s| s.statement_root())
+        .map(key)
+        .collect();
+    for step in &slice {
+        if step.statement_root() {
+            projected.remove(&key(step));
+        }
+    }
+    Ok(slice
+        .into_iter()
+        .filter(|s| {
+            s.statement_root() || (s.action == WhyAction::Compute && projected.contains(&key(s)))
+        })
+        .collect())
+}
 
 impl<'a> Scope<'a> {
     fn file(self, path: &str) -> Result<&'a Script> {
@@ -151,7 +181,7 @@ impl<'a> Scope<'a> {
         let mut maps = BTreeMap::new();
         let mut seen = BTreeMap::new();
         let mut sites: Vec<RepairSite> = Vec::new();
-        for step in rank::evidence(&failure, &trace.steps)? {
+        for step in contributing_steps(&failure, &trace.steps)? {
             let Some(&(owner, script)) = files.iter().find(|(_, s)| s.module_name() == step.module)
             else {
                 continue;
@@ -159,34 +189,38 @@ impl<'a> Scope<'a> {
             if !maps.contains_key(owner) {
                 maps.insert(owner, script.expression_targets()?);
             }
-            let Some(target) = step.target(&maps[owner]) else {
+            let map = &maps[owner];
+            let Some(root) = map.root_at(&step.function, step.line) else {
                 continue;
             };
-            let key = (owner, target.line);
-            if let Some(&i) = seen.get(&key) {
-                let site: &mut RepairSite = &mut sites[i];
-                site.hits += 1;
-                continue;
+            for target in std::iter::once(root).chain(map.index_of(root)) {
+                let key = (owner, target.offset);
+                if let Some(&i) = seen.get(&key) {
+                    let site: &mut RepairSite = &mut sites[i];
+                    site.hits += 1;
+                    continue;
+                }
+                if sites.len() == MAX_SITES {
+                    return Err("repair.site_limit".into());
+                }
+                seen.insert(key, sites.len());
+                sites.push(RepairSite {
+                    path: owner.into(),
+                    target: target.id.clone(),
+                    parent: (target.id != root.id).then(|| root.id.clone()),
+                    function: target.function.clone(),
+                    line: target.line,
+                    offset: target.offset,
+                    original: target.expression.clone(),
+                    expected: target.expected.to_string(),
+                    event: step.node.as_ref().ok_or("why.graph_required")?.id,
+                    action: step.action.clone(),
+                    value: (target.id == root.id).then(|| step.value.clone()).flatten(),
+                    hits: 1,
+                    tried: 0,
+                    replacement: None,
+                });
             }
-            if sites.len() == MAX_SITES {
-                return Err("repair.site_limit".into());
-            }
-            seen.insert(key, sites.len());
-            sites.push(RepairSite {
-                path: owner.into(),
-                target: target.id.clone(),
-                function: target.function.clone(),
-                line: target.line,
-                offset: target.offset,
-                original: target.expression.clone(),
-                expected: target.expected.to_string(),
-                event: step.node.as_ref().ok_or("why.graph_required")?.id,
-                action: step.action.clone(),
-                value: step.value.clone(),
-                hits: 1,
-                tried: 0,
-                replacement: None,
-            });
         }
         let before = self.tests(None)?;
         let mut report = Repair {
@@ -255,37 +289,19 @@ fn located(path: &str, error: &str) -> String {
 
 impl Repair {
     fn search(&mut self, check: impl Fn(&RepairSite, &str) -> Result<()>) {
-        let variants: Vec<_> = self
+        let probes = self
             .sites
             .iter()
-            .map(|site| rank::alternatives(&site.original, site.line))
+            .enumerate()
+            // The same tokens are already tried on the enclosing expression.
+            .filter(|(_, site)| site.parent.is_none())
+            .map(|(i, site)| (i, rank::alternatives(&site.original, site.line)))
             .collect();
-        for round in 0..=rank::PER_SITE {
-            let mut ready = self
-                .sites
-                .iter_mut()
-                .zip(&variants)
-                .filter_map(|(site, options)| {
-                    if site.replacement.is_some() {
-                        return None;
-                    }
-                    Some((site, options.get(round)?))
-                })
-                .peekable();
-            if ready.peek().is_none() {
-                break;
-            }
-            for (site, text) in ready {
-                if round == rank::PER_SITE || self.probes == rank::MAX_PROBES {
-                    self.limited = true;
-                    return;
-                }
-                self.probes += 1;
-                site.tried += 1;
-                if check(site, text).is_ok() {
-                    site.replacement = Some(text.clone());
-                }
-            }
-        }
+        (self.probes, self.limited) = rank::search(probes, |i, text| {
+            let site = &mut self.sites[i];
+            site.tried += 1;
+            site.replacement = check(site, text).is_ok().then(|| text.to_owned());
+            site.replacement.is_some()
+        });
     }
 }
