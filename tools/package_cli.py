@@ -147,13 +147,17 @@ def verify(binary, version):
     run("run", "examples/total.qw", "--typed", expected="45")
     run("test", "examples/total.qw", "--typed", expected="3/3 examples passed")
     run("test", "examples/list-values.qw", "--typed", expected="8/8 examples passed")
-    for version in ("before", "after"):
-        run("test", f"examples/orders/{version}.qw", "--typed", expected="4/4 examples passed")
+    for example in ("before", "after"):
+        run("test", f"examples/orders/{example}.qw", "--typed", expected="4/4 examples passed")
     run("why", "examples/list-values.qw", "update(1)", "vs", "update(2)", "--view", "trace",
         expected="edit found row => false")
     run("test", "examples/stream.qw", "--typed", expected="2/2 examples passed")
     verify_stream(binary)
-    run("--version", expected=f"qwain {version}")
+    reported = subprocess.check_output(
+        [binary, "--version"], cwd=binary.parent, timeout=30, env=dict(os.environ, PATH="")
+    ).decode("utf-8").strip()
+    if reported != f"qwain {version}":
+        raise SystemExit(f"Expected qwain {version}, got {reported!r}")
     run("new", "hello", expected="main.qw")
     project = binary.parent / "hello"
     run("run", expected="Hello, Qwain!", cwd=project)
