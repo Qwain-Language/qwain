@@ -107,6 +107,111 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     compare(&source.replace("pick(2)", "pick(0)"), Ok("13"));
 }
 
+#[test]
+fn terminal_branches_forward_the_function_return_even_without_a_value() {
+    let src = r#"fn choose(n: int) -> int:
+    let price: int
+        let value = 2 * n
+        if value > 0:
+            return value
+        else:
+            match Some(n):
+                Some(let x) if x < 0 => return 7
+                else => 1
+    return price + 10
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let a = choose(3)
+    let b = choose(-2)
+    let c = choose(0)
+    return runtime.out.write("{a} {b} {c}")"#;
+    compare(src, Ok("6 7 11"));
+    let direct = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let unused: int
+        return runtime.out.write("4")
+    return runtime.out.write("skipped")"#;
+    compare(direct, Ok("4"));
+    let literal = src
+        .replace("Some(n)", "n")
+        .replace("Some(let x) if x < 0", "-2");
+    compare(&literal, Ok("6 7 11"));
+}
+
+#[test]
+fn while_value_and_its_fallback_keep_their_lexical_exit_and_loop_counters() {
+    let src = r#"fn choose(n: int) -> int:
+    let price: int
+        while true limit 1:
+            let local: int
+                if n == 1:
+                    break 9
+                else:
+                    continue
+            break local
+        else:
+            match n:
+                2 => return 12
+                else:
+                    let k = n + 4
+                    while k < 0:
+                        return 27
+                    else: k
+    return price + 10
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let a = choose(1)
+    let b = choose(2)
+    let c = choose(3)
+    let d = choose(-6)
+    return runtime.out.write("{a} {b} {c} {d}")"#;
+    compare(src, Ok("19 12 17 27"));
+}
+
+#[test]
+fn a_non_unit_binding_needs_a_value_on_every_path_that_continues() {
+    let src = "fn choose(n: int) -> int:\n    let answer: int\n        if n > 0:\n            return n\n    return answer";
+    let script = Script::parse(src).unwrap();
+    assert_eq!(
+        script.call("choose", vec![Value::Int(2)]),
+        Ok(Value::Int(2))
+    );
+    let error = script.typed("choose").err().unwrap();
+    assert_eq!(
+        error,
+        "3 typed.initializer (add an else branch that yields int or exits)"
+    );
+}
+
+#[test]
+fn a_nested_last_statement_can_skip_break_or_yield_to_the_outer_collection() {
+    let src = r#"import std.stats.sum
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let values: List[int]
+        for i in 0..5:
+            let price: int
+                if i == 2:
+                    continue
+                else:
+                    i + 1
+            while i < 2 limit 1:
+                continue
+            else:
+                if i == 4:
+                    break
+                else:
+                    price
+    return runtime.out.write(sum(values) -> str)"#;
+    compare(src, Ok("7"));
+    compare(&src.replace("if i == 4:", "if i == 0:"), Ok("0"));
+    compare(
+        &src.replace(
+            "while i < 2 limit 1:\n                continue",
+            "while i < 2:\n                break",
+        ),
+        Ok("4"),
+    );
+}
+
 const METHOD: &str = r#"type Code = int in 1..=4
 type Outcome = Result[int, Code]
 type Counter:

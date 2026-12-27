@@ -1,5 +1,7 @@
 //! Execution of a checked function over lexical slots.
-use super::{Action, CastTerm, Instruction, Node, Plan, Recovery, Type, TypedExpr, TypedFunction};
+use super::{
+    Action, CastTerm, Instruction, Loop, Node, Plan, Recovery, Type, TypedExpr, TypedFunction,
+};
 use crate::script::{
     aggregate_first, eval, execute::truth, option_value, with_stack, Fields, Result, Script, Value,
     Vm, MAX_CALL_DEPTH,
@@ -286,6 +288,33 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         result
     }
 
+    // None means the test failed or the limit ran out. Only that path
+    // evaluates the fallback, after the loop bindings have gone out of scope.
+    fn while_body<T>(&mut self, spec: &Loop<T>) -> Result<Option<Exit>> {
+        let line = self.budget.line;
+        let limit = crate::script::execute::loop_limit(
+            spec.limit.as_ref().map(|e| self.eval(e)).transpose()?,
+        )?;
+        for _ in 0..limit {
+            self.budget.line = line;
+            self.budget.tick()?;
+            let value = self.eval(&spec.test)?;
+            let flow = self.scoped(|s| {
+                let enter = match &spec.pattern {
+                    Some(pat) => s.matches(pat, &value)?,
+                    None => truth(&value)?,
+                };
+                enter.then(|| s.block(&spec.body)).transpose()
+            })?;
+            match flow {
+                None => break,
+                Some(None | Some(Exit::Continue)) => (),
+                Some(exit) => return Ok(exit),
+            }
+        }
+        Ok(None)
+    }
+
     fn block(&mut self, block: &[Instruction]) -> Result<Option<Exit>> {
         for instruction in block {
             self.budget.line = instruction.line;
@@ -404,63 +433,15 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     )))
                 }
                 Action::Continue => return Ok(Some(Exit::Continue)),
-                Action::While(spec) => {
-                    // A value loop combines two source statements. The block
-                    // already charged the binding, now enter the while header.
-                    let line = spec.test.line.unwrap_or(instruction.line);
-                    if spec.destination.is_some() {
-                        self.budget.line = line;
-                        self.budget.tick()?;
-                    }
-                    let limit = crate::script::execute::loop_limit(
-                        spec.limit.as_ref().map(|e| self.eval(e)).transpose()?,
-                    )?;
-                    let mut exhausted = true;
-                    for _ in 0..limit {
-                        self.budget.line = line;
-                        self.budget.tick()?;
-                        let value = self.eval(&spec.test)?;
-                        let flow = self.scoped(|s| {
-                            let enter = match &spec.pattern {
-                                Some(pat) => s.matches(pat, &value)?,
-                                None => truth(&value)?,
-                            };
-                            enter.then(|| s.block(&spec.body)).transpose()
-                        })?;
-                        let Some(flow) = flow else {
-                            break;
-                        };
-                        match flow {
-                            Some(Exit::Break(value)) => {
-                                if let (Some(slot), Some(v)) = (spec.destination, value) {
-                                    self.store(slot, v)?;
-                                }
-                                exhausted = false;
-                                break;
-                            }
-                            None | Some(Exit::Continue) => (),
-                            flow => return Ok(flow),
+                Action::While(spec) => match self.while_body(spec)? {
+                    Some(Exit::Break(_)) => (),
+                    Some(exit) => return Ok(Some(exit)),
+                    None => {
+                        if let Some(exit) = self.scoped(|s| s.block(&spec.otherwise))? {
+                            return Ok(Some(exit));
                         }
                     }
-                    if exhausted {
-                        if let Some(slot) = spec.destination {
-                            // The synthetic store has no source statement of
-                            // its own. Its initializer charges the else body.
-                            let [Instruction {
-                                kind: Action::Store(_, init),
-                                ..
-                            }] = spec.otherwise.as_slice()
-                            else {
-                                return Err("typed.initializer".into());
-                            };
-                            if let Some(exit) = self.initialize(slot, init)? {
-                                return Ok(Some(exit));
-                            }
-                        } else if let Some(flow) = self.scoped(|s| s.block(&spec.otherwise))? {
-                            return Ok(Some(flow));
-                        }
-                    }
-                }
+                },
                 Action::Each(input, item, body) => {
                     let Some(Value::List(items)) = self.slots[*input].take() else {
                         return Err("agg.outside".into());
@@ -736,10 +717,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
     }
 
     fn initialize(&mut self, slot: usize, expr: &TypedExpr) -> Result<Option<Exit>> {
-        let value = if expr.line.is_some() || matches!(expr.kind, Node::Sequence(..)) {
+        let value = if expr.is_initializer() {
             match self.initializer(expr)? {
                 ControlFlow::Break(exit) => return Ok(Some(exit)),
-                ControlFlow::Continue(value) => value,
+                ControlFlow::Continue(value) => value.unwrap_or(Value::Unit),
             }
         } else {
             self.eval(expr)?
@@ -750,12 +731,16 @@ impl<'frame, 'script> Frame<'frame, 'script> {
 
     // A nested value loop can return from the enclosing function. Forward that
     // exit through every enclosing initializer without evaluating its tail.
-    fn initializer(&mut self, expr: &TypedExpr) -> Result<ControlFlow<Exit, Value>> {
-        if let Node::SkipItem(body) = &expr.kind {
-            // No synthetic expression step for a missing else or statement
-            // tail. Preserve an explicit break or return from the body.
-            let exit = self.scoped(|s| s.block(body))?.unwrap_or(Exit::Continue);
-            return Ok(ControlFlow::Break(exit));
+    fn initializer(&mut self, expr: &TypedExpr) -> Result<ControlFlow<Exit, Option<Value>>> {
+        if let Node::Statements(body) = &expr.kind {
+            // A statement can transfer control without producing a value.
+            // An explicit () instead yields Some(Unit) and is collected.
+            return self.scoped(|s| {
+                Ok(match s.block(body)? {
+                    Some(exit) => ControlFlow::Break(exit),
+                    None => ControlFlow::Continue(None),
+                })
+            });
         }
         if let Node::Sequence(prefix, last) = &expr.kind {
             return self.scoped(|s| match s.block(prefix)? {
@@ -783,13 +768,15 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
             // A statement if has initializer branches. An inline if has
             // expression operands and pays for a read of the selected value.
-            Node::If(test, yes, no)
-                if yes.line.is_some()
-                    || matches!(yes.kind, Node::Sequence(..) | Node::SkipItem(..)) =>
-            {
+            Node::If(test, yes, no) if yes.is_initializer() => {
                 let branch = if self.condition(test)? { yes } else { no };
                 self.initializer(branch)
             }
+            Node::While(spec) => match self.while_body(spec)? {
+                Some(Exit::Break(value)) => Ok(ControlFlow::Continue(value)),
+                Some(exit) => Ok(ControlFlow::Break(exit)),
+                None => self.initializer(&spec.otherwise),
+            },
             Node::Collect(slots, sources, item) => {
                 let inputs = sources
                     .iter()
@@ -801,8 +788,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         s.bind(slots, row)?;
                         s.initializer(item)
                     })? {
-                        ControlFlow::Continue(value) => out.push(value),
-                        ControlFlow::Break(Exit::Continue) => (),
+                        ControlFlow::Continue(Some(value)) => out.push(value),
+                        ControlFlow::Continue(None) | ControlFlow::Break(Exit::Continue) => (),
                         ControlFlow::Break(Exit::Break(None)) => break,
                         exit => return Ok(exit),
                     }
@@ -811,9 +798,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 self.budget.line = header;
                 let value = Value::List(out.into());
                 self.budget.charge(&value)?;
-                Ok(ControlFlow::Continue(value))
+                Ok(ControlFlow::Continue(Some(value)))
             }
-            _ => self.eval(expr).map(ControlFlow::Continue),
+            _ => self
+                .eval(expr)
+                .map(|value| ControlFlow::Continue(Some(value))),
         }
     }
 
@@ -913,7 +902,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
             Node::Sequence(..)
             | Node::Collect(..)
-            | Node::SkipItem(..)
+            | Node::Statements(..)
+            | Node::While(..)
             | Node::Select(..)
             | Node::Match(..) => {
                 unreachable!("block expressions are handled by initializer")

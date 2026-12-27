@@ -95,10 +95,14 @@ impl Display for TypedExpr {
                 block(code, out, 4)?;
                 write!(out, "          {last} }}")
             }
-            SkipItem(code) => {
+            Statements(code) => {
                 writeln!(out, "{{")?;
                 block(code, out, 4)?;
-                out.write_str("          skip item }")
+                out.write_str("          }")
+            }
+            While(spec) => {
+                loop_body(spec, out, 4)?;
+                write!(out, "        else {}", spec.otherwise)
             }
             Collect(ids, sources, body) => {
                 out.write_str("collect ")?;
@@ -265,6 +269,19 @@ fn pattern_slots(ids: &[usize], rest: Option<usize>, out: &mut Formatter<'_>) ->
     Ok(())
 }
 
+fn loop_body<T>(spec: &super::Loop<T>, out: &mut Formatter<'_>, depth: usize) -> fmt::Result {
+    out.write_str("while ")?;
+    if let Some(pat) = &spec.pattern {
+        write!(out, "{pat:?} = ")?;
+    }
+    write!(out, "{}", spec.test)?;
+    if let Some(limit) = &spec.limit {
+        write!(out, " limit {limit}")?;
+    }
+    writeln!(out)?;
+    block(&spec.body, out, depth)
+}
+
 fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Result {
     for step in body {
         write!(out, "{:>4}  {:depth$}", step.line, "")?;
@@ -313,19 +330,7 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
             Action::Break(None) => writeln!(out, "break")?,
             Action::Continue => writeln!(out, "continue")?,
             Action::While(spec) => {
-                if let Some(slot) = spec.destination {
-                    write!(out, "%{slot} = ")?;
-                }
-                out.write_str("while ")?;
-                if let Some(pat) = &spec.pattern {
-                    write!(out, "{pat:?} = ")?;
-                }
-                write!(out, "{}", spec.test)?;
-                if let Some(limit) = &spec.limit {
-                    write!(out, " limit {limit}")?;
-                }
-                writeln!(out)?;
-                block(&spec.body, out, depth + 2)?;
+                loop_body(spec, out, depth + 2)?;
                 if !spec.otherwise.is_empty() {
                     writeln!(out, "      {:depth$}else", "")?;
                     block(&spec.otherwise, out, depth + 2)?;

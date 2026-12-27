@@ -76,13 +76,13 @@ pub enum Action {
 }
 
 #[derive(Debug)]
-pub struct Loop {
+pub struct Loop<T = Vec<Instruction>> {
     pub pattern: Option<Test>,
     pub test: TypedExpr,
     pub limit: Option<TypedExpr>,
     pub body: Vec<Instruction>,
-    pub otherwise: Vec<Instruction>,
-    pub destination: Option<usize>,
+    /// A statement loop executes a block. A value loop evaluates an initializer.
+    pub otherwise: T,
 }
 
 #[derive(Debug)]
@@ -130,8 +130,9 @@ pub enum Node {
     Text(Vec<TypedExpr>),
     Sequence(Vec<Instruction>, Box<TypedExpr>),
     Collect(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>),
-    /// Run a collection branch that produces no element, even for List[Unit].
-    SkipItem(Vec<Instruction>),
+    /// A branch ending in a control transfer or a statement without a value.
+    Statements(Vec<Instruction>),
+    While(Box<Loop<TypedExpr>>),
     ListMethod(usize, String, Vec<TypedExpr>),
     Push(usize, Box<TypedExpr>),
     Spread(String, Box<TypedExpr>, Vec<(usize, TypedExpr)>),
@@ -446,6 +447,10 @@ impl Type {
 }
 
 impl TypedExpr {
+    fn is_initializer(&self) -> bool {
+        self.line.is_some() || matches!(self.kind, Node::Sequence(..) | Node::Statements(..))
+    }
+
     fn expect(mut self, ty: Type) -> Result<Self> {
         if matches!(&self.kind, Node::List(items) if items.is_empty()) && ty.element().is_ok() {
             self.ty = ty.clone();
@@ -776,16 +781,6 @@ impl<'a> Lower<'a> {
             }
             Stmt::BindBlock(name, declared, body) => {
                 let ty = self.annotation(declared)?;
-                if let [Statement {
-                    kind: Stmt::While(spec),
-                    line,
-                }] = body.as_slice()
-                {
-                    return Ok((
-                        self.while_loop(spec, Some((name, declared, ty, *line)))?,
-                        false,
-                    ));
-                }
                 let init = match body.as_slice() {
                     [Statement {
                         kind: Stmt::Fields(fields),
@@ -852,7 +847,9 @@ impl<'a> Lower<'a> {
                 let (no, b) = self.nested(no)?;
                 return Ok((Action::If(test, yes, no), a && b));
             }
-            Stmt::While(spec) => self.while_loop(spec, None)?,
+            Stmt::While(spec) => {
+                Action::While(self.while_loop(spec, None, |this, body| Ok(this.nested(body)?.0))?)
+            }
             Stmt::Break(None) => Action::Break(None),
             Stmt::Break(Some(e)) => {
                 let ty = self.break_type.clone().ok_or("loop.break_value")?;
@@ -875,17 +872,18 @@ impl<'a> Lower<'a> {
         Ok((action, false))
     }
 
-    fn while_loop(
+    fn while_loop<T>(
         &mut self,
         spec: &super::While,
-        binding: Option<(&str, &str, Type, usize)>,
-    ) -> Result<Action> {
+        break_type: Option<Type>,
+        otherwise: impl FnOnce(&mut Self, &Block) -> Result<T>,
+    ) -> Result<Box<Loop<T>>> {
         let limit = spec
             .limit
             .as_ref()
             .map(|e| self.expr_as(e, &Type::Int))
             .transpose()?;
-        let mut test = self.expr(&spec.test)?;
+        let test = self.expr(&spec.test)?;
         self.scopes.push(BTreeMap::new());
         let pattern = spec
             .pattern
@@ -895,37 +893,17 @@ impl<'a> Lower<'a> {
         if pattern.is_none() && test.ty != Type::Bool {
             return Err("type.expected_bool".into());
         }
-        let outer = std::mem::replace(
-            &mut self.break_type,
-            binding.as_ref().map(|(_, _, ty, _)| ty.clone()),
-        );
+        let outer = std::mem::replace(&mut self.break_type, break_type);
         let (body, _) = self.block(&spec.body)?;
         self.break_type = outer;
         self.scopes.pop();
-        let (destination, otherwise) = if let Some((name, declared, ty, line)) = binding {
-            // The instruction belongs to the binding. Keep the loop's own
-            // source location for its header, limit and repeated tests.
-            test.line = Some(line);
-            let init = self.initializer(&spec.otherwise, ty.clone(), false)?;
-            let slot = self.bind(name, ty, Some(declared), false)?;
-            (
-                Some(slot),
-                vec![Instruction {
-                    line: spec.otherwise[0].line,
-                    kind: Action::Store(slot, init),
-                }],
-            )
-        } else {
-            (None, self.nested(&spec.otherwise)?.0)
-        };
-        Ok(Action::While(Box::new(Loop {
+        Ok(Box::new(Loop {
             pattern,
             test,
             limit,
             body,
-            otherwise,
-            destination,
-        })))
+            otherwise: otherwise(self, &spec.otherwise)?,
+        }))
     }
 
     fn for_loop(&mut self, names: &[String], sources: &[Expr], body: &Block) -> Result<Action> {
@@ -936,22 +914,22 @@ impl<'a> Lower<'a> {
     }
 
     fn initializer(&mut self, body: &Block, ty: Type, collecting: bool) -> Result<TypedExpr> {
-        if collecting
-            && matches!(
-                body.last().map(|row| &row.kind),
-                None | Some(
-                    Stmt::Assign(..)
-                        | Stmt::Let { .. }
-                        | Stmt::BindBlock(..)
-                        | Stmt::Return(..)
-                        | Stmt::Continue
-                        | Stmt::Break(None)
-                )
-            )
-        {
+        let statements = match body.last().map(|row| &row.kind) {
+            Some(Stmt::Return(..) | Stmt::Continue | Stmt::Break(_)) => true,
+            None
+            | Some(
+                Stmt::Assign(..)
+                | Stmt::Let { .. }
+                | Stmt::BindBlock(..)
+                | Stmt::Edit(..)
+                | Stmt::Each(..),
+            ) => collecting || ty == Type::Unit,
+            _ => false,
+        };
+        if statements {
             return Ok(TypedExpr {
                 ty,
-                kind: Node::SkipItem(self.nested(body)?.0),
+                kind: Node::Statements(self.nested(body)?.0),
                 line: None,
             });
         }
@@ -981,6 +959,16 @@ impl<'a> Lower<'a> {
     fn init_value(&mut self, stmt: &Stmt, ty: Type, collecting: bool) -> Result<TypedExpr> {
         match stmt {
             Stmt::Expr(e) => self.expr_as(e, &ty),
+            Stmt::While(spec) => {
+                let loop_plan = self.while_loop(spec, Some(ty.clone()), |this, body| {
+                    this.initializer(body, ty.clone(), collecting)
+                })?;
+                Ok(TypedExpr {
+                    ty,
+                    kind: Node::While(loop_plan),
+                    line: None,
+                })
+            }
             Stmt::For(names, sources, body) => {
                 let (slots, sources) = self.iteration(names, sources)?;
                 let item = ty.element()?;
@@ -992,6 +980,9 @@ impl<'a> Lower<'a> {
                     line: None,
                 })
             }
+            Stmt::If(_, _, no) if no.is_empty() && !collecting && ty != Type::Unit => Err(format!(
+                "typed.initializer (add an else branch that yields {ty} or exits)"
+            )),
             Stmt::If(test, yes, no) => TypedExpr::conditional(
                 self.expr(test)?,
                 self.initializer(yes, ty.clone(), collecting)?,
