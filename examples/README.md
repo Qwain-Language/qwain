@@ -1,6 +1,6 @@
 # Qwain examples
 
-Start in the root of the preview.7 archive or the repository with `qwain` on your PATH.
+Start in the root of the preview.8 archive or the repository with `qwain` on your PATH.
 
 | Program | Try changing one rule |
 | --- | --- |
