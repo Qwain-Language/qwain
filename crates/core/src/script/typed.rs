@@ -61,7 +61,8 @@ pub enum Action {
     WriteCell(usize, TypedExpr, TypedExpr, TypedExpr),
     Edit(usize, TypedExpr, usize, Vec<Instruction>, Vec<Instruction>),
     Guard(Vec<usize>, Option<usize>, TypedExpr, Recovery),
-    Unpack(Vec<usize>, TypedExpr),
+    /// Binding slots and the optional index of a list rest pattern.
+    Unpack(Vec<usize>, Option<usize>, TypedExpr),
     Return(TypedExpr),
     Update(TypedExpr, Vec<(String, TypedExpr)>),
     Eval(TypedExpr),
@@ -711,20 +712,30 @@ impl<'a> Lower<'a> {
                 } else {
                     self.expr(value)?
                 };
-                if names.len() > 1 {
-                    if ty.is_some() {
+                let rest = names.iter().position(|p| matches!(p, Pattern::Rest(_)));
+                if names.len() > 1 || rest.is_some() {
+                    if ty.is_some() && names.len() > 1 {
                         return Err("typed.unpack_annotation".into());
                     }
-                    let types = match &init.ty {
-                        Type::Tuple(fields) if fields.len() == names.len() => fields.clone(),
-                        Type::Tuple(_) => return Err("pattern.arity".into()),
-                        t => vec![t.element()?; names.len()],
+                    let slots = match &init.ty {
+                        Type::Tuple(fields) if rest.is_none() => {
+                            if fields.len() != names.len() {
+                                return Err("pattern.arity".into());
+                            }
+                            let mut slots = Vec::with_capacity(names.len());
+                            for (pattern, ty) in names.iter().zip(fields) {
+                                slots.push(self.bind(
+                                    binding(pattern)?,
+                                    ty.clone(),
+                                    None,
+                                    *mutable,
+                                )?);
+                            }
+                            slots
+                        }
+                        list => self.pattern_slots(names, list, true, ty.as_deref(), *mutable)?,
                     };
-                    let mut slots = Vec::with_capacity(names.len());
-                    for (pattern, item) in names.iter().zip(types) {
-                        slots.push(self.bind(binding(pattern)?, item, None, *mutable)?);
-                    }
-                    return Ok((Action::Unpack(slots, init), false));
+                    return Ok((Action::Unpack(slots, rest, init), false));
                 }
                 let name = binding(names.first().ok_or("typed.binding")?)?;
                 let slot = self.bind(name, init.ty.clone(), ty.as_deref(), *mutable)?;

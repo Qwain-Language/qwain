@@ -390,11 +390,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     }
                     return Ok(Some(Exit::Return(value)));
                 }
-                Action::Unpack(slots, source) => {
+                Action::Unpack(slots, rest, source) => {
                     let value = self.eval(source)?;
                     let items = self
                         .budget
-                        .separate(slots.len(), None, value)?
+                        .separate(slots.len(), *rest, value)?
                         .ok_or("pattern.arity")?;
                     self.bind(slots, items)?;
                 }

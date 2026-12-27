@@ -278,11 +278,24 @@ impl Lower<'_> {
             Fallback::Return(Some(e)) => Recovery::Return(self.expr_as(e, &self.result.clone())?),
             Fallback::Value(e) => Recovery::Value(self.expr_as(e, ty)?),
         };
-        let mut slots = vec![];
+        let slots = self.pattern_slots(names, ty, unpack, declared, mutable)?;
+        Ok(Action::Guard(slots, rest, init, recovery))
+    }
+
+    pub(super) fn pattern_slots(
+        &mut self,
+        names: &[Pattern],
+        ty: &Type,
+        unpack: bool,
+        declared: Option<&str>,
+        mutable: bool,
+    ) -> Result<Vec<usize>> {
+        let element = if unpack { ty.element()? } else { ty.clone() };
+        let mut slots = Vec::with_capacity(names.len());
         for p in names {
             let (name, item) = match p {
                 Pattern::Rest(n) => (n.as_str(), ty.clone()),
-                _ => (binding(p)?, if unpack { ty.element()? } else { ty.clone() }),
+                _ => (binding(p)?, element.clone()),
             };
             if let Some(annotation) = declared {
                 if self.annotation(annotation)? != item {
@@ -291,6 +304,6 @@ impl Lower<'_> {
             }
             slots.push(self.bind(name, item, declared, mutable)?);
         }
-        Ok(Action::Guard(slots, rest, init, recovery))
+        Ok(slots)
     }
 }

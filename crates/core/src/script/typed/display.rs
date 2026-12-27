@@ -244,9 +244,16 @@ fn pattern<T>(arm: &super::Arm<T>, out: &mut Formatter<'_>) -> fmt::Result {
 }
 
 fn slots(ids: &[usize], out: &mut Formatter<'_>) -> fmt::Result {
+    pattern_slots(ids, None, out)
+}
+
+fn pattern_slots(ids: &[usize], rest: Option<usize>, out: &mut Formatter<'_>) -> fmt::Result {
     for (i, id) in ids.iter().enumerate() {
         if i != 0 {
             out.write_str(", ")?;
+        }
+        if rest == Some(i) {
+            out.write_str("..")?;
         }
         write!(out, "%{id}")?;
     }
@@ -279,15 +286,7 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
                 }
             }
             Action::Guard(ids, rest, v, recovery) => {
-                for (i, id) in ids.iter().enumerate() {
-                    if i > 0 {
-                        out.write_str(", ")?;
-                    }
-                    if *rest == Some(i) {
-                        out.write_str("..")?;
-                    }
-                    write!(out, "%{id}")?;
-                }
+                pattern_slots(ids, *rest, out)?;
                 write!(out, " = {v} else ")?;
                 match recovery {
                     Recovery::Return(v) => writeln!(out, "return {v}")?,
@@ -301,8 +300,8 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
                     writeln!(out, "        {:depth$}{name}: {value}", "")?;
                 }
             }
-            Action::Unpack(ids, value) => {
-                slots(ids, out)?;
+            Action::Unpack(ids, rest, value) => {
+                pattern_slots(ids, *rest, out)?;
                 writeln!(out, " = unpack {value}")?;
             }
             Action::Break(Some(value)) => writeln!(out, "break {value}")?,

@@ -117,6 +117,43 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn rest_patterns_work_with_or_without_a_fallback_and_keep_the_original_snapshot() {
+    let src = r#"import std.stats.count
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let scores = [2, 3, 5, 7]
+    var low, ..middle, high = scores
+    middle[0] = 9
+    let ..all = scores
+    let ..front, last = scores
+    let first, .._ = scores
+    let a, ..empty, b = [1, 2]
+    let .._, tail = scores
+    let original = all[1]
+    let updated = middle[0]
+    let n = 10 * count(front) + count(empty)
+    return runtime.out.write("{low} {high} {original} {updated} {last} {first} {tail} {n}")"#;
+    let expected = "2 7 3 9 7 2 7 30";
+    run(src, expected);
+    run(
+        &src.replace("high = scores", "high = scores else return Err(\"short\")"),
+        expected,
+    );
+    let display = Script::parse(src)
+        .unwrap()
+        .typed_entry()
+        .unwrap()
+        .to_string();
+    assert!(
+        display
+            .lines()
+            .any(|s| s.contains("..%") && s.contains(" = unpack ")),
+        "{display}"
+    );
+    let short = src.replace("high = scores", "high = [7]");
+    assert_eq!(measured(&short).0.unwrap_err(), "4 pattern.arity");
+}
+
+#[test]
 fn each_resolves_the_generic_result_before_processing_any_rows() {
     let source = r#"import std.stats.count
 type Outcome = Result[int, str]

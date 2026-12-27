@@ -284,7 +284,7 @@ impl Collector<'_> {
                     },
                     Action::Store(_, value)
                     | Action::Guard(_, _, value, _)
-                    | Action::Unpack(_, value),
+                    | Action::Unpack(_, _, value),
                 ) => {
                     if let Some((_, rhs)) = block::assignment(text) {
                         let raw = block::cut(rhs, " else ").map_or(rhs, |(s, _)| s);
