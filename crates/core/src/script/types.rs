@@ -3,7 +3,7 @@ use super::*;
 use block::split;
 use std::collections::BTreeSet;
 
-fn bounds(text: &str) -> Result<(i64, i128)> {
+pub(super) fn bounds(text: &str) -> Result<(i64, i128)> {
     let (a, b) = text.split_once("..").ok_or("syntax.range")?;
     let start = a.trim().parse::<i64>().map_err(|_| "syntax.range")?;
     let b = b.trim();

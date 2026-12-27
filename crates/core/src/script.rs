@@ -14,6 +14,7 @@ mod eval;
 mod execute;
 mod expr;
 mod fold;
+mod json;
 mod list;
 pub use list::Items;
 mod modules;
@@ -298,6 +299,8 @@ pub struct Script {
     generic_result_sites: std::collections::BTreeSet<usize>,
     // Keyed by the declaration in this module, never by the local's spelling.
     inferred_dicts: BTreeMap<usize, String>,
+    // Checked once per module, shared by every row and both interpreters.
+    json: json::Schemas,
 }
 
 /// Script examples compare both the return value and the entire receiver.
@@ -505,7 +508,10 @@ fn finish_main(result: Value, output: String) -> Result<String> {
     match result {
         Value::Unit => Ok(output),
         Value::Variant(tag, fields) if tag == "Ok" && fields == [Value::Unit] => Ok(output),
-        Value::Variant(tag, fields) if tag == "Err" => Err(format!("main.error {fields:?}")),
+        Value::Variant(tag, fields) if tag == "Err" => match fields.as_slice() {
+            [Value::Str(reason)] => Err(format!("main.error {}", reason.escape_debug())),
+            _ => Err(format!("main.error {fields:?}")),
+        },
         _ => Err("type.main_result".into()),
     }
 }

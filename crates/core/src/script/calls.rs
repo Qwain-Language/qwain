@@ -73,14 +73,17 @@ impl<'a> Vm<'a> {
             ("runtime.args", []) => Ok(Value::List(
                 self.args.iter().cloned().map(Value::Str).collect(),
             )),
-            ("runtime.files.read_lines", [(None, Value::Str(path))]) if permits("files.read") => {
+            (
+                "runtime.files.read_lines" | "runtime.files.read_text",
+                [(None, Value::Str(path))],
+            ) if permits("files.read") => {
                 let input = match self.host.as_mut().ok_or("effect.files.read")?.open(path) {
                     Ok(input) => input,
                     Err(message) => return Ok(stream::io_error(&message)),
                 };
                 // Check the byte cap before decoding. The lookahead byte can be
                 // the first byte of a valid multibyte character.
-                const INPUT_BYTES: usize = 1 << 20;
+                const INPUT_BYTES: usize = eval::MAX_TEXT;
                 let mut bytes = Vec::new();
                 if let Err(e) = input.take((INPUT_BYTES + 1) as u64).read_to_end(&mut bytes) {
                     return Ok(stream::io_error(&e.to_string()));
@@ -88,10 +91,10 @@ impl<'a> Vm<'a> {
                 if bytes.len() > INPUT_BYTES {
                     return Err("limit.input".into());
                 }
-                let text = match std::str::from_utf8(&bytes) {
+                let text = match String::from_utf8(bytes) {
                     Ok(text) => text,
                     Err(e) => {
-                        let number = bytes[..e.valid_up_to()]
+                        let number = e.as_bytes()[..e.utf8_error().valid_up_to()]
                             .iter()
                             .filter(|&&b| b == b'\n')
                             .count()
@@ -99,7 +102,10 @@ impl<'a> Vm<'a> {
                         return Ok(stream::io_error(&format!("line {number} io.invalid_utf8")));
                     }
                 };
-                if text.lines().count() > 65_536 {
+                if name == "runtime.files.read_text" {
+                    return Ok(eval::success(Value::Str(text)));
+                }
+                if text.lines().count() > eval::MAX_ITEMS {
                     return Err("limit.input".into());
                 }
                 let rows = text.lines().map(|s| Value::Str(s.into())).collect();

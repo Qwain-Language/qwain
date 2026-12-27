@@ -117,7 +117,7 @@ test('list edits and runtime files have distinct tokens without a CLI', () => {
   for (const effect of ['files.read', 'files.create', 'console.write']) {
     expectToken(header, effect, 'support.constant.effect');
   }
-  for (const method of ['fold_lines', 'read_lines', 'create']) {
+  for (const method of ['fold_lines', 'read_lines', 'read_text', 'create']) {
     expectToken('runtime.files.' + method + '(', method, 'support.function');
     expectToken('store.files.' + method + '(', method, 'entity.name.function.call');
   }

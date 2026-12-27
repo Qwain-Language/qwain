@@ -21,11 +21,13 @@ pub(super) type GuardSites = BTreeMap<usize, EachMode>;
 pub(super) fn check(script: &mut Script) -> Result<()> {
     let generic_guards = RefCell::new(BTreeMap::new());
     let dict_types = RefCell::new(BTreeMap::new());
+    let json = RefCell::new(json::Schemas::default());
     let mut pending = Vec::new();
     let empty = Scope {
         script,
         generic_guards: &generic_guards,
         dictionaries: Dictionaries::new(&dict_types),
+        json: &json,
         function: None,
         loop_value: None,
         locals: BTreeMap::new(),
@@ -72,6 +74,7 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
     // Guard discovery also lowers the body. Give it the same dictionary
     // types as the ordinary interpreter and the executable typed plan.
     script.inferred_dicts = dictionaries::finish(dict_types.into_inner());
+    script.json = json.into_inner();
     for (f, mut guards) in pending {
         typed::check_body(script, &f, &mut guards)?;
         for (line, mode) in guards {
@@ -92,6 +95,7 @@ struct Scope<'a> {
     script: &'a Script,
     generic_guards: &'a RefCell<GuardSites>,
     dictionaries: Dictionaries<'a>,
+    json: &'a RefCell<json::Schemas>,
     // Only the function body can access runtime, never defaults, examples or contracts.
     function: Option<&'a Function>,
     loop_value: Option<bool>,
@@ -484,6 +488,11 @@ impl Scope<'_> {
     }
 
     fn method(&self, base: &Expr, method: &str, args: &[Arg]) -> Result<()> {
+        if let Some(name) = base.json_receiver(method, |n| self.locals.contains_key(n)) {
+            positional(args, 1)?;
+            self.expected(args[0].value(), "str")?;
+            return self.json.borrow_mut().register(self.script, name);
+        }
         if let Expr::Field(root, service) = base {
             if matches!(&**root, Expr::Name(n) if n=="runtime") && service != "args" {
                 if service == "files" && method == "create" {
@@ -491,7 +500,7 @@ impl Scope<'_> {
                     return positional(args, 2);
                 }
                 self.effect(match (service.as_str(), method) {
-                    ("files", "read_lines") => "files.read",
+                    ("files", "read_lines" | "read_text") => "files.read",
                     ("out", "write") => "console.write",
                     _ => return Err(format!("name.unknown_method {service}.{method}")),
                 })?;

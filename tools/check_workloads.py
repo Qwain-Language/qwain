@@ -267,6 +267,38 @@ def check_profile(budget):
                 raise SystemExit(f"Incorrect charges at {row}")
 
 
+def json_orders(binary, folder):
+    # The stream is larger than read_text's 1 MiB cap. Never print a
+    # partial total or the input value when the very last record is bad.
+    program = Path(__file__).resolve().parents[1] / "examples/orders/pick.qw"
+    row = b'{"id":"A","paid":true,"items":[{"sku":"tea","qty":2}]}\n'
+    path = folder / "orders.jsonl"
+    count = 20_000
+    path.write_bytes(row * count)
+    if path.stat().st_size <= 1 << 20:
+        raise SystemExit("Order stream must exceed the document size limit")
+    reports = []
+    for typed in (False, True):
+        result = run(binary, folder, program, typed, "--budget", path.name, "lines",
+                     expected=f"Pick {2 * count} units\n".encode())
+        report = json.loads(result.stderr)
+        if report["rows"] != count or report["row_bytes"] <= 0:
+            raise SystemExit("Incorrect JSON Lines accounting")
+        reports.append(report)
+    if reports[0] != reports[1]:
+        raise SystemExit("Interpreters disagree on JSON Lines budgets")
+    with path.open("ab") as out:
+        out.write(row.replace(b'"qty":2', b'"qty":"private-value"'))
+    for flags in ([], ["--typed"]):
+        bad = subprocess.run([binary, "run", program, *flags, path.name, "lines"],
+                             cwd=folder, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        expected = f"line {count + 1} json.type $.items[0].qty at ".encode()
+        if (bad.returncode != 1 or bad.stdout or expected not in bad.stderr
+                or b"private-value" in bad.stderr):
+            raise SystemExit("Unexpected final JSON Lines error")
+    print(f"Both interpreters processed {count} orders and located the next invalid quantity.")
+
+
 def orders(binary, folder):
     # Keep program output, budget accounting and line attribution connected.
     # The repeated call to std.stats.sum must point back to the user's loop.
@@ -514,6 +546,7 @@ def verify_workloads(binary):
         dictionaries(binary, Path(tmp))
         indices(binary, Path(tmp))
         orders(binary, Path(tmp))
+        json_orders(binary, Path(tmp))
         cumulative_budget(binary, Path(tmp))
         text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))

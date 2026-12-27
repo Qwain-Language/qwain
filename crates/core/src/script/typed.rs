@@ -150,6 +150,7 @@ pub enum Node {
     Variant(String, Vec<(usize, TypedExpr)>),
     Wrap(bool, Box<TypedExpr>),
     Split(Box<TypedExpr>, Box<TypedExpr>),
+    FromJson(String, Box<TypedExpr>),
     ParseInt(Box<TypedExpr>),
     IntSum(Vec<CastTerm>),
     Get(Box<TypedExpr>, Box<TypedExpr>),
@@ -1165,7 +1166,20 @@ impl<'a> Lower<'a> {
                         self.method(list, method, args)?
                     }
                 }
-                (Expr::Field(base, method), args) => self.method(base, method, args)?,
+                (Expr::Field(base, method), args) => {
+                    if let Some(name) = base.json_receiver(method, |n| self.resolve(n).is_ok()) {
+                        let [Arg::Pos(raw)] = args else {
+                            return Err("call.arity".into());
+                        };
+                        let output = Type::declared(self.script, name)?;
+                        (
+                            Type::Result(Box::new(output), Box::new(Str)),
+                            Node::FromJson(name.into(), self.checked(raw, Str)?),
+                        )
+                    } else {
+                        self.method(base, method, args)?
+                    }
+                }
                 _ => return Err("typed.call".into()),
             },
             Expr::Index(list, index) => {

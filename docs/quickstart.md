@@ -163,6 +163,10 @@ agg total(value: int) -> int:
 
 From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module.
 
+## Read JSON
+
+The [picking list](json.md) checks an array of orders against the record types in the program. Try the same rules on a file with one order per line. When a quantity is out of range, Qwain reports the line, the item index and the field.
+
 ## Read one line at a time
 
 The [payments example](../examples/stream.qw) reads [three amounts](../examples/amounts.txt). Run it from the root of either archive or the repository. Choose a directory name that doesn't exist yet.
@@ -262,7 +266,7 @@ For a program with explicit imports, put `--typed` first if you use it, then any
 | `bytes`, `charges` | Total bytes and count of paid, nonzero charges. A refused operation can leave earlier charges on the same line. |
 | `operations` | Byte counts by operation. Their sum equals `bytes`. Zero entries are omitted. |
 
-`read` and `return` cover snapshots. `iterate` reserves loop bindings, `materialize` charges a full numeric list or matrix and `detach` covers copies made by a write. `carry` and `input` belong to the line that called `fold_lines`, in the row budget. `value` covers other evaluated values. The [first unpaid charge](#find-the-operation-that-ran-out-of-budget) stays separate.
+`read` and `return` cover snapshots. `iterate` reserves loop bindings, `materialize` charges a full numeric list, a matrix or work done by the JSON decoder, and `detach` covers copies made by a write. `carry` and `input` belong to the line that called `fold_lines`, in the row budget. `value` covers other evaluated values. The [first unpaid charge](#find-the-operation-that-ran-out-of-budget) stays separate.
 
 Rust hosts can return `Some(&mut self.profile)` from `FileHost::memory_profile`. Qwain fills the `MemoryProfile` before calling `report_run`. Use `Script::profile_modules()` to look up module numbers.
 

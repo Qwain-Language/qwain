@@ -850,6 +850,15 @@ impl Vm<'_> {
         let Expr::Field(base, method) = callee else {
             return Err("type.callee".into());
         };
+        if let Some(name) = base.json_receiver(method, |n| env.vars.contains_key(n)) {
+            let [Arg::Pos(raw)] = args else {
+                return Err("call.arity".into());
+            };
+            let raw = self.eval(raw, env)?;
+            let result = self.decode_json(name, raw)?;
+            self.charge(&result)?;
+            return Ok(result);
+        }
         if let Expr::Field(root, service) = &**base {
             if matches!(&**root, Expr::Name(name) if name == "runtime") && service != "args" {
                 let result = if service == "files" && method == "fold_lines" {

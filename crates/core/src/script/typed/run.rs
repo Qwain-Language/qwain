@@ -1105,6 +1105,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 ))
             }
             Node::Variant(name, args) => self.construct(name, args, true, None),
+            Node::FromJson(name, raw) => {
+                let raw = self.eval(raw)?;
+                self.budget.decode_json(name, raw)
+            }
             Node::Split(text, sep) => {
                 eval::split_text(vec![(None, self.eval(text)?), (None, self.eval(sep)?)])
             }
