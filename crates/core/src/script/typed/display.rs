@@ -71,6 +71,9 @@ impl Display for TypedExpr {
                 }
                 out.write_str(")")
             }
+            FoldLines(path, seed, step) => {
+                write!(out, "runtime.files.fold_lines({path}, {seed}, {step})")
+            }
             Push(slot, arg) => write!(out, "%{slot}.push!({arg})"),
             Tuple(xs) | Text(xs) | Runtime(_, xs) | ListMethod(_, _, xs) => {
                 match &self.kind {
@@ -174,6 +177,7 @@ impl Display for TypedExpr {
                 out.write_str("]")
             }
             Sort(xs) => write!(out, "sort({xs})"),
+            LocalIndex(slot, i) => write!(out, "%{slot}[{i}]"),
             Index(xs, i) => write!(out, "{xs}[{i}]"),
             Negate(x) => write!(out, "(-{x})"),
             Not(x) => write!(out, "(not {x})"),

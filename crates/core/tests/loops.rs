@@ -151,6 +151,39 @@ fn public_entry_points_check_untrusted_records_and_one_type_per_call() {
 }
 
 #[test]
+fn computed_list_keys_cost_the_same_list_reads_as_named_keys() {
+    let xs = List((0..1000).map(Int).collect());
+    for read in [
+        "total = total + xs[i + 1]",
+        "let j = i + 1\n\t\t\ttotal = total + xs[j]",
+        "total = total + xs[next(i)]",
+        "total = total + xs[(i * 2 + 2) // 2]",
+    ] {
+        let source = format!("fn next(i: int) -> int:\n\treturn i + 1\n\n\
+            fn sum(xs: List[int]) -> int:\n\tvar total = 0\n\tfor k in 0..10:\n\t\tfor i in 0..999:\n\t\t\t{read}\n\treturn total");
+        same(&source, "sum", vec![xs.clone()], Int(4_995_000));
+    }
+}
+
+#[test]
+fn an_index_that_mutates_the_list_runs_once_after_the_snapshot() {
+    let source = "fn first(ignored: Unit) -> int:
+    return 0
+
+fn read() -> int:
+    var xs = [3, 5]
+    let before = xs[first(xs.insert!(0, 7))]
+    return before * 100 + xs[0] * 10 + xs[1]";
+    same(source, "read", vec![], Int(373));
+    both_reject(
+        "fn read(xs: List[int]) -> int:\n\treturn xs[0 + 1]",
+        "read",
+        vec![List(vec![Int(2)])],
+        "bounds.index",
+    );
+}
+
+#[test]
 fn zero_and_last_tick_do_not_read_past_the_end() {
     let src = "fn read(xs: List[int], ticks: int) -> int:
 \tvar i = 0

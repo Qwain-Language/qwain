@@ -18,6 +18,7 @@ mod parse;
 mod predicate;
 pub mod project;
 mod question;
+mod stream;
 mod targets;
 pub mod typed;
 mod types;
@@ -182,7 +183,7 @@ struct Env {
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
-type Reader<'a> = dyn FnMut(&str) -> Result<String> + 'a;
+pub use stream::FileHost;
 
 struct Vm<'a> {
     program: &'a Script,
@@ -193,7 +194,8 @@ struct Vm<'a> {
     line: usize,
     args: &'a [String],
     output: String,
-    host: Option<&'a mut Reader<'a>>,
+    host: Option<&'a mut dyn FileHost>,
+    streams: stream::Budget,
     in_main: bool,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,
@@ -414,10 +416,14 @@ impl Script {
     pub fn run(
         &self,
         args: &[String],
-        mut reader: impl FnMut(&str) -> Result<String> + Send,
+        reader: impl FnMut(&str) -> Result<String> + Send,
     ) -> Result<String> {
+        self.run_with_host(args, reader)
+    }
+
+    pub fn run_with_host(&self, args: &[String], mut host: impl FileHost + Send) -> Result<String> {
         with_stack(move || {
-            let mut vm = Vm::new(self, args, Some(&mut reader));
+            let mut vm = Vm::new(self, args, Some(&mut host));
             let result = vm
                 .call("main", vec![], None)
                 .map_err(|e| format!("{} {e}", vm.location(self)))?;

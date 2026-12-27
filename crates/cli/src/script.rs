@@ -1,8 +1,9 @@
 //! Host for the script interpreter. Paths from a program are never used
 //! directly to open files. Only an argument supplied by the user can be read.
 use super::manifest;
-use qwain_core::script::{Script, MAX_MODULE_FILES};
-use std::io::{Read, Write};
+use qwain_core::script::{FileHost, Script, MAX_MODULE_FILES};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -163,45 +164,51 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
         typed = true;
         options = &options[1..];
     }
-    let (permit, args) = match options {
-        [flag, path, rest @ ..] if flag == "--allow-read" => {
-            let args = match rest {
-                [separator, args @ ..] if separator == "--" => args,
-                _ => rest,
-            };
-            (Some(path), args)
+    let mut host = Files::default();
+    while let [flag, rest @ ..] = options {
+        match flag.as_str() {
+            "--" => {
+                options = rest;
+                break;
+            }
+            "--allow-read" => {
+                let [path, tail @ ..] = rest else {
+                    return Err(super::USAGE.into());
+                };
+                host.permits.push(path);
+                options = tail;
+            }
+            "--out" => {
+                let [path, tail @ ..] = rest else {
+                    return Err(super::USAGE.into());
+                };
+                if host.out.is_some() {
+                    return Err(super::USAGE.into());
+                }
+                let dir = Path::new(path);
+                if dir.try_exists()? {
+                    return Err("output.exists".into());
+                }
+                host.out = Some(dir);
+                options = tail;
+            }
+            _ => {
+                if host.permits.is_empty() && host.out.is_none() {
+                    if flag.starts_with("--") {
+                        return Err(super::USAGE.into());
+                    }
+                    if !use_manifest {
+                        host.permits.push(flag);
+                    }
+                }
+                break;
+            }
         }
-        [flag] if flag == "--allow-read" => return Err(super::USAGE.into()),
-        [flag, rest @ ..] if flag == "--" => (None, rest),
-        [flag, ..] if flag.starts_with("--") => return Err(super::USAGE.into()),
-        _ if use_manifest => (None, options),
-        _ => (options.first(), options),
-    };
-    let reader = |requested: &str| {
-        let path = permit
-            .filter(|p| p.as_str() == requested)
-            .ok_or("effect.read_denied")?;
-        let mut data = String::new();
-        if !std::fs::metadata(path)
-            .map_err(|e| e.to_string())?
-            .is_file()
-        {
-            return Err("io.not_file".into());
-        }
-        let input = std::fs::File::open(path).map_err(|e| e.to_string())?;
-        if !input.metadata().map_err(|e| e.to_string())?.is_file() {
-            return Err("io.not_file".into());
-        }
-        input
-            .take(1_048_577)
-            .read_to_string(&mut data)
-            .map_err(|e| e.to_string())?;
-        Ok(data)
-    };
+    }
     let result = if typed {
-        program.run_typed(args, reader)
+        program.run_typed_with_host(options, host)
     } else {
-        program.run(args, reader)
+        program.run_with_host(options, host)
     };
     match result {
         Ok(out) => {
@@ -214,4 +221,71 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
         }
         Err(e) => Err(format!("{file}:{e}").into()),
     }
+}
+
+#[derive(Default)]
+struct Files<'a> {
+    permits: Vec<&'a String>,
+    out: Option<&'a Path>,
+    created: bool,
+}
+
+impl FileHost for Files<'_> {
+    fn open(&mut self, requested: &str) -> std::result::Result<Box<dyn BufRead>, String> {
+        let path = self
+            .permits
+            .iter()
+            .find(|p| p.as_str() == requested)
+            .ok_or("effect.read_denied")?;
+        if !fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
+            return Err("io.not_file".into());
+        }
+        let input = File::open(path).map_err(|e| e.to_string())?;
+        if !input.metadata().map_err(|e| e.to_string())?.is_file() {
+            return Err("io.not_file".into());
+        }
+        Ok(Box::new(BufReader::new(input)))
+    }
+
+    fn create(&mut self, name: &str, text: &str) -> std::result::Result<(), String> {
+        let dir = self.out.ok_or("effect.create_denied")?;
+        if !output_name(name) {
+            return Err("output.name".into());
+        }
+        if !self.created {
+            fs::create_dir(dir).map_err(|e| e.to_string())?;
+            self.created = true;
+        }
+        let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+        if !meta.is_dir() || meta.is_symlink() {
+            return Err("output.directory".into());
+        }
+        // Only publish complete files. A second request cannot replace a
+        // checkpoint, even if a different process created it first.
+        let temp = dir.join(".qwain-partial");
+        let mut f = File::create_new(&temp).map_err(|e| e.to_string())?;
+        let result = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+        drop(f);
+        let result = result.and_then(|_| fs::hard_link(&temp, dir.join(name)));
+        let cleaned = fs::remove_file(temp);
+        result.and(cleaned).map_err(|e| e.to_string())
+    }
+}
+
+fn output_name(name: &str) -> bool {
+    if name.len() > 128
+        || !name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || name.ends_with('.')
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        && !matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+        )
 }

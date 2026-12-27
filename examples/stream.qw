@@ -1,0 +1,12 @@
+## Add each payment as it arrives. A bad row stops the calculation.
+fn add(total: int, line: str) -> Result[int, IoError]:
+	examples:
+		(40, "2") => Ok(42)
+		(40, "two") => Err("Expected an integer")
+	let amount = line -> int else return Err("Expected an integer")
+	return Ok(total + amount)
+
+fn main() -> Result[Unit, IoError] uses [files.read, files.create, console.write]:
+	let total = runtime.files.fold_lines("examples/amounts.txt", 0, add) else return
+	let saved = runtime.files.create("sum.txt", "{total}\n") else return
+	return runtime.out.write("{total}\n")

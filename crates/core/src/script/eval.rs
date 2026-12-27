@@ -266,9 +266,8 @@ pub(super) fn split_text(args: Args) -> Result<Value> {
     Ok(success(Value::List(fields)))
 }
 
-// A method in the argument can change the receiver before the outer call
-// commits. Keep snapshot semantics for those expressions. Ordinary function
-// calls have their own locals and receive arguments by value.
+// A method in an argument or index can change the receiver. Keep a snapshot
+// in that case. Ordinary calls receive arguments by value in their own frame.
 pub(super) fn stable_argument(expr: &Expr) -> bool {
     use Expr::*;
     match expr {
@@ -505,12 +504,10 @@ impl Vm<'_> {
                     .ok_or_else(|| format!("name.unknown_field {field}"))
             }
             Index(base, key) => {
-                // A simple key cannot modify the list. Only materialize the
-                // selected value. A call in the key still needs a snapshot.
+                // Read the local first, then evaluate the key exactly once.
+                // When the key cannot mutate the list, only copy the result.
                 if let Some(name) = local_name(base) {
-                    if matches!(env.vars.get(name), Some(Value::List(_)))
-                        && (matches!(**key, Int(_)) || local_name(key).is_some())
-                    {
+                    if matches!(env.vars.get(name), Some(Value::List(_))) && stable_argument(key) {
                         self.expression_step()?;
                         self.trace_local(env, name);
                         let key = self.eval(key, env)?;
@@ -686,6 +683,16 @@ impl Vm<'_> {
         };
         if let Expr::Field(root, service) = &**base {
             if matches!(&**root, Expr::Name(name) if name == "runtime") && service != "args" {
+                if service == "files" && method == "fold_lines" {
+                    let [Arg::Pos(path), Arg::Pos(seed), Arg::Pos(Expr::Name(step))] = args else {
+                        return Err("stream.reducer".into());
+                    };
+                    let path = self.eval(path, env)?;
+                    let seed = self.eval(seed, env)?;
+                    return self.fold_lines(path, seed, step, |vm, state, line| {
+                        vm.call(step, vec![(None, state), (None, line)], None)
+                    });
+                }
                 let args = self.arguments(args, None, env)?;
                 return self.runtime(&format!("runtime.{service}.{method}"), args);
             }

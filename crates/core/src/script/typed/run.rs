@@ -18,11 +18,19 @@ impl Script {
     pub fn run_typed(
         &self,
         args: &[String],
-        mut reader: impl FnMut(&str) -> Result<String> + Send,
+        reader: impl FnMut(&str) -> Result<String> + Send,
+    ) -> Result<String> {
+        self.run_typed_with_host(args, reader)
+    }
+
+    pub fn run_typed_with_host(
+        &self,
+        args: &[String],
+        mut host: impl crate::script::FileHost + Send,
     ) -> Result<String> {
         with_stack(move || {
             let plan = super::link::compile(self, "main")?;
-            let mut vm = Vm::new(self, args, Some(&mut reader));
+            let mut vm = Vm::new(self, args, Some(&mut host));
             vm.in_main = true;
             let value = plan
                 .execute(vec![], &mut vm, None)
@@ -606,6 +614,15 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 .map(|item| self.eval(item))
                 .collect::<Result<Vec<_>>>()
                 .map(Value::Tuple),
+            Node::FoldLines(path, seed, step) => {
+                let target = self.target(step)?;
+                let path = self.eval(path)?;
+                let seed = self.eval(seed)?;
+                let graph = self.graph;
+                self.budget.fold_lines(path, seed, step, |vm, state, line| {
+                    target.execute(graph, vec![Some(state), Some(line)], vm, None)
+                })
+            }
             Node::Runtime(name, args) => {
                 let args = args
                     .iter()
@@ -824,17 +841,13 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 };
                 eval::list_method(&mut items, "sort", vec![])
             }
+            Node::LocalIndex(slot, index) => {
+                self.budget.expression_step()?;
+                let key = self.eval(index)?;
+                let list = self.slots[*slot].as_ref().ok_or("typed.uninitialized")?;
+                eval::lookup(list, &key)?.ok_or_else(|| "bounds.index".into())
+            }
             Node::Index(source, index) => {
-                if let Node::Load(slot) = source.kind {
-                    if matches!(self.slots[slot], Some(Value::List(_)))
-                        && matches!(index.kind, Node::Load(_) | Node::Constant(Value::Int(_)))
-                    {
-                        self.budget.expression_step()?;
-                        let key = self.eval(index)?;
-                        let list = self.slots[slot].as_ref().ok_or("typed.uninitialized")?;
-                        return eval::lookup(list, &key)?.ok_or_else(|| "bounds.index".into());
-                    }
-                }
                 let list = self.eval(source)?;
                 let key = self.eval(index)?;
                 eval::lookup(&list, &key)?.ok_or_else(|| "bounds.index".into())

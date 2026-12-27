@@ -130,6 +130,7 @@ pub enum Node {
     Push(usize, Box<TypedExpr>),
     Spread(String, Box<TypedExpr>, Vec<(usize, TypedExpr)>),
     Runtime(&'static str, Vec<TypedExpr>),
+    FoldLines(Box<TypedExpr>, Box<TypedExpr>, String),
     Constant(Value),
     Load(usize),
     List(Vec<TypedExpr>),
@@ -154,6 +155,8 @@ pub enum Node {
     Each(String, Box<TypedExpr>),
     TryEach(String, Box<TypedExpr>),
     Sort(Box<TypedExpr>),
+    /// The key cannot mutate this local list during evaluation.
+    LocalIndex(usize, Box<TypedExpr>),
     Index(Box<TypedExpr>, Box<TypedExpr>),
     Negate(Box<TypedExpr>),
     Not(Box<TypedExpr>),
@@ -1023,8 +1026,8 @@ impl<'a> Lower<'a> {
                     )
                 }
                 (Expr::Name(name), args) => self.call(name, args, expected)?,
-                (Expr::Field(base, method), [Arg::Pos(arg)]) if matches!(&**base,Expr::Field(root,service) if matches!(&**root,Expr::Name(n) if n=="runtime") && service!="args") => {
-                    self.runtime(base, method, arg)?
+                (Expr::Field(base, method), args) if matches!(&**base,Expr::Field(root,service) if matches!(&**root,Expr::Name(n) if n=="runtime") && service!="args") => {
+                    self.runtime(base, method, args)?
                 }
                 (Expr::Field(base, method), [Arg::Pos(key)]) if method == "get" => {
                     let base = self.expr(base)?;
@@ -1051,7 +1054,16 @@ impl<'a> Lower<'a> {
             Expr::Index(list, index) => {
                 let list = self.expr(list)?;
                 let (key, ty) = self.index(&list.ty, index)?;
-                (ty, Node::Index(Box::new(list), Box::new(key)))
+                let node = match list.kind {
+                    Node::Load(slot)
+                        if matches!(key.ty, Type::Int | Type::Range)
+                            && super::eval::stable_argument(index) =>
+                    {
+                        Node::LocalIndex(slot, Box::new(key))
+                    }
+                    _ => Node::Index(Box::new(list), Box::new(key)),
+                };
+                (ty, node)
             }
             Expr::Unary(op, inner) if op == "-" => (Int, Node::Negate(self.checked(inner, Int)?)),
             Expr::Unary(op, inner) if op == "not" => (Bool, Node::Not(self.checked(inner, Bool)?)),

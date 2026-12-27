@@ -1,17 +1,19 @@
 //! Function frames, contracts, host calls and isolated executable examples.
 use super::*;
 use execute::{truth, Flow};
+use std::io::Read;
 
 impl<'a> Vm<'a> {
     pub(super) fn new(
         program: &'a Script,
         args: &'a [String],
-        host: Option<&'a mut Reader<'a>>,
+        host: Option<&'a mut dyn FileHost>,
     ) -> Self {
         Self {
             program,
             args,
             host,
+            streams: stream::Budget::default(),
             output: String::new(),
             in_main: false,
             trace: None,
@@ -55,18 +57,33 @@ impl<'a> Vm<'a> {
                 self.args.iter().cloned().map(Value::Str).collect(),
             )),
             ("runtime.files.read_lines", [(None, Value::Str(path))]) if permits("files.read") => {
-                let read = self.host.as_mut().ok_or("effect.files.read")?;
-                let text = match read(path) {
-                    Ok(data) => data,
-                    Err(message) => {
-                        return Ok(Value::Variant("Err".into(), vec![Value::Str(message)]))
-                    }
+                let input = match self.host.as_mut().ok_or("effect.files.read")?.open(path) {
+                    Ok(input) => input,
+                    Err(message) => return Ok(stream::io_error(&message)),
                 };
+                let mut text = String::new();
+                if let Err(e) = input.take(1_048_577).read_to_string(&mut text) {
+                    return Ok(stream::io_error(&e.to_string()));
+                }
                 if text.len() > 1_048_576 || text.lines().count() > 65_536 {
                     return Err("limit.input".into());
                 }
                 let rows = text.lines().map(|s| Value::Str(s.into())).collect();
                 Ok(Value::Variant("Ok".into(), vec![Value::List(rows)]))
+            }
+            ("runtime.files.create", [(None, Value::Str(name)), (None, Value::Str(text))])
+                if permits("files.create") =>
+            {
+                self.streams.reserve_output(text.len())?;
+                match self
+                    .host
+                    .as_mut()
+                    .ok_or("effect.files.create")?
+                    .create(name, text)
+                {
+                    Ok(()) => Ok(eval::success(Value::Unit)),
+                    Err(e) => Ok(stream::io_error(&e)),
+                }
             }
             ("runtime.out.write", [(None, Value::Str(text))]) if permits("console.write") => {
                 if self.output.len() + text.len() > 1_048_576 {

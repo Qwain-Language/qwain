@@ -449,6 +449,10 @@ impl Scope<'_> {
     fn method(&self, base: &Expr, method: &str, args: &[Arg]) -> Result<()> {
         if let Expr::Field(root, service) = base {
             if matches!(&**root, Expr::Name(n) if n=="runtime") && service != "args" {
+                if service == "files" && method == "create" {
+                    self.effect("files.create")?;
+                    return positional(args, 2);
+                }
                 self.effect(match (service.as_str(), method) {
                     ("files", "read_lines") => "files.read",
                     ("out", "write") => "console.write",
@@ -603,6 +607,19 @@ impl Scope<'_> {
                 inner.value(v)?;
             }
             Call(callee, args) => {
+                if matches!(&**callee, Field(base, method) if method == "fold_lines"
+                    && matches!(&**base, Field(root, service) if service == "files"
+                        && matches!(&**root, Name(n) if n=="runtime")))
+                {
+                    self.effect("files.read")?;
+                    positional(args, 3)?;
+                    let Name(step) = args[2].value() else {
+                        return Err("stream.reducer".into());
+                    };
+                    self.script.reducer(step)?;
+                    self.value(args[0].value())?;
+                    return self.value(args[1].value());
+                }
                 match &**callee {
                     Name(n) => self.direct(n, args)?,
                     Field(base, method) => self.method(base, method, args)?,

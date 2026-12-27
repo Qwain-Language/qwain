@@ -153,6 +153,31 @@ agg total(value: int) -> int:
 
 From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module. In preview.4, use a single item parameter with a concrete type and no default.
 
+## Read one line at a time
+
+The development build includes [stream.qw](../examples/stream.qw). Run it from the source checkout with a fresh output directory. The published preview.6 CLI predates this example.
+
+```sh
+qwain run examples/stream.qw --typed --allow-read examples/amounts.txt --out payments
+```
+
+The program prints `42` and creates `payments/sum.txt`. It reads the three amounts in order, starting at zero. Only the running total passes from one row to the next.
+
+```qwain
+let total = runtime.files.fold_lines("examples/amounts.txt", 0, add) else return
+let saved = runtime.files.create("sum.txt", "{total}\n") else return
+```
+
+Try changing the second line to `two` and running again with a different output directory. The first `Err` stops the fold at `line 2 Expected an integer`. The program returns before creating a file. An empty input returns the initial value.
+
+The last argument names a function in the same file. It takes the current state and a UTF-8 line without its LF or CRLF and returns `Result[State, IoError]` or `Result[State, str]`. It has no access to the caller's files or console. Declare `files.read` in `main` and repeat `--allow-read PATH` for each input.
+
+Writing requires `files.create` and `--out NEW_DIR`. Choose a trusted parent directory on a filesystem that supports hard links. The CLI creates the directory on the first write. It accepts simple filenames only, refuses overwrites and keeps completed files if a later step fails.
+
+Across all folds, one run can open 128 inputs and read up to 65,536 lines or 64 MiB, whichever comes first. Each line can hold 64 KiB of text. Qwain budgets up to 4 MiB for the carried value, including its nested values.
+
+Each row gets up to two million steps and 64 MiB of cumulative value charges. All rows together share a budget of one billion steps and 64 GiB of charges. These counters add up the sizes of values as Qwain evaluates them. Peak memory use can be much lower. Writes share a limit of 128 attempts and 4 MiB in total, with at most 1 MiB per string.
+
 ## Pick a winner
 
 A definition in `std/stats.qw` can describe a planned operation before the CLI can import it.
