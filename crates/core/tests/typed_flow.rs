@@ -165,6 +165,26 @@ fn sliced_literals_distinguish_empty_items_from_missing_type_information() {
 }
 
 #[test]
+fn conditional_list_items_pass_context_to_both_branches() {
+    let src = r#"fn pick(flag: bool) -> int:
+    var d = {}
+    d["a"] = [[1], if flag: [] else: [2]]
+    d["b"] = [["x"]]
+    return d["a"][0][0]"#;
+    for expr in ["if flag: [] else: [2]", "if flag: [2] else: []"] {
+        let case = src.replace("if flag: [] else: [2]", expr);
+        assert_eq!(
+            Script::parse(&case).unwrap_err(),
+            "4 type.dict_conflict d got List[List[str]] (line 3 wrote List[List[int]])"
+        );
+        let valid = case.replace("    d[\"b\"] = [[\"x\"]]\n", "");
+        for flag in [true, false] {
+            same(&valid, "pick", vec![Bool(flag)], Int(1));
+        }
+    }
+}
+
+#[test]
 fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
     let src = r#"fn pick() -> str:
     let xs = [0, "a", "b"]

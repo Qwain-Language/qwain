@@ -194,6 +194,7 @@ impl Scope<'_> {
     fn fits_item(&self, value: &Expr, expected: &str) -> bool {
         let expected = self.canonical(expected);
         match value.ungrouped() {
+            Expr::If(_, yes, no) => self.fits_item(yes, expected) && self.fits_item(no, expected),
             Expr::List(xs) => {
                 let Some(("List", parts)) = types::components(expected) else {
                     return false;
