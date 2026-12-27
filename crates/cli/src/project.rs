@@ -277,8 +277,8 @@ pub(super) fn snapshot(mut input: &str, prior: Option<&Snapshot>) -> Result<Snap
 }
 
 pub(super) fn ide(args: &[String]) -> Result<bool> {
-    if args == ["session"] || args == ["session", "--test"] {
-        return session::serve(args.len() == 2);
+    if args.first().is_some_and(|s| s == "session") {
+        return session::serve(&args[1..]);
     }
     result(
         (|| {

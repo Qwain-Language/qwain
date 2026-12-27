@@ -15,6 +15,7 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
   qwain why FILE '@LINE' [--view summary|layers|trace] [--json]
+  qwain why DIR '@PATH:LINE' [--entry NAME] [--view summary|layers|trace] [--json]
   qwain why [DIR] 'FUNCTION(ARGS)' [--entry NAME] [--graph] [--json]
   qwain why [FILE] 'CALL' [vs 'CALL'] [--graph | --view summary|layers|trace] [--focus NAME] [--module PATH]... [--json]
   qwain why [FILE] 'FUNCTION(ARGS)' --review NEW_DIR
@@ -23,7 +24,7 @@ pub(super) const USAGE: &str = r#"Getting started
 Execution
   qwain project [DIR] [--entry NAME] [--impact MODULE.FUNCTION [--default PARAM]] [--json]
   qwain project [DIR] [--entry NAME] --test [--session] [--json]
-  qwain ide project session [--test]    Read length-prefixed snapshots from stdin.
+  qwain ide project session [--test|--delta]    Read length-prefixed snapshots from stdin.
   qwain project [DIR] --list [--json]  Show declared entries, modules and agent access.
   qwain project [DIR] --agent         Export only the sources listed in agent.read.
   qwain project [DIR] [--entry NAME] --sources   Read local editor sources, including private modules.

@@ -314,6 +314,7 @@ function activate(context) {
       async (_, token) => {
         const cancel = token.onCancellationRequested(() => controller.abort());
         try {
+          if (token.isCancellationRequested) controller.abort();
           controller.signal.throwIfAborted();
           const value = await run();
           controller.signal.throwIfAborted();
@@ -375,7 +376,7 @@ function activate(context) {
     const id = ++previewId;
     const uri = side => Uri.parse(`qwain-preview:/${id}/${side}.qw`);
     const left = uri('before'), right = uri('proposed');
-    const item = { left, right, state, edit, fix, total };
+    const item = { left, right, state, edit, fix, total, binary: cli() };
     previews.set(left.toString(), item);
     previews.set(right.toString(), item);
     try {
@@ -391,28 +392,30 @@ function activate(context) {
   async function finish(uri, apply) {
     const item = previews.get((uri || window.activeTextEditor?.document.uri)?.toString());
     if (!item) throw new Error(core.stale);
-    const { state, left, right, edit, fix, total } = item;
+    const { state, left, right, edit, fix, total, binary } = item;
     const tab = window.tabGroups.all.flatMap(group => group.tabs).find(t =>
       t.input instanceof vscode.TabInputTextDiff && t.input.modified.toString() === right.toString() &&
       t.input.original.toString() === left.toString());
     if (!tab) throw new Error(core.stale);
     forget(item);
-    if (!await window.tabGroups.close(tab) || !apply) return;
+    if (!await window.tabGroups.close(tab)) throw new Error('Close the diff and open a fresh preview.');
+    if (!apply) return;
     assertCurrent(state);
+    if (cli() !== binary) throw new Error(core.stale);
     const doc = states.get(edit.uri)?.doc || await workspace.openTextDocument(Uri.parse(edit.uri));
     assertCurrent(state);
     if (!eligible(doc) || key(doc) !== edit.uri || doc.getText() !== edit.before) throw new Error(core.stale);
     const target = core.snapshot(doc);
     const editor = await window.showTextDocument(doc, { preview: false });
     assertCurrent(state);
-    await state.index?.project?.confirmDisk?.(cli(), state.controller.signal);
+    await state.index?.project?.confirmDisk?.(binary, state.controller.signal);
     assertCurrent(state);
-    if (editor.document !== doc || !target.current()) throw new Error(core.stale);
+    if (cli() !== binary || editor.document !== doc || !target.current()) throw new Error(core.stale);
     const range = new Range(doc.positionAt(edit.start), doc.positionAt(edit.end));
     if (!await editor.edit(builder => builder.replace(range, fix.replacement))) throw new Error(core.stale);
     // Field additions are static quick fixes. Only a confirmed example repair
     // authorizes running code, and only on the exact bytes shown in the diff.
-    if (total) return retest(state, edit, total);
+    if (total) return retest(state, edit, total, binary);
   }
   function recordResults(state, report, line) {
     state.runProblem = undefined;
@@ -428,20 +431,23 @@ function activate(context) {
       if (other?.group === state.group && current(other)) recordResults(other, row);
     }
   }
-  async function retest(previous, edit, total) {
+  async function retest(previous, edit, total, binary) {
     const state = states.get(key(previous.doc));
     const action = { doc: previous.doc, controller: new AbortController() };
     actions.add(action);
     try {
-      if (!state || state === previous || state.doc !== previous.doc) throw new Error(core.stale);
+      if (!state || state === previous || state.doc !== previous.doc || cli() !== binary) throw new Error(core.stale);
       await analyze(state);
       assertCurrent(state);
       if (!state.index) throw new Error(state.problems[0] || core.stale);
       const expected = repair.snapshot(previous, edit);
       repair.match(state, expected);
       const project = state.index.project;
-      const report = await progress(action.controller, 'Qwain · Rechecking examples in both interpreters',
-        () => core.request(cli(), state.source, 'verify', undefined, action.controller.signal, project));
+      const report = await progress(action.controller, 'Qwain · Rechecking examples in both interpreters', () => {
+        assertCurrent(state);
+        if (cli() !== binary) throw new Error(core.stale);
+        return core.request(binary, state.source, 'verify', undefined, action.controller.signal, project);
+      });
       assertCurrent(state);
       repair.match(state, expected);
       if (project) projectResults(state, report);

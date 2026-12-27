@@ -76,6 +76,9 @@ async function saved(state, file) {
   const dir = path.dirname(file);
   const report = core.parse(await read(file, 1024 * 1024));
   const line = report.failure?.line;
+  if (report.schema === 'qwain.repair.v1' && report.status === 'inspected') {
+    throw new Error('This review lists possible targets. Run qwain repair with --replace to check an expression.');
+  }
   const fixes = candidates(state, report, line);
   // Only fixed siblings of the selected file. Ignore any candidate source or
   // paths the report might supply, even when the report claims a passing run.

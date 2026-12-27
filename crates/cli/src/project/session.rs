@@ -11,43 +11,80 @@ use std::path::Path;
 
 #[derive(Default)]
 struct IndexCache {
-    units: BTreeMap<String, (bool, String)>,
+    units: BTreeMap<String, Unit>,
+}
+
+struct Unit {
+    complete: bool,
+    bytes: usize,
+    // Delta sessions discard the JSON after sending it, retaining its size
+    // and typing status for the next assembled project.
+    body: Option<String>,
 }
 
 impl IndexCache {
-    fn index(&mut self, current: &Snapshot, prior: Option<&Snapshot>) -> Result<String> {
+    fn index(
+        &mut self,
+        current: &Snapshot,
+        prior: Option<&Snapshot>,
+        delta: bool,
+    ) -> Result<String> {
         let mut complete = true;
-        let mut next = BTreeMap::new();
+        let mut next = Vec::new();
         let mut reused = vec![];
         let mut bytes = 0;
         for (path, script) in current.files() {
             let item = match self.units.remove(path) {
-                Some(pair) if prior.is_some_and(|p| current.shares(p, path)) => {
+                Some(unit) if prior.is_some_and(|p| current.shares(p, path)) => {
                     reused.push(quoted(path));
-                    pair
+                    unit
                 }
                 _ => {
                     let info = script.function_info();
-                    (
-                        info.iter().all(|f| f.slots.is_ok()),
-                        unit_json(path, script, &info),
-                    )
+                    let body = unit_json(path, script, &info);
+                    Unit {
+                        complete: info.iter().all(|f| f.slots.is_ok()),
+                        bytes: body.len(),
+                        body: Some(body),
+                    }
                 }
             };
-            bytes += item.1.len();
+            bytes += item.bytes + usize::from(!next.is_empty());
             if bytes > MAX_REPLY {
                 return Err("limit.project_output".into());
             }
-            complete &= item.0;
-            next.insert(script.module_name().to_owned(), (path.to_owned(), item));
+            complete &= item.complete;
+            next.push((path, item));
         }
-        let files = join(next.values(), |(_, (_, body))| body.clone());
-        self.units = next.into_values().collect();
-        Ok(format!(
-            r#"{{"schema":"qwain.project.v1","entry":{},"complete":{complete},"files":[{files}],"reused":[{}]}}"#,
-            quoted(current.entry()),
-            reused.join(",")
-        ))
+        let schema = if delta {
+            "qwain.project.delta.v1"
+        } else {
+            "qwain.project.v1"
+        };
+        let mut reply = format!(
+            r#"{{"schema":"{schema}","entry":{},"complete":{complete},"files":["#,
+            quoted(current.entry())
+        );
+        let tail = format!(r#"],"reused":[{}]}}"#, reused.join(","));
+        // Bound the whole index, including omitted modules, before publishing a delta.
+        if reply.len() + bytes + tail.len() > MAX_REPLY {
+            return Err("limit.project_output".into());
+        }
+        self.units.clear();
+        let mut separator = "";
+        for (path, mut item) in next {
+            if let Some(body) = &item.body {
+                reply.push_str(separator);
+                reply.push_str(body);
+                separator = ",";
+                if delta {
+                    item.body = None;
+                }
+            }
+            self.units.insert(path.to_owned(), item);
+        }
+        reply.push_str(&tail);
+        Ok(reply)
     }
 }
 
@@ -145,7 +182,12 @@ pub(super) fn interactive(root: &Path, name: Option<&str>, json: bool) -> Result
 const MAX_REPLY: usize = 4 * 1024 * 1024;
 const MAX_INPUT: usize = (MAX_SOURCE + 270) * MAX_MODULE_FILES;
 
-pub(super) fn serve(test: bool) -> Result<bool> {
+pub(super) fn serve(options: &[String]) -> Result<bool> {
+    let test = options == ["--test"];
+    let delta = options == ["--delta"];
+    if !options.is_empty() && !test && !delta {
+        return Err(super::USAGE.into());
+    }
     let mut cache = IndexCache::default();
     let mut tests = TestSession::default();
     let mut prior = None;
@@ -169,7 +211,7 @@ pub(super) fn serve(test: bool) -> Result<bool> {
             let reply = if test {
                 check(&mut tests, &current, true)?.1
             } else {
-                cache.index(&current, prior.as_ref())?
+                cache.index(&current, prior.as_ref(), delta)?
             };
             if reply.len() > MAX_REPLY {
                 return Err("limit.project_output".into());

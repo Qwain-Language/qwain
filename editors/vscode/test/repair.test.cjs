@@ -59,6 +59,8 @@ test('a saved repair requires exact sources and a new trial, even with a passing
   const dir = scratch(t);
   const file = path.join(dir, 'review/review.json');
   fs.writeFileSync(path.join(dir, 'input.qw'), boundary);
+  execFileSync(cli, ['repair', 'input.qw', '4', '--sites', '--out', 'sites'], { cwd: dir, windowsHide: true });
+  await assert.rejects(repair.saved(state(boundary), path.join(dir, 'sites/review.json')), /--replace/);
   execFileSync(cli, ['repair', 'input.qw', '4', '--out', 'review'], { cwd: dir, windowsHide: true });
   const read = () => repair.saved(state(boundary), file);
   const run = (mode, arg) => core.request(cli, boundary, mode, arg);
@@ -121,7 +123,44 @@ test('a saved project edit names its module and binds every source, including un
     await assert.rejects(group.confirmDisk(cli), /changed/);
   });
 
+test('a shared module gets fresh callers without mutating earlier navigation results', { skip: !cli }, async t => {
+  const session = core.projectSession();
+  t.after(() => session.dispose());
+  const files = ['main.qw', 'cup/round.qwain', 'cup/rules.qw'].map(name => ({
+    uri: 'file:///league/' + name,
+    text: fs.readFileSync(path.join(examples, 'league', name), 'utf8')
+  }));
+  const [main, , rules] = files;
+  const snapshot = (prefix = '') => {
+    const docs = [{ ...main, text: prefix + main.text }, ...files.slice(1)];
+    return { ...core.openProject(main.uri, docs), session };
+  };
+  async function uses(prefix) {
+    const group = snapshot(prefix);
+    const at = await core.inspectProject(cli, group, rules.uri);
+    return core.symbolAt(at, rules.text, { line: 0, character: 10 }).symbol.uses;
+  }
+  const callers = uses => uses.filter(u => u.uri === main.uri).map(u => u.range.start.line);
+  const before = await uses('');
+  assert.deepEqual(callers(before), [0, 9, 17]);
+  const after = await uses('# 🌌\r\n');
+  assert.deepEqual(callers(after), [1, 10, 18]);
+  assert.deepEqual(await uses('# 🌌\r\n'), after);
+  assert.deepEqual(callers(before), [0, 9, 17]);
+  assert.equal(after.length, before.length);
+  await assert.rejects(session.index.send(cli, snapshot('fn broken(\n')), { core: true });
+  assert.deepEqual((await session.index.send(cli, snapshot())).reused, []);
+  assert.deepEqual(await uses(''), before);
+  const interrupted = snapshot();
+  const request = session.index.send(cli, interrupted);
+  interrupted.controller.abort();
+  await assert.rejects(request, { name: 'AbortError' });
+  assert.deepEqual(await uses(''), before);
+});
+
 test('a post-edit check requires the full frame and each source exactly once', () => {
+  assert.match(core.commandError('cup/rules.qw:7 repair.changed_example'),
+    /^cup\/rules\.qw:7 · The edit changes.*\(repair\.changed_example\)$/);
   const a = { path: 'a.qw', source: '' }, b = { path: 'b.qw', source: '' };
   const local = { index: { project: { entry: 'a', members: new Map([
     ['a', { path: a.path, text: a.source }], ['b', { path: b.path, text: b.source }]

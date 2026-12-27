@@ -120,22 +120,50 @@ function request(file, source, mode, argument, signal, project) {
   });
 }
 
+// Retain raw module results only for the lifetime of one analysis process.
+// Core checks the entire import closure. We also check the exact local text.
+function expandIndex(group, reply, prior) {
+  const members = new Map(Array.from(group.members.values(), m => [m.path, m.text]));
+  const next = new Map();
+  if (group.members.get(group.entry)?.path !== reply.entry ||
+      !Array.isArray(reply.files) || !Array.isArray(reply.reused)) throw new Error(stale);
+  for (const unit of reply.files) {
+    if (!members.has(unit.path) || next.has(unit.path)) throw new Error(stale);
+    next.set(unit.path, { text: members.get(unit.path), unit });
+  }
+  for (const path of reply.reused) {
+    const old = prior.get(path);
+    if (!old || old.text !== members.get(path) || next.has(path)) throw new Error(stale);
+    next.set(path, old);
+  }
+  if (!next.has(reply.entry)) throw new Error(stale);
+  reply.files = [...next.values()].map(item => item.unit)
+    .sort((a, b) => a.module === b.module ? 0 : a.module < b.module ? -1 : 1);
+  reply.schema = 'qwain.project.v1';
+  return next;
+}
+
 // The process has one fixed operation and accepts only complete snapshots.
 // Keep at most one outstanding request. Cancellation retires its transport,
 // so a delayed answer can never satisfy a different request.
 function session(test = false) {
-  let child, binary, pending, idle;
+  let child, binary, pending, idle, probe;
   const aborted = () => Object.assign(new Error(stale), { name: 'AbortError' });
   function close(reason = aborted()) {
     clearTimeout(idle);
     const old = child;
     child = undefined;
     old?.kill();
+    const checking = probe;
+    probe = undefined;
+    checking?.kill();
     pending?.finish(reason);
   }
-  function start(file) {
+  function start(file, delta) {
     const args = ['ide', 'project', 'session'];
     if (test) args.push('--test');
+    else if (delta) args.push('--delta');
+    let units = new Map();
     const proc = spawn(file, args, {
       cwd: __dirname, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']
     });
@@ -161,7 +189,13 @@ function session(test = false) {
       try { reply = parse(Buffer.concat(pending.chunks).toString('utf8')); }
       catch { return failed(); }
       if (reply?.schema === 'qwain.project.v1' && typeof reply.error === 'string') {
+        units.clear();
         pending.finish(Object.assign(new Error(reply.error), { core: true }));
+      } else if (delta) {
+        if (reply?.schema !== 'qwain.project.delta.v1') return failed();
+        try { units = expandIndex(pending.group, reply, units); }
+        catch { return failed(); }
+        pending.finish(null, reply);
       } else if (reply?.schema === (test ? 'qwain.project.tests.v1' : 'qwain.project.v1')) {
         pending.finish(null, reply);
       } else return failed();
@@ -177,10 +211,9 @@ function session(test = false) {
       const data = frame(group);
       if (pending || file !== binary) close();
       clearTimeout(idle);
-      if (!child) start(file);
       const stop = () => close();
       const timer = setTimeout(() => close(new Error('Qwain session timed out.')), test ? 30000 : 6000);
-      pending = { size: 0, chunks: [], finish(error, reply) {
+      pending = { group, size: 0, chunks: [], finish(error, reply) {
         pending = undefined;
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
@@ -188,7 +221,24 @@ function session(test = false) {
         else resolve(reply);
       }};
       signal.addEventListener('abort', stop, { once: true });
-      child.stdin.write(Buffer.byteLength(data) + '\n' + data);
+      function write(delta) {
+        try {
+          if (!child) start(file, delta);
+          child.stdin.write(Buffer.byteLength(data) + '\n' + data);
+        } catch (e) { close(e); }
+      }
+      if (test || child) return write(false);
+      // Older CLIs read until EOF for an unknown session flag. Negotiate once
+      // before opening a long-lived analysis pipe. No workspace data is sent.
+      const check = probe = execFile(file, ['help', 'ide'], {
+        cwd: __dirname, windowsHide: true, shell: false, encoding: 'utf8', timeout: 5000, maxBuffer: 65536
+      }, (err, output) => {
+        if (probe !== check) return;
+        probe = undefined;
+        write(!err && output.includes('--delta'));
+      });
+      check.stdin.on('error', () => {});
+      check.stdin.end();
     });
   }
   return { send, close };
@@ -284,10 +334,15 @@ function signatureOf(fn) {
 function linkProject(group, report) {
   const byPath = new Map(Array.from(group.members.values(), m => [m.path, m]));
   const modules = new Map(), indices = new Map();
-  for (const index of report.files) {
+  for (const unit of report.files) {
+    const index = { ...unit };
     const member = byPath.get(index.path);
     if (!member || modules.has(index.module)) throw new Error(stale);
     const { uri, text } = member;
+    // Keep source ranges for shared modules. Bind names to this snapshot's
+    // URIs and callers afresh, leaving previous hovers and references intact.
+    locations.set(index, symbols(unit, text).map(s =>
+      s.kind === 'function' || s.kind === 'type' ? { ...s, uses: s.uses.map(u => ({ ...u })) } : s));
     index.project = { ...group, path: member.path, modules };
     indices.set(uri, index);
     const globals = new Map();
@@ -609,9 +664,11 @@ function diagnostic(message) {
 }
 
 function commandError(message) {
-  const d = diagnostic(message);
+  const project = /^((?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?):(\d+ .+)$/s.exec(message);
+  const local = project?.[2] || message;
+  const d = diagnostic(local);
   if (d.message === d.raw) return message;
-  const location = /^\d+:? /.test(message) ? 'L' + d.line + ' · ' : '';
+  const location = project ? project[1] + ':' + d.line + ' · ' : /^\d+:? /.test(local) ? 'L' + d.line + ' · ' : '';
   return location + d.message + ' (' + d.code + ')';
 }
 

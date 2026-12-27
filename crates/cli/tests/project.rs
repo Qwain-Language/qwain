@@ -223,6 +223,87 @@ fn persistent_project_sessions_match_fresh_indices_and_recover_after_a_bad_edit(
 }
 
 #[test]
+fn deltas_track_the_import_closure_and_reset_after_entry_changes_or_errors() {
+    let app = "import bridge.amount\nimport spare.offset\nfn total() -> int:\n\treturn amount() + offset()";
+    let modules = frame(
+        "bridge.qw",
+        "import lib.leaf.value\npub fn amount() -> int:\n\treturn value()",
+    ) + &frame("lib/leaf.qwain", "pub fn value() -> int:\n\treturn 1")
+        + &frame(
+            "spare.qw",
+            "pub fn offset() -> int:\n\treturn 0\nfn broken() -> int:\n\treturn broken() + false",
+        );
+    let initial = frame("app.qw", app) + &modules;
+    let edited = initial.replace("return 1", "return 2");
+    // Keep spare.qw in the supplied buffers but drop its last import.
+    let reduced = frame(
+        "app.qw",
+        "import bridge.amount\nfn total() -> int:\n\treturn amount()",
+    ) + &modules.replace("return 1", "return 2");
+    let switched = reduced.replacen("app.qw ", "other.qw ", 1);
+    let data: String = [
+        initial.as_str(),
+        &initial,
+        &edited,
+        &reduced,
+        &switched,
+        "invalid",
+        &switched,
+    ]
+    .into_iter()
+    .map(packet)
+    .collect();
+    let response = run(&["ide", "project", "session", "--delta"], &data);
+    assert!(response.status.success(), "{response:?}");
+    let stdout = String::from_utf8(response.stdout).unwrap();
+    let rows = stdout.lines().collect::<Vec<_>>();
+    assert_eq!(rows.len(), 7);
+    for (i, source) in [(0, &initial), (4, &switched), (6, &switched)] {
+        let fresh = String::from_utf8(run(&["ide", "project"], source).stdout).unwrap();
+        let base = fresh.trim_end().strip_suffix('}').unwrap().replacen(
+            "qwain.project.v1",
+            "qwain.project.delta.v1",
+            1,
+        );
+        assert_eq!(rows[i], format!(r#"{base},"reused":[]}}"#));
+    }
+    assert_eq!(
+        rows[1],
+        r#"{"schema":"qwain.project.delta.v1","entry":"app.qw","complete":false,"files":[],"reused":["app.qw","bridge.qw","lib/leaf.qwain","spare.qw"]}"#
+    );
+    assert!(rows[2].contains(r#""complete":false"#));
+    for path in ["app.qw", "bridge.qw", "lib/leaf.qwain"] {
+        assert!(
+            rows[2].contains(&format!(r#""path":"{path}""#)),
+            "{}",
+            rows[2]
+        );
+    }
+    assert!(!rows[2].contains(r#""path":"spare.qw""#));
+    assert!(rows[2].ends_with(r#""reused":["spare.qw"]}"#));
+    assert!(rows[3].contains(r#""complete":true,"files":[{"path":"app.qw""#));
+    assert_eq!(rows[3].matches(r#""path":"#).count(), 1);
+    assert!(!rows[3].contains("spare.qw"));
+    assert!(rows[3].ends_with(r#""reused":["bridge.qw","lib/leaf.qwain"]}"#));
+    assert_eq!(
+        rows[5],
+        r#"{"schema":"qwain.project.v1","error":"project.frame"}"#
+    );
+}
+
+#[test]
+fn delta_is_an_analysis_only_session_option() {
+    for flags in [
+        ["--delta", "--test"],
+        ["--test", "--delta"],
+        ["--delta", "--delta"],
+    ] {
+        let bad = run(&["ide", "project", "session", flags[0], flags[1]], "");
+        assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+    }
+}
+
+#[test]
 fn example_session_is_explicit_and_never_extends_agent_access() {
     let source = inputs();
     let changes = source.replace("= 70)", "= 75)");

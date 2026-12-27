@@ -60,6 +60,42 @@ def need(condition, detail):
         raise ValueError(f"Unexpected repair result: {detail}")
 
 
+def index_traffic(binary, folder, case):
+    """Measure wire bytes separately. Check every expanded reply against a complete index."""
+    name, files, _, _, _, target, original, replacement = case
+    fixed = {**files, target: files[target].replace(original.encode(), replacement.encode(), 1)}
+    frames = [frame(group) for group in (files, files, fixed)]
+    data = b"".join(str(len(snapshot)).encode() + b"\n" + snapshot for snapshot in frames)
+
+    def session(*args):
+        proc = subprocess.run([binary, "ide", "project", "session", *args], input=data, cwd=folder,
+                              capture_output=True, env=dict(os.environ, PATH=""), timeout=30)
+        need(proc.returncode == 0 and not proc.stderr, (name, args, proc.stderr[:250]))
+        replies = proc.stdout.splitlines(keepends=True)
+        need(len(replies) == len(frames), (name, args, len(replies)))
+        return replies
+
+    previous = {}
+    sizes = {}
+    for label, full, delta in zip(("open", "unchanged", "after_repair"), session(), session("--delta")):
+        expected, actual = json.loads(full), json.loads(delta)
+        need(actual["schema"] == "qwain.project.delta.v1" and expected["schema"] == "qwain.project.v1", label)
+        units = {p: previous[p] for p in actual["reused"]}
+        for unit in actual["files"]:
+            need(unit["path"] not in units, (name, "duplicate", unit["path"]))
+            units[unit["path"]] = unit
+        need(len(units) == len(expected["files"]) == len(files) and
+             all(units[u["path"]] == u for u in expected["files"]), (name, label))
+        need(all(expected[k] == actual[k] for k in ("entry", "complete", "reused")), (name, label))
+        if label == "unchanged":
+            need(not actual["files"] and len(delta) < len(full), name)
+        if label == "after_repair":
+            need(any(u["path"] == target for u in actual["files"]), name)
+        sizes[label] = {"full_bytes": len(full), "delta_bytes": len(delta), "reused": len(actual["reused"])}
+        previous = units
+    return sizes
+
+
 def replay(binary, folder, case):
     name, files, line, total, failures, target, original, replacement = case
     data = frame(files)
@@ -133,6 +169,8 @@ def main():
             results[name] = {"files": len(files), "source_bytes": sum(map(len, files.values())),
                              "input_sha256": sha256(frame(files)).hexdigest(), "examples": case[3],
                              "results": summary}
+            if len(files) > 1:
+                results[name]["index"] = index_traffic(binaries["current"], temp, case)
     print(json.dumps({"schema": "qwain.benchmark.repair.v1", "platform": platform.platform(),
                       "cli_sha256": {k: sha256(v.read_bytes()).hexdigest() for k, v in binaries.items()},
                       "workloads": results}, indent=2))
