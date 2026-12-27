@@ -707,6 +707,7 @@ impl Vm<'_> {
                 return Ok(exit);
             }
             Stmt::For(names, sources, body) => {
+                let header = self.line;
                 let mut out = Vec::new();
                 let rows = self.rows(sources, env)?;
                 let origin = self.graph().map(|g| g.current());
@@ -726,6 +727,8 @@ impl Vm<'_> {
                     g.restore_control(old);
                 }
                 if needs_value {
+                    // The loop builds the list. Its last branch only produced one item.
+                    self.line = header;
                     let list = Value::List(out.into());
                     self.charge(&list)?;
                     return Ok(Flow::Next(Some(list)));

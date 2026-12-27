@@ -116,6 +116,44 @@ fn ties_keep_the_earliest_lines_and_the_tail_still_balances() {
 }
 
 #[test]
+fn collecting_a_list_charges_the_loop_even_when_the_last_branch_changes() {
+    let src = r#"fn pick() -> int:
+    let values: List[int]
+        for x in 0..3:
+            if x == 2:
+                8
+            else:
+                3
+    return values[2]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    return runtime.out.write(pick() -> str)"#;
+    let size = size_of::<Value>() as u64;
+    for (test, expected) in [("x == 2", "8"), ("x == 0", "3")] {
+        let program = Script::parse(&src.replace("x == 2", test)).unwrap();
+        let (p, _, _) = compare(&program, Ok(expected));
+        assert_eq!(paid(&p.main, 5, "value"), size);
+        assert_eq!(paid(&p.main, 7, "value"), 2 * size);
+        // Two range endpoints, the range itself, a list header and three items.
+        assert_eq!(paid(&p.main, 3, "value"), 7 * size);
+    }
+}
+
+#[test]
+fn fields_of_a_local_named_runtime_are_reads() {
+    let src = r#"type Order:
+    prices: List[int]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let runtime = Order([7, 9])
+    let prices = runtime.prices
+    return runtime.out.write(prices[0] -> str)"#;
+    let (p, usage, _) = compare(&Script::parse(src).unwrap(), Ok("7"));
+    let size = size_of::<Value>() as u64;
+    assert_eq!(paid(&p.main, 5, "read"), size);
+    assert_eq!(usage.shared_read_bytes, size);
+}
+
+#[test]
 fn zip_storage_materialization_and_detaching_pages_are_charged_once() {
     let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
     var xs = [1, 2, 3]

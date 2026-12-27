@@ -118,6 +118,13 @@ enum Expr {
     DictFor(Vec<String>, Vec<Expr>, Box<Expr>, Box<Expr>),
 }
 
+impl Expr {
+    fn is_runtime_args(&self) -> bool {
+        matches!(self, Self::Field(base, field) if field == "args"
+            && matches!(&**base, Self::Name(root) if root == "runtime"))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Line {
     no: usize,

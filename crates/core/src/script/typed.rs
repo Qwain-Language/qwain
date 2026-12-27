@@ -965,9 +965,7 @@ impl<'a> Lower<'a> {
                     Node::Tuple(values),
                 )
             }
-            Expr::Field(root, field)
-                if matches!(&**root, Expr::Name(n) if n=="runtime") && field == "args" =>
-            {
+            Expr::Field(..) if e.is_runtime_args() => {
                 (Str.list()?, Node::Runtime("runtime.args", vec![]))
             }
             Expr::Str(s) if s.contains(['{', '}']) => (Str, self.template(s)?),

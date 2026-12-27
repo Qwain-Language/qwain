@@ -757,7 +757,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 None => s.initializer(last),
             });
         }
-        self.budget.line = expr.line.ok_or("typed.initializer")?;
+        let header = expr.line.ok_or("typed.initializer")?;
+        self.budget.line = header;
         self.budget.tick()?;
         match &expr.kind {
             Node::Select(subject, arms) => {
@@ -800,6 +801,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     }
                 }
                 // Only a completed collection creates a new value at the boundary.
+                self.budget.line = header;
                 let value = Value::List(out.into());
                 self.budget.charge(&value)?;
                 Ok(ControlFlow::Continue(value))

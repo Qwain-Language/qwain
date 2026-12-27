@@ -468,7 +468,7 @@ impl Vm<'_> {
             return Ok(value);
         }
         if matches!(e, Expr::Index(..) | Expr::If(..))
-            || matches!(e, Expr::Field(base, _) if !matches!(&**base, Expr::Name(n) if n == "runtime"))
+            || (matches!(e, Expr::Field(..)) && !e.is_runtime_args())
         {
             self.charge_read(&value)?;
         } else {
@@ -522,7 +522,7 @@ impl Vm<'_> {
             }
             Dict => Ok(Value::Dict(vec![])),
             Field(base, field) => {
-                if matches!(&**base, Name(root) if root == "runtime") && field == "args" {
+                if e.is_runtime_args() {
                     return self.runtime("runtime.args", vec![]);
                 }
                 if let Some(name) = local_name(base) {

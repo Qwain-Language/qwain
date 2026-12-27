@@ -544,9 +544,7 @@ impl Scope<'_> {
             Name(n) if self.locals.contains_key(n) => (),
             Name(n) if n.starts_with(|c: char| c.is_ascii_uppercase()) => self.direct(n, &[])?,
             Name(n) => return Err(format!("name.unknown_variable {n}")),
-            Field(root, field) if matches!(&**root,Name(n) if n=="runtime") && field == "args" => {
-                self.effect("")?
-            }
+            Field(..) if value.is_runtime_args() => self.effect("")?,
             Field(e, key) => {
                 self.value(e)?;
                 if let Some(fields) = self.hint(e).and_then(|ty| self.script.records.get(ty)) {
