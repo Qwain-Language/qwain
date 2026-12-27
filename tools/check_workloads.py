@@ -244,21 +244,41 @@ def orders(binary, folder):
     for version in ("before", "after"):
         source = root / f"{version}.qw"
         first = None
+        larger = None
         for mode in ([], ["--typed"]):
-            def measure(*flags):
+            def measure(*flags, count=512):
                 return subprocess.run(
-                    [binary, "run", source, *mode, *flags, "--", "512"], cwd=folder, timeout=30,
-                    env=dict(os.environ, PATH=""), stdin=subprocess.DEVNULL, capture_output=True, check=True
+                    [binary, "run", source, *mode, *flags, "--", str(count)], cwd=folder, timeout=30,
+                    env=dict(os.environ, PATH=""), stdin=subprocess.DEVNULL, capture_output=True
                 )
             plain = measure("--budget")
             detailed = measure("--budget", "--profile")
             report = json.loads(detailed.stderr)
             check_profile(report)
-            if (plain.stdout != b"257 of 512 orders above average\n" or detailed.stdout != plain.stdout
+            if (plain.returncode or detailed.returncode
+                    or plain.stdout != b"257 of 512 orders above average\n" or detailed.stdout != plain.stdout
                     or json.loads(plain.stderr) != {k: v for k, v in report.items() if k != "profile"}
                     or (first is not None and report != first)):
                 raise SystemExit(f"Inconsistent budget for {version} {mode}")
             first = report
+            # At 640 orders the first version stops inside std.stats.sum.
+            # The user's call site must still lead the profile on failure.
+            big = measure("--budget", "--profile", count=640)
+            headline, _, detail = big.stderr.partition(b"\n")
+            profile = json.loads(headline)
+            check_profile(profile)
+            if larger is not None and profile != larger:
+                raise SystemExit(f"Inconsistent budget for 640 orders ({version})")
+            larger = profile
+            if version == "before":
+                failure = profile.get("memory_failure", {})
+                top = report["profile"]["main"]["lines"][0]["line"]
+                if (big.returncode != 2 or big.stdout or b"limit.memory" not in detail
+                        or failure.get("library") != "std.stats" or failure.get("caller_line") != top
+                        or profile["profile"]["main"]["lines"][0]["line"] != top):
+                    raise SystemExit(f"Unexpected failure location for 640 orders: {big!r}")
+            elif big.returncode or detail or big.stdout != b"323 of 640 orders above average\n":
+                raise SystemExit(f"Expected the revised loop to finish: {big!r}")
         if version == "before":
             top = first["profile"]["main"]["lines"][0]
             statement = source.read_text(encoding="utf-8").splitlines()[top["line"] - 1]
@@ -267,7 +287,7 @@ def orders(binary, folder):
         costs.append(first["main_bytes"])
     if costs[1] * 10 > costs[0]:
         raise SystemExit(f"Moving the sum outside the loop did not save enough work: {costs}")
-    print("Both interpreters identified the repeated sum and agreed on both line profiles.")
+    print("Both interpreters identified the repeated sum and agreed at 512 and 640 orders.")
 
 
 def cumulative_budget(binary, folder):

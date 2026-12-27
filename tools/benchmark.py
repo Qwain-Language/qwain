@@ -84,20 +84,31 @@ def compare(binaries, rounds, folder):
         expected = f"{answer}\n".encode()
         for engine, flags in (("source", []), ("typed", ["--typed"])):
             row = {"case": case, "engine": engine, "answer": answer, "samples_ns": {}}
-            # Warm each CLI once. Randomize which binary goes first in every pair.
+            # Warm each CLI configuration once. Rotate the timed order so
+            # every configuration runs first equally often in a full block.
             for iteration in range(rounds + 1):
-                rng.shuffle(lanes)
+                if not iteration or (iteration - 1) % len(lanes) == 0:
+                    rng.shuffle(lanes)
+                else:
+                    lanes = lanes[1:] + lanes[:1]
                 for lane in lanes:
                     samples = row["samples_ns"]
                     if samples.get(lane) == "limit.memory":
                         continue
-                    run, elapsed = measure([binaries[lane], "run", "bench.qw", *flags], folder)
+                    extra = ["--profile"] if lane == "profile" else []
+                    run, elapsed = measure([binaries[lane], "run", "bench.qw", *flags, *extra], folder)
                     if (not iteration and lane == "baseline" and case.endswith("-9990")
                             and run.returncode == 2 and not run.stdout
                             and run.stderr.strip().endswith(b" limit.memory")):
                         samples[lane] = "limit.memory"
                         continue
-                    if run.returncode or run.stdout != expected or run.stderr:
+                    if lane == "profile":
+                        if not (run.stderr.startswith(b"Memory budget spent by source line")
+                                and b"top operation" in run.stderr and b"line " in run.stderr):
+                            raise SystemExit(f"{case} {engine}: candidate did not print a profile")
+                    elif run.stderr:
+                        raise SystemExit(f"{case} {engine} {lane}: unexpected stderr {run.stderr!r}")
+                    if run.returncode or run.stdout != expected:
                         raise SystemExit(f"{case} {engine} {lane}: expected {expected!r}, got {run!r}")
                     if iteration:
                         samples.setdefault(lane, []).append(elapsed)
@@ -119,7 +130,9 @@ def executable(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("candidate", type=Path)
-    parser.add_argument("--baseline", type=Path, help="optionally compare against the preview.6 CLI")
+    parser.add_argument("--baseline", type=Path, help="also measure an older CLI")
+    parser.add_argument("--profile", action="store_true",
+                        help="also time the candidate with the memory profile table enabled")
     parser.add_argument("--rounds", type=int, default=11, help="timed runs after one warm-up per case")
     parser.add_argument("--out", type=Path, help="new JSON file for the raw samples")
     args = parser.parse_args()
@@ -130,9 +143,13 @@ def main():
     binaries = {"candidate": executable(args.candidate)}
     if args.baseline:
         binaries["baseline"] = executable(args.baseline)
+    if args.profile:
+        binaries["profile"] = binaries["candidate"]
     report = {"schema": "qwain.benchmark.v1", "rounds": args.rounds,
               "system": platform.system(), "machine": platform.machine(),
               "binaries": {k: describe(b) for k, b in binaries.items()}}
+    if args.profile:
+        report["binaries"]["profile"]["flags"] = ["--profile"]
     with TemporaryDirectory(prefix="qwain bench ") as folder:
         report["results"] = compare(binaries, args.rounds, Path(folder))
     if args.out:

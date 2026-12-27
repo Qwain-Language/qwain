@@ -14,8 +14,7 @@ The [preview.8 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v
 
 To try Qwain without installing anything, open a terminal in the unpacked directory. Run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. For a permanent setup, [install the CLI](#install-a-local-build). To check the exact source revision, see `SOURCE_COMMIT` in the CLI archive or `build.json` in the kit.
 
-<details>
-<summary>Build from source with Rust and Cargo</summary>
+### Build from source
 
 Run `cargo build --release --frozen --bin qwain` in the repository root. Add the build directory to your path for the current terminal session.
 
@@ -32,8 +31,6 @@ export PATH="$PWD/target/release:$PATH"
 ```
 
 Run `qwain --version` to check your setup.
-
-</details>
 
 Run trusted programs locally. To pass an argument without granting file access, write `qwain run FILE -- ARG`. The shorthand `qwain run FILE PATH` also grants read access to that path.
 
@@ -67,6 +64,8 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | Run the typed plan alone | `qwain run FILE --typed` | Checks reachable code and runs `main` once. An unsupported construct can stop the run before the first instruction. |
 
 The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
+
+If you're moving a program from preview.8 to a build of this checkout, [check your loops, aggregates and constructor names](#moving-a-program-from-preview8).
 
 ## Who pays for shipping?
 
@@ -214,14 +213,22 @@ For Rust embedders, `script::Value::List` now holds `script::Items`. Construct i
 
 ## Which line spent the budget?
 
-How many of 512 orders were above average? Both programs say **257**. Try them with a [build from this checkout](#install-a-local-build). The preview.8 downloads predate `--profile`.
+How many of 512 orders were above average? Both programs say **257**. Try them with a [build from this checkout](#build-from-source). The preview.8 downloads predate `--profile`.
 
 ```sh
 qwain run examples/orders/before.qw --profile -- 512
 qwain run examples/orders/after.qw --profile -- 512
 ```
 
-The [first version](../examples/orders/before.qw#L14) spends 99.1% of its main memory budget on line 14. Look at the right side of the comparison.
+In the [first version](../examples/orders/before.qw#L14), line 14 accounts for 99.1% of all bytes charged in the main budget. Here's the top of the table on a 64-bit build.
+
+```text
+main  44715881 bytes
+       bytes   share      charges  top operation  source
+    44298240   99.1%       791040  read           line 14
+```
+
+Look at the right side of the comparison.
 
 ```qwain
 for amount in orders:
@@ -229,7 +236,7 @@ for amount in orders:
 		hits = hits + 1
 ```
 
-The sum stays the same for every order. [Compute it once](../examples/orders/after.qw#L12) and the charge for the whole run drops from 44,715,881 to 647,297 bytes on a 64-bit build. Try 640 orders. The first version stops at `limit.memory`. The second prints `323 of 640 orders above average`.
+The sum stays the same for every order. [Compute it once](../examples/orders/after.qw#L12) and the charge for the whole run drops from 44,715,881 to 647,297 bytes. Try 640 orders. The first version stops at `limit.memory`. The second prints `323 of 640 orders above average`.
 
 The program writes its answer to stdout. The table on stderr shows the eight costliest lines in each budget. The main table covers ordinary calls. A second table combines all rows processed by `fold_lines`. Each percentage uses the amount spent in its own table. A line calling `std.stats.sum` includes the work inside `sum`. Project functions keep their own module and line numbers.
 
@@ -242,6 +249,8 @@ qwain run examples/orders/before.qw --typed --budget --profile -- 512
 ```
 
 Read the first stderr line as JSON. `--budget` alone keeps its original format. Adding `--profile` puts one `profile` object (schema `qwain.profile.v1`) inside the same `qwain.budget.v1` record. Later stderr lines can contain diagnostics. Parse errors and rejected typed plans happen before the interpreter starts and produce no budget.
+
+For a program with explicit imports, put `--typed` first if you use it, then any `--module FILE` options. Put `--profile` and `--budget` before the program arguments. Use `--` to pass a literal flag to the program.
 
 | Field | Meaning |
 | --- | --- |
@@ -322,6 +331,39 @@ At the repository root, run `qwain run examples/bracket.qw --typed`. Expect `3`.
 `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
+
+## Moving a program from preview.8
+
+These changes apply to a build from this checkout.
+
+**Does the loop produce an item?** The last expression in a collecting `for` contributes a value, even `()`. A declaration, assignment or skipped branch contributes nothing. This loop yields `[2, 4]` in both interpreters.
+
+```qwain
+let evens: List[int]
+	for n in 1..5:
+		if n % 2 == 0:
+			n
+```
+
+In a single-value binding such as `let price: int`, every path that reaches the next statement must supply a value. A final `if` needs an `else` branch. Either branch can use `return` to leave the function. A `break` inside a loop exits that loop. A completed list is charged to its `for` line.
+
+**Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches. A tuple rest also produces a list, so the captured fields must share one item type in typed mode.
+
+**Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
+
+| Binding | What happens |
+| --- | --- |
+| `let saved = each head in rows` | Keep each `Ok` or `Err` in the list. |
+| `let values = each head in rows else return` | Collect integers. On the first `Err`, return it from the function and skip the remaining rows. |
+| `let a, b = (each head in rows) else return 0` | Keep each result. Return zero if the list has fewer or more than two items. |
+
+The caller's item type decides what the direct `each … else` handles, even for an empty outer list. If Qwain reports `type.each_source`, declare the source list's type.
+
+**Which declaration owns a name?** A record, variant and function or aggregate can no longer compete for the same constructor name. This check also covers built-in tags such as `Ok` and declarations the program never calls. Rename one of the declarations. In a module that defines or imports an aggregate with `[T]`, use a different name for a concrete type or alias called `T`.
+
+**Why does typed mode ask for an annotation?** An empty dictionary gives the checker no evidence for its value type. Declare it explicitly, for example `var prices: Dict[str, int] = {}`. At an aggregate call, check that each element satisfies the declared item type, including any integer range.
+
+Rust tools that inspect the typed plan should read the rest position from `Action::Unpack`. Statement loops use `Action::While`. A value loop now appears as `Node::While` inside its initializer, with the binding in `Action::Store`. `Loop::otherwise` holds the matching kind of fallback and the old `destination` field is gone. `Node::Statements` represents a branch that ends without a value or transfers control.
 
 ## Build a binary archive
 

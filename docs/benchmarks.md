@@ -19,7 +19,7 @@ python -B tools/benchmark.py v8/qwain --baseline v6/qwain --rounds 21 --out timi
 
 Use `python3` if needed. On Windows the script adds `.exe`. Use a new filename for each report. To check a single build, omit `--baseline v6/qwain`.
 
-Each case runs once to warm up each binary, then once per round in a fresh process. The script shuffles which binary runs first in each pair and verifies every answer against a separately computed result. It reports the median time from process launch through exit, including parsing, type checking where applicable and writing the result. The JSON file retains every timed sample in nanoseconds, plus the CLI versions and SHA-256 hashes.
+Each case runs once to warm up each binary, then once per round in a fresh process. The script varies the order and verifies every answer against a separately computed result. It reports the median time from process launch through exit, including parsing, type checking where applicable and writing the result. The JSON file retains every timed sample in nanoseconds, plus the CLI versions and SHA-256 hashes.
 
 | Case | Work per process |
 | --- | --- |
@@ -30,6 +30,16 @@ Each case runs once to warm up each binary, then once per round in a fresh proce
 | `named-9990`, `computed-9990` | Read the 1,000-item list from the opening example. A baseline that hits `limit.memory` gets a status and no time. |
 
 Use the same machine and power settings for both programs. A run that stops before producing the answer cannot establish a speedup. Short runs include a substantial share of startup time. The [preview.7 measurements](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) include the hardware, sample sizes and results for the first version with shared numeric lists.
+
+## Measure the cost of profiling
+
+Use the benchmark script and a [CLI built from the same checkout](quickstart.md#build-from-source).
+
+```sh
+python -B tools/benchmark.py target/release/qwain --profile --rounds 24 --out profile-timings.json
+```
+
+The `candidate` and `profile` columns use the same executable. The second includes collecting the [line profile](quickstart.md#which-line-spent-the-budget) and printing the table to stderr. Add `--baseline v8/qwain` to measure preview.8 alongside them. Only the new CLI receives `--profile`. The script rotates the order so each column goes first equally often over these 24 rounds.
 
 ## Check what gets copied
 

@@ -97,6 +97,38 @@ fn module_numbers_follow_dotted_names_and_library_costs_stay_with_their_callers(
 }
 
 #[test]
+fn moving_each_module_changes_only_its_source_lines_in_both_budgets() {
+    let app = r#"import prices.cost
+fn add(n: int, row: str) -> Result[int, IoError]:
+    return Ok(n + cost())
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+    let total = runtime.files.fold_lines("a", cost(), add) else return
+    return runtime.out.write(total -> str)"#;
+    let prices = "import std.stats.sum\npub fn cost() -> int:\n    return sum([2, 3, 5])";
+    let run = |entry: &str, library: &str| {
+        let files = [("start.qw", entry), ("prices.qw", library)];
+        compare(
+            &Script::parse_project("start.qw", &files).unwrap(),
+            Ok("30"),
+        )
+    };
+    let (mut original, usage, failure) = run(app, prices);
+    let moved = run(
+        &format!("# Prices\r\n\r\n{}", app.replace('\n', "\r\n")),
+        &format!("\n\n\n# Helper\n{prices}"),
+    );
+    for scope in [&mut original.main, &mut original.rows] {
+        assert!(scope.lines.iter().any(|l| l.module == 0));
+        assert!(scope.lines.iter().any(|l| l.module == 1 && l.line == 3));
+        for line in &mut scope.lines {
+            line.line += [2, 4][line.module];
+        }
+    }
+    assert_eq!(moved, (original, usage, failure));
+}
+
+#[test]
 fn ties_keep_the_earliest_lines_and_the_tail_still_balances() {
     let src = format!(
         "fn main() -> Unit:\n{}    return ()",
