@@ -185,7 +185,7 @@ struct Env {
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
-pub use stream::{FileHost, Usage};
+pub use stream::{FileHost, MemoryFailure, Usage};
 
 struct Vm<'a> {
     program: &'a Script,
@@ -194,11 +194,13 @@ struct Vm<'a> {
     depth: usize,
     eval_depth: usize,
     line: usize,
+    standard_call: Option<(&'static str, usize)>,
     args: &'a [String],
     output: String,
     host: Option<&'a mut dyn FileHost>,
     streams: stream::Budget,
     usage: Usage,
+    memory_failure: Option<MemoryFailure>,
     in_main: bool,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,
@@ -225,7 +227,7 @@ struct Function {
     generic_item: bool,
     constraint: Option<String>,
     empty_none: bool,
-    standard: bool,
+    standard: Option<&'static str>,
     exported: bool,
 }
 
@@ -303,7 +305,7 @@ impl Script {
     }
 
     fn is_local(&self, f: &Function) -> bool {
-        !f.standard && !self.imports.contains_key(&f.name)
+        f.standard.is_none() && !self.imports.contains_key(&f.name)
     }
 
     fn local_functions(&self) -> impl Iterator<Item = &Function> {

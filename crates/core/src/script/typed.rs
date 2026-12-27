@@ -183,6 +183,7 @@ pub struct TypedFunction<'a> {
 struct Plan<'a> {
     script: &'a Script,
     name: &'a str,
+    standard: Option<&'static str>,
     line: usize,
     slots: Vec<Slot>,
     defaults: Vec<Option<TypedExpr>>,
@@ -574,6 +575,7 @@ impl<'a> Lower<'a> {
         Ok(Plan {
             script,
             name: &f.name,
+            standard: f.standard,
             line: f.line,
             slots,
             constructors,

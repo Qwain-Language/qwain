@@ -1,7 +1,7 @@
 //! Host for the script interpreter. Paths from a program are never used
 //! directly to open files. Only an argument supplied by the user can be read.
-use super::manifest;
-use qwain_core::script::{FileHost, Script, Usage, MAX_MODULE_FILES};
+use super::{answer::quoted, manifest};
+use qwain_core::script::{FileHost, MemoryFailure, Script, Usage, MAX_MODULE_FILES};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::Path;
@@ -235,10 +235,24 @@ struct Files<'a> {
 }
 
 impl FileHost for Files<'_> {
-    fn report_usage(&mut self, u: Usage) {
+    fn report_run(&mut self, u: Usage, failure: Option<MemoryFailure>) {
         if self.report {
+            let detail = failure.map(|f| {
+                let library = f.standard_call.map(|(module, line)| {
+                    format!(r#","library":{},"caller_line":{line}"#, quoted(module))
+                }).unwrap_or_default();
+                format!(
+                    concat!(
+                        r#","memory_failure":{{"scope":{},"operation":{},"component":{},"#,
+                        r#""line":{}{},"input_line":{},"requested_bytes":{},"remaining_bytes":{}}}"#
+                    ),
+                    quoted(f.scope), quoted(f.operation), quoted(f.component), f.line, library,
+                    f.input_line.map_or_else(|| "null".into(), |n| n.to_string()),
+                    f.requested_bytes, f.remaining_bytes,
+                )
+            }).unwrap_or_default();
             eprintln!(
-                r#"{{"schema":"qwain.budget.v1","main_bytes":{},"row_bytes":{},"rows":{},"steps":{},"shared_read_bytes":{},"list_bindings":{},"detach_bytes":{},"shared_return_bytes":{}}}"#,
+                r#"{{"schema":"qwain.budget.v1","main_bytes":{},"row_bytes":{},"rows":{},"steps":{},"shared_read_bytes":{},"list_bindings":{},"detach_bytes":{},"shared_return_bytes":{}{}}}"#,
                 u.main_bytes,
                 u.row_bytes,
                 u.rows,
@@ -246,7 +260,8 @@ impl FileHost for Files<'_> {
                 u.shared_read_bytes,
                 u.list_bindings,
                 u.detach_bytes,
-                u.shared_return_bytes
+                u.shared_return_bytes,
+                detail
             );
         }
     }

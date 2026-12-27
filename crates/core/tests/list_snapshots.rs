@@ -1,4 +1,4 @@
-use qwain_core::script::{FileHost, Script, Usage, Value};
+use qwain_core::script::{FileHost, MemoryFailure, Script, Usage, Value};
 use std::io::BufRead;
 
 struct Meter<'a>(&'a mut Usage);
@@ -394,6 +394,56 @@ fn a_slice_crossing_pages_detaches_each_affected_page_once() {
     let usage = run(source, "62 62 64");
     let two_pages_and_table = 128 * size_of::<Value>() + 3 * size_of::<usize>();
     assert_eq!(usage.detach_bytes, two_pages_and_table as u64);
+}
+
+#[test]
+fn records_and_variants_charge_their_contents_as_constructed_values() {
+    struct Capture<'a>(&'a mut Option<MemoryFailure>);
+    impl FileHost for Capture<'_> {
+        fn report_run(&mut self, usage: Usage, failure: Option<MemoryFailure>) {
+            assert!(self.0.is_none());
+            assert_eq!(
+                failure.unwrap().remaining_bytes + usage.main_bytes,
+                64 << 20
+            );
+            *self.0 = failure;
+        }
+        fn open(&mut self, _: &str) -> Result<Box<dyn BufRead>, String> {
+            unreachable!()
+        }
+    }
+
+    let template = r#"type Bag:
+    values: List[int]
+type Packet:
+    Empty
+    Packed(values: List[int])
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs: List[int] = []
+    for k in 0..1024:
+        xs.push!(k)
+    for i in 0..1300:
+        let item: CONSTRUCTOR
+    return runtime.out.write("unexpected")"#;
+    for constructor in [
+        "Bag = Bag(xs)",
+        "Bag\n            values: xs",
+        "Packet = Packed(xs)",
+        "Option[List[int]] = Some(xs)",
+        "Result[List[int], str] = Ok(xs)",
+        "Result[str, List[int]] = Err(xs)",
+    ] {
+        let program = Script::parse(&template.replace("CONSTRUCTOR", constructor)).unwrap();
+        let (mut interpreted, mut typed) = (None, None);
+        let a = program.run_with_host(&[], Capture(&mut interpreted));
+        let b = program.run_typed_with_host(&[], Capture(&mut typed));
+        assert_eq!(a, b, "{constructor}");
+        assert!(a.unwrap_err().ends_with("limit.memory"));
+        assert_eq!(interpreted, typed, "{constructor}");
+        let failure = interpreted.unwrap();
+        assert_eq!(failure.operation, "value", "{constructor}");
+        assert_eq!(failure.component, "int", "{constructor}");
+    }
 }
 
 #[test]

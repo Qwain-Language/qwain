@@ -194,7 +194,12 @@ fn examples(mut rows: &[Line], receiver: Option<&Expr>) -> Result<Vec<Example>> 
     Ok(out)
 }
 
-fn function(header: &str, line: usize, mut body: &[Line], standard: bool) -> Result<Function> {
+fn function(
+    header: &str,
+    line: usize,
+    mut body: &[Line],
+    standard: Option<&'static str>,
+) -> Result<Function> {
     let (sig, aggregate) = if let Some(sig) = header.strip_prefix("agg ") {
         (sig, true)
     } else {
@@ -475,7 +480,7 @@ pub(super) fn module(
                 f
             }
         } else {
-            let mut f = function(header, row.no, &group[1..], false)
+            let mut f = function(header, row.no, &group[1..], None)
                 .map_err(|e| format!("{} {e}", row.no))?;
             if library
                 && (f.name.contains('.')
@@ -509,8 +514,9 @@ pub(super) fn module(
 
 // Compile the actual standard definitions. No per-program native substitutes.
 fn standard(path: &str, line: usize) -> Result<Function> {
-    const STATS: &str = include_str!("../../../../std/stats.qw");
-    let (source, signature) = match path {
+    const STATS: (&str, &str) = ("std.stats", include_str!("../../../../std/stats.qw"));
+    const TEXT: (&str, &str) = ("std.text", include_str!("../../../../std/text.qw"));
+    let ((module, source), signature) = match path {
         "std.stats.count" => (STATS, "pub agg count["),
         "std.stats.minimum" => (STATS, "pub agg minimum("),
         "std.stats.maximum" => (STATS, "pub agg maximum("),
@@ -518,7 +524,7 @@ fn standard(path: &str, line: usize) -> Result<Function> {
         "std.stats.product" => (STATS, "pub agg product("),
         "std.stats.any" => (STATS, "pub agg any("),
         "std.stats.all" => (STATS, "pub agg all("),
-        "std.text.join" => (include_str!("../../../../std/text.qw"), "pub fn join("),
+        "std.text.join" => (TEXT, "pub fn join("),
         _ => return Err(format!("{line} import.unknown {path}")),
     };
     let imported = lines(source)?;
@@ -527,5 +533,5 @@ fn standard(path: &str, line: usize) -> Result<Function> {
         .position(|l| l.depth == 0 && l.text.starts_with(signature))
         .ok_or("import.missing")?;
     let group = take_nested(&mut &imported[pos..]);
-    function(&group[0].text[4..], group[0].no, &group[1..], true)
+    function(&group[0].text[4..], group[0].no, &group[1..], Some(module))
 }

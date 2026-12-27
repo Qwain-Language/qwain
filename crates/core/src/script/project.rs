@@ -118,7 +118,7 @@ impl Script {
                 let slots = plan.map(|plan| {
                     for target in plan.callees() {
                         let callee = target.name();
-                        if self.owner(callee).functions[callee].standard {
+                        if self.owner(callee).functions[callee].standard.is_some() {
                             continue;
                         }
                         calls.insert(

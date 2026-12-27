@@ -108,6 +108,8 @@ impl<'script> Plan<'script> {
             return Err("limit.calls".into());
         }
         let caller_line = budget.line;
+        let caller_standard = budget.standard_call;
+        budget.standard_call = self.standard.map(|module| (module, caller_line));
         let caller = budget.program;
         budget.program = self.script;
         budget.line = self.line;
@@ -127,6 +129,7 @@ impl<'script> Plan<'script> {
         if result.is_ok() {
             budget.program = caller;
             budget.line = caller_line;
+            budget.standard_call = caller_standard;
         }
         result
     }
@@ -1091,6 +1094,80 @@ mod tests {
         let actual = script.call_typed(name, args);
         assert_eq!(actual, expected, "{name}");
         actual
+    }
+
+    #[test]
+    fn both_engines_agree_at_every_memory_charge_in_a_small_program() {
+        let script = Script::parse(
+            r#"import std.text.join
+import std.stats.count
+type Bag:
+    items: List[int]
+    label: str = "old"
+fn copy(bag: Bag) -> Bag:
+    return Bag(..bag, label: "new")
+fn probe() -> int:
+    let parts = split("aa,bb,cc", ",") else return -1
+    let label = join(parts, "-")
+    let xs = [3, 5, 7]
+    let bag = copy(Bag(xs.sort()))
+    var rows = [bag.items, xs]
+    let before = rows
+    rows[0][1] = 9
+    let result: Result[List[int], str] = Ok(rows[0])
+    let row = result else return -1
+    let first = row.get(0) else return -1
+    var total = 0
+    for i, x in 0.., row:
+        total = total + i + x
+    return total + count(parts) + first + before[0][1]
+"#,
+        )
+        .unwrap();
+        let plan = script.typed("probe").unwrap();
+
+        // Pay exactly one more charge on each pass. This covers nested
+        // components and call boundaries without allocating a large input.
+        let mut available = 0;
+        let mut operations = std::collections::BTreeSet::new();
+        for _ in 0..512 {
+            let mut source = Vm::new(&script, &[], None);
+            let mut typed = Vm::new(&script, &[], None);
+            source.bytes_left = available;
+            typed.bytes_left = available;
+            let a = source.call("probe", vec![], None);
+            let b = plan.execute(vec![], &mut typed, None);
+            assert_eq!(a, b, "budget {available}");
+            assert_eq!(
+                source.memory_failure, typed.memory_failure,
+                "budget {available}"
+            );
+            assert_eq!(
+                (source.bytes_left, source.steps),
+                (typed.bytes_left, typed.steps),
+                "budget {available}"
+            );
+            assert_eq!(source.bytes_left, 0, "budget {available}");
+            let Some(failure) = source.memory_failure else {
+                assert_eq!(a.unwrap(), Int(33));
+                for op in [
+                    "read",
+                    "value",
+                    "return",
+                    "iterate",
+                    "detach",
+                    "materialize",
+                ] {
+                    assert!(operations.contains(op), "{op}");
+                }
+                return;
+            };
+            assert_eq!(a.unwrap_err(), "limit.memory");
+            assert!(failure.requested_bytes > 0);
+            operations.insert(failure.operation);
+            available += failure.requested_bytes as usize;
+        }
+        panic!("probe never finished");
     }
 
     #[test]

@@ -241,11 +241,14 @@ impl Vm<'_> {
         }
         let count = count as usize;
         let width = items.len() + items.iter().filter(|v| matches!(v, Value::Dict(_))).count();
-        let storage = count
-            .checked_mul(width)
-            .and_then(|n| n.checked_mul(std::mem::size_of::<Value>()))
-            .ok_or("limit.memory")?;
-        self.bytes_left = self.bytes_left.checked_sub(storage).ok_or("limit.memory")?;
+        // Up to 65,536 rows. Compute the charge in u64 even on a 32-bit host.
+        let storage = (count as u64)
+            .saturating_mul(width as u64)
+            .saturating_mul(std::mem::size_of::<Value>() as u64);
+        if storage > self.bytes_left as u64 {
+            return Err(self.refused_charge(storage, "iterate", "bindings"));
+        }
+        self.bytes_left -= storage as usize;
         // Charge the same complete zip before running any user code. An
         // unbounded range may overflow before the shortest source ends.
         // Its first bad row still consumes a step, even with an early break.

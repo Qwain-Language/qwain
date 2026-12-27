@@ -333,10 +333,14 @@ impl Vm<'_> {
     /// nested data prevents shallow copies like `xs = [xs, xs]` from escaping
     /// the item limit. This is a work budget, not an allocator's peak usage.
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
-        self.charge_at(value, 0)
+        self.charge_for(value, "value")
     }
 
-    fn charge_at(&mut self, value: &Value, depth: usize) -> Result<()> {
+    pub(super) fn charge_for(&mut self, value: &Value, operation: &'static str) -> Result<()> {
+        self.charge_at(value, 0, operation)
+    }
+
+    fn charge_at(&mut self, value: &Value, depth: usize, operation: &'static str) -> Result<()> {
         if depth >= 64 {
             return Err("limit.value_depth".into());
         }
@@ -347,10 +351,18 @@ impl Vm<'_> {
         if text > MAX_TEXT {
             return Err("limit.text".into());
         }
-        self.bytes_left = self
-            .bytes_left
-            .checked_sub(size_of_val(value) + text)
-            .ok_or("limit.memory")?;
+        self.take_bytes(size_of_val(value) + text, operation, || match value {
+            Value::Unit => "unit",
+            Value::Int(_) => "int",
+            Value::Bool(_) => "bool",
+            Value::Str(_) => "str",
+            Value::List(_) => "list",
+            Value::Tuple(_) => "tuple",
+            Value::Variant(..) => "variant",
+            Value::Record(..) => "record",
+            Value::Dict(_) => "dict",
+            Value::Range(..) => "range",
+        })?;
         match value {
             Value::List(items) => {
                 if items.len() > MAX_ITEMS {
@@ -365,12 +377,17 @@ impl Vm<'_> {
                     let paid = items.len().min(self.bytes_left / size_of::<Value>());
                     self.bytes_left -= paid * size_of::<Value>();
                     if paid < items.len() {
-                        return Err("limit.memory".into());
+                        // Report the same first unpaid element as a scalar walk.
+                        return Err(self.refused_charge(
+                            size_of::<Value>() as u64,
+                            operation,
+                            "int",
+                        ));
                     }
                     return Ok(());
                 }
                 for item in items.iter() {
-                    self.charge_at(item, depth + 1)?;
+                    self.charge_at(item, depth + 1, operation)?;
                 }
             }
             Value::Tuple(items) | Value::Variant(_, items) => {
@@ -378,7 +395,7 @@ impl Vm<'_> {
                     return Err("limit.collection".into());
                 }
                 for item in items {
-                    self.charge_at(item, depth + 1)?;
+                    self.charge_at(item, depth + 1, operation)?;
                 }
             }
             Value::Record(_, fields) | Value::Dict(fields) => {
@@ -389,11 +406,8 @@ impl Vm<'_> {
                     if key.len() > MAX_TEXT {
                         return Err("limit.text".into());
                     }
-                    self.bytes_left = self
-                        .bytes_left
-                        .checked_sub(size_of_val(key) + key.len())
-                        .ok_or("limit.memory")?;
-                    self.charge_at(item, depth + 1)?;
+                    self.take_bytes(size_of_val(key) + key.len(), operation, || "key")?;
+                    self.charge_at(item, depth + 1, operation)?;
                 }
             }
             _ => {}
@@ -707,7 +721,15 @@ impl Vm<'_> {
             } else {
                 self.call(name, args, None)?
             };
-            self.charge_return(&result)?;
+            // The typed plan treats record and variant construction (including
+            // Some and Ok) as values. Only functions have a return boundary.
+            if name == "split"
+                || matches!(&result, Value::Record(tag, _) | Value::Variant(tag, _) if tag == name)
+            {
+                self.charge(&result)?;
+            } else {
+                self.charge_return(&result)?;
+            }
             return Ok(result);
         }
 

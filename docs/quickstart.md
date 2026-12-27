@@ -210,6 +210,26 @@ The last three rows explain parts of the work already counted above. Adding thei
 
 For Rust embedders, `script::Value::List` now holds `script::Items`. Construct it with `Value::List(values.into())` from a `Vec<Value>`, or collect an iterator directly. Calling `.iter()` borrows the elements. Cloning the list shares its storage until a write.
 
+## Find the operation that ran out of budget
+
+On `limit.memory`, the first stderr line from `qwain run FILE --budget` includes a `memory_failure` object. The next line locates the failure. For example, `main.qw:7 std.text:15 limit.memory` means line 7 called a library function that ran out of budget on line 15 of [std.text](../std/text.qw).
+
+```json
+{
+  "scope": "main", "operation": "read", "component": "str",
+  "line": 15, "library": "std.text", "caller_line": 7, "input_line": null,
+  "requested_bytes": 23499, "remaining_bytes": 18405
+}
+```
+
+Here a string read cost 23,499 bytes and the interpreter had 18,405 left. The counters include all earlier charges. The failed read cost nothing. Look for repeated work leading up to that line. The final read alone tells you little about which operation spent the most or how much the rest of the run would cost.
+
+- `scope` identifies the exhausted budget. `main` covers ordinary calls, `row` covers a single reducer invocation and `stream` covers the shared limit across rows. For a reducer, `input_line` counts from 1 in the current file. `rows` counts across all folds.
+- `operation` describes a value evaluation, read, return, list materialization, page copy, loop setup or a reducer's incoming state or text (`value`, `read`, `return`, `materialize`, `detach`, `iterate`, `carry` or `input`). `component` names the part that did not fit. For example, copying the pages for a matrix write gives `detach` and `pages`.
+- `line` uses the source file shown in the diagnostic. Only a standard library failure adds `library` and `caller_line`. The JSON contains no file paths, names from the program or input values.
+
+Successful runs and other errors omit `memory_failure`. Rust hosts can inspect the same detail in `FileHost::report_run`. Its default implementation forwards the totals to `report_usage`.
+
 ## Pick a winner
 
 A definition in `std/stats.qw` can describe a planned operation before the CLI can import it.

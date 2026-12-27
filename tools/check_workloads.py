@@ -210,7 +210,8 @@ def matrix_writes(binary, folder):
                 raise SystemExit(f"Wrong matrix update ({mode}, {copy!r}): {result!r}")
             budget = json.loads(result.stderr)
             # Leave room for page size changes without permitting a copy per write.
-            if (budget["schema"] != "qwain.budget.v1" or not 0 < budget["detach_bytes"] <= 65536
+            if (budget["schema"] != "qwain.budget.v1" or "memory_failure" in budget
+                    or not 0 < budget["detach_bytes"] <= 65536
                     or budget["detach_bytes"] > budget["main_bytes"] or budget["rows"] != 0):
                 raise SystemExit(f"Unexpected matrix copy charges ({mode}, {copy!r}): {budget}")
     print("12,000 point updates preserved the snapshot and adjacent row with bounded copies.")
@@ -236,20 +237,51 @@ def cumulative_budget(binary, folder):
 	return runtime.out.write("unexpected")
 """
     (folder / "hold.qw").write_bytes(hold.encode())
-    (folder / "repeat.qw").write_bytes(repeat.encode())
     for typed in (False, True):
         run(binary, folder, "hold.qw", typed, expected=b"ok")
-        mode = ["--typed"] if typed else []
-        result = subprocess.run(
-            [binary, "run", "repeat.qw", *mode, "--budget"], cwd=folder, timeout=30,
-            stdin=subprocess.DEVNULL, capture_output=True, env=dict(os.environ, PATH="")
-        )
-        if result.returncode != 2 or result.stdout or b"limit.memory" not in result.stderr:
-            raise SystemExit(f"Expected limit.memory for {mode}, got {result.stderr[:300]!r}")
-        report = json.loads(result.stderr.splitlines()[0])
-        if report["schema"] != "qwain.budget.v1" or not 63 * 2**20 <= report["main_bytes"] <= 64 * 2**20:
-            raise SystemExit(f"Unexpected operation charges for {mode}: {report}")
-    print("Both interpreters preserved the cumulative value limit and reported charges on failure.")
+
+    detach = """fn main() -> Result[Unit, IoError] uses [console.write]:
+	var xs: List[int] = []
+	for i in 0..1024:
+		xs.push!(i)
+	for i in 0..40000:
+		var copy = xs
+		copy[1] = 77
+	return runtime.out.write("unexpected")
+"""
+    loop = """fn main() -> Result[Unit, IoError] uses [console.write]:
+	for outer in 0..24:
+		for i, j in 0..65536, 0..65536:
+			break
+	return runtime.out.write("unexpected")
+"""
+    for file, source, op, part, line in [
+        ("repeat.qw", repeat, "read", "str", 6),
+        ("detach.qw", detach, "detach", "pages", 7),
+        ("loop.qw", loop, "iterate", "bindings", 3),
+    ]:
+        (folder / file).write_bytes(source.encode())
+        first = None
+        for mode in ([], ["--typed"]):
+            result = subprocess.run(
+                [binary, "run", file, *mode, "--budget"], cwd=folder, timeout=30,
+                stdin=subprocess.DEVNULL, capture_output=True, env=dict(os.environ, PATH="")
+            )
+            where = f"{file}:{line} limit.memory".encode()
+            if result.returncode != 2 or result.stdout or where not in result.stderr.splitlines():
+                raise SystemExit(f"Expected {where!r} for {mode}, got {result.stderr[:600]!r}")
+            report = json.loads(result.stderr.splitlines()[0])
+            failure = report["memory_failure"]
+            left = failure["remaining_bytes"]
+            if (report["schema"] != "qwain.budget.v1"
+                    or report["main_bytes"] + left != 64 * 2**20
+                    or not 0 <= left < failure["requested_bytes"]
+                    or failure["scope"] != "main" or failure["input_line"] is not None
+                    or (failure["operation"], failure["component"], failure["line"]) != (op, part, line)
+                    or (first is not None and report != first)):
+                raise SystemExit(f"Unexpected charge for {file} {mode}: {report}, previous: {first}")
+            first = report
+    print("Both interpreters agreed on the first unpaid read, page copy and loop allocation.")
 
 
 def checkpoints(binary, folder):
