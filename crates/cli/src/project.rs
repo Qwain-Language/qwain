@@ -1,7 +1,10 @@
 //! Project files arrive through explicit CLI paths or one bounded stdin frame.
 //! The editor path never consults the filesystem, even for a missing import.
 use super::{
-    answer::quoted, diagnose::join, examples::failure, ide, manifest, script, start, USAGE,
+    answer::quoted,
+    diagnose::join,
+    examples::{failure, mismatch},
+    ide, manifest, script, start, USAGE,
 };
 use qwain_core::{
     script::{project::Snapshot, MAX_MODULE_FILES},
@@ -128,10 +131,7 @@ fn tests(project: &Snapshot, json: bool, typed: bool) -> Result<bool> {
             ));
         } else {
             for r in rows.iter().filter(|r| !r.passed()) {
-                eprintln!(
-                    "{path}:{} example.mismatch {} expected {:?} got {:?}",
-                    r.line, r.function, r.expected, r.actual
-                );
+                mismatch(path, r);
             }
             println!("{path}  {count}/{}", rows.len());
         }

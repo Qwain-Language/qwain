@@ -117,10 +117,7 @@ fn check(tests: &mut TestSession, current: &Snapshot, json: bool) -> Result<(boo
     } else {
         for r in &report {
             for fail in &r.failures {
-                eprintln!(
-                    "{}:{} example.mismatch {} expected {:?} got {:?}",
-                    r.path, fail.line, fail.function, fail.expected, fail.actual
-                );
+                super::mismatch(&r.path, fail);
             }
         }
         format!("{passed}/{total} examples passed ({executed} executed, {reused} reused)")

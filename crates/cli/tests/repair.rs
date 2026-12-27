@@ -9,6 +9,18 @@ const SOURCE: &str = "fn admit(age: int) -> bool:\r\n\texamples:\r\n\
 struct Trial(PathBuf);
 
 impl Trial {
+    fn mismatch(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_qwain"))
+            .current_dir(&self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{args:?} {out:?}");
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert!(text.contains("example.mismatch"));
+        text
+    }
+
     fn new(source: &str) -> Self {
         let dir = Self(common::temp_dir("repair"));
         dir.write("app.qw", source);
@@ -65,6 +77,70 @@ impl Drop for Trial {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
     }
+}
+
+#[test]
+fn test_and_repair_report_results_using_qwain_values() {
+    let dir = Trial::new(
+        "fn guess(x: int) -> Result[int, str]:
+    examples:
+        8 => Ok(8)
+    return Ok(x - 1)",
+    );
+    let text = "Expected Ok(8), got Ok(7)";
+    assert!(dir.mismatch(&["test", "app.qw", "--typed"]).contains(text));
+    assert!(dir
+        .run(&["repair", "app.qw", "3", "--sites"], 0)
+        .contains(text));
+    let json = dir.repair(&["app.qw", "3", "--sites"], 0);
+    assert!(json.contains(
+        r#""expected":{"variant":"Ok","values":[8]},"actual":{"variant":"Ok","values":[7]}"#
+    ));
+}
+
+#[test]
+fn a_wrong_field_with_a_correct_return_names_only_that_field_in_scripts_and_projects() {
+    let dir = Trial::new(
+        "type Meter:
+    count: int
+    seen: int
+fn Meter.tick!(delta: int) -> int:
+    examples:
+        Meter(count: 4, seen: 1):
+            3 => 1
+                seen: 2
+    return 1
+        count: delta
+        seen: self.seen + 1",
+    );
+    dir.write("qwain.toml", "[project]\nentry = \"app.qw\"\n");
+    for msg in [
+        dir.mismatch(&["test", "app.qw"]),
+        dir.mismatch(&["project", ".", "--test"]),
+        dir.run(&["repair", ".", "app.qw:7", "--sites"], 0),
+    ] {
+        assert!(msg.contains("after.count expected 4, got 3"), "{msg}");
+        assert!(!msg.contains("after.seen") && !msg.contains("Expected 1, got 1"));
+    }
+}
+
+#[test]
+fn a_matrix_diagnostic_pinpoints_the_first_wrong_cell_instead_of_dumping_two_lists() {
+    let dir = Trial::new(
+        "fn grid(x: int) -> List[List[int]]:
+    examples:
+        3 => [[1, 2], [3, 4]]
+        4 => [[1, 2], [4]]
+    return [[1, 2], [x, x]]",
+    );
+    let text = dir.mismatch(&["test", "app.qw", "--typed"]);
+    assert!(text.contains("result[1][1] expected 4, got 3"), "{text}");
+    assert!(
+        text.contains("result[1] length expected 1, got 2"),
+        "{text}"
+    );
+    let json = dir.repair(&["app.qw", "3", "--sites"], 0);
+    assert!(!json.contains(r#""expected":"#) && !json.contains(r#""actual":"#));
 }
 
 #[test]

@@ -141,16 +141,7 @@ fn report(file: &str, rows: Vec<qwain_core::script::ExampleResult>) -> Result<bo
             passed += 1;
             continue;
         }
-        eprintln!(
-            "{file}:{} example.mismatch {} expected {:?} got {:?}",
-            row.line, row.function, row.expected, row.actual
-        );
-        if row.expected_receiver != row.actual_receiver {
-            eprintln!(
-                "  state expected {:?} got {:?}",
-                row.expected_receiver, row.actual_receiver
-            );
-        }
+        super::examples::mismatch(file, row);
     }
     println!("{passed}/{} examples passed", rows.len());
     Ok(passed == rows.len())

@@ -68,11 +68,14 @@ fn site_json(s: &RepairSite) -> String {
 // Keep a large input list or receiver out of the editor response. The full
 // example is already available by line via 'test' and 'why'.
 fn brief(v: &Value) -> Option<String> {
-    match v {
-        Value::Unit | Value::Int(_) | Value::Bool(_) => Some(examples::json(v)),
-        Value::Str(s) if s.len() <= 128 => Some(quoted(s)),
-        _ => None,
-    }
+    let scalar = |x: &Value| {
+        matches!(x, Value::Unit | Value::Int(_) | Value::Bool(_))
+            || matches!(x, Value::Str(s) if s.len() <= 128)
+    };
+    let small = scalar(v)
+        || matches!(v, Value::Variant(tag, items)
+        if tag.len() <= 128 && items.len() <= 1 && items.iter().all(scalar));
+    small.then(|| examples::json(v))
 }
 
 fn difference(row: &ExampleResult) -> String {
@@ -193,15 +196,8 @@ fn show(path: &str, mode: RepairMode<'_>, report: &Repair) {
         report.failures,
         report.total
     );
-    if row.actual != row.expected {
-        if let (Some(want), Some(got)) = (brief(&row.expected), brief(&row.actual)) {
-            println!("  Expected {want}, got {got}");
-        } else {
-            println!("  The return value differs.");
-        }
-    }
-    if row.expected_receiver != row.actual_receiver {
-        println!("  The receiver differs after the call.");
+    for message in examples::differences(row) {
+        println!("  {message}");
     }
     for s in &report.sites {
         println!(

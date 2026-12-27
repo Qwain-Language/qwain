@@ -142,7 +142,7 @@ fn short(text: &str) -> String {
     out
 }
 
-fn display(value: &Value) -> String {
+pub(super) fn display(value: &Value) -> String {
     match value {
         Value::Unit => "()".into(),
         Value::Variant(tag, values) if values.is_empty() => short(tag),
