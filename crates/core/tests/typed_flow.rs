@@ -86,6 +86,43 @@ fn range_aliases_follow_scope_and_loop_bindings_in_dictionary_writes() {
 }
 
 #[test]
+fn guarded_integer_indices_and_ranges_keep_their_shape() {
+    let src = r#"fn pick() -> int:
+    let xs = [2, 3, 4]
+    let i = xs.get(0) else 0
+    var values = {}
+    values["a"] = xs[i]
+    return values["a"]"#;
+    for (guard, expected) in [
+        ("xs.get(0) else 0", 4),
+        ("xs.get(4) else 0", 2),
+        ("xs.get(0) else return 0", 4),
+        ("Some(1) else 0", 3),
+        (r#""1" -> int else 0"#, 3),
+    ] {
+        let case = src.replace("xs.get(0) else 0", guard);
+        same(&case, "pick", vec![], Int(expected));
+    }
+    let slice = src
+        .replace("xs.get(0) else 0", "Some(0..2) else return 0")
+        .replace("return values[\"a\"]", "return values[\"a\"][1]");
+    same(&slice, "pick", vec![], Int(3));
+}
+
+#[test]
+fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
+    let src = r#"fn pick() -> str:
+    let xs = [0, "a", "b"]
+    var groups = {}
+    groups["b"] = ["a"]
+    groups["a"] = xs[1..3]
+    return groups["a"][1]"#;
+    let script = Script::parse(src).unwrap();
+    assert_eq!(script.call("pick", vec![]).unwrap(), Str("b".into()));
+    assert!(script.typed("pick").is_err());
+}
+
+#[test]
 fn writes_to_shadowing_names_never_supply_an_outer_type() {
     let src = r#"fn price(n: int) -> int:
     var d = {}

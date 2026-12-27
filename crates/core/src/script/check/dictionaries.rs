@@ -1,6 +1,6 @@
 //! Collect evidence at writes in the lexical checker. All paths contribute,
 //! even a loop with no iterations. Never execute a value to discover its type.
-use super::{types, BTreeMap, BTreeSet, Expr, RefCell, Result, Scope, Script};
+use super::{types, BTreeMap, BTreeSet, Expr, Fallback, RefCell, Result, Scope, Script};
 
 #[derive(Clone)]
 pub(super) enum Evidence {
@@ -104,6 +104,42 @@ impl Scope<'_> {
         }
     }
 
+    // An else value must match the success payload. An else return
+    // leaves only the payload, so the return expression is never evidence.
+    pub(super) fn guard_index(&self, value: &Expr, recovery: &Fallback) -> Option<Evidence> {
+        let integer = || Evidence::Value("int".to_owned());
+        let index = match (value.ungrouped(), recovery) {
+            (Expr::Call(base, args), _) if matches!(base.as_ref(), Expr::Name(n) if n == "Some" || n == "Ok") => {
+                args.first()?.value()
+            }
+            (_, Fallback::Value(default)) => default,
+            (Expr::Call(base, _), _) if matches!(base.as_ref(), Expr::Field(_, m) if m == "get") => {
+                let Expr::Field(list, _) = base.as_ref() else {
+                    return None;
+                };
+                let ty = self.evidence(list)?;
+                let (kind, parts) = types::components(&ty)?;
+                let item = match (kind, parts.as_slice()) {
+                    ("List", [item]) | ("Dict", ["str", item]) => *item,
+                    _ => return None,
+                };
+                return (self.canonical(item) == "int").then(integer);
+            }
+            (Expr::Cast(_, t), _) if t == "int" => return Some(integer()),
+            _ => {
+                let ty = self.evidence(value)?;
+                let (kind, parts) = types::components(&ty)?;
+                return (matches!(kind, "Option" | "Result")
+                    && self.canonical(parts.first()?) == "int")
+                    .then(integer);
+            }
+        };
+        if self.is_range(index) {
+            return Some(Evidence::Range);
+        }
+        (self.evidence(index)? == "int").then(integer)
+    }
+
     pub(super) fn dictionary_binding(
         &self,
         value: &Expr,
@@ -141,7 +177,15 @@ impl Scope<'_> {
                 }
             }
             Expr::List(items) => {
-                let item = self.evidence(items.first()?)?;
+                let (first, rest) = items.split_first()?;
+                let item = self.evidence(first)?;
+                // A slice may exclude the first element. A heterogeneous
+                // literal supplies no reliable element type to its slices.
+                for other in rest {
+                    if self.evidence(other)? != item {
+                        return None;
+                    }
+                }
                 let list = format!("List[{item}]");
                 self.script.validate_type(&list).ok()?;
                 return Some(list);

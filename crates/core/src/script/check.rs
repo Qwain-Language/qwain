@@ -747,13 +747,15 @@ impl Scope<'_> {
                         None
                     }
                 });
-                let evidence =
-                    if let ([Pattern::Bind(name)], None, None) = (names.as_slice(), ty, fallback) {
-                        self.dictionary_binding(value, *mutable, row.line, hint.is_some())
-                            .map(|fact| (name, fact))
-                    } else {
-                        None
-                    };
+                let evidence = match (names.as_slice(), ty, fallback) {
+                    ([Pattern::Bind(name)], None, None) => self
+                        .dictionary_binding(value, *mutable, row.line, hint.is_some())
+                        .map(|fact| (name, fact)),
+                    ([Pattern::Bind(name)], None, Some(recovery)) => {
+                        self.guard_index(value, recovery).map(|fact| (name, fact))
+                    }
+                    _ => None,
+                };
                 for pat in names {
                     self.pattern(pat, *mutable, hint.as_deref())?;
                 }
