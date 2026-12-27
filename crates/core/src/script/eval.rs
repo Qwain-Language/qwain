@@ -394,6 +394,17 @@ impl Vm<'_> {
                     }
                     return Ok(());
                 }
+                // Every row header and integer costs one Value. Only batch
+                // when the entire matrix fits. Otherwise the normal walk
+                // preserves the exact first refusal and partial debits.
+                if depth + 2 < 64 {
+                    if let Some(count) = items.matrix_entries() {
+                        if count <= self.bytes_left / size_of::<Value>() {
+                            self.debit(count * size_of::<Value>(), operation, count);
+                            return Ok(());
+                        }
+                    }
+                }
                 for item in items.iter() {
                     self.charge_at(item, depth + 1, operation)?;
                 }

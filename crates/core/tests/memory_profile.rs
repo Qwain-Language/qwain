@@ -186,6 +186,45 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn field_assignment_charges_the_record_once_and_preserves_earlier_snapshots() {
+    let src = r#"type Pair:
+    left: int
+    right: int
+
+fn change(n: int) -> int:
+    examples:
+        7 => 127
+    var p = Pair(1, 2)
+    let before = p
+    p.left = n + p.right
+    p.right = p.left - 2
+    return 100 * before.left + 10 * before.right + p.right
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    return runtime.out.write(change(7) -> str)"#;
+    let script = Script::parse(src).unwrap();
+    let (_, usage, _) = compare(&script, Ok("127"));
+    assert_eq!(usage.steps, 39);
+    let targets = script.expression_targets().unwrap();
+    // The effectful entry point stays outside the editable functions.
+    assert!(matches!(targets.unsupported(), [(name, _)] if name == "main"));
+    assert!(targets
+        .items()
+        .iter()
+        .any(|t| t.line == 10 && t.expression == "n + p.right"));
+    let plan = script.typed("change").unwrap().to_string();
+    assert!(plan.contains(".left = ") && plan.contains(".right = "));
+    for (assignment, diagnostic) in [
+        ("p.unknown = n", "name.unknown_field unknown"),
+        ("p.left = true", "typed.expected Int"),
+    ] {
+        let invalid = Script::parse(&src.replace("p.left = n + p.right", assignment)).unwrap();
+        let error = invalid.typed("change").unwrap_err();
+        assert!(error.contains(diagnostic), "{error}");
+    }
+}
+
+#[test]
 fn zipped_assignments_restore_the_outer_local_and_charge_every_operand() {
     let src = r#"fn total(xs: List[int], base: int) -> int:
     var x: int = base

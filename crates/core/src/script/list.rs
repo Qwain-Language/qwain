@@ -15,6 +15,9 @@ pub struct Items {
     len: usize,
     ints: usize,
     rows: usize,
+    // Sum of immediate list lengths, including rows that temporarily
+    // contain non-integers. A cell update never changes a row's length.
+    cells: u64,
 }
 
 impl std::fmt::Debug for Items {
@@ -48,9 +51,25 @@ impl Items {
     fn row(value: &Value) -> bool {
         matches!(value, Value::List(items) if items.integers())
     }
+    fn width(value: &Value) -> u64 {
+        match value {
+            Value::List(row) => row.len().min(super::eval::MAX_ITEMS + 1) as u64,
+            _ => 0,
+        }
+    }
+
+    // A total within the collection limit proves that every row fits,
+    // including lists constructed by a host. Larger matrices use the
+    // ordinary walk so it can still flag an oversized individual row.
+    pub(super) fn matrix_entries(&self) -> Option<usize> {
+        (self.matrix() && self.cells <= super::eval::MAX_ITEMS as u64)
+            .then(|| self.len + self.cells as usize)
+    }
+
     pub(super) fn push(&mut self, value: Value) {
         self.ints += usize::from(matches!(value, Value::Int(_)));
         self.rows += usize::from(Self::row(&value));
+        self.cells += Self::width(&value);
         let pages = Arc::make_mut(&mut self.pages);
         if self.len.is_multiple_of(PAGE) {
             pages.push(Arc::new(Vec::new()));
@@ -69,6 +88,8 @@ impl Items {
         let old = &self[i];
         let old_int = matches!(old, Value::Int(_));
         let old_row = Self::row(old);
+        let old_width = Self::width(old);
+        self.cells = self.cells - old_width + Self::width(&value);
         self.ints = self.ints - usize::from(old_int) + usize::from(matches!(value, Value::Int(_)));
         self.rows = self.rows - usize::from(old_row) + usize::from(Self::row(&value));
         *self.slot(i) = value;
@@ -130,6 +151,7 @@ impl From<Vec<Value>> for Items {
                 len: values.len(),
                 ints: values.iter().filter(|v| matches!(v, Value::Int(_))).count(),
                 rows: values.iter().filter(|v| Self::row(v)).count(),
+                cells: values.iter().map(Self::width).sum(),
                 pages: Arc::new(vec![Arc::new(values)]),
             };
         }
@@ -152,12 +174,13 @@ impl FromIterator<Value> for Items {
     fn from_iter<I: IntoIterator<Item = Value>>(values: I) -> Self {
         let mut values = values.into_iter().fuse();
         let mut pages = Vec::new();
-        let (mut len, mut ints, mut rows) = (0, 0, 0);
+        let (mut len, mut ints, mut rows, mut cells) = (0, 0, 0, 0);
         while let Some(first) = values.next() {
             let mut page = Vec::with_capacity(1 + values.size_hint().0.min(PAGE - 1));
             for value in std::iter::once(first).chain(values.by_ref().take(PAGE - 1)) {
                 ints += usize::from(matches!(value, Value::Int(_)));
                 rows += usize::from(Self::row(&value));
+                cells += Self::width(&value);
                 page.push(value);
             }
             len += page.len();
@@ -168,6 +191,7 @@ impl FromIterator<Value> for Items {
             len,
             ints,
             rows,
+            cells,
         }
     }
 }
@@ -413,6 +437,63 @@ impl Vm<'_> {
 mod tests {
     use super::*;
     use crate::script::Script;
+
+    #[test]
+    fn ragged_rows_keep_their_full_cost_after_replacement_and_append() {
+        let row = |n| Value::List(vec![Value::Int(1); n].into());
+        let mut matrix: Items = vec![row(2), row(0), row(3)].into();
+        let original = matrix.clone();
+        assert_eq!(original.matrix_entries(), Some(8));
+        matrix.replace(0, row(4));
+        matrix.push(row(2));
+        matrix.replace_cell(2, 1, Value::Bool(true));
+        assert_eq!(matrix.matrix_entries(), None);
+        matrix.replace_cell(2, 1, Value::Int(1));
+        assert_eq!(matrix.matrix_entries(), Some(13));
+        assert_eq!(matrix, [row(4), row(0), row(3), row(2)].into());
+        assert_eq!(original.matrix_entries(), Some(8));
+        let script = Script::default();
+        let mut vm = Vm::new(&script, &[], None);
+        let before = vm.bytes_left;
+        vm.charge(&Value::List(matrix)).unwrap();
+        assert_eq!(before - vm.bytes_left, 14 * size_of::<Value>());
+    }
+
+    #[test]
+    fn matrix_refusals_keep_the_first_unpaid_row_or_cell() {
+        let script = Script::default();
+        let matrix = Value::List(
+            [
+                Value::List([Value::Int(1), Value::Int(2)].into()),
+                Value::List([Value::Int(3)].into()),
+            ]
+            .into(),
+        );
+        let size = size_of::<Value>();
+        for (paid, component) in ["list", "list", "int", "int", "list", "int"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut vm = Vm::new(&script, &[], None);
+            vm.bytes_left = size * paid + 1;
+            assert_eq!(vm.charge(&matrix).unwrap_err(), "limit.memory");
+            let refusal = vm.memory_failure.unwrap();
+            assert_eq!(refusal.component, component);
+            assert_eq!(refusal.requested_bytes, size as u64);
+            assert_eq!(refusal.remaining_bytes, 1);
+        }
+        let wide = Value::List(vec![Value::Int(0); super::super::eval::MAX_ITEMS + 1].into());
+        let mut vm = Vm::new(&script, &[], None);
+        assert_eq!(
+            vm.charge(&Value::List([wide].into())).unwrap_err(),
+            "limit.collection"
+        );
+        let mut deep = matrix;
+        for _ in 0..62 {
+            deep = Value::Tuple(vec![deep]);
+        }
+        assert_eq!(vm.charge(&deep).unwrap_err(), "limit.value_depth");
+    }
 
     #[test]
     fn a_shared_list_detaches_only_the_page_being_written() {

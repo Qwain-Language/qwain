@@ -58,6 +58,7 @@ pub enum Action {
     Switch(TypedExpr, Vec<Arm<Vec<Instruction>>>),
     Store(usize, TypedExpr),
     Write(usize, TypedExpr, TypedExpr),
+    WriteField(usize, String, TypedExpr),
     WriteCell(usize, TypedExpr, TypedExpr, TypedExpr),
     Edit(usize, TypedExpr, usize, Vec<Instruction>, Vec<Instruction>),
     Guard(Vec<usize>, Option<usize>, TypedExpr, Recovery),
@@ -741,6 +742,24 @@ impl<'a> Lower<'a> {
         Ok((code, returns))
     }
 
+    fn record_field(&self, ty: &Type, name: &str) -> Result<(usize, Type)> {
+        let Type::Record(id) = ty else {
+            return Err("typed.field".into());
+        };
+        let fields = self
+            .script
+            .records
+            .values()
+            .nth(*id)
+            .ok_or("typed.unknown_record")?;
+        let (index, field) = fields
+            .iter()
+            .enumerate()
+            .find(|(_, field)| field.name == name)
+            .ok_or_else(|| format!("name.unknown_field {name}"))?;
+        Ok((index, Type::declared(self.script, &field.ty)?))
+    }
+
     fn statement(&mut self, stmt: &Stmt) -> Result<(Action, bool)> {
         let action = match stmt {
             Stmt::Let {
@@ -806,6 +825,11 @@ impl<'a> Lower<'a> {
             Stmt::Return(value, changes) => return Ok((self.returning(value, changes)?, true)),
             Stmt::Expr(e) => Action::Eval(self.expr(e)?),
             Stmt::Assign(Expr::Index(base, key), value) => self.write(base, key, value)?,
+            Stmt::Assign(Expr::Field(base, name), value) => {
+                let slot = self.variable(base, true)?;
+                let (_, ty) = self.record_field(&self.slots[slot].ty, name)?;
+                Action::WriteField(slot, name.clone(), self.expr_as(value, &ty)?)
+            }
             Stmt::Edit(Expr::Index(base, key), name, body, missing) => {
                 let slot = self.variable(base, true)?;
                 let (index, item) = match &self.slots[slot].ty {
@@ -1098,24 +1122,8 @@ impl<'a> Lower<'a> {
                         line: None,
                     });
                 }
-                let Type::Record(id) = base.ty else {
-                    return Err("typed.field".into());
-                };
-                let fields = self
-                    .script
-                    .records
-                    .values()
-                    .nth(id)
-                    .ok_or("typed.unknown_record")?;
-                let (index, field) = fields
-                    .iter()
-                    .enumerate()
-                    .find(|(_, field)| field.name == *name)
-                    .ok_or_else(|| format!("name.unknown_field {name}"))?;
-                (
-                    Type::declared(self.script, &field.ty)?,
-                    Node::Field(Box::new(base), index),
-                )
+                let (index, ty) = self.record_field(&base.ty, name)?;
+                (ty, Node::Field(Box::new(base), index))
             }
             Expr::Each(name, source) => self.each(name, source, expected)?,
             Expr::Call(callee, args) => match (callee.as_ref(), args.as_slice()) {

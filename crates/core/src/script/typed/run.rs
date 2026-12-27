@@ -343,6 +343,12 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     let key = self.eval(key)?;
                     self.update(*slot, key, value)?;
                 }
+                Action::WriteField(slot, field, value) => {
+                    // The field name is static. Evaluating a synthetic key
+                    // here would consume an extra step and string charge.
+                    let value = self.eval(value)?;
+                    self.update(*slot, Value::Str(field.clone()), value)?;
+                }
                 Action::WriteCell(slot, y, x, value) => {
                     let value = self.eval(value)?;
                     let y = self.eval(y)?;
