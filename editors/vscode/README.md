@@ -25,7 +25,7 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 ## Ask models for a fix
 
-Use extension 0.9.0 with the preview.9 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
+Use extension 0.10.0 with the preview.10 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
 
 Undo the change above, save the file, and run the examples. Click **Ask models…** above the failing order or run **Qwain: Ask Models for Fixes…**. Pick `e1`, the expression `total > 50`.
 
@@ -107,7 +107,7 @@ The new example stays in the caller. In this project `qwain project . --agent` e
 
 ## Compare two calls
 
-Open `examples/why-xor/xor.qw` from the preview.9 kit. Click **Why?** above the first example in `predict`. Choose **Compare…**, then the last example of the same function. The inputs are still 1 and 1. The weights changed, and the answer went from 1 to 0.
+Open `examples/why-xor/xor.qw` from the editor kit. Click **Why?** above the first example in `predict`. Choose **Compare…**, then the last example of the same function. The inputs are still 1 and 1. The weights changed, and the answer went from 1 to 0.
 
 Select **Try only a**, then **Try only b**. Each button runs the first call with one input from the second. Changing just `a` leaves the class at 1. Changing just `b` flips it to 0. Trials are available for pure functions with fully supplied integer or Boolean arguments and at least two changed inputs. Methods, strings, collections and omitted defaults stay available for comparison without trials.
 
@@ -172,7 +172,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.9.0.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.10.0.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -201,7 +201,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.9.0.vsix
+npm run package -- --out qwain-vscode-0.10.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

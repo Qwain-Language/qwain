@@ -8,7 +8,7 @@ The demo and your program run offline. All you need is the Qwain executable.
 
 If you already have `qwain` on your path, skip to [the shipping example](#who-pays-for-shipping).
 
-The [preview.9 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.9) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
+The [Qwain downloads](https://github.com/Qwain-Language/qwain/releases) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
 
 **Upgrading from preview.7?** Rerun any typed code that built a dictionary in a parameter's default expression. In preview.7 the loop variable could take a parameter's place. A call could read the wrong argument and still exit successfully. Preview.8 reserves each parameter's place before compiling its default.
 
@@ -47,7 +47,7 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.9.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.10.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -65,7 +65,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
-If you're moving a program from preview.8 to preview.9, [check your loops, aggregates and constructor names](#moving-a-program-from-preview8).
+If you're upgrading, see [what changed in preview.10](#moving-a-program-from-preview9) or [check your loops, aggregates and constructor names](#moving-a-program-from-preview8) for older programs.
 
 ## Who pays for shipping?
 
@@ -333,6 +333,14 @@ At the repository root, run `qwain run examples/bracket.qw --typed`. Expect `3`.
 `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
+
+## Moving a program from preview.9
+
+Check assignments to record fields with a restricted range. Both interpreters now enforce the field's declared bounds even when you let Qwain infer the type of the record variable. A write outside the range fails on the assignment.
+
+An empty local dictionary can take its value type from later writes. If different branches assign incompatible values, checking can fail before the function runs. The diagnostic points to both writes.
+
+If you track `--budget` totals, expect smaller charges for [direct string appends](benchmarks.md#what-does-an-append-cost). Repeated calls and optimized loops still check the same limits. To see the individual operations in a loop, use [Why](why.md).
 
 ## Moving a program from preview.8
 
