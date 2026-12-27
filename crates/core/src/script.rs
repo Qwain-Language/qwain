@@ -122,6 +122,14 @@ enum Expr {
 }
 
 impl Expr {
+    fn ungrouped(&self) -> &Self {
+        let mut expr = self;
+        while let Self::Group(inner) = expr {
+            expr = inner;
+        }
+        expr
+    }
+
     fn is_runtime_args(&self) -> bool {
         matches!(self, Self::Field(base, field) if field == "args"
             && matches!(&**base, Self::Name(root) if root == "runtime"))

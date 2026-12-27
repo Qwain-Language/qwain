@@ -2,6 +2,41 @@
 //! and validate the zip first. No speculative state escapes on failure.
 use super::{Charge, Items, Value, Vm};
 
+impl Vm<'_> {
+    // At this point the aggregate has checked its input, bound first and
+    // entered each. A single n = n + 1 ignores the element. Charge one
+    // iteration, assignment, addition, read and literal per item. The
+    // literal and sum produce values, only the accumulator is read.
+    pub(super) fn count_each(
+        &mut self,
+        line: usize,
+        initial: &mut Value,
+        declared: Option<&str>,
+        count: usize,
+    ) -> Option<()> {
+        let Value::Int(n) = initial else { return None };
+        if self.trace.is_some()
+            || self.eval_depth >= 127
+            || !matches!(declared, None | Some("int"))
+            || count == 0
+            || count > self.steps / 5
+            || count > self.bytes_left / (3 * size_of::<Value>())
+        {
+            return None;
+        }
+        // Adding one is monotone. If the last sum fits, all of them fit.
+        // Otherwise replay the loop normally, up to the exact failing read,
+        // overflow, range check or step. Nothing has been debited yet.
+        *n = n.checked_add(i64::try_from(count).ok()?)?;
+        self.line = line;
+        self.steps -= 5 * count;
+        let bytes = count * size_of::<Value>();
+        self.debit(bytes, Charge::Read, count);
+        self.debit(2 * bytes, Charge::Value, 2 * count);
+        Some(())
+    }
+}
+
 pub(super) enum Sum<'a> {
     Items,
     Indexed(&'a Value),
@@ -89,6 +124,36 @@ impl Sum<'_> {
 mod tests {
     use super::*;
     use crate::script::Script;
+
+    #[test]
+    fn counting_only_commits_a_complete_checked_increment() {
+        let script = Script::parse("fn f() -> int:\n    return 0").unwrap();
+        let size = size_of::<Value>();
+        for (steps, bytes, seed) in [
+            (9, 6 * size, 1),
+            (10, 6 * size - 1, 1),
+            (10, 6 * size, i64::MAX - 1),
+        ] {
+            let mut vm = Vm::new(&script, &[], None);
+            vm.steps = steps;
+            vm.bytes_left = bytes;
+            let mut n = Value::Int(seed);
+            assert_eq!(vm.count_each(3, &mut n, None, 2), None);
+            assert_eq!(
+                (vm.steps, vm.bytes_left, vm.line, n),
+                (steps, bytes, 1, Value::Int(seed))
+            );
+        }
+        let mut vm = Vm::new(&script, &[], None);
+        vm.steps = 10;
+        vm.bytes_left = 6 * size;
+        let mut n = Value::Int(-1);
+        assert_eq!(vm.count_each(3, &mut n, Some("int"), 2), Some(()));
+        assert_eq!(
+            (vm.steps, vm.bytes_left, vm.line, n),
+            (0, 0, 3, Value::Int(1))
+        );
+    }
 
     #[test]
     fn speculative_failure_leaves_the_original_budget_and_location_intact() {

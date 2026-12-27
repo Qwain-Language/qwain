@@ -305,11 +305,8 @@ pub(super) fn stable_argument(expr: &Expr) -> bool {
     }
 }
 
-fn local_name(mut expr: &Expr) -> Option<&str> {
-    while let Expr::Group(inner) = expr {
-        expr = inner;
-    }
-    if let Expr::Name(name) = expr {
+fn local_name(expr: &Expr) -> Option<&str> {
+    if let Expr::Name(name) = expr.ungrouped() {
         Some(name)
     } else {
         None
@@ -317,33 +314,32 @@ fn local_name(mut expr: &Expr) -> Option<&str> {
 }
 
 impl Vm<'_> {
-    // For s = s + part we can extend the existing buffer after paying for
-    // both operands and the result. Only the suffix needs a private copy
-    // (it can be s itself). Leave all refusals to normal evaluation.
+    // s = s + part extends an owned buffer. The prefix stays in place.
+    // Charge its handle, the complete suffix and the newly written bytes
+    // in evaluation order. A copy (including the RHS in s = s + s) still
+    // pays for every byte. Never fall back after a partial debit.
     pub(super) fn append_suffix(
         &mut self,
-        current: &Value,
+        prefix: &str,
         suffix: &str,
         operation: Charge,
-    ) -> Option<String> {
-        let Value::Str(prefix) = current else {
-            return None;
-        };
-        let len = prefix.len().checked_add(suffix.len())?;
+    ) -> Result<String> {
         let unit = size_of::<Value>();
-        if self.trace.is_some()
-            || self.eval_depth >= 127
-            || self.steps < 3
-            || len > MAX_TEXT
-            || self.bytes_left < unit * 3 + len * 2
-        {
-            return None;
+        self.expression_step()?;
+        self.expression_frame(false, |vm| {
+            vm.expression_step()?;
+            vm.take_bytes(unit, Charge::Read, || "str")?;
+            vm.expression_step()?;
+            if suffix.len() > MAX_TEXT {
+                return Err("limit.text".into());
+            }
+            vm.take_bytes(unit + suffix.len(), operation, || "str")
+        })?;
+        if prefix.len() > MAX_TEXT - suffix.len() {
+            return Err("limit.text".into());
         }
-        self.steps -= 3;
-        self.debit(unit + prefix.len(), Charge::Read, 1);
-        self.debit(unit + suffix.len(), operation, 1);
-        self.debit(unit + len, Charge::Value, 1);
-        Some(suffix.to_owned())
+        self.take_bytes(unit + suffix.len(), Charge::Value, || "str")?;
+        Ok(suffix.to_owned())
     }
 
     pub(super) fn list_method(
@@ -557,11 +553,11 @@ impl Vm<'_> {
         Ok(value)
     }
 
-    pub(super) fn expression_frame(
+    pub(super) fn expression_frame<T>(
         &mut self,
         call: bool,
-        evaluate: impl FnOnce(&mut Self) -> Result<Value>,
-    ) -> Result<Value> {
+        evaluate: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         self.eval_depth += 1;
         if let Some(g) = self.graph() {
             g.begin(call);

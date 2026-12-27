@@ -439,19 +439,22 @@ fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
 #[test]
 fn a_standard_function_reports_both_the_caller_and_the_library_line() {
     let dir = common::temp_dir("std-failure");
+    // A single join fits now that appending only charges the new bytes.
+    // Repeat it to exhaust the cumulative budget inside the library.
     let source = r#"import std.text.join
 type Report:
     id: int
     text: str
 fn main() -> Result[Unit, IoError] uses [console.write]:
     var text = "personal-example,"
-    for i in 0..12:
+    for i in 0..13:
         text = text + text
     let parts = split(text, ",") else return Err("invalid")
-    let merged: Report
-        id: 1
-        text: join(parts, ".")
-    return runtime.out.write(merged.text)
+    for repeat in 0..40:
+        let merged: Report
+            id: 1
+            text: join(parts, ".")
+    return runtime.out.write("ok")
 "#;
     fs::write(dir.join("main.qw"), source).unwrap();
     for typed in [false, true] {
@@ -462,10 +465,10 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         let (report, diagnostic) = err.split_once('\n').unwrap();
         assert!(report.contains(r#""scope":"main""#));
         assert!(
-            report.contains(r#""library":"std.text","caller_line":12,"input_line":null"#),
+            report.contains(r#""library":"std.text","caller_line":13,"input_line":null"#),
             "{report}"
         );
-        let location = diagnostic.split_once("main.qw:12 std.text:").unwrap().1;
+        let location = diagnostic.split_once("main.qw:13 std.text:").unwrap().1;
         let (line, _) = location.split_once(" limit.memory").unwrap();
         assert!(report.contains(&format!(r#""line":{line},"#)), "{report}");
         let statement = include_str!("../../../std/text.qw")

@@ -3,6 +3,38 @@ use qwain_core::script::{Script, Value, WhyAction};
 const SOURCE: &str = include_str!("../../../examples/shop/boundary.qw");
 
 #[test]
+fn why_observes_counter_assignments_and_long_text_uses_the_same_budget() {
+    let code = Script::parse(
+        r#"agg tally[T](x: T) -> int:
+    var n = 0
+    each:
+        n = n + 1
+    return n
+
+fn size() -> int:
+    return tally([3, 4, 5])
+
+fn build(part: str) -> str:
+    var text = ""
+    for i in 0..10000:
+        text = text + part
+    return text"#,
+    )
+    .unwrap();
+    let why = code.why("size()").unwrap();
+    let values: Vec<_> = why
+        .steps
+        .iter()
+        .filter(|s| matches!(s.action, WhyAction::Assign(_)))
+        .map(|s| s.value.clone().unwrap())
+        .collect();
+    assert_eq!(values, [Value::Int(1), Value::Int(2), Value::Int(3)]);
+    let trace = code.why("build(\"ab\")").unwrap();
+    assert_eq!(trace.actual, Value::Str("ab".repeat(10000)));
+    assert!(trace.truncated);
+}
+
+#[test]
 fn why_keeps_each_accumulator_write_even_when_execution_can_batch_it() {
     let src = r#"fn report(n: int) -> str:
     let row = [n, -1]

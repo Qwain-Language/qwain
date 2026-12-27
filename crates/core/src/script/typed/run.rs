@@ -320,34 +320,56 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         Ok(None)
     }
 
-    fn append_assignment(&mut self, slot: usize, expr: &TypedExpr) -> Option<()> {
+    fn append_assignment(&mut self, slot: usize, expr: &TypedExpr) -> Result<bool> {
         use crate::script::Charge;
         let Node::Add(left, right) = &expr.kind else {
-            return None;
+            return Ok(false);
         };
         if !matches!(left.kind, Node::Load(n) if n == slot)
             || !matches!(self.layout[slot].declared.as_deref(), None | Some("str"))
         {
-            return None;
+            return Ok(false);
         }
         let (suffix, operation) = match &right.kind {
             Node::Constant(Value::Str(s)) => (s, Charge::Value),
             Node::Load(n) => {
-                let Value::Str(s) = self.slots[*n].as_ref()? else {
-                    return None;
+                let Some(Value::Str(s)) = &self.slots[*n] else {
+                    return Ok(false);
                 };
                 (s, Charge::Read)
             }
-            _ => return None,
+            _ => return Ok(false),
         };
-        let part = self
-            .budget
-            .append_suffix(self.slots[slot].as_ref()?, suffix, operation)?;
+        let Some(Value::Str(prefix)) = &self.slots[slot] else {
+            return Ok(false);
+        };
+        let part = self.budget.append_suffix(prefix, suffix, operation)?;
         let Some(Value::Str(text)) = &mut self.slots[slot] else {
             unreachable!()
         };
         text.push_str(&part);
-        Some(())
+        Ok(true)
+    }
+
+    fn count_body(&mut self, body: &[Instruction], count: usize) -> Option<()> {
+        let [stmt] = body else { return None };
+        let Action::Store(dst, expr) = &stmt.kind else {
+            return None;
+        };
+        let Node::Add(left, right) = &expr.kind else {
+            return None;
+        };
+        if !matches!(left.kind, Node::Load(n) if n == *dst)
+            || !matches!(right.kind, Node::Constant(Value::Int(1)))
+        {
+            return None;
+        }
+        self.budget.count_each(
+            stmt.line,
+            self.slots[*dst].as_mut()?,
+            self.layout[*dst].declared.as_deref(),
+            count,
+        )
     }
 
     fn sum_loop(
@@ -401,7 +423,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     }
                 }
                 Action::Store(index, expr) => {
-                    if expr.ty == Type::Str && self.append_assignment(*index, expr).is_some() {
+                    if expr.ty == Type::Str && self.append_assignment(*index, expr)? {
                         continue;
                     }
                     if let Some(exit) = self.initialize(*index, expr)? {
@@ -530,6 +552,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     let Some(Value::List(items)) = self.slots[*input].take() else {
                         return Err("agg.outside".into());
                     };
+                    if self.count_body(body, items.len()).is_some() {
+                        continue;
+                    }
                     for value in items {
                         self.budget.tick()?;
                         let flow = self.scoped(|s| {

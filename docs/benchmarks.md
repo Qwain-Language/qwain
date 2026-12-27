@@ -68,7 +68,54 @@ Each process reads 32 identical lines. For each line the append cases start with
 - `text-template` formats `"{part}/{i}/{part}"` 3,200 times, keeping just the last value.
 - `text-split` splits a line into 1,024 fields and prints the first and last together.
 
-Use `--baseline path/to/older/qwain` to alternate two builds on identical inputs. Compare each row across builds. The rows use different amounts of work. Reusing an append buffer saves copying, but the memory budget still charges each intermediate string in full.
+Use `--baseline path/to/older/qwain` to alternate two builds on identical inputs. Compare each row across builds. The rows use different amounts of work.
+
+## What does an append cost?
+
+In this checkout a direct append can keep the string's buffer. Save this as `append.qw` and run `qwain run append.qw --budget --profile`.
+
+```qwain
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	var text = ""
+	let part = "Яя"
+	for i in 0..20000:
+		text = text + part
+	let saved = text
+	text = text + "!"
+	return runtime.out.write(if text == saved: "same" else: "changed")
+```
+
+The program prints `changed`. Line 5 charges three value headers per iteration and the four bytes of `part` twice, once to read them and once to append them. The prefix already lives in `text`. Doubling the number of additions doubles that line's charge. Line 6 makes an independent copy and pays for the full 80,000 bytes plus a header.
+
+This rule covers an unannotated or explicitly `str` local assigned its own value plus a string local or plain literal. Parentheses are fine. In `text = text + text`, the suffix still costs its full length. Calls, interpolated suffixes and longer expressions use ordinary evaluation. Each string still has a 1 MiB limit. Earlier builds charged both the read and the result for the entire prefix and can stop with `limit.memory` on this example.
+
+## Counting elements
+
+For an aggregate whose entire `each` body is `n = n + 1`, both interpreters can add the item count in one checked operation. They still check the input and charge the original steps and values. With a range constraint, a possible overflow, a tight budget or an active Why trace, the interpreter visits the elements individually. This applies to user aggregates as well as `std.stats.count`.
+
+## Compare Qwain, Python and Rust
+
+From the checkout root, use Python 3.11 or later and the Rust toolchain you use to build Qwain. Choose a fresh output file.
+
+```sh
+python -B tools/languages/benchmark.py --rounds 12 --out languages.json
+```
+
+The [Qwain functions](../tools/languages/cases.qw), [Python driver](../tools/languages/benchmark.py) and [Rust worker](../tools/languages/run.rs) share the same inputs and expected answers. Each batch checks the full result outside the timer. Read a row by dividing the median of `batch_ns` by `calls_per_sample` for that engine. The driver warms up each case, sizes each batch independently and rotates the order over groups of four rounds.
+
+| Case | Work per call |
+| --- | --- |
+| `empty` | Return zero. This shows the overhead of calling through each interface. |
+| `count_many` | Add the length of a 256-item list 1,024 times using `count` or `len`. |
+| `dot` | Multiply and sum 60,000 integer pairs. |
+| `sparse` | Read 30,000 positions from 60,000 weights and sum them. |
+| `branch` | Visit 60,000 integers. Add each positive number and subtract one for each other number. |
+| `append_text` | Append `"Яя"` 30,000 times, returning 120,000 UTF-8 bytes. |
+| `join_text` | Join 4,096 strings with a vertical bar, including empty strings and emoji. |
+
+The worker loads the code and prepares the inputs before timing. Each Qwain call includes passing the arguments through the public API, creating a worker thread and enforcing runtime limits. Python calls a function in the running interpreter. Rust uses optimized native code with `black_box` on inputs and results. The loops use integer arithmetic within the signed 64-bit range. Python and Rust use library joins. Qwain runs the loop in `std.text.join`.
+
+The separate `startup_ns` series times a fresh process through exit. Qwain loads an empty program in each mode, Python runs `-I -S -c pass` and the compiled Rust worker exits before loading a program. Keep both controls separate from the task times. Subtracting them can hide the cost of running short functions.
 
 ## Measure the cost of profiling
 

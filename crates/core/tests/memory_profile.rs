@@ -147,12 +147,76 @@ fn string_appends_charge_utf8_bytes_and_keep_prior_values() {
     return runtime.out.write("{{{before}}} {text} {n} {ok}")"#;
     let (p, _, _) = compare(&Script::parse(src).unwrap(), Ok("{Я} Я🙂!Я🙂! -17 true"));
     let size = size_of::<Value>() as u64;
-    assert_eq!(paid(&p.main, 5, "read"), 2 * size + 6);
-    assert_eq!(paid(&p.main, 5, "value"), size + 6);
-    assert_eq!(paid(&p.main, 6, "read"), size + 6);
-    assert_eq!(paid(&p.main, 6, "value"), 2 * size + 8);
-    assert_eq!(paid(&p.main, 7, "read"), 2 * size + 14);
-    assert_eq!(paid(&p.main, 7, "value"), size + 14);
+    assert_eq!(paid(&p.main, 5, "read"), 2 * size + 4);
+    assert_eq!(paid(&p.main, 5, "value"), size + 4);
+    assert_eq!(paid(&p.main, 6, "read"), size);
+    assert_eq!(paid(&p.main, 6, "value"), 2 * size + 2);
+    assert_eq!(paid(&p.main, 7, "read"), 2 * size + 7);
+    assert_eq!(paid(&p.main, 7, "value"), size + 7);
+}
+
+#[test]
+fn append_cost_is_linear_but_a_copy_still_charges_the_whole_string() {
+    let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var text: str = "π"
+    let part = "🙂"
+    for i in 0..20000:
+        text = ((text) + (part))
+    let copy = text
+    text = text + "!"
+    return runtime.out.write(copy)"#;
+    let (p, _, _) = compare(
+        &Script::parse(src).unwrap(),
+        Ok(&format!("π{}", "🙂".repeat(20000))),
+    );
+    let size = size_of::<Value>() as u64;
+    assert_eq!(paid(&p.main, 5, "read"), 20000 * (2 * size + 4));
+    assert_eq!(paid(&p.main, 5, "value"), 20000 * (size + 4));
+    assert_eq!(paid(&p.main, 6, "read"), size + 80002);
+    let other = src
+        .replace("0..20000", "0..20")
+        .replace("let copy = text", "let copy = text + part");
+    let (p, _, _) = compare(
+        &Script::parse(&other).unwrap(),
+        Ok(&format!("π{}", "🙂".repeat(21))),
+    );
+    assert_eq!(paid(&p.main, 6, "read"), 2 * size + 86);
+    assert_eq!(paid(&p.main, 6, "value"), size + 86);
+}
+
+#[test]
+fn each_increment_keeps_the_budget_of_the_stepwise_body() {
+    let src = r#"agg tally[T](item: T) -> int:
+    var amount = 5
+    each:
+        amount = amount + 1
+    return amount
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let a = tally(["x", "y", "z"])
+    let b = tally([1, 2])
+    return runtime.out.write("{a}/{b}")"#;
+    let (p, _, _) = compare(&Script::parse(src).unwrap(), Ok("8/7"));
+    let size = size_of::<Value>() as u64;
+    assert_eq!(paid(&p.main, 4, "read"), 5 * size);
+    assert_eq!(paid(&p.main, 4, "value"), 10 * size);
+    assert_eq!(
+        p.main.lines.iter().find(|r| r.line == 4).unwrap().charges,
+        15
+    );
+    let overflow = src.replace("amount = 5", "amount = 9223372036854775806");
+    compare(
+        &Script::parse(&overflow).unwrap(),
+        Err("4 runtime.overflow"),
+    );
+    let range = format!(
+        "type Small = int in 0..=6\n{}",
+        src.replace("amount = 5", "amount: Small = 5")
+    );
+    compare(
+        &Script::parse(&range).unwrap(),
+        Err("5 type.expected Small"),
+    );
 }
 
 #[test]

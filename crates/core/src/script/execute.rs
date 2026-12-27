@@ -427,40 +427,73 @@ impl Vm<'_> {
         Ok(())
     }
 
-    fn append_assignment(&mut self, env: &mut Env, name: &str, rhs: &Expr) -> Option<()> {
-        let Expr::Binary(left, op, right) = rhs else {
-            return None;
+    fn append_assignment(&mut self, env: &mut Env, name: &str, rhs: &Expr) -> Result<bool> {
+        let Expr::Binary(left, op, right) = rhs.ungrouped() else {
+            return Ok(false);
         };
+        let right = right.ungrouped();
         if op != "+"
-            || !matches!(&**right, Expr::Name(_) | Expr::Str(_))
-            || !matches!(&**left, Expr::Name(n) if n == name)
+            || !matches!(right, Expr::Name(_) | Expr::Str(_))
+            || !matches!(left.ungrouped(), Expr::Name(n) if n == name)
         {
-            return None;
+            return Ok(false);
         }
-        let current @ Value::Str(_) = env.vars.get(name)? else {
-            return None;
+        let Some(Value::Str(prefix)) = env.vars.get(name) else {
+            return Ok(false);
         };
         if !env.mutable.contains(name)
             || !matches!(env.types.get(name).map(String::as_str), None | Some("str"))
         {
-            return None;
+            return Ok(false);
         }
-        let (suffix, operation) = match &**right {
+        let (suffix, operation) = match right {
             Expr::Str(s) if !s.contains(['{', '}']) => (s, Charge::Value),
             Expr::Name(n) => {
-                let Value::Str(s) = env.vars.get(n)? else {
-                    return None;
+                let Some(Value::Str(s)) = env.vars.get(n) else {
+                    return Ok(false);
                 };
                 (s, Charge::Read)
             }
-            _ => return None,
+            _ => return Ok(false),
         };
-        let part = self.append_suffix(current, suffix, operation)?;
+        let part = self.append_suffix(prefix, suffix, operation)?;
+        self.trace_local(env, name);
+        if let Expr::Name(n) = right {
+            self.trace_local(env, n);
+        }
         let Some(Value::Str(text)) = env.vars.get_mut(name) else {
             unreachable!()
         };
         text.push_str(&part);
-        Some(())
+        if self.trace.is_some() {
+            self.observe_root(|| WhyAction::Assign(name.into()), rhs, &env.vars[name]);
+            self.remember(env, name);
+        }
+        Ok(true)
+    }
+
+    fn count_body(&mut self, env: &mut Env, name: &str, body: &Block, count: usize) -> Option<()> {
+        let [stmt] = body.as_slice() else { return None };
+        let Stmt::Assign(Expr::Name(dst), rhs) = &stmt.kind else {
+            return None;
+        };
+        let Expr::Binary(left, op, right) = rhs.ungrouped() else {
+            return None;
+        };
+        if op != "+"
+            || dst == name
+            || !env.mutable.contains(dst)
+            || !matches!(left.ungrouped(), Expr::Name(n) if n == dst)
+            || !matches!(right.ungrouped(), Expr::Int(1))
+        {
+            return None;
+        }
+        self.count_each(
+            stmt.line,
+            env.vars.get_mut(dst)?,
+            env.types.get(dst).map(String::as_str),
+            count,
+        )
     }
 
     fn sum_loop(
@@ -607,7 +640,7 @@ impl Vm<'_> {
             }
             Stmt::Assign(lhs, rhs) => {
                 if let Expr::Name(name) = lhs {
-                    if self.append_assignment(env, name, rhs).is_some() {
+                    if self.append_assignment(env, name, rhs)? {
                         return Ok(Flow::Next(None));
                     }
                 }
@@ -869,6 +902,9 @@ impl Vm<'_> {
             }
             Stmt::Each(body) => {
                 let (name, items) = env.aggregate.take().ok_or("agg.outside")?;
+                if self.count_body(env, &name, body, items.len()).is_some() {
+                    return Ok(Flow::Next(None));
+                }
                 let source = env.origins.get(&name).cloned().unwrap_or_default();
                 let control = self.graph().map(|g| g.add_control(source.sources.clone()));
                 for v in items {

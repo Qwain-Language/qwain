@@ -52,6 +52,7 @@ def run(binary, folder, source, typed, *args, expected=b"", case=""):
         context = case or " ".join(args)
         raise SystemExit(f"{source} {'typed' if typed else 'tree'} {context}: exit {result.returncode}, "
                          f"expected {expected!r}, got {result.stdout[:120]!r} {reason[:300]}")
+    return result
 
 
 def indices(binary, folder):
@@ -388,6 +389,41 @@ def cumulative_budget(binary, folder):
     print("Both interpreters agreed on the first unpaid read, page copy and loop allocation.")
 
 
+def text_growth(binary, folder):
+    source = """import std.text.join
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	var text = ""
+	var parts: List[str] = []
+	let part = "Яя"
+	for i in 0..SIZE:
+		text = text + part
+		parts.push!(part)
+	let saved = text
+	text = text + "!"
+	if text == saved or join(parts, "") != saved:
+		return Err("Lost snapshot")
+	return runtime.out.write(saved)
+"""
+    costs = []
+    for count in (10000, 20000):
+        (folder / "growth.qw").write_bytes(source.replace("SIZE", str(count)).encode())
+        first = None
+        for typed in (False, True):
+            output = run(binary, folder, "growth.qw", typed, "--budget", "--profile",
+                         expected="Яя".encode() * count)
+            report = json.loads(output.stderr)
+            if first is not None and report != first:
+                raise SystemExit("String budgets differ between interpreters")
+            first = report
+        line = next(r for r in first["profile"]["main"]["lines"] if r["line"] == 7)
+        if line["charges"] != count * 3:
+            raise SystemExit("Missing string operand or result charges")
+        costs.append(line["bytes"])
+    if costs[1] != 2 * costs[0]:
+        raise SystemExit("Doubling the number of appends should double the line's cost")
+    print("Both interpreters kept the original text, matched join and charged linear growth.")
+
+
 def checkpoints(binary, folder):
     # Exceed the whole-file read limit. Every row changes the next result.
     samples = [i % 97 for i in range(8192)]
@@ -479,6 +515,7 @@ def verify_workloads(binary):
         indices(binary, Path(tmp))
         orders(binary, Path(tmp))
         cumulative_budget(binary, Path(tmp))
+        text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))
         matrices(binary, Path(tmp))
         matrix_writes(binary, Path(tmp))

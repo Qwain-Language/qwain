@@ -1,0 +1,41 @@
+import std.stats.count
+import std.text.join
+
+fn empty() -> int:
+	return 0
+
+fn count_many(xs: List[int], repeats: int) -> int:
+	var total = 0
+	for i in 0..repeats:
+		total = total + count(xs)
+	return total
+
+fn dot(xs: List[int], ys: List[int]) -> int:
+	var total = 0
+	for x, y in xs, ys:
+		total = total + x * y
+	return total
+
+fn sparse(weights: List[int], indices: List[int]) -> int:
+	var total = 0
+	for i in indices:
+		total = total + weights[i]
+	return total
+
+fn branch(xs: List[int]) -> int:
+	var total = 0
+	for x in xs:
+		if x > 0:
+			total = total + x
+		else:
+			total = total - 1
+	return total
+
+fn append_text(part: str, repeats: int) -> str:
+	var text = ""
+	for i in 0..repeats:
+		text = text + part
+	return text
+
+fn join_text(parts: List[str]) -> str:
+	return join(parts, "|")

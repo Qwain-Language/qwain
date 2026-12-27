@@ -76,13 +76,6 @@ impl<'a> Dictionaries<'a> {
     }
 }
 
-fn ungroup(mut e: &Expr) -> &Expr {
-    while let Expr::Group(inner) = e {
-        e = inner;
-    }
-    e
-}
-
 impl Script {
     pub(in crate::script) fn binding_type<'a>(
         &'a self,
@@ -90,7 +83,7 @@ impl Script {
         value: &Expr,
         declared: Option<&'a str>,
     ) -> Option<&'a str> {
-        if declared.is_none() && matches!(ungroup(value), Expr::Dict) {
+        if declared.is_none() && matches!(value.ungrouped(), Expr::Dict) {
             self.inferred_dicts.get(&line).map(String::as_str)
         } else {
             declared
@@ -106,7 +99,7 @@ impl Scope<'_> {
         line: usize,
         known: bool,
     ) -> Option<Evidence> {
-        if mutable && matches!(ungroup(value), Expr::Dict) {
+        if mutable && matches!(value.ungrouped(), Expr::Dict) {
             return Some(Evidence::Empty(line));
         }
         // An unannotated mutable local can change contents. Its initial
@@ -121,7 +114,7 @@ impl Scope<'_> {
     // Only use facts independent of evaluation order. A bare [], None or
     // {} can consume context from another write but cannot supply it.
     fn evidence(&self, value: &Expr) -> Option<String> {
-        match ungroup(value) {
+        match value.ungrouped() {
             Expr::Name(name) => {
                 if let Some(Evidence::Value(ty)) = self.dictionaries.locals.get(name) {
                     return Some(ty.clone());
@@ -157,7 +150,7 @@ impl Scope<'_> {
                 let left = self.evidence(a)?;
                 return (self.evidence(b)? == left).then_some(left);
             }
-            Expr::Index(base, idx) if !matches!(ungroup(idx), Expr::Range(..)) => {
+            Expr::Index(base, idx) if !matches!(idx.ungrouped(), Expr::Range(..)) => {
                 let ty = self.evidence(base)?;
                 let (kind, parts) = types::components(&ty)?;
                 let item = match (kind, parts.as_slice()) {
@@ -184,7 +177,7 @@ impl Scope<'_> {
     pub(super) fn loop_evidence(&self, inner: &mut Self, names: &[String], sources: &[Expr]) {
         let mut types = Vec::new();
         for src in sources {
-            if matches!(ungroup(src), Expr::Range(..)) {
+            if matches!(src.ungrouped(), Expr::Range(..)) {
                 types.push("int".to_owned());
                 continue;
             }
@@ -223,7 +216,7 @@ impl Scope<'_> {
                 return Err(format!("type.dict_key {name} expected str got {ty}"));
             }
         }
-        let item = match ungroup(value) {
+        let item = match value.ungrouped() {
             Expr::List(xs) if xs.is_empty() => Item::Needs("List"),
             Expr::Dict => Item::Needs("Dict"),
             Expr::Name(n) if n == "None" && !self.locals.contains_key(n) => Item::Needs("Option"),
