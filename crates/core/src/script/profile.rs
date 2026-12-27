@@ -109,7 +109,17 @@ struct Lines {
 }
 
 impl Lines {
+    #[inline]
     fn get(&mut self, module: usize, line: usize) -> &mut MemoryLine {
+        let index = match self.indices.get(module).and_then(|v| v.get(line)) {
+            None | Some(0) => self.insert(module, line),
+            Some(&slot) => slot as usize - 1,
+        };
+        &mut self.totals[index]
+    }
+
+    #[cold]
+    fn insert(&mut self, module: usize, line: usize) -> usize {
         if self.indices.len() <= module {
             self.indices.resize_with(module + 1, Vec::new);
         }
@@ -117,16 +127,14 @@ impl Lines {
         if indices.len() <= line {
             indices.resize(line + 1, 0);
         }
-        if indices[line] == 0 {
-            self.totals.push(MemoryLine {
-                module,
-                line,
-                ..Default::default()
-            });
-            // At most 32 source modules of 64 KiB each. Zero means unseen.
-            indices[line] = self.totals.len() as u32;
-        }
-        &mut self.totals[indices[line] as usize - 1]
+        self.totals.push(MemoryLine {
+            module,
+            line,
+            ..Default::default()
+        });
+        // At most 32 source modules of 64 KiB each. Zero means unseen.
+        indices[line] = self.totals.len() as u32;
+        self.totals.len() - 1
     }
 
     fn finish(mut self) -> MemoryScope {
@@ -175,30 +183,34 @@ impl Vm<'_> {
     #[inline]
     pub(super) fn debit(&mut self, bytes: usize, operation: Charge, count: usize) {
         self.bytes_left -= bytes;
-        if let Some(profile) = &mut self.profile {
-            if bytes == 0 {
-                return;
-            }
-            let module = self.program.module_name();
-            if module != profile.modules[profile.module] {
-                profile.module = profile
-                    .modules
-                    .iter()
-                    .position(|&s| s == module)
-                    .expect("running module is reachable from the entry point");
-            }
-            let line = self.standard_call.map_or(self.line, |(_, caller)| caller);
-            // Only the entry VM has a host. Its reducer VMs borrow the
-            // collector for one row without inheriting file permissions.
-            let scope = if self.host.is_some() {
-                &mut profile.main
-            } else {
-                &mut profile.rows
-            };
-            let total = scope.get(profile.module, line);
-            total.bytes += bytes as u64;
-            total.charges += count as u64;
-            total.by_operation[operation as usize] += bytes as u64;
+        if self.profile.is_some() && bytes != 0 {
+            self.record_debit(bytes, operation, count);
         }
+    }
+
+    // Keep source lookup and counter updates out of the default execution path.
+    #[inline(never)]
+    fn record_debit(&mut self, bytes: usize, operation: Charge, count: usize) {
+        let profile = self.profile.as_mut().unwrap();
+        let module = self.program.module_name();
+        if profile.modules.len() > 1 && module != profile.modules[profile.module] {
+            profile.module = profile
+                .modules
+                .iter()
+                .position(|&s| s == module)
+                .expect("running module is reachable from the entry point");
+        }
+        let line = self.standard_call.map_or(self.line, |(_, caller)| caller);
+        // Only the entry VM has a host. Its reducer VMs borrow the
+        // collector for one row without inheriting file permissions.
+        let scope = if self.host.is_some() {
+            &mut profile.main
+        } else {
+            &mut profile.rows
+        };
+        let total = scope.get(profile.module, line);
+        total.bytes += bytes as u64;
+        total.charges += count as u64;
+        total.by_operation[operation as usize] += bytes as u64;
     }
 }

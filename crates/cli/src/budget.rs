@@ -2,6 +2,7 @@
 //! table or one machine-readable budget record to stderr.
 use super::answer::quoted;
 use qwain_core::script::{MemoryFailure, MemoryProfile, MemoryScope, Usage};
+use std::fmt::Write;
 
 pub(super) fn json(
     u: Usage,
@@ -84,27 +85,23 @@ fn scope_json(scope: &MemoryScope) -> String {
 }
 
 pub(super) fn show(u: Usage, profile: &MemoryProfile, modules: &[&str]) {
-    eprintln!("Memory budget spent by source line (cumulative bytes)");
-    table("main", u.main_bytes, &profile.main, modules);
-    if u.rows == 1 {
-        table("1 input row", u.row_bytes, &profile.rows, modules);
-    } else if u.rows != 0 {
-        table(
-            &format!("{} input rows", u.rows),
-            u.row_bytes,
-            &profile.rows,
-            modules,
-        );
+    let mut out = String::from("Memory budget spent by source line (cumulative bytes)\n");
+    table(&mut out, "main", u.main_bytes, &profile.main, modules);
+    if u.rows != 0 {
+        let noun = if u.rows == 1 { "row" } else { "rows" };
+        let name = format!("{} input {noun}", u.rows);
+        table(&mut out, &name, u.row_bytes, &profile.rows, modules);
     }
+    eprint!("{out}");
 }
 
-fn table(name: &str, total: u64, scope: &MemoryScope, modules: &[&str]) {
+fn table(out: &mut String, name: &str, total: u64, scope: &MemoryScope, modules: &[&str]) {
     const VISIBLE: usize = 8;
-    eprintln!("{name}  {total} bytes");
+    writeln!(out, "{name}  {total} bytes").unwrap();
     if total == 0 {
         return;
     }
-    eprintln!("       bytes   share      charges  top operation  source");
+    out.push_str("       bytes   share      charges  top operation  source\n");
     let share = |bytes| {
         let fraction = 100.0 * bytes as f64 / total as f64;
         if fraction < 0.1 {
@@ -120,16 +117,23 @@ fn table(name: &str, total: u64, scope: &MemoryScope, modules: &[&str]) {
             "" => format!("line {}", l.line),
             module => format!("{module}:{}", l.line),
         };
-        eprintln!(
+        writeln!(
+            out,
             "{:>12}  {:>6}  {:>11}  {operation:<13}  {location}",
             l.bytes,
             share(l.bytes),
             l.charges
-        );
+        )
+        .unwrap();
         rest -= l.bytes;
     }
     if rest != 0 {
         let count = scope.other_lines + scope.lines.len().saturating_sub(VISIBLE);
-        eprintln!("{rest:>12}  {:>6}  remaining lines ({count})", share(rest));
+        writeln!(
+            out,
+            "{rest:>12}  {:>6}  remaining lines ({count})",
+            share(rest)
+        )
+        .unwrap();
     }
 }
