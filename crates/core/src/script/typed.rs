@@ -755,24 +755,8 @@ impl<'a> Lower<'a> {
                     if ty.is_some() && names.len() > 1 {
                         return Err("typed.unpack_annotation".into());
                     }
-                    let slots = match &init.ty {
-                        Type::Tuple(fields) if rest.is_none() => {
-                            if fields.len() != names.len() {
-                                return Err("pattern.arity".into());
-                            }
-                            let mut slots = Vec::with_capacity(names.len());
-                            for (pattern, ty) in names.iter().zip(fields) {
-                                slots.push(self.bind(
-                                    binding(pattern)?,
-                                    ty.clone(),
-                                    None,
-                                    *mutable,
-                                )?);
-                            }
-                            slots
-                        }
-                        list => self.pattern_slots(names, list, true, ty.as_deref(), *mutable)?,
-                    };
+                    let slots =
+                        self.pattern_slots(names, &init.ty, true, ty.as_deref(), *mutable)?;
                     return Ok((Action::Unpack(slots, rest, init), false));
                 }
                 let name = binding(names.first().ok_or("typed.binding")?)?;

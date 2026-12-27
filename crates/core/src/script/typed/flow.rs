@@ -268,9 +268,15 @@ impl Lower<'_> {
         };
         let recovery = match fallback {
             Fallback::Return(None) => {
+                // A sole ..rest accepts every list length, including zero.
+                // A tuple's fixed arity is checked by pattern_slots below.
+                // Other list patterns could fail *after* Some or Ok.
+                if names.len() != 1 && !matches!(ty, Type::Tuple(_)) {
+                    return Err("typed.propagation".into());
+                }
                 match (&init.ty, &self.result) {
-                    (Type::Result(_, a), Type::Result(_, b)) if a == b && !unpack => (),
-                    (Type::Option(_), Type::Option(_)) if !unpack => (),
+                    (Type::Result(_, a), Type::Result(_, b)) if a == b => (),
+                    (Type::Option(_), Type::Option(_)) => (),
                     _ => return Err("typed.propagation".into()),
                 }
                 Recovery::Propagate
@@ -290,12 +296,25 @@ impl Lower<'_> {
         declared: Option<&str>,
         mutable: bool,
     ) -> Result<Vec<usize>> {
-        let element = if unpack { ty.element()? } else { ty.clone() };
+        let items: Vec<Type> = match (unpack, ty) {
+            (true, Type::Tuple(fields)) => tuple_items(names, fields)?,
+            (true, list) => {
+                let element = list.element()?;
+                names
+                    .iter()
+                    .map(|pattern| match pattern {
+                        Pattern::Rest(_) => list.clone(),
+                        _ => element.clone(),
+                    })
+                    .collect()
+            }
+            (false, item) => vec![item.clone()],
+        };
         let mut slots = Vec::with_capacity(names.len());
-        for p in names {
-            let (name, item) = match p {
-                Pattern::Rest(n) => (n.as_str(), ty.clone()),
-                _ => (binding(p)?, element.clone()),
+        for (pat, item) in names.iter().zip(items) {
+            let name = match pat {
+                Pattern::Rest(n) => n.as_str(),
+                _ => binding(pat)?,
             };
             if let Some(annotation) = declared {
                 if self.annotation(annotation)? != item {
@@ -306,4 +325,26 @@ impl Lower<'_> {
         }
         Ok(slots)
     }
+}
+
+fn tuple_items(names: &[Pattern], fields: &[Type]) -> Result<Vec<Type>> {
+    let mut items = fields.to_vec();
+    if let Some(i) = names.iter().position(|p| matches!(p, Pattern::Rest(_))) {
+        let len = fields
+            .len()
+            .checked_sub(names.len() - 1)
+            .ok_or("pattern.arity")?;
+        let middle = &fields[i..i + len];
+        // Only the captured fields form a list and need a common type.
+        // An empty rest uses the same default item type as [].
+        let item = middle.first().cloned().unwrap_or(Type::Int);
+        if middle.iter().any(|field| field != &item) {
+            return Err("typed.rest_type (the captured tuple fields have different types)".into());
+        }
+        items.splice(i..i + len, [item.list()?]);
+    }
+    if items.len() != names.len() {
+        return Err("pattern.arity".into());
+    }
+    Ok(items)
 }

@@ -189,6 +189,67 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn rest_only_propagates_none_and_err_and_accepts_empty_successes() {
+    let src = r#"import std.stats.count
+fn copy(input: Option[List[int]]) -> Option[List[int]]:
+    let ..xs = input else return
+    return Some(xs)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let rows = copy(INPUT) else return runtime.out.write("missing")
+    return runtime.out.write(count(rows) -> str)"#;
+    for (input, expected) in [("None", "missing"), ("Some([])", "0"), ("Some([3,5])", "2")] {
+        let program = src.replace("INPUT", input);
+        run(&program, expected);
+        run(
+            &program
+                .replace("Option[List[int]]", "Result[List[int], str]")
+                .replace("Some(", "Ok(")
+                .replace("None", r#"Err("bad")"#),
+            expected,
+        );
+    }
+
+    // A successful Some([]) has no failure variant for a short match to
+    // propagate. The programmer must supply an explicit fallback.
+    let short = src
+        .replace("INPUT", "Some([])")
+        .replace("let ..xs", "let first, ..xs");
+    let script = Script::parse(&short).unwrap();
+    assert!(script
+        .typed_entry()
+        .err()
+        .unwrap()
+        .ends_with("typed.propagation"));
+}
+
+#[test]
+fn tuple_rest_only_requires_the_middle_fields_to_share_a_type() {
+    let src = r#"import std.stats.sum
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let label, ..middle, active = ("prices", 2, 4, true)
+    if active:
+        let subtotal = sum(middle)
+        return runtime.out.write("{label} {subtotal}")
+    return runtime.out.write("disabled")"#;
+    run(src, "prices 6");
+    run(&src.replace("2, 4, ", ""), "prices 0");
+    run(
+        &src.replace(
+            r#"("prices", 2, 4, true)"#,
+            r#"Some(("prices", 2, 4, true)) else return Err("none")"#,
+        ),
+        "prices 6",
+    );
+    let mixed = Script::parse(&src.replace("2, 4", r#"2, "4""#)).unwrap();
+    assert!(mixed
+        .typed_entry()
+        .err()
+        .unwrap()
+        .contains("typed.rest_type"));
+}
+
+#[test]
 fn each_resolves_the_generic_result_before_processing_any_rows() {
     let source = r#"import std.stats.count
 type Outcome = Result[int, str]
