@@ -61,6 +61,36 @@ impl Snapshot {
             .ok_or_else(|| format!("project.unreachable {path}"))
     }
 
+    /// Replace one file-local target and recheck its function and callees
+    /// against the same imports. The original snapshot stays unchanged.
+    pub fn replace_expression(&self, path: &str, id: &str, text: &str) -> Result<Self> {
+        self.replace_target(path, &self.file(path)?.expression_targets()?, id, text)
+    }
+
+    pub(super) fn replace_target(
+        &self,
+        path: &str,
+        map: &super::ExpressionTargets<'_>,
+        id: &str,
+        text: &str,
+    ) -> Result<Self> {
+        if !std::ptr::eq(map.script, self.file(path)?) {
+            return Err("edit.stale_revision".into());
+        }
+        map.replace_with(
+            id,
+            text,
+            |source| {
+                let files: Vec<_> = self
+                    .files()
+                    .map(|(p, script)| (p, if p == path { source } else { script.source() }))
+                    .collect();
+                Self::refresh(Some(self), self.entry(), &files)
+            },
+            |snapshot| snapshot.file(path),
+        )
+    }
+
     pub fn index(&self) -> Index<'_> {
         Index {
             files: self

@@ -103,6 +103,23 @@ impl ExpressionTargets<'_> {
     /// Make a candidate, leaving the snapshot untouched. A complete type check
     /// is required, but the caller decides how to execute examples and tests.
     pub fn replace(&self, id: &str, text: &str) -> Result<String> {
+        Ok(self.replace_checked(id, text)?.source)
+    }
+
+    /// Keep the checked script for callers that will run its examples.
+    pub(super) fn replace_checked(&self, id: &str, text: &str) -> Result<Script> {
+        self.replace_with(id, text, Script::parse, |script| Ok(script))
+    }
+
+    /// Reparse in the caller's context, then check the edited module's body
+    /// and type before returning the candidate to either caller.
+    pub(super) fn replace_with<T: Send>(
+        &self,
+        id: &str,
+        text: &str,
+        reparse: impl FnOnce(&str) -> Result<T> + Send,
+        module: impl FnOnce(&T) -> Result<&Script> + Send,
+    ) -> Result<T> {
         let site = self
             .items
             .iter()
@@ -121,7 +138,8 @@ impl ExpressionTargets<'_> {
             *target = replacement;
             let mut source = self.script.source.clone();
             source.replace_range(site.offset..site.offset + site.expression.len(), text);
-            let revised = Script::parse(&source)?;
+            let candidate = reparse(&source)?;
+            let revised = module(&candidate)?;
             let f = revised.functions.get(&site.function).ok_or("edit.shape")?;
             // This also rejects a legal expression that would change how the
             // surrounding statement is parsed (e.g. split off an else clause).
@@ -131,7 +149,7 @@ impl ExpressionTargets<'_> {
             let plan = revised.typed(&site.function)?;
             let mut next = Map::default();
             collect(
-                &revised,
+                revised,
                 &Positions::new(&source)?,
                 f,
                 plan.instructions(),
@@ -145,7 +163,7 @@ impl ExpressionTargets<'_> {
             if updated.expected != site.expected {
                 return Err("edit.type_changed".into());
             }
-            Ok(source)
+            Ok(candidate)
         })
     }
 }
