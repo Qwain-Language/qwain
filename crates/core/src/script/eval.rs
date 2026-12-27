@@ -333,14 +333,14 @@ impl Vm<'_> {
     /// nested data prevents shallow copies like `xs = [xs, xs]` from escaping
     /// the item limit. This is a work budget, not an allocator's peak usage.
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
-        self.charge_for(value, "value")
+        self.charge_for(value, Charge::Value)
     }
 
-    pub(super) fn charge_for(&mut self, value: &Value, operation: &'static str) -> Result<()> {
+    pub(super) fn charge_for(&mut self, value: &Value, operation: Charge) -> Result<()> {
         self.charge_at(value, 0, operation)
     }
 
-    fn charge_at(&mut self, value: &Value, depth: usize, operation: &'static str) -> Result<()> {
+    fn charge_at(&mut self, value: &Value, depth: usize, operation: Charge) -> Result<()> {
         if depth >= 64 {
             return Err("limit.value_depth".into());
         }
@@ -375,7 +375,7 @@ impl Vm<'_> {
                     // The cached shape proves that each element is a scalar
                     // of exactly the same cost. Preserve partial charges on error.
                     let paid = items.len().min(self.bytes_left / size_of::<Value>());
-                    self.bytes_left -= paid * size_of::<Value>();
+                    self.debit(paid * size_of::<Value>(), operation, paid);
                     if paid < items.len() {
                         // Report the same first unpaid element as a scalar walk.
                         return Err(self.refused_charge(
@@ -468,7 +468,7 @@ impl Vm<'_> {
             return Ok(value);
         }
         if matches!(e, Expr::Index(..) | Expr::If(..))
-            || matches!(e, Expr::Field(base, _) if !matches!(&**base, Expr::Name(n) if n == "runtime"))
+            || (matches!(e, Expr::Field(..)) && !e.is_runtime_args())
         {
             self.charge_read(&value)?;
         } else {
@@ -522,7 +522,7 @@ impl Vm<'_> {
             }
             Dict => Ok(Value::Dict(vec![])),
             Field(base, field) => {
-                if matches!(&**base, Name(root) if root == "runtime") && field == "args" {
+                if e.is_runtime_args() {
                     return self.runtime("runtime.args", vec![]);
                 }
                 if let Some(name) = local_name(base) {
@@ -878,7 +878,8 @@ impl Vm<'_> {
         value: &Expr,
         env: &mut Env,
     ) -> Result<Value> {
-        let rows = self.rows(sources, env)?;
+        let inputs = self.loop_inputs(sources, env)?;
+        let rows = self.zip_rows(&inputs)?;
         if rows.len() > MAX_ITEMS {
             return Err("limit.collection".into());
         }

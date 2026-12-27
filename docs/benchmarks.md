@@ -11,7 +11,7 @@ Try one line at a time, with `j = i + 1`. The preview.6 CLI exhausted its cumula
 
 ## Compare two releases
 
-Download the [preview.6](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6) and [preview.8](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) archives for your system. Extract them into separate directories called `v6` and `v8` in the source checkout. The [benchmark script](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.8/tools/benchmark.py) uses Python 3.11 or later and its standard library. Run it from the checkout root.
+Download the [preview.6](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6) and [preview.8](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) archives for your system. Extract them into separate directories called `v6` and `v8` in the source checkout. Run this command from the checkout root with Python 3.11 or later. The script uses only the standard library.
 
 ```sh
 python -B tools/benchmark.py v8/qwain --baseline v6/qwain --rounds 21 --out timings.json
@@ -19,7 +19,7 @@ python -B tools/benchmark.py v8/qwain --baseline v6/qwain --rounds 21 --out timi
 
 Use `python3` if needed. On Windows the script adds `.exe`. Use a new filename for each report. To check a single build, omit `--baseline v6/qwain`.
 
-Each case runs once to warm up each binary, then once per round in a fresh process. The script shuffles which binary runs first in each pair and verifies every answer against a separately computed result. It reports the median time from process launch through exit, including parsing, type checking where applicable and writing the result. The JSON file retains every timed sample in nanoseconds, plus the CLI versions and SHA-256 hashes.
+Each case runs once to warm up each binary, then once per round in a fresh process. The script varies the order and verifies every answer against a separately computed result. It reports the median time from process launch through exit, including parsing, type checking where applicable and writing the result. The JSON file retains every timed sample in nanoseconds, plus the CLI versions and SHA-256 hashes.
 
 | Case | Work per process |
 | --- | --- |
@@ -28,19 +28,41 @@ Each case runs once to warm up each binary, then once per round in a fresh proce
 | `copy`, `lookup` | Build the same list. Read 500 elements through a fresh local binding or a function parameter. |
 | `matrix` | Build a 32 × 32 matrix and pass it to a function 256 times to read a cell. |
 | `named-9990`, `computed-9990` | Read the 1,000-item list from the opening example. A baseline that hits `limit.memory` gets a status and no time. |
+| `zipped` | Score 35 inputs with 36 weights, 1,024 times. The final weight supplies the bias. The paired loop stops after the 35th input. |
+
+The [script tagged preview.8](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.8/tools/benchmark.py) predates the `zipped` case. Use the script from this checkout to include it. Both preview.6 and preview.8 should print `664576` in either mode.
 
 Use the same machine and power settings for both programs. A run that stops before producing the answer cannot establish a speedup. Short runs include a substantial share of startup time. The [preview.7 measurements](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) include the hardware, sample sizes and results for the first version with shared numeric lists.
+
+## Measure the cost of profiling
+
+Use the benchmark script and a [CLI built from the same checkout](quickstart.md#build-from-source).
+
+```sh
+python -B tools/benchmark.py target/release/qwain --profile --rounds 24 --out profile-timings.json
+```
+
+The `candidate` and `profile` columns use the same executable. The second includes collecting the [line profile](quickstart.md#which-line-spent-the-budget) and printing the table to stderr. Add `--baseline v8/qwain` to measure preview.8 alongside them. Only the new CLI receives `--profile`. The script rotates the order so each column goes first equally often over these 24 rounds.
 
 ## Check what gets copied
 
 Run `qwain test examples/list-values.qw --typed`. The [eight examples](../examples/list-values.qw) check what happens to a saved list, a slice, a dictionary entry and a record field after a write. In `repeated`, both rows start out equal. Updating one cell leaves the other row and the saved matrix alone.
 
-For a reproducible check of larger inputs, run the [workload suite](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.8/tools/check_workloads.py) from the source checkout.
+For a reproducible check of larger inputs, build the CLI and run the workload suite from the same source checkout. This also checks the [orders profile](quickstart.md#which-line-spent-the-budget) in both interpreters. To check a published binary, use the matching Git tag.
 
 ```sh
-python -B tools/check_workloads.py v8/qwain
+cargo build --release --frozen --bin qwain
+python -B tools/check_workloads.py target/release/qwain
 ```
 
 The suite makes 12,000 writes to one cell in a 128 × 128 matrix. It checks the new value, the original and a neighbour, then verifies that copying stays bounded even when each iteration saves a local snapshot. It also checks checkpoint recovery and long Why recordings. CI checks results and resource limits on both platforms. Timing varies by machine, so it has no pass mark.
 
 To inspect your own program, use [`qwain run FILE --budget`](quickstart.md#inspect-a-list-update). `detach_bytes` counts the charge for copying shared numeric storage. The counters accumulate across the run. On `limit.memory`, [`memory_failure`](quickstart.md#find-the-operation-that-ran-out-of-budget) describes the first charge that did not fit. Use the operating system's peak working set or resident set size to measure physical memory.
+
+## How long does a repair take?
+
+Build the CLI from this checkout. From the repository root, run `python -B tools/benchmark_repair.py target/release/qwain --rounds 6`. The script first checks that the [packing example](repair.md) rejects an overflow. It then measures the shipping example, a broken league rule and a generated project with 32 files, 256 examples and 48,000 additions.
+
+Each timed cycle starts four fresh CLI processes. It runs the failing examples in the active file, reads the Why recording, looks for a repair and checks the edited buffers in both interpreters. `cycle_median_ms` is the median of those four-step totals, including process startup and pipe traffic. `samples` gives each step's wall time in nanoseconds and its input and output sizes in bytes. `proposal` times a supplied expression separately. The benchmark excludes VS Code rendering and the time a person spends reading the diff.
+
+The `index` section measures the full and incremental analysis replies on opening the project, submitting it unchanged and fixing the broken rule. It checks every reconstructed module against the full reply. For a paired timing run, add `--baseline PATH` pointing to another trusted CLI with the same repair protocol. The script alternates their order. CI checks the answers without a speed threshold.

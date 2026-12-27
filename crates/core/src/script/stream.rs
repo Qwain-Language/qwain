@@ -8,6 +8,13 @@ pub(super) fn io_error(reason: &str) -> Value {
 }
 
 pub trait FileHost {
+    /// Return a destination to opt into line profiling. The interpreter checks
+    /// at startup and fills the destination just before `report_run`, including
+    /// on a runtime error. Hosts must return the same choice throughout a run.
+    fn memory_profile(&mut self) -> Option<&mut MemoryProfile> {
+        None
+    }
+
     fn report_usage(&mut self, _usage: Usage) {}
     /// Called once at the end of execution. Existing hosts still receive usage
     /// on both success and failure without having to implement this method.
@@ -37,7 +44,7 @@ const STREAM_STEPS: u64 = 1_000_000_000;
 const STREAM_WORK: u64 = 64 << 30;
 
 /// Cumulative interpreter charges. No program data or allocator statistics.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 pub struct Usage {
     pub main_bytes: u64,
     pub row_bytes: u64,
@@ -144,17 +151,16 @@ impl Script {
 }
 
 impl<'a> Vm<'a> {
-    // Keep the successful path to a single subtraction. The component may
-    // depend on a value's shape, which we only need to inspect on failure.
+    // The component can depend on a value's shape. Inspect it only on failure.
     #[inline]
     pub(super) fn take_bytes(
         &mut self,
         bytes: usize,
-        operation: &'static str,
+        operation: Charge,
         component: impl FnOnce() -> &'static str,
     ) -> Result<()> {
-        if let Some(left) = self.bytes_left.checked_sub(bytes) {
-            self.bytes_left = left;
+        if bytes <= self.bytes_left {
+            self.debit(bytes, operation, 1);
             Ok(())
         } else {
             Err(self.refused_charge(bytes as u64, operation, component()))
@@ -165,12 +171,12 @@ impl<'a> Vm<'a> {
     pub(super) fn refused_charge(
         &mut self,
         bytes: u64,
-        operation: &'static str,
+        operation: Charge,
         component: &'static str,
     ) -> String {
         self.memory_failure = Some(MemoryFailure {
             scope: "main",
-            operation,
+            operation: operation.name(),
             component,
             line: self.line,
             standard_call: self.standard_call,
@@ -196,6 +202,11 @@ impl<'a> Vm<'a> {
         self.usage.rows = self.streams.rows;
         self.usage.steps = (VM_STEPS - self.steps) as u64 + self.streams.steps;
         if let Some(host) = &mut self.host {
+            if let Some(profile) = self.profile.take() {
+                if let Some(out) = host.memory_profile() {
+                    *out = profile.finish();
+                }
+            }
             host.report_run(self.usage, self.memory_failure);
         }
     }
@@ -258,16 +269,18 @@ impl<'a> Vm<'a> {
             };
             let line = Value::Str(line);
             let mut row = Vm::new(self.program, &[], None);
+            row.profile = self.profile.take();
             // Before the reducer starts, the caller's fold owns the charge.
             row.line = self.line;
             row.steps = (row.steps as u64).min(STREAM_STEPS - self.streams.steps) as usize;
             row.bytes_left = (row.bytes_left as u64).min(STREAM_WORK - self.streams.work) as usize;
             let (steps, bytes) = (row.steps, row.bytes_left);
             let result = (|| {
-                row.take_bytes(state_bytes, "carry", || "state")?;
-                row.charge_for(&line, "input")?;
+                row.take_bytes(state_bytes, Charge::Carry, || "state")?;
+                row.charge_for(&line, Charge::Input)?;
                 advance(&mut row, state, line)
             })();
+            self.profile = row.profile.take();
             self.streams.steps += (steps - row.steps) as u64;
             self.streams.work += (bytes - row.bytes_left) as u64;
             self.usage.shared_read_bytes += row.usage.shared_read_bytes;
@@ -335,7 +348,9 @@ mod tests {
     #[test]
     fn batched_scalar_charges_report_the_first_unpaid_element() {
         let program = Script::default();
-        let mut vm = Vm::new(&program, &[], None);
+        let mut host = |_: &str| Err("no input".into());
+        let mut vm = Vm::new(&program, &[], Some(&mut host));
+        vm.profile = Some(Box::new(profile::Collector::new(&program)));
         let cost = size_of::<Value>();
         let list = Value::List((0..32).map(Value::Int).collect());
         vm.bytes_left = 4 * cost - 1;
@@ -346,6 +361,14 @@ mod tests {
         assert_eq!(failure.operation, "materialize");
         assert_eq!(failure.requested_bytes, cost as u64);
         assert_eq!(failure.remaining_bytes, (cost - 1) as u64);
+        let profile = vm.profile.unwrap().finish();
+        let line = &profile.main.lines[0];
+        assert_eq!(line.charges, 3); // List header and two paid elements.
+        assert_eq!(line.bytes, 3 * cost as u64);
+        assert_eq!(
+            line.operations().collect::<Vec<_>>(),
+            [("materialize", line.bytes)]
+        );
     }
 
     #[test]
@@ -379,6 +402,7 @@ fn main() -> Result[Unit, IoError] uses [files.read]:
         ] {
             let mut reader = |_: &str| Ok("abc\n".to_owned());
             let mut vm = Vm::new(&program, &[], Some(&mut reader));
+            vm.profile = Some(Box::new(profile::Collector::new(&program)));
             vm.streams.work = STREAM_WORK - left;
             vm.streams.rows = 7;
             vm.in_main = true;
@@ -392,6 +416,12 @@ fn main() -> Result[Unit, IoError] uses [files.read]:
             assert!(error.ends_with("limit.memory"));
             let failure = vm.memory_failure.unwrap();
             assert_eq!(failure.scope, "stream");
+            let profile = vm.profile.unwrap().finish();
+            assert_eq!(profile.rows.lines.len(), usize::from(left != 0));
+            assert_eq!(
+                profile.rows.lines.iter().map(|l| l.bytes).sum::<u64>(),
+                left
+            );
             assert_eq!(failure.input_line, Some(1));
             assert_eq!(failure.line, 5);
             assert_eq!((failure.operation, failure.component), (op, part));

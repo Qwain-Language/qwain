@@ -312,6 +312,64 @@ fn function(
     })
 }
 
+// Calls and field defaults use the unqualified constructor name. Option and
+// Result have dedicated syntax, so their tags are absent from Script::variants.
+fn variant_owner<'a>(script: &'a Script, tag: &str) -> Option<&'a str> {
+    match tag {
+        "Some" | "None" => Some("Option"),
+        "Ok" | "Err" => Some("Result"),
+        _ => script.variants.get(tag).map(|(owner, _)| owner.as_str()),
+    }
+}
+
+fn duplicate_constructor(name: &str, owner: &str) -> String {
+    format!("name.duplicate_constructor {name} (record {name}, variant {owner}.{name})")
+}
+
+fn type_declared(script: &Script, name: &str) -> bool {
+    script.records.contains_key(name)
+        || script.aliases.contains_key(name)
+        || script.variants.values().any(|(owner, _)| owner == name)
+}
+
+// Check both declaration orders after linking imports. A call to a constructor
+// would otherwise hide the function, even when the host invokes main by name.
+fn check_function_names(script: &Script) -> Result<()> {
+    // Both interpreters resolve aliases before substituting the aggregate
+    // item. A type named T must not capture the parameter of agg name[T].
+    let concrete_t = type_declared(script, "T");
+    for f in script.functions.values() {
+        let name = &f.name;
+        if concrete_t && f.generic_item {
+            let location = if script.is_local(f) {
+                format!("{} ", f.line)
+            } else {
+                String::new()
+            };
+            return Err(format!(
+                "{location}name.duplicate_type T (aggregate {name}[T])"
+            ));
+        }
+        let constructor = if script.records.contains_key(name) {
+            format!("record {name}")
+        } else if let Some(owner) = variant_owner(script, name) {
+            format!("variant {owner}.{name}")
+        } else {
+            continue;
+        };
+        // A standard function carries a line in the library, not the import.
+        if !script.is_local(f) {
+            return Err(format!("import.conflict {name}"));
+        }
+        let kind = if f.aggregate { "aggregate" } else { "function" };
+        return Err(format!(
+            "{} name.duplicate_constructor {name} ({constructor}, {kind} {name})",
+            f.line
+        ));
+    }
+    Ok(())
+}
+
 fn declare(
     script: &mut Script,
     header: &str,
@@ -328,10 +386,7 @@ fn declare(
     if script.imports.contains_key(&ty) || script.field_contracts.contains_key(&ty) {
         return Err(format!("import.conflict {ty}"));
     }
-    if script.records.contains_key(&ty)
-        || script.aliases.contains_key(&ty)
-        || script.variants.values().any(|(t, _)| *t == ty)
-    {
+    if type_declared(script, &ty) {
         return Err(format!("name.duplicate_type {ty}"));
     }
     if let Some(alias) = alias {
@@ -348,6 +403,12 @@ fn declare(
         }
         if split(&body[0].text, ":").len() == 2 {
             let members = params(body.iter().map(|r| r.text.as_str()), line)?;
+            // Library records already have a stricter module.conflict check.
+            if !library {
+                if let Some(owner) = variant_owner(script, &ty) {
+                    return Err(duplicate_constructor(&ty, owner));
+                }
+            }
             if public && library {
                 // Field defaults are expressions in the declaring module's scope.
                 // Only plain data crosses module boundaries in this subset.
@@ -370,13 +431,19 @@ fn declare(
                 } else {
                     (name(&row.text)?, vec![])
                 };
-                if script
-                    .variants
-                    .insert(tag.clone(), (ty.clone(), fields))
-                    .is_some()
-                {
-                    return Err(format!("name.duplicate_variant {tag}"));
+                if script.imports.contains_key(&tag) {
+                    return Err(format!("{} import.conflict {tag}", row.no));
                 }
+                if script.records.contains_key(&tag) {
+                    return Err(format!("{} {}", row.no, duplicate_constructor(&tag, &ty)));
+                }
+                if let Some(owner) = variant_owner(script, &tag) {
+                    return Err(format!(
+                        "{} name.duplicate_variant {tag} ({owner}.{tag}, {ty}.{tag})",
+                        row.no
+                    ));
+                }
+                script.variants.insert(tag, (ty.clone(), fields));
             }
         }
     }
@@ -461,7 +528,13 @@ pub(super) fn module(
                 library,
                 header != row.text,
             )
-            .map_err(|e| format!("{} {e}", row.no))?;
+            .map_err(|e| {
+                if e.starts_with(|c: char| c.is_ascii_digit()) {
+                    e
+                } else {
+                    format!("{} {e}", row.no)
+                }
+            })?;
             continue;
         }
         let f = if let Some(path) = header.strip_prefix("import ") {
@@ -508,7 +581,8 @@ pub(super) fn module(
     if library {
         script.validate_exports()?;
     }
-    check::check(&script)?;
+    check_function_names(&script)?;
+    script.generic_result_sites = check::check(&script)?;
     Ok(script)
 }
 

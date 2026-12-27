@@ -95,6 +95,15 @@ impl Display for TypedExpr {
                 block(code, out, 4)?;
                 write!(out, "          {last} }}")
             }
+            Statements(code) => {
+                writeln!(out, "{{")?;
+                block(code, out, 4)?;
+                out.write_str("          }")
+            }
+            While(spec) => {
+                loop_body(spec, out, 4)?;
+                write!(out, "        else {}", spec.otherwise)
+            }
             Collect(ids, sources, body) => {
                 out.write_str("collect ")?;
                 slots(ids, out)?;
@@ -244,13 +253,33 @@ fn pattern<T>(arm: &super::Arm<T>, out: &mut Formatter<'_>) -> fmt::Result {
 }
 
 fn slots(ids: &[usize], out: &mut Formatter<'_>) -> fmt::Result {
+    pattern_slots(ids, None, out)
+}
+
+fn pattern_slots(ids: &[usize], rest: Option<usize>, out: &mut Formatter<'_>) -> fmt::Result {
     for (i, id) in ids.iter().enumerate() {
         if i != 0 {
             out.write_str(", ")?;
         }
+        if rest == Some(i) {
+            out.write_str("..")?;
+        }
         write!(out, "%{id}")?;
     }
     Ok(())
+}
+
+fn loop_body<T>(spec: &super::Loop<T>, out: &mut Formatter<'_>, depth: usize) -> fmt::Result {
+    out.write_str("while ")?;
+    if let Some(pat) = &spec.pattern {
+        write!(out, "{pat:?} = ")?;
+    }
+    write!(out, "{}", spec.test)?;
+    if let Some(limit) = &spec.limit {
+        write!(out, " limit {limit}")?;
+    }
+    writeln!(out)?;
+    block(&spec.body, out, depth)
 }
 
 fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Result {
@@ -279,15 +308,7 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
                 }
             }
             Action::Guard(ids, rest, v, recovery) => {
-                for (i, id) in ids.iter().enumerate() {
-                    if i > 0 {
-                        out.write_str(", ")?;
-                    }
-                    if *rest == Some(i) {
-                        out.write_str("..")?;
-                    }
-                    write!(out, "%{id}")?;
-                }
+                pattern_slots(ids, *rest, out)?;
                 write!(out, " = {v} else ")?;
                 match recovery {
                     Recovery::Return(v) => writeln!(out, "return {v}")?,
@@ -301,27 +322,15 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
                     writeln!(out, "        {:depth$}{name}: {value}", "")?;
                 }
             }
-            Action::Unpack(ids, value) => {
-                slots(ids, out)?;
+            Action::Unpack(ids, rest, value) => {
+                pattern_slots(ids, *rest, out)?;
                 writeln!(out, " = unpack {value}")?;
             }
             Action::Break(Some(value)) => writeln!(out, "break {value}")?,
             Action::Break(None) => writeln!(out, "break")?,
             Action::Continue => writeln!(out, "continue")?,
             Action::While(spec) => {
-                if let Some(slot) = spec.destination {
-                    write!(out, "%{slot} = ")?;
-                }
-                out.write_str("while ")?;
-                if let Some(pat) = &spec.pattern {
-                    write!(out, "{pat:?} = ")?;
-                }
-                write!(out, "{}", spec.test)?;
-                if let Some(limit) = &spec.limit {
-                    write!(out, " limit {limit}")?;
-                }
-                writeln!(out)?;
-                block(&spec.body, out, depth + 2)?;
+                loop_body(spec, out, depth + 2)?;
                 if !spec.otherwise.is_empty() {
                     writeln!(out, "      {:depth$}else", "")?;
                     block(&spec.otherwise, out, depth + 2)?;

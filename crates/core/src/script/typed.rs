@@ -1,5 +1,6 @@
 //! Lower checked local functions and methods to typed expressions and slots.
 //! The snapshot is borrowed so a plan and its runtime type checks cannot drift.
+use super::check::{EachMode, GuardSites};
 use super::{
     with_stack, Arg, Block, Expr, Function, Param, Pattern, Result, Script, Statement, Stmt, Value,
 };
@@ -60,7 +61,8 @@ pub enum Action {
     WriteCell(usize, TypedExpr, TypedExpr, TypedExpr),
     Edit(usize, TypedExpr, usize, Vec<Instruction>, Vec<Instruction>),
     Guard(Vec<usize>, Option<usize>, TypedExpr, Recovery),
-    Unpack(Vec<usize>, TypedExpr),
+    /// Binding slots and the optional index of a list rest pattern.
+    Unpack(Vec<usize>, Option<usize>, TypedExpr),
     Return(TypedExpr),
     Update(TypedExpr, Vec<(String, TypedExpr)>),
     Eval(TypedExpr),
@@ -74,13 +76,13 @@ pub enum Action {
 }
 
 #[derive(Debug)]
-pub struct Loop {
+pub struct Loop<T = Vec<Instruction>> {
     pub pattern: Option<Test>,
     pub test: TypedExpr,
     pub limit: Option<TypedExpr>,
     pub body: Vec<Instruction>,
-    pub otherwise: Vec<Instruction>,
-    pub destination: Option<usize>,
+    /// A statement loop executes a block. A value loop evaluates an initializer.
+    pub otherwise: T,
 }
 
 #[derive(Debug)]
@@ -128,6 +130,9 @@ pub enum Node {
     Text(Vec<TypedExpr>),
     Sequence(Vec<Instruction>, Box<TypedExpr>),
     Collect(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>),
+    /// A branch ending in a control transfer or a statement without a value.
+    Statements(Vec<Instruction>),
+    While(Box<Loop<TypedExpr>>),
     ListMethod(usize, String, Vec<TypedExpr>),
     Push(usize, Box<TypedExpr>),
     Spread(String, Box<TypedExpr>, Vec<(usize, TypedExpr)>),
@@ -272,20 +277,29 @@ impl<'a> TypedFunction<'a> {
     }
 }
 
-// A field contract is a static promise about every possible implementation.
-// Check the body once against the declared fields even on the source path.
-pub(super) fn check_contract_body(script: &Script, f: &Function) -> Result<()> {
-    Lower::function(script, f)
-        .map(|_| ())
-        .map_err(|e| located(f.line, e))
+// Use the same lexical inference for an aggregate returning T on both paths.
+// Only inspect this definition. Never link its callees or execute the source.
+pub(super) fn check_body(script: &Script, f: &Function, guards: &mut GuardSites) -> Result<()> {
+    let plan = Lower::function(script, f, Some(guards));
+    // Field contracts require a complete proof. For other functions the
+    // source interpreter also accepts bodies outside the typed subset.
+    if f.constraint.is_some() {
+        plan.map_err(|e| located(f.line, e))?;
+    }
+    Ok(())
 }
 
 impl Script {
     /// Lower the selected function or method and all of its reachable callees.
     /// Unrelated declarations may use the rest of the script language.
     pub fn typed(&self, name: &str) -> Result<TypedFunction<'_>> {
+        with_stack(|| self.compile_local(name))
+    }
+
+    /// Call only inside with_stack, including when compiling a batch.
+    pub(super) fn compile_local(&self, name: &str) -> Result<TypedFunction<'_>> {
         self.local_function(name)?;
-        with_stack(|| link::compile(self, name))
+        link::compile(self, name)
     }
 
     pub fn typed_entry(&self) -> Result<TypedFunction<'_>> {
@@ -438,6 +452,10 @@ impl Type {
 }
 
 impl TypedExpr {
+    fn is_initializer(&self) -> bool {
+        self.line.is_some() || matches!(self.kind, Node::Sequence(..) | Node::Statements(..))
+    }
+
     fn expect(mut self, ty: Type) -> Result<Self> {
         if matches!(&self.kind, Node::List(items) if items.is_empty()) && ty.element().is_ok() {
             self.ty = ty.clone();
@@ -470,6 +488,7 @@ impl TypedExpr {
 /// even if an inner block shadows a variable or a variable is never read.
 struct Lower<'a> {
     script: &'a Script,
+    generic_guards: Option<&'a mut GuardSites>,
     aggregate_item: Option<String>,
     type_parameter: Option<Type>,
     constraint: Option<&'a str>,
@@ -495,10 +514,15 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn function(script: &'a Script, f: &'a Function) -> Result<Plan<'a>> {
+    fn function(
+        script: &'a Script,
+        f: &'a Function,
+        generic_guards: Option<&'a mut GuardSites>,
+    ) -> Result<Plan<'a>> {
         let type_parameter = f.generic_item.then_some(Type::Parameter);
         let mut lower = Self {
             script,
+            generic_guards,
             aggregate_item: f.aggregate.then(|| f.params[0].name.clone()),
             result: Type::with_item(script, &f.result, type_parameter.as_ref())?,
             type_parameter,
@@ -658,15 +682,56 @@ impl<'a> Lower<'a> {
         result
     }
 
-    fn block(&mut self, body: &Block) -> Result<(Vec<Instruction>, bool)> {
+    // During guard discovery an independent untyped local (e.g. let x = {})
+    // must not prevent inference at later sites. A reference to the skipped
+    // name must fail to resolve, never silently select an outer declaration.
+    fn independent_local(&self, stmt: &Stmt) -> bool {
+        let Stmt::Let {
+            names,
+            fallback: None,
+            ty: None,
+            ..
+        } = stmt
+        else {
+            return false;
+        };
+        match names.as_slice() {
+            [Pattern::Wild] => true,
+            [Pattern::Bind(n)] => !self.script.variants.contains_key(n) && self.resolve(n).is_err(),
+            _ => false,
+        }
+    }
+
+    fn block(&mut self, body: &[Statement]) -> Result<(Vec<Instruction>, bool)> {
         let mut code = Vec::with_capacity(body.len());
         let mut returns = false;
         for row in body {
             // Always lower both branches and even unreachable statements.
             // Return coverage and static type errors are separate concerns.
-            let (kind, exits) = self
-                .statement(&row.kind)
-                .map_err(|e| located(row.line, e))?;
+            let depth = self.scopes.len();
+            let (kind, exits) = match self.statement(&row.kind) {
+                Ok(instruction) => instruction,
+                Err(error) => {
+                    // Executable plans and field contracts remain strict.
+                    if self.generic_guards.is_some() && self.constraint.is_none() {
+                        self.scopes.truncate(depth);
+                        if self.independent_local(&row.kind) {
+                            continue;
+                        }
+                    }
+                    return Err(located(row.line, error));
+                }
+            };
+            if let (Some(guards), Action::Guard(_, _, init, _)) = (&mut self.generic_guards, &kind)
+            {
+                if let Some(mode) = guards.get_mut(&row.line) {
+                    *mode = if matches!(init.kind, Node::TryEach(..)) {
+                        EachMode::Propagate
+                    } else {
+                        EachMode::Values
+                    };
+                }
+            }
             returns |= exits;
             code.push(Instruction {
                 line: row.line,
@@ -690,20 +755,14 @@ impl<'a> Lower<'a> {
                 } else {
                     self.expr(value)?
                 };
-                if names.len() > 1 {
-                    if ty.is_some() {
+                let rest = names.iter().position(|p| matches!(p, Pattern::Rest(_)));
+                if names.len() > 1 || rest.is_some() {
+                    if ty.is_some() && names.len() > 1 {
                         return Err("typed.unpack_annotation".into());
                     }
-                    let types = match &init.ty {
-                        Type::Tuple(fields) if fields.len() == names.len() => fields.clone(),
-                        Type::Tuple(_) => return Err("pattern.arity".into()),
-                        t => vec![t.element()?; names.len()],
-                    };
-                    let mut slots = Vec::with_capacity(names.len());
-                    for (pattern, item) in names.iter().zip(types) {
-                        slots.push(self.bind(binding(pattern)?, item, None, *mutable)?);
-                    }
-                    return Ok((Action::Unpack(slots, init), false));
+                    let slots =
+                        self.pattern_slots(names, &init.ty, true, ty.as_deref(), *mutable)?;
+                    return Ok((Action::Unpack(slots, rest, init), false));
                 }
                 let name = binding(names.first().ok_or("typed.binding")?)?;
                 let slot = self.bind(name, init.ty.clone(), ty.as_deref(), *mutable)?;
@@ -711,16 +770,6 @@ impl<'a> Lower<'a> {
             }
             Stmt::BindBlock(name, declared, body) => {
                 let ty = self.annotation(declared)?;
-                if let [Statement {
-                    kind: Stmt::While(spec),
-                    line,
-                }] = body.as_slice()
-                {
-                    return Ok((
-                        self.while_loop(spec, Some((name, declared, ty, *line)))?,
-                        false,
-                    ));
-                }
                 let init = match body.as_slice() {
                     [Statement {
                         kind: Stmt::Fields(fields),
@@ -735,7 +784,7 @@ impl<'a> Lower<'a> {
                             line: Some(*line),
                         }
                     }
-                    _ => self.initializer(body, ty.clone())?,
+                    _ => self.initializer(body, ty.clone(), false)?,
                 };
                 let slot = self.bind(name, ty, Some(declared), false)?;
                 Action::Store(slot, init)
@@ -787,7 +836,9 @@ impl<'a> Lower<'a> {
                 let (no, b) = self.nested(no)?;
                 return Ok((Action::If(test, yes, no), a && b));
             }
-            Stmt::While(spec) => self.while_loop(spec, None)?,
+            Stmt::While(spec) => {
+                Action::While(self.while_loop(spec, None, |this, body| Ok(this.nested(body)?.0))?)
+            }
             Stmt::Break(None) => Action::Break(None),
             Stmt::Break(Some(e)) => {
                 let ty = self.break_type.clone().ok_or("loop.break_value")?;
@@ -810,17 +861,18 @@ impl<'a> Lower<'a> {
         Ok((action, false))
     }
 
-    fn while_loop(
+    fn while_loop<T>(
         &mut self,
         spec: &super::While,
-        binding: Option<(&str, &str, Type, usize)>,
-    ) -> Result<Action> {
+        break_type: Option<Type>,
+        otherwise: impl FnOnce(&mut Self, &Block) -> Result<T>,
+    ) -> Result<Box<Loop<T>>> {
         let limit = spec
             .limit
             .as_ref()
             .map(|e| self.expr_as(e, &Type::Int))
             .transpose()?;
-        let mut test = self.expr(&spec.test)?;
+        let test = self.expr(&spec.test)?;
         self.scopes.push(BTreeMap::new());
         let pattern = spec
             .pattern
@@ -830,37 +882,17 @@ impl<'a> Lower<'a> {
         if pattern.is_none() && test.ty != Type::Bool {
             return Err("type.expected_bool".into());
         }
-        let outer = std::mem::replace(
-            &mut self.break_type,
-            binding.as_ref().map(|(_, _, ty, _)| ty.clone()),
-        );
+        let outer = std::mem::replace(&mut self.break_type, break_type);
         let (body, _) = self.block(&spec.body)?;
         self.break_type = outer;
         self.scopes.pop();
-        let (destination, otherwise) = if let Some((name, declared, ty, line)) = binding {
-            // The instruction belongs to the binding. Keep the loop's own
-            // source location for its header, limit and repeated tests.
-            test.line = Some(line);
-            let init = self.initializer(&spec.otherwise, ty.clone())?;
-            let slot = self.bind(name, ty, Some(declared), false)?;
-            (
-                Some(slot),
-                vec![Instruction {
-                    line: spec.otherwise[0].line,
-                    kind: Action::Store(slot, init),
-                }],
-            )
-        } else {
-            (None, self.nested(&spec.otherwise)?.0)
-        };
-        Ok(Action::While(Box::new(Loop {
+        Ok(Box::new(Loop {
             pattern,
             test,
             limit,
             body,
-            otherwise,
-            destination,
-        })))
+            otherwise: otherwise(self, &spec.otherwise)?,
+        }))
     }
 
     fn for_loop(&mut self, names: &[String], sources: &[Expr], body: &Block) -> Result<Action> {
@@ -870,28 +902,66 @@ impl<'a> Lower<'a> {
         Ok(Action::For(slots, sources, body))
     }
 
-    fn initializer(&mut self, body: &Block, ty: Type) -> Result<TypedExpr> {
-        let (row, prefix) = body.split_last().ok_or("typed.initializer")?;
-        if !prefix.is_empty() {
-            return self.sequence(prefix, row, ty);
+    fn initializer(&mut self, body: &Block, ty: Type, collecting: bool) -> Result<TypedExpr> {
+        let statements = match body.last().map(|row| &row.kind) {
+            Some(Stmt::Return(..) | Stmt::Continue | Stmt::Break(_)) => true,
+            None
+            | Some(
+                Stmt::Assign(..)
+                | Stmt::Let { .. }
+                | Stmt::BindBlock(..)
+                | Stmt::Edit(..)
+                | Stmt::Each(..),
+            ) => collecting || ty == Type::Unit,
+            _ => false,
+        };
+        if statements {
+            return Ok(TypedExpr {
+                ty,
+                kind: Node::Statements(self.nested(body)?.0),
+                line: None,
+            });
         }
+        let (row, prefix) = body.split_last().ok_or("typed.initializer")?;
+        let code = if prefix.is_empty() {
+            None
+        } else {
+            self.scopes.push(BTreeMap::new());
+            Some(self.block(prefix)?.0)
+        };
         let mut expr = self
-            .init_value(&row.kind, ty)
+            .init_value(&row.kind, ty, collecting)
             .map_err(|error| located(row.line, error))?;
         expr.line = Some(row.line);
-        Ok(expr)
+        if let Some(code) = code {
+            self.scopes.pop();
+            Ok(TypedExpr {
+                ty: expr.ty.clone(),
+                kind: Node::Sequence(code, Box::new(expr)),
+                line: None,
+            })
+        } else {
+            Ok(expr)
+        }
     }
 
-    fn init_value(&mut self, stmt: &Stmt, ty: Type) -> Result<TypedExpr> {
+    fn init_value(&mut self, stmt: &Stmt, ty: Type, collecting: bool) -> Result<TypedExpr> {
         match stmt {
             Stmt::Expr(e) => self.expr_as(e, &ty),
+            Stmt::While(spec) => {
+                let loop_plan = self.while_loop(spec, Some(ty.clone()), |this, body| {
+                    this.initializer(body, ty.clone(), collecting)
+                })?;
+                Ok(TypedExpr {
+                    ty,
+                    kind: Node::While(loop_plan),
+                    line: None,
+                })
+            }
             Stmt::For(names, sources, body) => {
                 let (slots, sources) = self.iteration(names, sources)?;
                 let item = ty.element()?;
-                if item == Type::Unit {
-                    return Err("typed.collect_unit".into());
-                }
-                let value = self.initializer(body, item)?;
+                let value = self.initializer(body, item, true)?;
                 self.scopes.pop();
                 Ok(TypedExpr {
                     ty,
@@ -899,10 +969,13 @@ impl<'a> Lower<'a> {
                     line: None,
                 })
             }
+            Stmt::If(_, _, no) if no.is_empty() && !collecting && ty != Type::Unit => Err(format!(
+                "typed.initializer (add an else branch that yields {ty} or exits)"
+            )),
             Stmt::If(test, yes, no) => TypedExpr::conditional(
                 self.expr(test)?,
-                self.initializer(yes, ty.clone())?,
-                self.initializer(no, ty)?,
+                self.initializer(yes, ty.clone(), collecting)?,
+                self.initializer(no, ty, collecting)?,
             ),
             Stmt::Match(subject, arms) => {
                 let subject = self.expr(subject)?;
@@ -910,8 +983,9 @@ impl<'a> Lower<'a> {
                     subject.ty,
                     Type::Result(..) | Type::Option(_) | Type::Enum(_)
                 ) {
-                    let cases =
-                        self.cases(&subject.ty, arms, |this, b| this.initializer(b, ty.clone()))?;
+                    let cases = self.cases(&subject.ty, arms, |this, b| {
+                        this.initializer(b, ty.clone(), collecting)
+                    })?;
                     return Ok(TypedExpr {
                         ty,
                         line: None,
@@ -921,7 +995,7 @@ impl<'a> Lower<'a> {
                 let Some(((Pattern::Wild, None, fallback), branches)) = arms.split_last() else {
                     return Err("typed.match_else".into());
                 };
-                let fallback = self.initializer(fallback, ty.clone())?;
+                let fallback = self.initializer(fallback, ty.clone(), collecting)?;
                 let mut cases = Vec::with_capacity(branches.len());
                 for branch in branches {
                     let (Pattern::Literal(key), None, body) = branch else {
@@ -931,7 +1005,7 @@ impl<'a> Lower<'a> {
                     else {
                         return Err("typed.match_pattern".into());
                     };
-                    cases.push((key, self.initializer(body, ty.clone())?));
+                    cases.push((key, self.initializer(body, ty.clone(), collecting)?));
                 }
                 Ok(TypedExpr {
                     ty,
@@ -968,9 +1042,7 @@ impl<'a> Lower<'a> {
                     Node::Tuple(values),
                 )
             }
-            Expr::Field(root, field)
-                if matches!(&**root, Expr::Name(n) if n=="runtime") && field == "args" =>
-            {
+            Expr::Field(..) if e.is_runtime_args() => {
                 (Str.list()?, Node::Runtime("runtime.args", vec![]))
             }
             Expr::Str(s) if s.contains(['{', '}']) => (Str, self.template(s)?),

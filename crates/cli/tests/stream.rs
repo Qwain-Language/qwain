@@ -47,6 +47,10 @@ fn malformed_options_never_become_output_paths_or_program_arguments() {
     for typed in [false, true] {
         for args in [
             &["--out", "--budget"][..],
+            &["--out", "--profile"],
+            &["--allow-read", "--profile"],
+            &["--profile", "--out", "new", "--profile"],
+            &["--profile", "--budget", "--budget"],
             &["--out", "--"],
             &["--out", ""],
             &["--out", "new", "--allow-read", ""],
@@ -235,6 +239,7 @@ fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
         assert!(output.status.success(), "{output:?}");
         assert_eq!(output.stdout, b"2");
         let report = String::from_utf8(output.stderr).unwrap();
+        assert!(!report.contains("profile"));
         assert!(report.contains(r#""schema":"qwain.budget.v1""#));
         assert!(report.contains(r#""rows":2,"#));
         assert!(report.contains(r#""list_bindings":1,"#));
@@ -251,9 +256,118 @@ fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
                 "{report}"
             );
         }
-        let plain = run(&dir, typed, &["--allow-read", "a", "--", "--budget"]);
+        let plain = run(
+            &dir,
+            typed,
+            &["--allow-read", "a", "--", "--budget", "--profile"],
+        );
         assert!(plain.status.success() && plain.stderr.is_empty());
         assert_eq!(plain.stdout, output.stdout);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn profile_keeps_permissions_arguments_and_program_output_separate() {
+    let dir = common::temp_dir("profile-options");
+    let source = r#"fn add(n: int, row: str) -> Result[int, IoError]:
+    return Ok(n + 1)
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+    let arg = runtime.args.get(0) else return Err("missing argument")
+    let count = runtime.files.fold_lines("private.txt", 0, add) else return
+    return runtime.out.write("{arg} {count}")"#;
+    fs::write(dir.join("main.qw"), source).unwrap();
+    fs::write(dir.join("private.txt"), b"sensitive\nsecond\n").unwrap();
+    for typed in [false, true] {
+        let args = ["--allow-read", "private.txt", "--", "--profile"];
+        let denied = run(&dir, typed, &["--profile", "--", "private.txt"]);
+        assert_eq!(denied.status.code(), Some(1));
+        error(denied, "effect.read_denied");
+        let plain = run(&dir, typed, &args);
+        assert_eq!(plain.stdout, b"--profile 2");
+        assert!(plain.stderr.is_empty());
+        let text = run(&dir, typed, &[&["--profile"][..], &args].concat());
+        assert_eq!(text.stdout, plain.stdout);
+        let table = String::from_utf8(text.stderr).unwrap();
+        assert!(table.contains("main  ") && table.contains("2 input rows"));
+        assert!(table.contains("line 6") && table.contains("line 2"));
+        let flags = ["--budget", "--profile"];
+        let machine = run(&dir, typed, &[&flags[..], &args].concat());
+        assert_eq!(machine.stdout, plain.stdout);
+        let reversed = run(
+            &dir,
+            typed,
+            &[&["--profile", "--budget"][..], &args].concat(),
+        );
+        assert_eq!(reversed.stderr, machine.stderr);
+        let json = String::from_utf8(machine.stderr).unwrap();
+        assert_eq!(json.lines().count(), 1);
+        assert!(json.contains(r#""profile":{"schema":"qwain.profile.v1""#));
+        assert!(json.contains(r#""carry":"#) && json.contains(r#""input":"#));
+        for secret in [
+            "sensitive",
+            "private.txt",
+            "--profile",
+            "runtime.files",
+            "main.qw",
+        ] {
+            assert!(
+                !json.contains(secret) && !table.contains(secret),
+                "{secret}"
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn profile_finds_a_default_main_and_respects_the_argument_separator() {
+    let dir = common::temp_dir("profile-default");
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let arg = runtime.args.get(0) else "none"
+    return runtime.out.write(arg)"#;
+    fs::write(dir.join("main.qwain"), source).unwrap();
+    for flags in [&["--profile"][..], &["--typed", "--budget", "--profile"]] {
+        let invoke = |file: &[&str]| {
+            Command::new(env!("CARGO_BIN_EXE_qwain"))
+                .current_dir(&dir)
+                .arg("run")
+                .args(file)
+                .args(flags)
+                .args(["--", "--out"])
+                .output()
+                .unwrap()
+        };
+        let out = invoke(&[]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(out.stdout, b"--out");
+        assert_eq!(out.stderr, invoke(&["main.qwain"]).stderr);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn profile_maps_module_numbers_only_in_human_output() {
+    let dir = common::temp_dir("profile-modules");
+    let program = "import orders.total\nfn main() -> Result[Unit, IoError] uses [console.write]:\n\treturn runtime.out.write(total() -> str)";
+    let orders = "import std.stats.sum\npub fn total() -> int:\n\treturn sum([2, 5, 11])";
+    fs::write(dir.join("main.qw"), program).unwrap();
+    fs::write(dir.join("orders.qw"), orders).unwrap();
+    for typed in [false, true] {
+        let flags = ["--module", "orders.qw", "--profile"];
+        let table = run(&dir, typed, &flags);
+        assert_eq!(table.stdout, b"18");
+        let table = String::from_utf8(table.stderr).unwrap();
+        assert!(
+            table.contains("orders:3") && table.contains("main:3"),
+            "{table}"
+        );
+        let out = run(&dir, typed, &[&flags[..], &["--budget"]].concat());
+        assert_eq!(out.stdout, b"18");
+        let json = String::from_utf8(out.stderr).unwrap();
+        assert!(json.contains(r#""module":1,"line":3"#));
+        assert!(!json.contains("orders") && !json.contains("sum") && !json.contains("main.qw"));
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -303,6 +417,21 @@ fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
         let plain = run(&dir, typed, &args);
         assert_eq!(plain.status, out.status);
         assert_eq!(plain.stderr, diagnostic.as_bytes());
+        let detailed = run(
+            &dir,
+            typed,
+            &[&["--budget", "--profile"][..], &args].concat(),
+        );
+        assert_eq!(detailed.status, out.status);
+        let record = String::from_utf8(detailed.stderr).unwrap();
+        let (json, after) = record.split_once('\n').unwrap();
+        assert_eq!(after, diagnostic);
+        assert_eq!(
+            json.split_once(r#","profile":"#).unwrap().0,
+            report.strip_suffix('}').unwrap()
+        );
+        assert!(json.contains(r#""rows":{"lines":[{"module":0,"line":7,"#));
+        assert!(!json.contains("private-record"));
     }
     fs::remove_dir_all(dir).unwrap();
 }

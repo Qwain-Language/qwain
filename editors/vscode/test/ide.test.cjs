@@ -187,7 +187,12 @@ function extensionHost(t, doc, { workspace, window, commands, ...api } = {}) {
       registerCodeLensProvider: (_, provider) => { lenses = provider; }
     },
     commands: { registerCommand: (id, handler) => handlers.set(id, handler), ...commands },
-    window: { showErrorMessage: message => messages.push(message), ...window },
+    window: {
+      showErrorMessage: message => messages.push(message),
+      withProgress: (_, run) => run({}, { onCancellationRequested: () => ({ dispose: noop }) }),
+      ...window
+    },
+    ProgressLocation: { Notification: 15 },
     EventEmitter: class { fire() {} }, CodeActionKind: { QuickFix: 'quickfix' }, ...api
   };
   const filename = require.resolve('../src/extension.cjs');
@@ -219,18 +224,25 @@ test('Restricted Mode skips analysis and blocks every extension command before r
 
 // Exercise the real manifest and CLI with in-memory editor tabs. Never write
 // the unsaved scratch file or the changed module into the example directory.
-async function leagueWhy(t, { scratch = false, changedOnOpen = false } = {}) {
+async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirst = false, broken = false, nested = false } = {}) {
   const { pathToFileURL, fileURLToPath } = require('node:url');
   const dir = path.resolve(__dirname, '../../../examples/league');
   const file = fsPath => ({ scheme: 'file', fsPath, toString: () => pathToFileURL(fsPath).href });
   const folder = { uri: file(dir) };
+  const cup = { uri: file(path.join(dir, 'cup')) };
   const document = (uri, text = fs.readFileSync(uri.fsPath, 'utf8')) => ({
     uri, languageId: 'qwain', version: 1, getText: () => text, lineCount: text.split('\n').length,
     lineAt: n => ({ range: { start: { line: n } } })
   });
   const doc = scratch ? document(file(path.join(dir, 'scratch.qw')), boundary) : document(file(path.join(dir, 'main.qw')));
   const docs = [doc], replies = [], visits = [], diffs = [];
-  let receive, closed = false, dispose, provider;
+  if (broken || nested) {
+    const rules = file(path.join(dir, 'cup/rules.qw'));
+    const source = fs.readFileSync(rules.fsPath, 'utf8');
+    docs.push(document(rules, nested ? source.replace('= 70', '= 75') : source.replace('>= passing', '> passing')));
+  }
+  let receive, closed = false, dispose;
+  const providers = new Map();
   const panel = {
     webview: { onDidReceiveMessage: fn => { receive = fn; }, postMessage: reply => replies.push(reply) },
     onDidDispose: fn => { dispose = fn; }, dispose() { closed = true; dispose(); }
@@ -242,9 +254,10 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false } = {}) {
     },
     ViewColumn: { One: 1, Beside: 2 },
     workspace: {
-      isTrusted: true, workspaceFolders: [folder], textDocuments: docs, getWorkspaceFolder: () => folder,
+      isTrusted: true, workspaceFolders: nested ? [folder, cup] : [folder], textDocuments: docs,
+      getWorkspaceFolder: uri => nested && path.dirname(uri.fsPath) === cup.uri.fsPath ? cup : folder,
       getConfiguration: () => ({ inspect: () => ({ globalValue: cli }) }),
-      registerTextDocumentContentProvider: (_, p) => { provider = p; },
+      registerTextDocumentContentProvider: (scheme, p) => providers.set(scheme, p),
       async openTextDocument(uri) {
         const text = fs.readFileSync(uri.fsPath, 'utf8');
         const target = document(uri, changedOnOpen ? '# new version\n' + text : text);
@@ -254,9 +267,13 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false } = {}) {
       }
     },
     window: { createWebviewPanel: () => panel, showTextDocument: (doc, opts) => visits.push({ doc, opts }),
+      withProgress: (_, run) => run({}, { onCancellationRequested(stop) {
+        if (cancelFirst) { cancelFirst = false; queueMicrotask(stop); }
+        return { dispose() {} };
+      }}),
       setStatusBarMessage() {} },
     commands: { executeCommand(id, ...args) {
-      if (id === 'vscode.diff') return diffs.push(provider.provideTextDocumentContent(args[1]));
+      if (id === 'vscode.diff') return diffs.push(providers.get(args[1].protocol.slice(0,-1)).provideTextDocumentContent(args[1]));
       return host.handlers.get(id)(...args);
     } }
   });
@@ -268,8 +285,16 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false } = {}) {
     target.version++;
     host.changed({ document: target, contentChanges: [{}] });
   }
-  return { doc, html: panel.webview.html, receive, replies, visits, diffs, edit, closed: () => closed };
+  return { doc, rules: docs[1], html: panel.webview.html, receive, replies, visits, diffs, edit, messages: host.messages, closed: () => closed };
 }
+
+test('a nested workspace folder supplies unsaved imports and invalidates the parent recording', { skip: !cli }, async t => {
+  const view = await leagueWhy(t, { nested: true });
+  assert.match(view.html, /data-index="-1"/);
+  assert.match(view.html, /75/);
+  view.edit(view.rules);
+  assert.equal(view.closed(), true);
+});
 
 test('Why previews a single-file fix outside the manifest and rejects it after an edit', { skip: !cli }, async t => {
   const view = await leagueWhy(t, { scratch: true });
@@ -280,6 +305,17 @@ test('Why previews a single-file fix outside the manifest and rejects it after a
   view.edit(view.doc);
   await view.receive(-1);
   assert.equal(view.diffs.length, 1);
+});
+
+test('canceling a project repair from Why opens no diff and a fresh request can still succeed', { skip: !cli }, async t => {
+  const view = await leagueWhy(t, { broken: true, cancelFirst: true });
+  assert.match(view.html, /data-index="-1"/);
+  await view.receive(-1);
+  assert.deepEqual(view.messages, []);
+  assert.deepEqual(view.diffs, []);
+  await view.receive(-1);
+  assert.deepEqual(view.messages, []);
+  assert.deepEqual(view.diffs, [fs.readFileSync(path.resolve(__dirname, '../../../examples/league/cup/rules.qw'), 'utf8')]);
 });
 
 test('Why keeps a matching module open and retires the recording when its text changes', { skip: !cli }, async t => {

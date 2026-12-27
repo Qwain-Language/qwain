@@ -1,5 +1,5 @@
-//! Machine-readable evidence from local Script examples. Whenever a method
-//! changes the wrong state, report the offending fields, not entire receivers.
+//! Example diagnostics for scripts, projects and local repair reviews.
+//! A state mismatch names only the fields that differ.
 use super::{answer::quoted, diagnose::join, read_source};
 use qwain_core::script::{ExampleResult, Script, Value};
 
@@ -28,6 +28,60 @@ pub(super) fn json(v: &Value) -> String {
             r#"{{"start":{lo},"end":{},"inclusive":{inclusive}}}"#,
             hi.map_or_else(|| "null".into(), |n| n.to_string())
         ),
+    }
+}
+
+// For large lists two truncated previews often look identical. Follow the
+// first difference down to a cell without formatting the entire matrix.
+fn describe(mut path: String, mut expected: &Value, mut actual: &Value) -> String {
+    while let (Value::List(left), Value::List(right)) = (expected, actual) {
+        if left.len() != right.len() {
+            return format!("{path} length expected {}, got {}", left.len(), right.len());
+        }
+        let Some((i, (a, b))) = left
+            .iter()
+            .zip(right.iter())
+            .enumerate()
+            .find(|(_, (a, b))| a != b)
+        else {
+            break;
+        };
+        path.push_str(&format!("[{i}]"));
+        expected = a;
+        actual = b;
+    }
+    let want = super::why::display(expected);
+    let got = super::why::display(actual);
+    if want == got {
+        format!("{path} differs beyond the preview. Use test --json for full values.")
+    } else if path == "result" {
+        format!("Expected {want}, got {got}")
+    } else {
+        format!("{path} expected {want}, got {got}")
+    }
+}
+
+pub(super) fn differences(row: &ExampleResult) -> Vec<String> {
+    let mut changes = vec![];
+    if row.actual != row.expected {
+        changes.push(describe("result".into(), &row.expected, &row.actual));
+    }
+    if let (Some(Value::Record(_, expected)), Some(Value::Record(_, actual))) =
+        (&row.expected_receiver, &row.actual_receiver)
+    {
+        for ((key, want), (_, got)) in expected.iter().zip(actual) {
+            if want != got {
+                changes.push(describe(format!("after.{key}"), want, got));
+            }
+        }
+    }
+    changes
+}
+
+pub(super) fn mismatch(file: &str, row: &ExampleResult) {
+    eprintln!("{file}:{} example.mismatch {}", row.line, row.function);
+    for message in differences(row) {
+        eprintln!("  {message}");
     }
 }
 

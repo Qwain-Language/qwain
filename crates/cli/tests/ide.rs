@@ -54,6 +54,208 @@ fn ide(args: &[&str], source: &str, code: i32) -> String {
 }
 
 #[test]
+fn narrow_balances_questions_without_exposing_predictions() {
+    let source = include_str!("../../../examples/shop/boundary.qw");
+    let ask = |fixes: &[i32], history: &str, count: usize, code| {
+        let edits = fixes
+            .iter()
+            .map(|n| format!("e1 total >= {n}\n"))
+            .collect::<String>();
+        ide(
+            &["narrow", "4"],
+            &format!(
+                "shipping\n{} {count}\n{edits}{history}{source}",
+                fixes.len()
+            ),
+            code,
+        )
+    };
+    for order in [[50, 49, 48, 47], [47, 49, 50, 48]] {
+        // 49 is easier to find, but it would leave three candidates on one side.
+        let initial = ask(&order, "", 0, 0);
+        assert_eq!(
+            initial.trim(),
+            r#"{"schema":"qwain.ide.selection.v1","function":"shipping","remaining":[0,1,2,3],"examples":[],"question":"48 => ?","source":null,"total":3}"#
+        );
+        let next = ask(&order, "5 7\n48 => ?", 1, 0);
+        assert!(next.contains(r#""examples":["48 => 5"],"question":"49 => ?","source":null"#));
+        let result = ask(&order, "5 7\n48 => ?0 7\n49 => ?", 2, 0);
+        assert!(
+            result.contains(r#""remaining":[1],"examples":["48 => 5","49 => 0"],"question":null"#)
+        );
+        assert!(result.contains(r#"\t\t48 => 5\n\t\t49 => 0\n\n\tif total >= 49:"#));
+        assert!(result.contains(r#""total":5"#));
+        let rejected = ask(&order, "5 7\n48 => ?6 7\n49 => ?", 2, 0);
+        assert!(rejected.contains(
+            r#""remaining":[],"examples":["48 => 5","49 => 6"],"question":null,"source":null"#
+        ));
+    }
+    let eight = [50, 49, 48, 47, 46, 45, 44, 43];
+    assert!(ask(&eight, "", 0, 0).contains(r#""question":"46 => ?""#));
+    assert!(ask(&eight, "0 7\n49 => ?", 1, 2).contains("question.stale_revision"));
+    assert!(
+        ask(&[50, 49, 48], "5 7\n49 => ?0 7\n48 => ?", 2, 2).contains("question.stale_revision")
+    );
+    assert!(ask(&[49, 50, 49], "", 0, 2).contains("behavior.duplicate_repair"));
+    assert!(ask(&[49, 50, 51], "", 0, 2).contains("repair.example_failed"));
+}
+
+#[test]
+fn narrow_skips_partial_observations_and_never_chooses_by_position() {
+    let source = include_str!("../../../examples/shop/boundary.qw");
+    let ask = |third, history, count| {
+        ide(
+            &["narrow", "4"],
+            &format!(
+        "shipping\n3 {count}\ne1 total >= 50\ne1 total >= 49\ne1 {third}\n{history}{source}"
+    ),
+            0,
+        )
+    };
+    let tied = ask("total > 49", "5 7\n49 => ?", 1);
+    assert!(
+        tied.contains(r#""remaining":[0,2],"examples":["49 => 5"],"question":null,"source":null"#)
+    );
+    let partial = "total >= 48 and 1 // (total - 49) < 2";
+    assert!(ask(partial, "", 0).contains(r#""question":"48 => ?""#));
+    let next = ask(partial, "5 7\n48 => ?", 1);
+    assert!(next.contains(r#""remaining":[0,1],"examples":["48 => 5"],"question":"49 => ?""#));
+}
+
+#[test]
+fn narrow_rejects_bad_counts_lengths_and_integer_answers() {
+    for header in ["1 0", "9 0", "3 3", "2 18446744073709551615"] {
+        assert!(ide(&["narrow", "4"], &format!("shipping\n{header}\n"), 2)
+            .contains("behavior.group_size"));
+    }
+    for history in [
+        "0 1\né",
+        "0 0\n",
+        "0 50\nx",
+        "0 -2\nx",
+        "0 x\n",
+        "9223372036854775808 1\n?",
+    ] {
+        let data = format!("shipping\n2 1\ne1 total >= 50\ne1 total >= 49\n{history}");
+        assert!(ide(&["narrow", "4"], &data, 2).contains("behavior."));
+    }
+}
+
+#[test]
+fn editor_offers_only_supported_comparison_targets() {
+    let xor = include_str!("../../../examples/why-xor/xor.qw");
+    let index = ide(&["inspect"], xor, 0);
+    assert!(index.contains(r#""examples":[9,10,11,12,13],"canDistinguish":true"#));
+    assert!(index.contains(r#""examples":[22,23,24],"canDistinguish":false"#));
+    assert_eq!(index.matches("canDistinguish").count(), 2);
+}
+
+#[test]
+fn a_threshold_in_an_import_reaches_a_caller_with_no_nearby_example() {
+    let order = "import rule.charge\nfn fee(n: int) -> int:\n\texamples:\n\t\t80 => 0\n\t\t35 => 5\n\treturn charge(n)\n";
+    let rule = "pub fn charge(n: int) -> int:\n\tif n > 100:\n\t\treturn 0\n\treturn 5\n";
+    let data = format!(
+        "fee\nrule.qw:e1 n >= 50\nrule.qw:e1 n >= 49\nshop.qw {}\n{order}rule.qw {}\n{rule}",
+        order.len(),
+        rule.len()
+    );
+    let question = ide(&["project", "distinguish", "shop.qw", "4"], &data, 0);
+    assert!(question.contains(r#""example":"49 => ?""#));
+}
+
+#[test]
+fn two_repairs_use_the_same_project_and_ask_only_the_caller() {
+    let order = include_str!("../../../examples/packing/order.qw").replace('\n', "\r\n");
+    let packing = include_str!("../../../examples/packing/packing.qw");
+    let files = format!(
+        "order.qw {}\n{order}packing.qw {}\n{packing}",
+        order.len(),
+        packing.len()
+    );
+    let first = "packing.qw:e1 if count == 0: 0 else: (count - 1) // capacity + 1";
+    let second = "packing.qw:e1 if count in 0..capacity: count else: (count - 1) // capacity + 1";
+    let query = |second: &str, code| {
+        ide(
+            &["project", "distinguish", "order.qw", "9"],
+            &format!("quote\n{first}\n{second}\n{files}"),
+            code,
+        )
+    };
+    let prompt = query(second, 0);
+    assert!(prompt.contains(r#""function":"quote","args":[2,7]"#));
+    assert!(prompt.contains(r#""example":"(2, 7) => ?""#));
+    assert!(!["votes", "selected", "source", "capacity", "Carriers"]
+        .iter()
+        .any(|key| prompt.contains(key)));
+    let check = |answer: &str, shown: &str, code| {
+        ide(
+            &["project", "confirm", "order.qw", "9"],
+            &format!(
+                "quote\n{first}\n{second}\n{answer} {}\n{shown}{files}",
+                shown.len()
+            ),
+            code,
+        )
+    };
+    for (answer, side) in [("4", "left"), ("8", "right")] {
+        let response = check(answer, "(2, 7) => ?", 0);
+        assert!(response.contains(&format!(r#""selected":"{side}""#)));
+        assert!(response.contains(&format!("(2, 7) => {answer}\\r\\n")));
+        assert!(response.contains("import packing.boxes") && response.contains(r#""total":14"#));
+        assert!(!response.contains("pub fn boxes"));
+    }
+    let neither = check("6", "(2, 7) => ?", 0);
+    assert!(neither.contains(r#""selected":null,"source":null,"total":0"#));
+    assert!(check("4", "(3, 7) => ?", 2).contains("question.stale_revision"));
+    assert!(query(first, 2).contains("behavior.no_witness"));
+    assert!(query("other.qw:e1 0", 2).contains("repair.outside_slice"));
+    assert!(
+        query("packing.qw:e1 (count + capacity - 1) // capacity", 2).contains("runtime.overflow")
+    );
+    assert!(query("packing.qw:e1 1", 2).contains("repair.example_failed"));
+    assert!(query("packing.qw:e1", 2).contains("behavior.invalid_frame"));
+}
+
+#[test]
+fn two_buffers_ask_blindly_and_confirm_one_checked_edit_or_neither() {
+    let a = "# 🌌\r\n".to_owned() + &BOUNDARY.replace("> 50", ">= 50").replace('\n', "\r\n");
+    let b = a.replace(">= 50", ">= 49");
+    let frame = format!("shipping\n{} {}\n", a.len(), b.len());
+    let query = ide(&["distinguish"], &format!("{frame}{a}{b}"), 0);
+    assert!(query.contains(r#""example":"49 => ?""#));
+    assert!(!query.contains("selected") && !query.contains("votes") && !query.contains("total >"));
+    let check = |answer: &str, shown: &str, code| {
+        ide(
+            &["confirm"],
+            &format!("{frame}{answer}\n{a}{b}{shown}"),
+            code,
+        )
+    };
+    for (answer, side, condition) in [("5", "left", ">= 50"), ("0", "right", ">= 49")] {
+        let json = check(answer, "49 => ?", 0);
+        assert!(json.contains(&format!(r#""selected":"{side}""#)));
+        assert!(json.contains(&format!("49 => {answer}\\r\\n")));
+        assert!(json.contains(condition) && json.contains(r#""total":4"#));
+    }
+    let neither = check("6", "49 => ?", 0);
+    assert!(neither.contains(r#""example":"49 => 6","selected":null,"source":null,"total":0"#));
+    assert!(check("5", "50 => ?", 2).contains("question.stale_revision"));
+    assert!(check("9223372036854775808", "49 => ?", 2).contains("behavior.expected_integer"));
+    assert!(ide(&["distinguish"], &format!("{frame}{a}{a}"), 2).contains("behavior.no_witness"));
+    assert!(
+        ide(&["distinguish"], &format!("{frame}{a}{b}extra"), 2).contains("behavior.invalid_frame")
+    );
+    for frame in [
+        "shipping\n3 2\n# 🌌",
+        "shipping\n0 3\nabc",
+        "shipping\n65537 4\n",
+        "shipping\n1 2\na",
+    ] {
+        assert!(ide(&["distinguish"], frame, 2).contains("behavior.invalid_frame"));
+    }
+}
+
+#[test]
 fn inspect_links_the_reducer_to_the_function_and_the_seed_to_the_local() {
     let src = concat!(
         "fn add(state: int, line: str) -> Result[int, IoError]:\n",

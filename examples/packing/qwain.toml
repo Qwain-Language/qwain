@@ -1,0 +1,6 @@
+[project]
+entry = "order.qw"
+modules = ["packing.qw"]
+
+[agent]
+read = ["packing.qw"]

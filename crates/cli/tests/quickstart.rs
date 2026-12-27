@@ -104,6 +104,7 @@ fn help_and_version_work_without_a_project() {
     assert_eq!(run, invoke(root, &["run", "--help"], "", 0));
     for hint in [
         "--budget",
+        "--profile",
         "stderr",
         "hard links",
         "--allow-read",
@@ -309,7 +310,7 @@ fn installer_is_idempotent_and_refuses_to_replace_other_files() {
             .unwrap()
     };
     // A similarly named VSIX in the current folder cannot be installed.
-    fs::write(root.join("qwain-vscode-0.8.0.vsix"), b"other").unwrap();
+    fs::write(root.join("qwain-vscode-0.9.0.vsix"), b"other").unwrap();
     for invalid in [&["--vscode"], &["--no-path"], &["--force"]] {
         assert!(!run(invalid).status.success());
         assert!(!profile.exists());

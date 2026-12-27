@@ -10,10 +10,12 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain install [--vscode] [--no-path]  Install for this user from the extracted kit.
   qwain demo [--out NEW_DIR]           Review one change to a checkout rule.
   qwain new DIR [--project]            Add --project to create qwain.toml.
-  qwain run [FILE|DIR] [--entry NAME] [--typed]    Use qwain.toml or a main file.
+  qwain run [FILE|DIR] [--entry NAME] [--typed] [--profile] [--budget]
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
+  qwain why FILE '@LINE' [--view summary|layers|trace] [--json]
+  qwain why DIR '@PATH:LINE' [--entry NAME] [--view summary|layers|trace] [--json]
   qwain why [DIR] 'FUNCTION(ARGS)' [--entry NAME] [--graph] [--json]
   qwain why [FILE] 'CALL' [vs 'CALL'] [--graph | --view summary|layers|trace] [--focus NAME] [--module PATH]... [--json]
   qwain why [FILE] 'FUNCTION(ARGS)' --review NEW_DIR
@@ -22,7 +24,7 @@ pub(super) const USAGE: &str = r#"Getting started
 Execution
   qwain project [DIR] [--entry NAME] [--impact MODULE.FUNCTION [--default PARAM]] [--json]
   qwain project [DIR] [--entry NAME] --test [--session] [--json]
-  qwain ide project session [--test]    Read length-prefixed snapshots from stdin.
+  qwain ide project session [--test|--delta]    Read length-prefixed snapshots from stdin.
   qwain project [DIR] --list [--json]  Show declared entries, modules and agent access.
   qwain project [DIR] --agent         Export only the sources listed in agent.read.
   qwain project [DIR] [--entry NAME] --sources   Read local editor sources, including private modules.
@@ -30,7 +32,12 @@ Execution
   qwain project FILE [--module PATH]... --test [--json]
   qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH]   Read a project from stdin.
   qwain ide inspect|test [LINE]|why LINE|call|views|compare|fixes   Read one editor snapshot from stdin.
-  qwain run FILE [--typed] [--module PATH]... [--budget] [--allow-read PATH]... [--out NEW_DIR] [--] [ARGS...]
+  qwain ide repair LINE [--sites|--replace ID] | verify
+  qwain ide distinguish | confirm   Compare two length-prefixed buffers from stdin.
+  qwain ide project distinguish|confirm PATH LINE   Compare two repairs in one project snapshot.
+  qwain ide narrow LINE | ide project narrow PATH LINE   Compare 2-8 repairs and replay answers from stdin.
+  qwain ide project repair PATH LINE [--sites|--replace PATH:ID] | verify
+  qwain run FILE [--typed] [--module PATH]... [--profile] [--budget] [--allow-read PATH]... [--out NEW_DIR] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
   qwain check FILE [--module PATH]...
   qwain test FILE [--typed] [--module PATH]... [FUNCTION]
@@ -39,6 +46,9 @@ Execution
   qwain fmt FILE [--comparisons FUNCTION]
 
 Edits and examples
+  qwain repair FILE LINE [--sites] [--out NEW_DIR] [--json]
+  qwain repair DIR [--entry NAME] PATH:LINE [--sites] [--out NEW_DIR] [--json]
+  qwain repair FILE|DIR [--entry NAME] [PATH:]LINE --replace [PATH:]ID EXPR --snapshot REVIEW [--out NEW_DIR] [--json]
   qwain targets FILE [--out NEW_DIR] [--json]
   qwain replace FILE ID EXPRESSION --snapshot SNAPSHOT_DIR --out NEW_DIR [--json]
   qwain distinguish LEFT RIGHT FUNCTION --out NEW_DIR [--json]
@@ -73,8 +83,18 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                 "\nUse -- before program arguments to pass them without granting file access.\n\
                  --allow-read PATH grants one input. Repeat for each file.\n\
                  --out NEW_DIR lets files.create write new files. The filesystem must support hard links.\n\
-                 --budget writes JSON counters to stderr. Byte charges accumulate during execution.\n\
+                 --profile shows the lines that spent the most memory budget on stderr.\n\
+                 --budget writes JSON counters to stderr. Add --profile to include per-line costs.\n\
+                 Byte charges accumulate during execution. Measure peak RAM separately.\n\
                  --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
+            );
+        }
+        if name == "repair" {
+            println!(
+                "\nChoose a failing example by its one-based source line. Use --sites to skip the search.\n\
+                 Each proposed edit must pass all reachable examples in both interpreters.\n\
+                 --out creates a private review with the source snapshot. It never updates your files.\n\
+                 Example: qwain repair examples/shop/boundary.qw 4 --out review"
             );
         }
     } else {

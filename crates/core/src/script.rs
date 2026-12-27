@@ -18,6 +18,7 @@ pub use list::Items;
 mod modules;
 mod parse;
 mod predicate;
+mod profile;
 pub mod project;
 mod question;
 mod stream;
@@ -25,17 +26,21 @@ mod targets;
 pub mod typed;
 mod types;
 mod why;
-pub use behavior::{BehaviorDecision, BehaviorQuestion, BehaviorSide};
+pub use behavior::{
+    BehaviorDecision, BehaviorQuestion, BehaviorSide, ProjectQuestion, RepairSelection, MAX_REPAIRS,
+};
 pub use choices::{Alternative, ComparisonChoices, Probe};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
 use expr::expr;
 pub use modules::MAX_MODULE_FILES;
 pub use predicate::{ComparisonSite, Observation, Predicate};
+use profile::Charge;
+pub use profile::{MemoryLine, MemoryProfile, MemoryScope};
 pub use question::{ComparisonDecision, ComparisonQuestion};
 pub use targets::{ExpressionTarget, ExpressionTargets};
 pub use why::{
-    Explanation, RankedSite, WhyAction, WhyComparison, WhyEdit, WhyField, WhyNode, WhyOperation,
-    WhyRanking, WhyStep, WhyViews,
+    Explanation, RankedSite, Repair, RepairMode, RepairSite, RepairTrace, WhyAction, WhyComparison,
+    WhyEdit, WhyField, WhyNode, WhyOperation, WhyRanking, WhyStep, WhyViews,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -113,6 +118,13 @@ enum Expr {
     Each(String, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     DictFor(Vec<String>, Vec<Expr>, Box<Expr>, Box<Expr>),
+}
+
+impl Expr {
+    fn is_runtime_args(&self) -> bool {
+        matches!(self, Self::Field(base, field) if field == "args"
+            && matches!(&**base, Self::Name(root) if root == "runtime"))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -208,6 +220,7 @@ struct Vm<'a> {
     streams: stream::Budget,
     usage: Usage,
     memory_failure: Option<MemoryFailure>,
+    profile: Option<Box<profile::Collector<'a>>>,
     in_main: bool,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,
@@ -270,6 +283,9 @@ pub struct Script {
     records: BTreeMap<String, Vec<Param>>,
     exported_records: std::collections::BTreeSet<String>,
     variants: BTreeMap<String, (String, Vec<Param>)>,
+    // Guarded each sites whose aggregate returns T and binds T to a Result.
+    // A site belongs to this module, including when called via an import.
+    generic_result_sites: std::collections::BTreeSet<usize>,
 }
 
 /// Script examples compare both the return value and the entire receiver.
@@ -353,12 +369,31 @@ impl Script {
     /// Check every local example with both engines. An unsupported function
     /// with examples fails the run, even if its examples pass in Script.
     pub fn test_typed_all(&self) -> Result<Vec<ExampleResult>> {
-        let mut rows = vec![];
+        with_stack(|| {
+            let mut rows = Vec::new();
+            self.visit_typed_examples(|row| {
+                rows.push(row);
+                Ok(())
+            })?;
+            rows.sort_by_key(|r| r.line);
+            Ok(rows)
+        })
+    }
+
+    // Called on a stack worker. Lower once per function, then run each
+    // interpreter with a fresh VM and budget for each example.
+    fn visit_typed_examples(
+        &self,
+        mut visit: impl FnMut(ExampleResult) -> Result<()>,
+    ) -> Result<()> {
         for f in self.local_functions().filter(|f| !f.examples.is_empty()) {
-            rows.extend(self.test_typed(&f.name)?);
+            let plan = self.compile_local(&f.name)?;
+            for case in &f.examples {
+                let (row, _) = self.check_case(f, case, Some(&plan), false)?;
+                visit(row)?;
+            }
         }
-        rows.sort_by_key(|r| r.line);
-        Ok(rows)
+        Ok(())
     }
 
     fn test_selected(
@@ -400,10 +435,7 @@ impl Script {
             .map_err(|e| format!("{} {} {e}", vm.location(self), f.name))?;
         if let Some(plan) = plan {
             let mut receiver = row.receiver.clone();
-            let typed = match &mut receiver {
-                Some(value) => plan.call_method(value, row.inputs.clone())?,
-                None => plan.call(row.inputs.clone())?,
-            };
+            let typed = plan.invoke(row.inputs.clone(), receiver.as_mut())?;
             if typed != row.actual || receiver != row.actual_receiver {
                 return Err(format!("{} typed.disagreement {}", case.line, f.name));
             }

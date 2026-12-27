@@ -1,0 +1,246 @@
+use qwain_core::script::{
+    FileHost, MemoryFailure, MemoryProfile, MemoryScope, Script, Usage, Value,
+};
+use std::io::{BufRead, Cursor};
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Capture {
+    profile: Option<MemoryProfile>,
+    report: Option<(Usage, Option<MemoryFailure>)>,
+}
+
+impl FileHost for &mut Capture {
+    fn memory_profile(&mut self) -> Option<&mut MemoryProfile> {
+        self.profile.as_mut()
+    }
+
+    fn report_run(&mut self, usage: Usage, failure: Option<MemoryFailure>) {
+        assert!(self.report.replace((usage, failure)).is_none());
+        if let Some(p) = &self.profile {
+            for (scope, total) in [(&p.main, usage.main_bytes), (&p.rows, usage.row_bytes)] {
+                assert_eq!(
+                    scope.lines.iter().map(|l| l.bytes).sum::<u64>() + scope.other_bytes,
+                    total
+                );
+                for line in &scope.lines {
+                    assert!(line.line > 0 && line.charges > 0 && line.bytes > 0);
+                    assert_eq!(line.operations().map(|(_, n)| n).sum::<u64>(), line.bytes);
+                }
+            }
+        }
+    }
+
+    fn open(&mut self, path: &str) -> Result<Box<dyn BufRead>, String> {
+        let rows = match path {
+            "a" => "x\r\n\n",
+            "b" => "π\nprivate-record\nunused\n",
+            _ => return Err("denied".into()),
+        };
+        Ok(Box::new(Cursor::new(rows)))
+    }
+}
+
+fn compare(
+    program: &Script,
+    expected: Result<&str, &str>,
+) -> (MemoryProfile, Usage, Option<MemoryFailure>) {
+    let mut baseline = Capture::default();
+    let output = program.run_with_host(&[], &mut baseline);
+    assert_eq!(output.as_deref().map_err(String::as_str), expected);
+    let mut source = Capture {
+        profile: Some(MemoryProfile::default()),
+        ..Default::default()
+    };
+    let mut typed = Capture {
+        profile: Some(MemoryProfile::default()),
+        ..Default::default()
+    };
+    assert_eq!(program.run_with_host(&[], &mut source), output);
+    assert_eq!(program.run_typed_with_host(&[], &mut typed), output);
+    assert_eq!(baseline.report, source.report);
+    assert_eq!(source, typed);
+    let (usage, failure) = source.report.unwrap();
+    (source.profile.unwrap(), usage, failure)
+}
+
+fn paid(scope: &MemoryScope, line: usize, op: &str) -> u64 {
+    scope
+        .lines
+        .iter()
+        .filter(|l| l.line == line)
+        .flat_map(|l| l.operations())
+        .find(|(name, _)| *name == op)
+        .map_or(0, |(_, bytes)| bytes)
+}
+
+#[test]
+fn module_numbers_follow_dotted_names_and_library_costs_stay_with_their_callers() {
+    let app = "import z.last\nimport a.first\nfn main() -> Result[Unit, IoError] uses [console.write]:\n\treturn runtime.out.write((first() + last()) -> str)";
+    let a = "import z.last\npub fn first() -> int:\n\treturn last() + 1";
+    let z = "import std.stats.sum\npub fn last() -> int:\n\treturn sum([2, 3, 5, 7, 11])";
+    let mut files = [("z.qw", z), ("start.qw", app), ("a.qwain", a)];
+    let mut previous = None;
+    for _ in 0..2 {
+        let program = Script::parse_project("start.qw", &files).unwrap();
+        assert_eq!(program.profile_modules(), ["start", "a", "z"]);
+        let (p, _, _) = compare(&program, Ok("57"));
+        let top = &p.main.lines[0];
+        assert_eq!((top.module, top.line), (2, 3));
+        assert!(p.main.lines.iter().any(|l| (l.module, l.line) == (1, 3)));
+        assert!(p.main.lines.iter().all(|l| l.line <= 4));
+        if let Some(first) = previous {
+            assert_eq!(p, first);
+        }
+        previous = Some(p);
+        files.reverse();
+    }
+}
+
+#[test]
+fn moving_each_module_changes_only_its_source_lines_in_both_budgets() {
+    let app = r#"import prices.cost
+fn add(n: int, row: str) -> Result[int, IoError]:
+    return Ok(n + cost())
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+    let total = runtime.files.fold_lines("a", cost(), add) else return
+    return runtime.out.write(total -> str)"#;
+    let prices = "import std.stats.sum\npub fn cost() -> int:\n    return sum([2, 3, 5])";
+    let run = |entry: &str, library: &str| {
+        let files = [("start.qw", entry), ("prices.qw", library)];
+        compare(
+            &Script::parse_project("start.qw", &files).unwrap(),
+            Ok("30"),
+        )
+    };
+    let (mut original, usage, failure) = run(app, prices);
+    let moved = run(
+        &format!("# Prices\r\n\r\n{}", app.replace('\n', "\r\n")),
+        &format!("\n\n\n# Helper\n{prices}"),
+    );
+    for scope in [&mut original.main, &mut original.rows] {
+        assert!(scope.lines.iter().any(|l| l.module == 0));
+        assert!(scope.lines.iter().any(|l| l.module == 1 && l.line == 3));
+        for line in &mut scope.lines {
+            line.line += [2, 4][line.module];
+        }
+    }
+    assert_eq!(moved, (original, usage, failure));
+}
+
+#[test]
+fn ties_keep_the_earliest_lines_and_the_tail_still_balances() {
+    let src = format!(
+        "fn main() -> Unit:\n{}    return ()",
+        "    let _ = 1\n".repeat(32)
+    );
+    let (p, _, _) = compare(&Script::parse(&src).unwrap(), Ok(""));
+    assert_eq!(p.main.lines.len(), 16);
+    assert_eq!(p.main.other_lines, 17);
+    assert!(p
+        .main
+        .lines
+        .iter()
+        .enumerate()
+        .all(|(i, l)| l.line == i + 2 && l.charges == 1));
+    assert_eq!(p.main.other_bytes, 17 * size_of::<Value>() as u64);
+    assert_eq!(p.rows, MemoryScope::default());
+}
+
+#[test]
+fn collecting_a_list_charges_the_loop_even_when_the_last_branch_changes() {
+    let src = r#"fn pick() -> int:
+    let values: List[int]
+        for x in 0..3:
+            if x == 2:
+                8
+            else:
+                3
+    return values[2]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    return runtime.out.write(pick() -> str)"#;
+    let size = size_of::<Value>() as u64;
+    for (test, expected) in [("x == 2", "8"), ("x == 0", "3")] {
+        let program = Script::parse(&src.replace("x == 2", test)).unwrap();
+        let (p, _, _) = compare(&program, Ok(expected));
+        assert_eq!(paid(&p.main, 5, "value"), size);
+        assert_eq!(paid(&p.main, 7, "value"), 2 * size);
+        // Two range endpoints, the range itself, a list header and three items.
+        assert_eq!(paid(&p.main, 3, "value"), 7 * size);
+    }
+}
+
+#[test]
+fn fields_of_a_local_named_runtime_are_reads() {
+    let src = r#"type Order:
+    prices: List[int]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let runtime = Order([7, 9])
+    let prices = runtime.prices
+    return runtime.out.write(prices[0] -> str)"#;
+    let (p, usage, _) = compare(&Script::parse(src).unwrap(), Ok("7"));
+    let size = size_of::<Value>() as u64;
+    assert_eq!(paid(&p.main, 5, "read"), size);
+    assert_eq!(usage.shared_read_bytes, size);
+}
+
+#[test]
+fn zip_storage_materialization_and_detaching_pages_are_charged_once() {
+    let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = [1, 2, 3]
+    let old = xs
+    xs[0] = 4
+    var rows: List[List[int]] = []
+    rows.push!(xs)
+    var total = 0
+    for x, y in xs, old:
+        total = total + x + y
+    return runtime.out.write(total -> str)"#;
+    let (p, usage, _) = compare(&Script::parse(src).unwrap(), Ok("15"));
+    let size = size_of::<Value>() as u64;
+    assert_eq!(paid(&p.main, 8, "iterate"), 6 * size);
+    assert_eq!(paid(&p.main, 6, "materialize"), 4 * size);
+    assert_eq!(paid(&p.main, 4, "detach"), usage.detach_bytes);
+    assert!(usage.detach_bytes > 0);
+}
+
+#[test]
+fn multiple_folds_attribute_input_and_carry_to_the_fold_and_keep_a_failed_row() {
+    let src = r#"fn count(n: int, row: str) -> Result[int, IoError]:
+    if row == "private-record":
+        var text = "x"
+        for k in 0..19:
+            text = text + text
+        for i in 0..160:
+            let copy = text
+    return Ok(n + 1)
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+    let first = runtime.files.fold_lines("a", 0, count) else return
+    let second = runtime.files.fold_lines("b", first, count) else return
+    return runtime.out.write("{second}")"#;
+    let size = size_of::<Value>() as u64;
+    let (p, usage, failure) = compare(
+        &Script::parse(src).unwrap(),
+        Err("12 line 2 7 count limit.memory"),
+    );
+    assert_eq!(usage.rows, 4);
+    let failure = failure.unwrap();
+    assert_eq!(failure.input_line, Some(2));
+    assert_eq!(failure.scope, "row");
+    assert_eq!(p.rows.lines[0].line, 7);
+    assert_eq!(paid(&p.rows, 11, "carry"), 2 * size);
+    assert_eq!(paid(&p.rows, 12, "carry"), 2 * size);
+    assert_eq!(paid(&p.rows, 11, "input"), 2 * size + 1);
+    assert_eq!(
+        paid(&p.rows, 12, "input"),
+        2 * size + "πprivate-record".len() as u64
+    );
+    assert!(!format!("{p:?}").contains("private-record"));
+    let all = src.replace("private-record", "never");
+    let (p, usage, failure) = compare(&Script::parse(&all).unwrap(), Ok("5"));
+    assert_eq!(usage.rows, 5);
+    assert!(failure.is_none());
+    assert_eq!(paid(&p.rows, 12, "carry"), 3 * size);
+}

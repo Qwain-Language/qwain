@@ -3,41 +3,51 @@
 use super::*;
 
 pub(super) enum Flow {
-    Next(Value),
+    // An assignment produces no element. An expression returning () produces
+    // one Unit, even when its declared type is a generic parameter.
+    Next(Option<Value>),
     Return(Value, Fields),
     Continue,
     Break(Option<Value>),
 }
 
-// Most loops bind one variable. Keep its value inline, with space for
-// additional columns only when zipping sources or visiting a dictionary.
-pub(super) struct Row {
-    first: Option<Value>,
-    rest: Vec<Value>,
+// Borrow the loop's original snapshots. Clone only the binding being
+// consumed, without allocating a row for every pair in a zip.
+pub(super) struct Row<'s> {
+    sources: std::slice::Iter<'s, Value>,
+    index: usize,
+    pending: Option<&'s Value>,
+    remaining: usize,
 }
 
-impl Row {
-    fn push(&mut self, value: Value) {
-        if self.first.is_none() {
-            self.first = Some(value);
-        } else {
-            self.rest.push(value);
-        }
-    }
-
-    pub(super) fn len(&self) -> usize {
-        usize::from(self.first.is_some()) + self.rest.len()
-    }
-}
-
-impl IntoIterator for Row {
+impl Iterator for Row<'_> {
     type Item = Value;
-    type IntoIter = std::iter::Chain<std::option::IntoIter<Value>, std::vec::IntoIter<Value>>;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.first.into_iter().chain(self.rest)
+    fn next(&mut self) -> Option<Value> {
+        let value = if let Some(value) = self.pending.take() {
+            value.clone()
+        } else {
+            match self.sources.next()? {
+                Value::List(items) => items[self.index].clone(),
+                Value::Dict(fields) => {
+                    let (key, value) = &fields[self.index];
+                    self.pending = Some(value);
+                    Value::Str(key.clone())
+                }
+                Value::Range(start, _, _) => Value::Int(start + self.index as i64),
+                _ => unreachable!(),
+            }
+        };
+        self.remaining -= 1;
+        Some(value)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.remaining, Some(self.remaining))
     }
 }
+
+impl ExactSizeIterator for Row<'_> {}
 
 pub(super) fn loop_limit(value: Option<Value>) -> Result<usize> {
     match value {
@@ -60,7 +70,7 @@ impl Env {
     pub(super) fn with_row<T>(
         &mut self,
         names: &[String],
-        row: Row,
+        row: Row<'_>,
         origin: Option<&why::graph::Origin>,
         body: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<T> {
@@ -193,11 +203,7 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn rows(
-        &mut self,
-        sources: &[Expr],
-        env: &mut Env,
-    ) -> Result<impl ExactSizeIterator<Item = Row>> {
+    pub(super) fn loop_inputs(&mut self, sources: &[Expr], env: &mut Env) -> Result<Vec<Value>> {
         let mut items = Vec::with_capacity(sources.len());
         for e in sources {
             let item = self.eval(e, env)?;
@@ -207,18 +213,18 @@ impl Vm<'_> {
             }
             items.push(item);
         }
-        self.zip_rows(items)
+        Ok(items)
     }
 
     /// The script VM and the typed runner evaluate their own loop sources.
     /// This primitive only sees values, and shares range, zip and budget rules.
-    pub(super) fn zip_rows(
+    pub(super) fn zip_rows<'s>(
         &mut self,
-        items: Vec<Value>,
-    ) -> Result<impl ExactSizeIterator<Item = Row>> {
+        items: &'s [Value],
+    ) -> Result<impl ExactSizeIterator<Item = Row<'s>> + 's> {
         let mut count = i128::MAX;
         let mut largest_start = 0;
-        for item in &items {
+        for item in items {
             let n = match item {
                 Value::List(xs) => xs.len() as i128,
                 Value::Dict(xs) => xs.len() as i128,
@@ -246,9 +252,9 @@ impl Vm<'_> {
             .saturating_mul(width as u64)
             .saturating_mul(std::mem::size_of::<Value>() as u64);
         if storage > self.bytes_left as u64 {
-            return Err(self.refused_charge(storage, "iterate", "bindings"));
+            return Err(self.refused_charge(storage, Charge::Iterate, "bindings"));
         }
-        self.bytes_left -= storage as usize;
+        self.debit(storage as usize, Charge::Iterate, 1);
         // Charge the same complete zip before running any user code. An
         // unbounded range may overflow before the shortest source ends.
         // Its first bad row still consumes a step, even with an early break.
@@ -261,24 +267,11 @@ impl Vm<'_> {
             self.tick()?;
             return Err("range.integer".into());
         }
-        // Own the original snapshots, but construct just the current row.
-        Ok((0..count).map(move |i| {
-            let mut row = Row {
-                first: None,
-                rest: Vec::with_capacity(width - 1),
-            };
-            for source in &items {
-                match source {
-                    Value::List(xs) => row.push(xs[i].clone()),
-                    Value::Dict(fields) => {
-                        row.push(Value::Str(fields[i].0.clone()));
-                        row.push(fields[i].1.clone());
-                    }
-                    Value::Range(start, _, _) => row.push(Value::Int(start + i as i64)),
-                    _ => unreachable!(),
-                }
-            }
-            row
+        Ok((0..count).map(move |index| Row {
+            sources: items.iter(),
+            index,
+            pending: None,
+            remaining: width,
         }))
     }
 
@@ -438,7 +431,8 @@ impl Vm<'_> {
             let last = index + 1 == block.len();
             let flow = self.statement(&statement.kind, env, needs_value && last)?;
             if let Some(g) = self.graph() {
-                let result = matches!(&flow,Flow::Next(v) if *v!=Value::Unit) && last;
+                let result = last
+                    && matches!(&flow, Flow::Next(Some(v)) if needs_value || *v != Value::Unit);
                 // A break can cross several nested blocks before the loop binds its value.
                 g.end(result || matches!(flow, Flow::Break(Some(_))));
             }
@@ -448,7 +442,7 @@ impl Vm<'_> {
                 return Ok(flow);
             }
         }
-        Ok(Flow::Next(Value::Unit))
+        Ok(Flow::Next(None))
     }
 
     fn nested(&mut self, block: &Block, env: &mut Env, needs_value: bool) -> Result<Flow> {
@@ -480,10 +474,10 @@ impl Vm<'_> {
         match stmt {
             Stmt::Expr(e) => {
                 let value = self.eval(e, env)?;
-                if self.graph().is_some() && value != Value::Unit {
+                if self.graph().is_some() && (needs_value || value != Value::Unit) {
                     self.observe_root(|| WhyAction::BlockValue, e, &value);
                 }
-                return Ok(Flow::Next(value));
+                return Ok(Flow::Next(Some(value)));
             }
             Stmt::Return(e, changes) => {
                 let value = self.eval(e, env)?;
@@ -622,7 +616,7 @@ impl Vm<'_> {
                     record
                 } else {
                     match self.nested(block, env, true)? {
-                        Flow::Next(v) => v,
+                        Flow::Next(v) => v.unwrap_or(Value::Unit),
                         flow => return Ok(flow),
                     }
                 };
@@ -638,7 +632,11 @@ impl Vm<'_> {
             Stmt::If(test, yes, no) => {
                 let flag = truth(&self.eval(test, env)?)?;
                 self.observe_root(|| WhyAction::Branch, test, &Value::Bool(flag));
-                let control = self.graph().map(|g| g.push_control());
+                let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
+                let control = self.graph().map(|g| {
+                    g.guard_skipped_writes(skipped, env);
+                    g.push_control()
+                });
                 // A value block can produce a record. Retain the chosen
                 // fields separately while the branch guards all of them.
                 let guard = if needs_value {
@@ -646,7 +644,6 @@ impl Vm<'_> {
                 } else {
                     None
                 };
-                let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
                 let flow = self.nested(taken, env, needs_value)?;
                 self.finish_branch(control, &flow, skipped);
                 if let (Some(guard), Some(g)) = (guard, self.graph()) {
@@ -691,9 +688,7 @@ impl Vm<'_> {
                         let flow = self.block(&spec.body, env)?;
                         env.pop();
                         match flow {
-                            Flow::Break(value) => {
-                                break 'search Flow::Next(value.unwrap_or(Value::Unit))
-                            }
+                            Flow::Break(value) => break 'search Flow::Next(value),
                             Flow::Return(..) => break 'search flow,
                             Flow::Next(_) | Flow::Continue => (),
                         }
@@ -706,8 +701,10 @@ impl Vm<'_> {
                 return Ok(exit);
             }
             Stmt::For(names, sources, body) => {
+                let header = self.line;
                 let mut out = Vec::new();
-                let rows = self.rows(sources, env)?;
+                let inputs = self.loop_inputs(sources, env)?;
+                let rows = self.zip_rows(&inputs)?;
                 let origin = self.graph().map(|g| g.current());
                 let control = self.graph().map(|g| g.push_control());
                 for row in rows {
@@ -716,8 +713,8 @@ impl Vm<'_> {
                     })?;
                     match flow {
                         Flow::Break(None) => break,
-                        Flow::Continue | Flow::Next(Value::Unit) => (),
-                        Flow::Next(v) => out.push(v),
+                        Flow::Continue | Flow::Next(None) => (),
+                        Flow::Next(Some(v)) => out.push(v),
                         _ => return Ok(flow),
                     }
                 }
@@ -725,9 +722,11 @@ impl Vm<'_> {
                     g.restore_control(old);
                 }
                 if needs_value {
+                    // The loop builds the list. Its last branch only produced one item.
+                    self.line = header;
                     let list = Value::List(out.into());
                     self.charge(&list)?;
-                    return Ok(Flow::Next(list));
+                    return Ok(Flow::Next(Some(list)));
                 }
             }
             Stmt::Each(body) => {
@@ -838,6 +837,6 @@ impl Vm<'_> {
                 return Ok(flow);
             }
         }
-        Ok(Flow::Next(Value::Unit))
+        Ok(Flow::Next(None))
     }
 }

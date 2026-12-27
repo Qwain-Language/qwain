@@ -102,6 +102,8 @@ struct Frame {
 pub(crate) struct Graph {
     calls: usize,
     frames: Vec<Frame>,
+    // Branch IDs carried by a retained value are control edges at its next use.
+    retained_guards: Sources,
 }
 
 impl Graph {
@@ -228,12 +230,21 @@ impl Graph {
     }
     pub fn node(&mut self, id: usize, value: &Value) -> WhyNode {
         let source = self.current();
+        let mut data = Vec::new();
+        let mut guards = Sources::new();
+        for parent in source.sources {
+            if self.retained_guards.contains(&parent) {
+                guards.insert(parent);
+            } else {
+                data.push(parent);
+            }
+        }
         let f = self.frame();
         let node = WhyNode {
             id,
             call: f.call,
-            data: source.sources.into_iter().collect(),
-            control: f.control.iter().copied().collect(),
+            data,
+            control: f.control.union(&guards).copied().collect(),
             path: f.path.clone(),
         };
         let mut output = Origin::sources(Sources::from([id]));
@@ -247,6 +258,39 @@ impl Graph {
     pub fn returned(&mut self) {
         let value = self.current();
         self.frame().returned = value;
+    }
+    // Only direct assignments would definitely run on entry to this arm.
+    // Track the existing binding, so a later write discards the guard and
+    // a read of an unrelated local never inherits it.
+    pub fn guard_skipped_writes(&mut self, skipped: &Block, env: &mut Env) {
+        if skipped.is_empty() || env.mutable.is_empty() {
+            return;
+        }
+        let guard = self.current().sources;
+        let mut shadowed = BTreeSet::new();
+        for row in skipped {
+            match &row.kind {
+                Stmt::Let { names, .. } => {
+                    for pattern in names {
+                        if let Pattern::Bind(name) | Pattern::Rest(name) = pattern {
+                            shadowed.insert(name);
+                        }
+                    }
+                }
+                Stmt::BindBlock(name, ..) => {
+                    shadowed.insert(name);
+                }
+                Stmt::Assign(Expr::Name(name), _) if !shadowed.contains(name) => {
+                    if let Some(origin) = env.origins.get_mut(name) {
+                        origin.sources.extend(&guard);
+                        origin.guard_fields(&guard);
+                        self.retained_guards.extend(&guard);
+                    }
+                }
+                Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue => break,
+                _ => {}
+            }
+        }
     }
     pub fn push_control(&mut self) -> Sources {
         let guard = self.current().sources;
@@ -598,7 +642,7 @@ impl Script {
         right: &str,
         focus: Option<&str>,
     ) -> Result<WhyComparison> {
-        Self::compare_traces(self.why_view(left)?, self.why_view(right)?, focus)
+        Self::compare_traces(self.why_selection(left)?, self.why_selection(right)?, focus)
     }
 
     /// Editor selectors can identify an exact example, even when two examples
@@ -612,7 +656,7 @@ impl Script {
     }
 
     pub fn why_compare_selections(&self, left: &str, right: &str) -> Result<WhyComparison> {
-        Self::compare_traces(self.why_selection(left)?, self.why_selection(right)?, None)
+        self.why_compare_views(left, right, None)
     }
 
     fn compare_traces(

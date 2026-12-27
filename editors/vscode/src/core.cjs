@@ -28,17 +28,64 @@ function parse(text) {
   return JSON.parse(safe);
 }
 
+function proposalAddress(project, path, target, replacement) {
+  if (typeof target !== 'string' || !/^e[1-9]\d{0,6}$/.test(target) ||
+      (project ? ![...project.members.values()].some(m => m.path === path) : path !== '')) {
+    throw new Error('repair.outside_slice');
+  }
+  if (typeof replacement !== 'string' || !replacement || /[\r\n\0]/.test(replacement) ||
+      Buffer.byteLength(replacement) > 4096 || Buffer.from(replacement).toString('utf8') !== replacement) {
+    throw new Error('edit.invalid_expression');
+  }
+  return path ? path + ':' + target : target;
+}
+
+const maxRepairs = 8;
+function comparisonFrame(mode, left, { right, name, answer, example, fixes, answers } = {}, project) {
+  const valid = s => typeof s === 'string' && s.length && Buffer.byteLength(s) <= maxSource &&
+    Buffer.from(s).toString('utf8') === s;
+  if (!valid(name) || /[\r\n\0]/.test(name) || Buffer.byteLength(name) > 4096) throw new Error(stale);
+  const confirm = mode === 'confirm';
+  if (confirm && (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,20}$/.test(answer))) {
+    throw new Error('behavior.expected_integer');
+  }
+  if (project || mode === 'narrow') {
+    if (!Array.isArray(fixes) || fixes.length < 2 || fixes.length > (mode === 'narrow' ? maxRepairs : 2)) {
+      throw new Error(stale);
+    }
+    const proposals = fixes.map(({ path, target, replacement }) =>
+      proposalAddress(project, path, target, replacement) + ' ' + replacement + '\n').join('');
+    if (mode === 'narrow') {
+      if (!Array.isArray(answers) || answers.length >= fixes.length) throw new Error(stale);
+      const history = answers.map(({ example, answer }) => {
+        if (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,19}$/.test(answer)) throw new Error(stale);
+        return answer + ' ' + Buffer.byteLength(example) + '\n' + example;
+      }).join('');
+      return name + '\n' + fixes.length + ' ' + answers.length + '\n' + proposals + history + left;
+    }
+    const shown = confirm ? answer + ' ' + Buffer.byteLength(example) + '\n' + example : '';
+    return name + '\n' + proposals + shown + left;
+  }
+  if (!valid(left) || !valid(right)) throw new Error('limit.source');
+  const header = `${name}\n${Buffer.byteLength(left)} ${Buffer.byteLength(right)}\n`;
+  return confirm ? header + answer + '\n' + left + right + example : header + left + right;
+}
+
 function request(file, source, mode, argument, signal, project) {
   return new Promise((resolve, reject) => {
     if (!validPath(file)) throw new Error(setup);
     if (!project && Buffer.byteLength(source) > maxSource) throw new Error('limit.source');
-    const disk = mode === 'workspace';
+    const agent = mode === 'agent';
+    const disk = mode === 'workspace' || agent;
     const args = disk ? ['project'] : ['ide'];
     if (disk) {
       if (!path.isAbsolute(argument.dir)) throw new Error('Choose an absolute project folder.');
       args.push(path.join(argument.dir, 'qwain.toml'));
-      if (argument.name) args.push('--entry', argument.name);
-      args.push(argument.list ? '--list' : '--sources', '--json');
+      if (agent) args.push('--agent');
+      else {
+        if (argument.name) args.push('--entry', argument.name);
+        args.push(argument.list ? '--list' : '--sources', '--json');
+      }
     } else if (project) {
       args.push('project');
       source = frame(project);
@@ -46,11 +93,32 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--impact', argument.id);
         if (argument.param) args.push('--default', argument.param);
       } else if (mode !== 'inspect') {
-        if (!['test', 'why', 'call', 'views', 'compare'].includes(mode)) throw new Error('Use single-file mode to preview a fix.');
-        args.push(mode, project.path);
+        if (!['test', 'why', 'call', 'views', 'compare', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
+          throw new Error('Use single-file mode for this command.');
+        }
+        args.push(mode);
+        if (mode !== 'verify') args.push(project.path);
       }
     } else args.push(mode);
-    if (['call', 'views', 'compare'].includes(mode)) {
+    if (['repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
+      throw new Error('The buffer contains invalid Unicode. Repair it before continuing.');
+    }
+    if (['distinguish', 'confirm', 'narrow'].includes(mode)) {
+      if (project || mode === 'narrow') {
+        if (!Number.isSafeInteger(argument?.line) || argument.line < 1) throw new Error('example.unknown');
+        args.push(String(argument.line));
+      }
+      source = comparisonFrame(mode, source, argument, project);
+    } else if (mode === 'repair') {
+      const { line, sites, target, replacement, path = '' } = argument || {};
+      if (!Number.isSafeInteger(line) || line < 1) throw new Error('example.unknown');
+      args.push(String(line));
+      if (target !== undefined || replacement !== undefined) {
+        if (sites) throw new Error('repair.outside_slice');
+        args.push('--replace', proposalAddress(project, path, target, replacement));
+        source = replacement + '\n' + source;
+      } else if (sites) args.push('--sites');
+    } else if (['call', 'views', 'compare'].includes(mode)) {
       const queries = mode === 'compare' ? argument : [argument];
       if (!Array.isArray(queries) || queries.length !== (mode === 'compare' ? 2 : 1)) throw new Error('why.query');
       for (const q of queries) {
@@ -77,13 +145,27 @@ function request(file, source, mode, argument, signal, project) {
       if (error?.killed) return reject(new Error('The Qwain request timed out after ' + seconds + ' seconds.'));
       let reply;
       try { reply = disk ? JSON.parse(stdout) : parse(stdout); } catch { /* Older builds may print usage. */ }
-      const schema = disk ? (argument.list ? 'qwain.manifest.v1' : 'qwain.workspace.v1') :
+      const schema = agent ? 'qwain.agent.v1' : disk ? (argument.list ? 'qwain.manifest.v1' : 'qwain.workspace.v1') :
         project && ['inspect', 'impact'].includes(mode) ? 'qwain.project.v1' :
+        project && mode === 'verify' ? 'qwain.project.tests.v1' :
+        mode === 'distinguish' ? 'qwain.behavior-question.v1' :
+        mode === 'confirm' ? 'qwain.ide.decision.v1' :
+        mode === 'narrow' ? 'qwain.ide.selection.v1' :
+        mode === 'repair' ? 'qwain.repair.v1' :
         mode === 'views' ? 'qwain.why.views.v1' :
         mode === 'compare' ? 'qwain.why.views.compare.v1' :
         ['why', 'call'].includes(mode) ? 'qwain.why.graph.v1' : 'qwain.ide.v1';
       if (['qwain.ide.v1', 'qwain.project.v1'].includes(reply?.schema) && typeof reply.error === 'string') {
+        if (['distinguish', 'confirm', 'narrow'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
+          return reject(new Error('This CLI cannot compare repairs in the editor. Choose the matching CLI with Qwain: Select CLI…'));
+        }
+        if (['repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
+          return reject(new Error('This CLI does not support example repairs. Use Qwain: Select CLI… to choose the executable from the same build as the extension.'));
+        }
         return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix }));
+      }
+      if (agent && (error || reply?.error || reply?.schema !== schema)) {
+        return reject(new Error('Cannot read agent.read. Check the saved manifest and the selected CLI.'));
       }
       if (error || reply?.schema !== schema) {
         return reject(new Error('Cannot run qwain ide. Check the CLI path and build with Qwain: Select CLI…'));
@@ -96,22 +178,50 @@ function request(file, source, mode, argument, signal, project) {
   });
 }
 
+// Retain raw module results only for the lifetime of one analysis process.
+// Core checks the entire import closure. We also check the exact local text.
+function expandIndex(group, reply, prior) {
+  const members = new Map(Array.from(group.members.values(), m => [m.path, m.text]));
+  const next = new Map();
+  if (group.members.get(group.entry)?.path !== reply.entry ||
+      !Array.isArray(reply.files) || !Array.isArray(reply.reused)) throw new Error(stale);
+  for (const unit of reply.files) {
+    if (!members.has(unit.path) || next.has(unit.path)) throw new Error(stale);
+    next.set(unit.path, { text: members.get(unit.path), unit });
+  }
+  for (const path of reply.reused) {
+    const old = prior.get(path);
+    if (!old || old.text !== members.get(path) || next.has(path)) throw new Error(stale);
+    next.set(path, old);
+  }
+  if (!next.has(reply.entry)) throw new Error(stale);
+  reply.files = [...next.values()].map(item => item.unit)
+    .sort((a, b) => a.module === b.module ? 0 : a.module < b.module ? -1 : 1);
+  reply.schema = 'qwain.project.v1';
+  return next;
+}
+
 // The process has one fixed operation and accepts only complete snapshots.
 // Keep at most one outstanding request. Cancellation retires its transport,
 // so a delayed answer can never satisfy a different request.
 function session(test = false) {
-  let child, binary, pending, idle;
+  let child, binary, pending, idle, probe;
   const aborted = () => Object.assign(new Error(stale), { name: 'AbortError' });
   function close(reason = aborted()) {
     clearTimeout(idle);
     const old = child;
     child = undefined;
     old?.kill();
+    const checking = probe;
+    probe = undefined;
+    checking?.kill();
     pending?.finish(reason);
   }
-  function start(file) {
+  function start(file, delta) {
     const args = ['ide', 'project', 'session'];
     if (test) args.push('--test');
+    else if (delta) args.push('--delta');
+    let units = new Map();
     const proc = spawn(file, args, {
       cwd: __dirname, windowsHide: true, shell: false, stdio: ['pipe', 'pipe', 'ignore']
     });
@@ -137,7 +247,13 @@ function session(test = false) {
       try { reply = parse(Buffer.concat(pending.chunks).toString('utf8')); }
       catch { return failed(); }
       if (reply?.schema === 'qwain.project.v1' && typeof reply.error === 'string') {
+        units.clear();
         pending.finish(Object.assign(new Error(reply.error), { core: true }));
+      } else if (delta) {
+        if (reply?.schema !== 'qwain.project.delta.v1') return failed();
+        try { units = expandIndex(pending.group, reply, units); }
+        catch { return failed(); }
+        pending.finish(null, reply);
       } else if (reply?.schema === (test ? 'qwain.project.tests.v1' : 'qwain.project.v1')) {
         pending.finish(null, reply);
       } else return failed();
@@ -153,10 +269,9 @@ function session(test = false) {
       const data = frame(group);
       if (pending || file !== binary) close();
       clearTimeout(idle);
-      if (!child) start(file);
       const stop = () => close();
       const timer = setTimeout(() => close(new Error('Qwain session timed out.')), test ? 30000 : 6000);
-      pending = { size: 0, chunks: [], finish(error, reply) {
+      pending = { group, size: 0, chunks: [], finish(error, reply) {
         pending = undefined;
         clearTimeout(timer);
         signal.removeEventListener('abort', stop);
@@ -164,7 +279,24 @@ function session(test = false) {
         else resolve(reply);
       }};
       signal.addEventListener('abort', stop, { once: true });
-      child.stdin.write(Buffer.byteLength(data) + '\n' + data);
+      function write(delta) {
+        try {
+          if (!child) start(file, delta);
+          child.stdin.write(Buffer.byteLength(data) + '\n' + data);
+        } catch (e) { close(e); }
+      }
+      if (test || child) return write(false);
+      // Older CLIs read until EOF for an unknown session flag. Negotiate once
+      // before opening a long-lived analysis pipe. No workspace data is sent.
+      const check = probe = execFile(file, ['help', 'ide'], {
+        cwd: __dirname, windowsHide: true, shell: false, encoding: 'utf8', timeout: 5000, maxBuffer: 65536
+      }, (err, output) => {
+        if (probe !== check) return;
+        probe = undefined;
+        write(!err && output.includes('--delta'));
+      });
+      check.stdin.on('error', () => {});
+      check.stdin.end();
     });
   }
   return { send, close };
@@ -229,6 +361,21 @@ function diskProject(dir, name, uriFor, documents) {
     if (!members.has(group.entry)) throw new Error(stale);
     group.members = members;
     group.entries = snapshot.entries;
+    // Permission to inspect the project never grants permission to share it.
+    // Read the saved export again at send time, even if the file watcher is late.
+    group.agentFiles = async (cli, signal) => {
+      const reply = await request(cli, '', 'agent', { dir }, signal);
+      if (group.controller.signal.aborted || !Array.isArray(reply.files)) throw new Error(stale);
+      return reply.files;
+    };
+    // A watcher notification can arrive after Apply. Check the original disk
+    // inputs too, including a module that has since opened in an editor.
+    group.confirmDisk = async (cli, signal) => {
+      const fresh = await request(cli, '', 'workspace', { dir, name }, signal);
+      if (group.controller.signal.aborted || JSON.stringify(fresh) !== JSON.stringify(snapshot)) {
+        throw new Error(stale);
+      }
+    };
   };
   return group;
 }
@@ -252,10 +399,15 @@ function signatureOf(fn) {
 function linkProject(group, report) {
   const byPath = new Map(Array.from(group.members.values(), m => [m.path, m]));
   const modules = new Map(), indices = new Map();
-  for (const index of report.files) {
+  for (const unit of report.files) {
+    const index = { ...unit };
     const member = byPath.get(index.path);
     if (!member || modules.has(index.module)) throw new Error(stale);
     const { uri, text } = member;
+    // Keep source ranges for shared modules. Bind names to this snapshot's
+    // URIs and callers afresh, leaving previous hovers and references intact.
+    locations.set(index, symbols(unit, text).map(s =>
+      s.kind === 'function' || s.kind === 'type' ? { ...s, uses: s.uses.map(u => ({ ...u })) } : s));
     index.project = { ...group, path: member.path, modules };
     indices.set(uri, index);
     const globals = new Map();
@@ -345,11 +497,12 @@ function snapshot(doc) {
 }
 
 function change(source, fix) {
-  const bytes = Buffer.from(source);
   const { offset, original, replacement } = fix;
+  if (!Number.isSafeInteger(offset) || offset < 0 || typeof original !== 'string' || !original ||
+      typeof replacement !== 'string') throw new Error(stale);
+  const bytes = Buffer.from(source);
   const start = bytes.subarray(0, offset).toString('utf8').length;
-  if (!Number.isSafeInteger(offset) || offset < 0 || !original || typeof replacement !== 'string' ||
-      Buffer.byteLength(source.slice(0, start)) !== offset || !source.startsWith(original, start)) {
+  if (Buffer.byteLength(source.slice(0, start)) !== offset || !source.startsWith(original, start)) {
     throw new Error(stale);
   }
   const end = start + original.length;
@@ -552,6 +705,25 @@ function explainError(message) {
     case 'limit.calls': return 'Qwain reached the call depth limit. Check the stopping condition for recursive calls.';
     case 'limit.collection': return 'A collection exceeded the item limit. Try a smaller range or list.';
     case 'limit.text': return 'A string exceeded the text limit. Check repeated concatenation.';
+    case 'runtime.overflow': return 'An intermediate result is outside the range of int. Check the order of the arithmetic.';
+    case 'repair.passed': return 'This example already passes. Select a failing example.';
+    case 'repair.outside_slice': return 'Choose an expression that contributed to this failure.';
+    case 'repair.changed_example': return 'The edit changes an example’s inputs, receiver or expectations.';
+    case 'repair.trace_mismatch': return 'The recording and the example check disagree. No edit was verified.';
+    case 'repair.example_failed': return 'An example still fails with this change.';
+    case 'repair.example_limit': return 'Check a smaller project. Repair accepts up to 256 examples.';
+    case 'repair.site_limit': return 'More than 64 expressions contributed. Start with a failing helper example.';
+    case 'repair.value_limit': case 'repair.reply_limit': return 'The review is too large. Try a smaller example.';
+    case 'behavior.no_witness': return 'No difference found within the search limit. The fixes may still disagree. Try another function or add an example.';
+    case 'behavior.ambiguous': return 'Several results differ at once. Add an explicit example for the expected result and fields.';
+    case 'behavior.unsupported': case 'behavior.unsupported_type': case 'behavior.width':
+      return 'Choose a supported pure function or method with examples and scalar inputs. Qwain needs one integer result or changed field to compare.';
+    case 'behavior.expected_integer': return 'Enter a signed 64-bit integer.';
+    case 'behavior.group_size': return 'Compare two to eight fixes before answering.';
+    case 'behavior.duplicate_repair': return 'This fix is already in the comparison.';
+    case 'question.stale_revision': return stale;
+    case 'edit.invalid_expression': return 'Enter one expression of up to 4096 UTF-8 bytes.';
+    case 'edit.unchanged': return 'That expression already has the same syntax tree.';
     case 'why.incomplete_trace': return 'Why reached its recording limit. Try a smaller input or explain one helper function. ' +
       'Run the example separately to check its result.';
     default: return message;
@@ -561,18 +733,20 @@ function explainError(message) {
 // A runtime limit includes the function between the line and error code.
 // Keep it in the message while exposing the same code in both editors.
 function diagnostic(message) {
-  const [, line, fn, raw] = /^(?:(\d+):? )?(?:([\w.]+!?) (?=limit\.))?(.*)$/s.exec(message);
+  const [, line, fn, raw] = /^(?:(\d+):? )?(?:([\w.]+!?) (?=(?:limit|runtime)\.))?(.*)$/s.exec(message);
   const code = raw.split(' ', 1)[0];
   return { line: Number(line || 1), code, raw, message: (fn ? fn + ' · ' : '') + explainError(raw) };
 }
 
 function commandError(message) {
-  const d = diagnostic(message);
+  const project = /^((?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?(?::[\w.]+)?):(\d+ .+)$/s.exec(message);
+  const local = project?.[2] || message;
+  const d = diagnostic(local);
   if (d.message === d.raw) return message;
-  const location = /^\d+:? /.test(message) ? 'L' + d.line + ' · ' : '';
+  const location = project ? project[1] + ':' + d.line + ' · ' : /^\d+:? /.test(local) ? 'L' + d.line + ' · ' : '';
   return location + d.message + ' (' + d.code + ')';
 }
 
 module.exports = { installedPath, request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
   projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, commandError,
-  fieldEdit, originAt, point, symbols, symbolAt, rename };
+  fieldEdit, originAt, point, symbols, symbolAt, rename, maxRepairs };

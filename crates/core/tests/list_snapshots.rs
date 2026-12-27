@@ -1,9 +1,13 @@
-use qwain_core::script::{FileHost, MemoryFailure, Script, Usage, Value};
+use qwain_core::script::{FileHost, MemoryFailure, MemoryProfile, Script, Usage, Value};
 use std::io::BufRead;
 
-struct Meter<'a>(&'a mut Usage);
+struct Meter<'a>(&'a mut Usage, &'a mut MemoryProfile);
 
 impl FileHost for Meter<'_> {
+    fn memory_profile(&mut self) -> Option<&mut MemoryProfile> {
+        Some(self.1)
+    }
+
     fn report_usage(&mut self, usage: Usage) {
         *self.0 = usage;
     }
@@ -23,18 +27,103 @@ fn measured(source: &str) -> (Result<String, String>, Usage) {
     let program = Script::parse(source).unwrap();
     let mut interpreted = Usage::default();
     let mut typed = Usage::default();
-    let output = program.run_with_host(&[], Meter(&mut interpreted));
-    let typed_output = program.run_typed_with_host(&[], Meter(&mut typed));
+    let mut lines = MemoryProfile::default();
+    let mut typed_lines = MemoryProfile::default();
+    let output = program.run_with_host(&[], Meter(&mut interpreted, &mut lines));
+    let typed_output = program.run_typed_with_host(&[], Meter(&mut typed, &mut typed_lines));
     assert_eq!(typed_output, output, "{source}");
-    assert_eq!(typed.detach_bytes, interpreted.detach_bytes);
-    assert_eq!(typed.shared_read_bytes, interpreted.shared_read_bytes);
-    assert_eq!(typed.shared_return_bytes, interpreted.shared_return_bytes);
-    assert_eq!(typed.list_bindings, interpreted.list_bindings);
-    assert_eq!(typed.rows, interpreted.rows);
-    assert_eq!(typed.row_bytes, interpreted.row_bytes);
-    assert_eq!(typed.main_bytes, interpreted.main_bytes);
-    assert_eq!(typed.steps, interpreted.steps, "{source}");
+    assert_eq!(typed, interpreted, "{source}");
+    assert_eq!(typed_lines, lines, "{source}");
     (output, typed)
+}
+
+#[test]
+fn collecting_unit_preserves_each_evaluated_expression_including_generic_items() {
+    let src = r#"import std.stats.count
+agg copies[T](item: T) -> List[T]:
+    let value = first else return []
+    let xs: List[T]
+        for i in 0..2:
+            value
+    return xs
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var seen: List[int] = []
+    let xs: List[Unit]
+        for i in 0..2:
+            seen.push!(i)
+    let n = 100 * count(copies([()])) + 10 * count(xs) + count(seen)
+    return runtime.out.write(n -> str)"#;
+    run(src, "222");
+    run(&src.replace("seen.push!(i)", "()"), "220");
+    run(
+        &src.replace("seen.push!(i)", "seen.push!(i)\n            ()"),
+        "222",
+    );
+    run(&src.replace("0..2", "0..0"), "0");
+    run(
+        &src.replace(
+            "seen.push!(i)",
+            "if i == 1:\n                ()\n            else:\n                ()",
+        ),
+        "220",
+    );
+}
+
+#[test]
+fn a_skipped_or_unfinished_iteration_has_no_value_to_collect() {
+    let source = r#"import std.stats.count
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var n = 0
+    let xs: List[Unit]
+        for i in 0..4:
+            if i == 0:
+                continue
+            if i == 3:
+                break
+            n = n + 1
+    let total = 10 * n + count(xs)
+    return runtime.out.write(total -> str)"#;
+    for (tail, expected) in [
+        ("n = n + 1", "20"),
+        ("n = n + 1\n            ()", "22"),
+        ("let seen = i", "0"),
+        ("continue", "0"),
+        ("break", "0"),
+        ("if i == 1:\n                ()", "1"),
+        (
+            "if i == 1:\n                n = n + 1\n            else:\n                ()",
+            "11",
+        ),
+    ] {
+        run(&source.replace("n = n + 1", tail), expected);
+    }
+}
+
+#[test]
+fn filtering_and_return_from_an_initializer_leave_no_partial_list() {
+    let src = r#"import std.stats.sum
+fn total(stop: int) -> int:
+    let values: List[int]
+        for i in 0..10:
+            if i == stop:
+                return 42
+            if i % 2 == 0:
+                i
+    return sum(values)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let done = total(10)
+    let cutoff = total(4)
+    return runtime.out.write("{done} {cutoff}")"#;
+    run(src, "20 42");
+    let nested = src.replace("if i == stop:\n                return 42", "let value: int\n                if i == stop:\n                    return 42\n                i");
+    run(&nested, "20 42");
+    let guarded = src.replace(
+        "if i == stop:\n                return 42",
+        "let k: Option[int] = if i == stop: None else: Some(i)\n            let value = k else return 42",
+    );
+    run(&guarded, "20 42");
 }
 
 #[test]
@@ -60,6 +149,244 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     );
     let primitive = run(&program.replace("bag.sort()", "xs.sort()"), "3");
     assert_eq!(primitive.shared_return_bytes, 0);
+}
+
+#[test]
+fn rest_patterns_work_with_or_without_a_fallback_and_keep_the_original_snapshot() {
+    let src = r#"import std.stats.count
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let scores = [2, 3, 5, 7]
+    var low, ..middle, high = scores
+    middle[0] = 9
+    let ..all = scores
+    let ..front, last = scores
+    let first, .._ = scores
+    let a, ..empty, b = [1, 2]
+    let .._, tail = scores
+    let original = all[1]
+    let updated = middle[0]
+    let n = 10 * count(front) + count(empty)
+    return runtime.out.write("{low} {high} {original} {updated} {last} {first} {tail} {n}")"#;
+    let expected = "2 7 3 9 7 2 7 30";
+    run(src, expected);
+    run(
+        &src.replace("high = scores", "high = scores else return Err(\"short\")"),
+        expected,
+    );
+    let display = Script::parse(src)
+        .unwrap()
+        .typed_entry()
+        .unwrap()
+        .to_string();
+    assert!(
+        display
+            .lines()
+            .any(|s| s.contains("..%") && s.contains(" = unpack ")),
+        "{display}"
+    );
+    let short = src.replace("high = scores", "high = [7]");
+    assert_eq!(measured(&short).0.unwrap_err(), "4 pattern.arity");
+}
+
+#[test]
+fn rest_only_propagates_none_and_err_and_accepts_empty_successes() {
+    let src = r#"import std.stats.count
+fn copy(input: Option[List[int]]) -> Option[List[int]]:
+    let ..xs = input else return
+    return Some(xs)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let rows = copy(INPUT) else return runtime.out.write("missing")
+    return runtime.out.write(count(rows) -> str)"#;
+    for (input, expected) in [("None", "missing"), ("Some([])", "0"), ("Some([3,5])", "2")] {
+        let program = src.replace("INPUT", input);
+        run(&program, expected);
+        run(
+            &program
+                .replace("Option[List[int]]", "Result[List[int], str]")
+                .replace("Some(", "Ok(")
+                .replace("None", r#"Err("bad")"#),
+            expected,
+        );
+    }
+
+    // A successful Some([]) has no failure variant for a short match to
+    // propagate. The programmer must supply an explicit fallback.
+    let short = src
+        .replace("INPUT", "Some([])")
+        .replace("let ..xs", "let first, ..xs");
+    let script = Script::parse(&short).unwrap();
+    assert!(script
+        .typed_entry()
+        .err()
+        .unwrap()
+        .ends_with("typed.propagation"));
+}
+
+#[test]
+fn tuple_rest_only_requires_the_middle_fields_to_share_a_type() {
+    let src = r#"import std.stats.sum
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let label, ..middle, active = ("prices", 2, 4, true)
+    if active:
+        let subtotal = sum(middle)
+        return runtime.out.write("{label} {subtotal}")
+    return runtime.out.write("disabled")"#;
+    run(src, "prices 6");
+    run(&src.replace("2, 4, ", ""), "prices 0");
+    run(
+        &src.replace(
+            r#"("prices", 2, 4, true)"#,
+            r#"Some(("prices", 2, 4, true)) else return Err("none")"#,
+        ),
+        "prices 6",
+    );
+    let mixed = Script::parse(&src.replace("2, 4", r#"2, "4""#)).unwrap();
+    assert!(mixed
+        .typed_entry()
+        .err()
+        .unwrap()
+        .contains("typed.rest_type"));
+}
+
+#[test]
+fn each_resolves_the_generic_result_before_processing_any_rows() {
+    let source = r#"import std.stats.count
+type Outcome = Result[int, str]
+type Rows = List[List[Outcome]]
+type Item = T
+
+agg head[T](item: T) -> Item:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+fn extract(rows: Rows) -> Result[List[int], str]:
+    let ys = each head in rows else return
+    return Ok(ys)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let answer: int
+        match extract(INPUT):
+            Ok(.xs) => count(xs)
+            Err(.reason) => if reason == "bad": -1 else: -2
+    return runtime.out.write(answer -> str)"#;
+    for (input, expected) in [
+        ("[]", "0"),
+        ("[[Ok(3)], [Ok(5)]]", "2"),
+        // Calling head on the last row would fail with bounds.index.
+        (r#"[[Ok(3)], [Err("bad")], []]"#, "-1"),
+    ] {
+        run(&source.replace("INPUT", input), expected);
+    }
+    let nested = source
+        .replace(
+            "type Outcome = Result[int",
+            "type Answer = Result[int, str]\ntype Outcome = Result[Answer",
+        )
+        .replace("Result[List[int]", "Result[List[Answer]")
+        .replace("INPUT", r#"[[Ok(Err("inner"))], [Ok(Ok(3))]]"#);
+    run(&nested, "2");
+}
+
+#[test]
+fn each_uses_the_lexical_item_type_and_only_unwraps_a_direct_guard() {
+    let source = r#"import std.stats.count
+type Outcome = Result[int, str]
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+agg pair[T](item: T) -> List[T]:
+    var rows: List[List[T]] = []
+    each:
+        rows.push!([item])
+    let a, b = each head in rows else return []
+    return [a, b]
+
+fn box(value: Outcome) -> List[Outcome]:
+    return [value]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let input: List[Outcome] = [Err("bad"), Ok(3)]
+    let rows = each box in input
+    let a, b = each head in rows else [0, 0]
+    let saved = each head in rows
+    let n = 100 * count(pair(input)) + 10 * count(saved) + a + b
+    return runtime.out.write(n -> str)"#;
+    run(source, "220");
+    run(&source.replace(r#"[Err("bad"), Ok(3)]"#, "[]"), "0");
+    let grouped = source.replace(
+        "each head in rows else return []",
+        "(each head in rows) else return []",
+    );
+    run(&grouped, "220");
+
+    // An unrelated unannotated dictionary is outside the typed subset.
+    // The known return type of box still determines this guard.
+    let dynamic = source.replace("let rows = each", "let unused = {}\n    let rows = each");
+    let program = Script::parse(&dynamic).unwrap();
+    assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
+    assert!(program
+        .run_typed(&[], |_| unreachable!())
+        .unwrap_err()
+        .contains("typed.dict_annotation"));
+    let explicit = dynamic.replace("let rows = each", "let rows: List[List[Outcome]] = each");
+    let program = Script::parse(&explicit).unwrap();
+    assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
+}
+
+#[test]
+fn each_substitutes_the_callers_item_across_source_only_locals() {
+    let src = r#"import std.stats.count
+type Item = T
+type Row = List[Result[int, str]]
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+agg nest[T](x: T) -> List[List[Item]]:
+    var out: List[List[T]] = []
+    each:
+        out.push!([x])
+    return out
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let input: Row = [Err("bad"), Ok(3)]
+    let first, ..rest = each head in nest(input) else [0]
+    let n = count(rest)
+    return runtime.out.write(n -> str)"#;
+    run(src, "0");
+    for expr in ["nest(input)", "rows"] {
+        let body = src
+            .replace(
+                "let first, ..rest",
+                "let unused = {}\n    let rows = nest(input)\n    let first, ..rest",
+            )
+            .replace("in nest(input) else", &format!("in {expr} else"));
+        for (input, expected) in [
+            (r#"[Err("bad"), Ok(3)]"#, "0"),
+            ("[]", "0"),
+            ("[Ok(2), Ok(3)]", "1"),
+        ] {
+            let source = body.replace(r#"[Err("bad"), Ok(3)]"#, input);
+            let program = Script::parse(&source).unwrap();
+            assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), expected);
+        }
+    }
+
+    // An unknown inner variable must not resolve to the outer list. A
+    // declaration is needed when the source really has no static shape.
+    let shadowed = src
+        .replace(
+            "let first, ..rest",
+            "if true:\n        let input = {}\n        let first, ..rest",
+        )
+        .replace("let n = count(rest)", "let n = 0");
+    let error = Script::parse(&shadowed).unwrap_err();
+    assert!(error.contains("type.each_source"), "{error}");
 }
 
 #[test]
@@ -536,6 +863,33 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn rejected_aggregate_items_name_the_declared_type_before_charging_first() {
+    let src = r#"type Score = int in 0..=9
+type Row = List[Score]
+agg total(item: Score) -> int:
+    var n = 0
+    each:
+        n = n + item
+    return n
+fn main() -> Unit:
+    let _ = total([1, 10])
+    return ()"#;
+    for (ty, source) in [
+        ("Score", src.to_owned()),
+        (
+            "Row",
+            src.replace("item: Score", "item: Row")
+                .replace("n + item", "n + item[0]")
+                .replace("[1, 10]", "[[1], [10]]"),
+        ),
+    ] {
+        let (output, usage) = measured(&source);
+        assert_eq!(output.unwrap_err(), format!("3 type.expected {ty}"));
+        assert_eq!(usage.list_bindings, 0);
+    }
+}
+
+#[test]
 fn a_rejected_list_is_not_a_binding() {
     let (result, usage) = measured(
         r#"type Score = int in 0..=9
@@ -574,14 +928,7 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         (update, "5 type.expected Board"),
         (record, "9 limit.memory"),
     ] {
-        let program = Script::parse(source).unwrap();
-        let mut usage = Usage::default();
-        for result in [
-            program.run_with_host(&[], Meter(&mut usage)),
-            program.run_typed_with_host(&[], Meter(&mut usage)),
-        ] {
-            assert_eq!(result.unwrap_err(), expected);
-        }
+        assert_eq!(measured(source).0.unwrap_err(), expected);
     }
 }
 
@@ -617,4 +964,40 @@ fn update() -> int:
             assert!(failure.ends_with(expected), "{update}: {failure}");
         }
     }
+}
+
+#[test]
+fn zipped_dictionaries_preserve_key_value_pairs_between_other_columns() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let first = {for n in [2, 1]: last "a{n}" => n}
+    let second = {for n in [9, 7, 5]: last "b{n}" => [n, n + 1]}
+    var text = ""
+    for i, key, value, add, name, pair in 1.., first, [11, 13, 17], second:
+        let end = pair[1]
+        text = text + "{i} {key} {value} {add} {name} {end}."
+    return runtime.out.write(text)"#;
+    run(source, "1 a2 2 11 b9 10.2 a1 1 13 b7 8.");
+}
+
+#[test]
+fn collected_rows_bind_adjacent_dictionaries_and_stop_at_an_empty_source() {
+    let source = r#"import std.stats.count
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let left = {for n in [2, 1]: last "a{n}" => n}
+    let right = {for n in [9, 7, 5]: last "b{n}" => [n, n + 1]}
+    let sums: List[int]
+        for name, x, key, row in left, right:
+            x + row[0]
+    let totals = {for key, value, i in left, 10..: last key => value + i}
+    let empty: List[int] = []
+    let none: List[int]
+        for name, a, b, key, c in left, empty, right:
+            a + b + c[0]
+    let size = count(none)
+    let first = sums[0]
+    let second = sums[1]
+    let a = totals["a1"]
+    return runtime.out.write("{first} {second} {a} {size}")"#;
+    run(source, "11 8 12 0");
 }

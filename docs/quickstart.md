@@ -8,14 +8,13 @@ The demo and your program run offline. All you need is the Qwain executable.
 
 If you already have `qwain` on your path, skip to [the shipping example](#who-pays-for-shipping).
 
-The [preview.8 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
+The [preview.9 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.9) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
 
 **Upgrading from preview.7?** Rerun any typed code that built a dictionary in a parameter's default expression. In preview.7 the loop variable could take a parameter's place. A call could read the wrong argument and still exit successfully. Preview.8 reserves each parameter's place before compiling its default.
 
 To try Qwain without installing anything, open a terminal in the unpacked directory. Run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. For a permanent setup, [install the CLI](#install-a-local-build). To check the exact source revision, see `SOURCE_COMMIT` in the CLI archive or `build.json` in the kit.
 
-<details>
-<summary>Build from source with Rust and Cargo</summary>
+### Build from source
 
 Run `cargo build --release --frozen --bin qwain` in the repository root. Add the build directory to your path for the current terminal session.
 
@@ -33,8 +32,6 @@ export PATH="$PWD/target/release:$PATH"
 
 Run `qwain --version` to check your setup.
 
-</details>
-
 Run trusted programs locally. To pass an argument without granting file access, write `qwain run FILE -- ARG`. The shorthand `qwain run FILE PATH` also grants read access to that path.
 
 ## Install a local build
@@ -48,9 +45,9 @@ Choose one command to run from the unpacked directory. To install both tools, us
 
 Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folder to your user Path. Use `--no-path` to skip that change. Open a new terminal. If your Windows account uses an expandable Path, you may need to sign out and back in. On Linux, add `$HOME/.local/bin` to your PATH if needed. Run `qwain --version` and `qwain demo`.
 
-Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
+Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.8.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.9.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -67,6 +64,8 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | Run the typed plan alone | `qwain run FILE --typed` | Checks reachable code and runs `main` once. An unsupported construct can stop the run before the first instruction. |
 
 The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
+
+If you're moving a program from preview.8 to preview.9, [check your loops, aggregates and constructor names](#moving-a-program-from-preview8).
 
 ## Who pays for shipping?
 
@@ -212,6 +211,59 @@ The last three rows explain parts of the work already counted above. Adding thei
 
 For Rust embedders, `script::Value::List` now holds `script::Items`. Construct it with `Value::List(values.into())` from a `Vec<Value>`, or collect an iterator directly. Calling `.iter()` borrows the elements. Cloning the list shares its storage until a write.
 
+## Which line spent the budget?
+
+How many of 512 orders were above average? Both programs say **257**.
+
+```sh
+qwain run examples/orders/before.qw --profile -- 512
+qwain run examples/orders/after.qw --profile -- 512
+```
+
+In the [first version](../examples/orders/before.qw#L14), line 14 accounts for 99.1% of all bytes charged in the main budget. Here's the top of the table on a 64-bit build.
+
+```text
+main  44715881 bytes
+       bytes   share      charges  top operation  source
+    44298240   99.1%       791040  read           line 14
+```
+
+Look at the right side of the comparison.
+
+```qwain
+for amount in orders:
+	if amount * size > sum(orders):
+		hits = hits + 1
+```
+
+The sum stays the same for every order. [Compute it once](../examples/orders/after.qw#L12) and the charge for the whole run drops from 44,715,881 to 647,297 bytes. Try 640 orders. The first version stops at `limit.memory`. The second prints `323 of 640 orders above average`.
+
+The program writes its answer to stdout. The table on stderr shows the eight costliest lines in each budget. The main table covers ordinary calls. A second table combines all rows processed by `fold_lines`. Each percentage uses the amount spent in its own table. A line calling `std.stats.sum` includes the work inside `sum`. Project functions keep their own module and line numbers.
+
+Each charge counts one piece of interpreter work. Reading a record can charge its header, keys and values separately. The `charges` column counts those pieces. The `top operation` column names the operation that spent the most bytes on that line. Use a clock to measure time and the OS to measure peak RAM.
+
+### Read a profile from a tool
+
+```sh
+qwain run examples/orders/before.qw --typed --budget --profile -- 512
+```
+
+Read the first stderr line as JSON. `--budget` alone keeps its original format. Adding `--profile` puts one `profile` object (schema `qwain.profile.v1`) inside the same `qwain.budget.v1` record. Later stderr lines can contain diagnostics. Parse errors and rejected typed plans happen before the interpreter starts and produce no budget.
+
+For a program with explicit imports, put `--typed` first if you use it, then any `--module FILE` options. Put `--profile` and `--budget` before the program arguments. Use `--` to pass a literal flag to the program.
+
+| Field | Meaning |
+| --- | --- |
+| `profile.main` and `profile.rows` | Each holds `lines`, `other_lines` and `other_bytes`. Add the listed byte counts to `other_bytes` to recover `main_bytes` or `row_bytes`. |
+| `lines` | Up to 16 entries, largest cost first. Equal costs sort by module, then line. |
+| `module`, `line` | The entry module is 0. Number reachable project imports from 1 in sorted dotted-name order. Source lines start at 1. The JSON profile omits names, paths, source text and program values. |
+| `bytes`, `charges` | Total bytes and count of paid, nonzero charges. A refused operation can leave earlier charges on the same line. |
+| `operations` | Byte counts by operation. Their sum equals `bytes`. Zero entries are omitted. |
+
+`read` and `return` cover snapshots. `iterate` reserves loop bindings, `materialize` charges a full numeric list or matrix and `detach` covers copies made by a write. `carry` and `input` belong to the line that called `fold_lines`, in the row budget. `value` covers other evaluated values. The [first unpaid charge](#find-the-operation-that-ran-out-of-budget) stays separate.
+
+Rust hosts can return `Some(&mut self.profile)` from `FileHost::memory_profile`. Qwain fills the `MemoryProfile` before calling `report_run`. Use `Script::profile_modules()` to look up module numbers.
+
 ## Find the operation that ran out of budget
 
 On `limit.memory`, the first stderr line from `qwain run FILE --budget` includes a `memory_failure` object. The next line locates the failure. For example, `main.qw:7 std.text:15 limit.memory` means line 7 called a library function that ran out of budget on line 15 of [std.text](../std/text.qw).
@@ -279,6 +331,39 @@ At the repository root, run `qwain run examples/bracket.qw --typed`. Expect `3`.
 `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
+
+## Moving a program from preview.8
+
+These changes apply to a build from this checkout.
+
+**Does the loop produce an item?** The last expression in a collecting `for` contributes a value, even `()`. A declaration, assignment or skipped branch contributes nothing. This loop yields `[2, 4]` in both interpreters.
+
+```qwain
+let evens: List[int]
+	for n in 1..5:
+		if n % 2 == 0:
+			n
+```
+
+In a single-value binding such as `let price: int`, every path that reaches the next statement must supply a value. A final `if` needs an `else` branch. Either branch can use `return` to leave the function. A `break` inside a loop exits that loop. A completed list is charged to its `for` line.
+
+**Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches. A tuple rest also produces a list, so the captured fields must share one item type in typed mode.
+
+**Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
+
+| Binding | What happens |
+| --- | --- |
+| `let saved = each head in rows` | Keep each `Ok` or `Err` in the list. |
+| `let values = each head in rows else return` | Collect integers. On the first `Err`, return it from the function and skip the remaining rows. |
+| `let a, b = (each head in rows) else return 0` | Keep each result. Return zero if the list has fewer or more than two items. |
+
+The caller's item type decides what the direct `each … else` handles, even for an empty outer list. If Qwain reports `type.each_source`, declare the source list's type.
+
+**Which declaration owns a name?** A record, variant and function or aggregate can no longer compete for the same constructor name. This check also covers built-in tags such as `Ok` and declarations the program never calls. Rename one of the declarations. In a module that defines or imports an aggregate with `[T]`, use a different name for a concrete type or alias called `T`.
+
+**Why does typed mode ask for an annotation?** An empty dictionary gives the checker no evidence for its value type. Declare it explicitly, for example `var prices: Dict[str, int] = {}`. At an aggregate call, check that each element satisfies the declared item type, including any integer range.
+
+Rust tools that inspect the typed plan should read the rest position from `Action::Unpack`. Statement loops use `Action::While`. A value loop now appears as `Node::While` inside its initializer, with the binding in `Action::Store`. `Loop::otherwise` holds the matching kind of fallback and the old `destination` field is gone. `Node::Statements` represents a branch that ends without a value or transfers control.
 
 ## Build a binary archive
 

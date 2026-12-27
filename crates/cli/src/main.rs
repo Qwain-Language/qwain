@@ -1,6 +1,7 @@
 //! Command-line driver. Only session commands write a journal.
 mod answer;
 mod behavior;
+mod budget;
 mod compare;
 mod diagnose;
 mod examples;
@@ -9,6 +10,7 @@ mod install;
 mod manifest;
 mod project;
 mod question;
+mod repair;
 mod script;
 mod session;
 mod start;
@@ -54,6 +56,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "new" => return start::new_project(rest),
         "demo" => return start::demo(rest),
         "why" => return why::run(rest),
+        "repair" => return repair::run(rest),
         "ide" => return ide::run(rest),
         "project" => return project::run(rest),
         "compare" => return compare::files(rest),
@@ -72,7 +75,15 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         }
         [] if matches!(cmd.as_str(), "run" | "test" | "check") => (start::entry()?, rest),
         flags if json_test(flags) => (start::entry()?, rest),
-        [flag] if flag == "--typed" && matches!(cmd.as_str(), "run" | "test") => {
+        [flag] if flag == "--typed" && cmd == "test" => (start::entry()?, rest),
+        [flag, ..]
+            if cmd == "run"
+                && matches!(flag.as_str(), "--typed" | "--budget" | "--profile")
+                && rest
+                    .iter()
+                    .take_while(|s| *s != "--")
+                    .all(|s| matches!(s.as_str(), "--typed" | "--budget" | "--profile")) =>
+        {
             (start::entry()?, rest)
         }
         [file, options @ ..] => (file.as_str(), options),

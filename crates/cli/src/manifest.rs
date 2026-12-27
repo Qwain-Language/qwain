@@ -162,7 +162,7 @@ impl Project {
     }
 }
 
-fn source_json(files: &Sources) -> String {
+pub(super) fn source_json(files: &Sources) -> String {
     join(files, |(path, text)| {
         format!(r#"{{"path":{},"source":{}}}"#, quoted(path), quoted(text))
     })

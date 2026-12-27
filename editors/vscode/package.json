@@ -2,7 +2,7 @@
   "name": "qwain",
   "displayName": "Qwain",
   "description": "Test inline examples, trace a result with Why and review edits checked by Qwain Core.",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "main": "./src/extension.cjs",
   "activationEvents": ["onLanguage:qwain", "workspaceContains:qwain.toml"],
   "capabilities": {
@@ -47,17 +47,43 @@
       { "command": "qwain.why", "category": "Qwain", "title": "Why?" },
       { "command": "qwain.compare", "category": "Qwain", "title": "Compare Two Calls…" },
       { "command": "qwain.fix", "category": "Qwain", "title": "Preview Fix" },
+      { "command": "qwain.askModels", "category": "Qwain", "title": "Ask Models for Fixes…" },
+      { "command": "qwain.sendModels", "category": "Qwain", "title": "Send to Models…", "icon": "$(send)" },
+      { "command": "qwain.checkModels", "category": "Qwain", "title": "Check Proposals…", "icon": "$(beaker)" },
+      { "command": "qwain.reviewPassing", "category": "Qwain", "title": "Review Passing Proposals", "icon": "$(checklist)" },
+      { "command": "qwain.reviewRepair", "category": "Qwain", "title": "Review Saved Repair…" },
+      { "command": "qwain.checkProposal", "category": "Qwain", "title": "Check Proposal", "icon": "$(beaker)" },
+      { "command": "qwain.compareFixes", "category": "Qwain", "title": "Compare Fixes…", "icon": "$(diff-multiple)" },
+      { "command": "qwain.addFix", "category": "Qwain", "title": "Add Fix…", "icon": "$(add)" },
+      { "command": "qwain.rejectFixes", "category": "Qwain", "title": "Reject All Fixes", "icon": "$(close)" },
+      { "command": "qwain.answerQuestion", "category": "Qwain", "title": "Answer Question…", "icon": "$(question)" },
       { "command": "qwain.applyFix", "category": "Qwain", "title": "Apply Fix", "icon": "$(check)" },
       { "command": "qwain.discardFix", "category": "Qwain", "title": "Discard Fix", "icon": "$(close)" }
     ],
     "menus": {
       "editor/title": [
+        { "command": "qwain.sendModels", "when": "resourceScheme == qwain-request", "group": "navigation@1" },
+        { "command": "qwain.reviewPassing", "when": "(resourceScheme == qwain-request || resourceScheme == qwain-replies) && resourceFilename =~ /^retained-/", "group": "navigation@2" },
+        { "command": "qwain.checkModels", "when": "resourceScheme == qwain-replies", "group": "navigation@1" },
+        { "command": "qwain.checkProposal", "when": "resourceScheme == qwain-proposal", "group": "navigation@1" },
+        { "command": "qwain.compareFixes", "when": "resourceScheme == qwain-preview && resourceFilename =~ /^repair-/", "group": "navigation@0" },
+        { "command": "qwain.answerQuestion", "when": "resourceScheme == qwain-choice", "group": "navigation@1" },
+        { "command": "qwain.addFix", "when": "(resourceScheme == qwain-choice || resourceScheme == qwain-tie) && resourceFilename =~ /^open-/", "group": "navigation@0" },
+        { "command": "qwain.rejectFixes", "when": "resourceScheme == qwain-choice || resourceScheme == qwain-tie", "group": "navigation@2" },
         { "command": "qwain.applyFix", "when": "resourceScheme == qwain-preview", "group": "navigation@1" },
-        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview", "group": "navigation@2" }
+        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview || resourceScheme == qwain-proposal", "group": "navigation@2" }
       ],
       "commandPalette": [
+        { "command": "qwain.sendModels", "when": "resourceScheme == qwain-request" },
+        { "command": "qwain.reviewPassing", "when": "(resourceScheme == qwain-request || resourceScheme == qwain-replies) && resourceFilename =~ /^retained-/" },
+        { "command": "qwain.checkModels", "when": "resourceScheme == qwain-replies" },
+        { "command": "qwain.checkProposal", "when": "resourceScheme == qwain-proposal" },
+        { "command": "qwain.compareFixes", "when": "resourceScheme == qwain-preview && resourceFilename =~ /^repair-/" },
+        { "command": "qwain.answerQuestion", "when": "resourceScheme == qwain-choice" },
+        { "command": "qwain.addFix", "when": "(resourceScheme == qwain-choice || resourceScheme == qwain-tie) && resourceFilename =~ /^open-/" },
+        { "command": "qwain.rejectFixes", "when": "resourceScheme == qwain-choice || resourceScheme == qwain-tie" },
         { "command": "qwain.applyFix", "when": "resourceScheme == qwain-preview" },
-        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview" }
+        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview || resourceScheme == qwain-proposal" }
       ]
     },
     "configuration": {
@@ -102,7 +128,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/grammar.test.cjs test/ide.test.cjs",
+    "test": "node --test test/grammar.test.cjs test/ide.test.cjs test/repair.test.cjs test/models.test.cjs",
     "package": "vsce package --pre-release --no-dependencies"
   },
   "devDependencies": {

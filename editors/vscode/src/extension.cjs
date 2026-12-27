@@ -1,6 +1,7 @@
 'use strict';
 const vscode = require('vscode');
 const core = require('./core.cjs');
+const repair = require('./repair.cjs');
 const fs = require('node:fs');
 const why = require('./why.cjs');
 const { workspace, window, languages, commands, Uri, Range } = vscode;
@@ -33,12 +34,13 @@ function activate(context) {
     for (const action of actions) if (action.doc === doc) action.controller.abort();
     if (panel?.doc === doc) panel.view.dispose();
   }
-  subs.push(diagnostics, lenses, { dispose() {
+  // clear() still needs the diagnostic collection while shutting down.
+  subs.push({ dispose() {
     group?.controller.abort();
     for (const g of folders.values()) { g.controller.abort(); g.session.dispose(); }
     for (const state of [...states.values()]) clear(state.doc);
     previews.clear();
-  }});
+  }}, diagnostics, lenses);
   function diagnostic(doc, line, message, raw) {
     const n = Math.min(doc.lineCount - 1, Math.max(0, line - 1));
     const row = doc.lineAt(n);
@@ -106,20 +108,25 @@ function activate(context) {
       return !!fs.lstatSync(Uri.joinPath(folder.uri, 'qwain.toml').fsPath, { throwIfNoEntry: false });
     } catch { return false; }
   }
+  function under(folder, uri) {
+    return core.projectPath(Uri.joinPath(folder.uri, 'qwain.toml').toString(), uri.toString());
+  }
   function inFolder(folder, uri) {
-    return folder && folderFor(uri)?.uri.toString() === key(folder) &&
-      core.projectPath(Uri.joinPath(folder.uri, 'qwain.toml').toString(), uri.toString());
+    return folder && folderFor(uri)?.uri.toString() === key(folder) && under(folder, uri);
   }
   function rebuild(folder) {
     const id = key(folder);
     const previous = folders.get(id);
     previous?.controller.abort();
     folders.delete(id);
-    const docs = workspace.textDocuments.filter(d => eligible(d) && !group?.members.has(key(d)) && inFolder(folder, d.uri));
+    // VS Code assigns diagnostics to the closest folder. A parent manifest
+    // may still import a file that has an unsaved buffer in a nested folder.
+    const overlays = workspace.textDocuments.filter(d => eligible(d) && under(folder, d.uri));
+    const docs = overlays.filter(d => !group?.members.has(key(d)) && folderFor(d.uri)?.uri.toString() === id);
     let next;
     if (docs.length && tracked(folder)) {
       next = core.diskProject(folder.uri.fsPath, selections.get(id),
-        path => Uri.joinPath(folder.uri, path).toString(), buffers(docs));
+        path => Uri.joinPath(folder.uri, path).toString(), buffers(overlays));
       next.session = previous?.session || core.projectSession();
       folders.set(id, next);
     } else previous?.session.dispose();
@@ -146,9 +153,20 @@ function activate(context) {
     }
     lenses.fire();
   }
+  function refreshParents(uri, owner, opened) {
+    for (const folder of workspace.workspaceFolders || []) {
+      if (folder.uri.scheme !== 'file' || key(folder) === owner?.uri.toString()) continue;
+      const active = folders.get(key(folder));
+      if (!active || !under(folder, uri)) continue;
+      const member = active.members.get(uri.toString());
+      if (member && opened && opened.getText() === member.text) active.buffers.set(member.uri, member);
+      else if (member || !active.entries) rebuild(folder);
+    }
+  }
   function refresh(doc, opened = false) {
     if (core.projectPath(entry, key(doc))) return restart();
     const folder = folderFor(doc.uri);
+    refreshParents(doc.uri, folder, opened && doc);
     const active = folder && folders.get(key(folder));
     // A closed manifest module is already in the snapshot. Opening the
     // same text adds a buffer without invalidating the caller's recording.
@@ -163,6 +181,7 @@ function activate(context) {
   function changed(uri) {
     if (!workspace.isTrusted || !core.validPath(cli())) return;
     const folder = folderFor(uri);
+    refreshParents(uri, folder);
     if (!folder) return;
     const active = folders.get(key(folder));
     if (uri.toString() === Uri.joinPath(folder.uri, 'qwain.toml').toString() ||
@@ -176,14 +195,18 @@ function activate(context) {
     workspace.onDidOpenTextDocument(doc => { if (eligible(doc)) refresh(doc, true); }),
     workspace.onDidChangeTextDocument(e => { if (eligible(e.document) && e.contentChanges.length) refresh(e.document); }),
     workspace.onDidCloseTextDocument(doc => {
-      if (doc.uri.scheme === 'qwain-preview') forget(previews.get(key(doc)));
+      if (previews.has(key(doc))) forget(previews.get(key(doc)));
       else if (states.has(key(doc))) {
         const previous = states.get(key(doc)).group;
         clear(doc);
         if (group?.members.has(key(doc))) {
           if (entry === key(doc)) entry = undefined;
           restart();
-        } else if (previous && folderFor(doc.uri)) rebuild(folderFor(doc.uri));
+        } else {
+          const owner = folderFor(doc.uri);
+          refreshParents(doc.uri, owner);
+          if (previous && owner) rebuild(owner);
+        }
       }
     }),
     workspace.onDidGrantWorkspaceTrust(() => restart()),
@@ -289,73 +312,450 @@ function activate(context) {
           const failed = state.results.get(line);
           add(line, failed ? '$(error) Failed · Run' : state.results.has(line) ? '$(pass) Passed · Run' : '$(play) Run', 'test', line);
           add(line, 'Why?', 'why', line);
-          if (failed && !state.index.project) add(line, 'Preview fix…', 'fix');
+          if (failed) {
+            add(line, 'Preview fix…', 'fix', line);
+            add(line, 'Ask models…', 'askModels', line);
+          }
         }
       }
       return result;
     }
   }));
 
-  subs.push(workspace.registerTextDocumentContentProvider('qwain-preview', {
+  const contents = {
     provideTextDocumentContent(uri) {
       const item = previews.get(uri.toString());
-      if (item) return item.left.toString() === uri.toString() ? item.state.source : item.edit.text;
+      if (item) return item.left.toString() === uri.toString() ? item.view.before : item.view.text;
     }
-  }));
+  };
+  for (const scheme of ['qwain-preview', 'qwain-proposal', 'qwain-choice', 'qwain-tie']) {
+    subs.push(workspace.registerTextDocumentContentProvider(scheme, contents));
+  }
   function forget(item) {
     if (!item) return;
     previews.delete(item.left.toString());
     previews.delete(item.right.toString());
   }
-  async function preview(state, run) {
-    if (state.addition) {
-      return showDiff(state, state.addition.fix, 'Qwain · ' + state.addition.title + ' · type checked');
+  function progress(controller, title, run) {
+    return window.withProgress({ location: vscode.ProgressLocation.Notification, title, cancellable: true },
+      async (_, token) => {
+        const cancel = token.onCancellationRequested(() => controller.abort());
+        try {
+          if (token.isCancellationRequested) controller.abort();
+          controller.signal.throwIfAborted();
+          const value = await run();
+          controller.signal.throwIfAborted();
+          return value;
+        } finally { cancel.dispose(); }
+      });
+  }
+  async function failedLine(state, run) {
+    const report = await run('test');
+    recordResults(state, report);
+    if (!report.failures.length) {
+      void window.showInformationMessage(report.passed.length ? 'All examples pass.' : 'Add an inline example first.');
+      return;
     }
-    const result = await run('fixes');
-    if (!result.fixes.length) {
-      return window.showInformationMessage(!result.total ? 'Add an inline example first.' :
-        !result.failures ? 'All examples pass.' : 'No edit passed all examples in both interpreters within the search budget.');
+    if (report.failures.length === 1) return report.failures[0].line;
+    const choices = report.failures.map(f => ({ label: 'L' + f.line + ' · ' + why.failure(f), line: f.line }));
+    return (await window.showQuickPick(choices, { title: 'Which failure should the edit explain?' }))?.line;
+  }
+  async function pickReview(state, file) {
+    file ??= (await window.showOpenDialog({ title: 'Choose review.json from qwain repair --out',
+      canSelectMany: false, filters: { 'Qwain review': ['json'] } }))?.[0];
+    if (!file) return;
+    assertCurrent(state);
+    if (file.scheme !== 'file' || file.authority) throw new Error('Choose a local review.json file.');
+    const result = await repair.saved(state, file.fsPath);
+    assertCurrent(state);
+    return result;
+  }
+  async function paste(state, line, sites, answer) {
+    assertCurrent(state);
+    const target = sites[0].path ? sites[0].path + ':' + sites[0].target : sites[0].target;
+    const text = answer ?? await window.showInputBox({
+      title: `Qwain · Review a proposal for example L${line}`,
+      prompt: 'Paste the agent’s JSON. You can inspect the diff before checking it.',
+      placeHolder: JSON.stringify({ target, replace: 'expression' })
+    });
+    if (text === undefined) return;
+    assertCurrent(state);
+    return repair.proposal(state, sites, text);
+  }
+  function option(fix) {
+    return { label: `${fix.path || 'L'}${fix.path ? ':' : ''}${fix.line}  ${fix.original} → ${fix.replacement}`, fix };
+  }
+  function canCompare(state) {
+    return state.index.functions.some(f => f.canDistinguish);
+  }
+  async function preview(state, run, arg, saved, answer) {
+    let report, fixes, line, sites;
+    if (saved) {
+      const review = await pickReview(state, arg);
+      if (!review) return;
+      ({ line, fixes, sites } = review);
+    } else {
+      if (state.addition && arg === undefined) {
+        return showDiff(state, state.addition.fix, 'Qwain · ' + state.addition.title + ' · type checked');
+      }
+      line = arg ?? await failedLine(state, run);
+      if (line === undefined) return;
+      report = await run('repair', { line });
+      fixes = repair.candidates(state, report, line);
+      sites = report.sites;
+      if (!sites.length) {
+        void window.showInformationMessage('No editable expression contributed to this failure.');
+        return;
+      }
+      if (!fixes.length && !await window.showInformationMessage(
+        `No match in ${report.probes} trials.`, 'Try a proposal…')) return;
     }
-    const choices = result.fixes.map(fix => ({ label: `L${fix.line}  ${fix.original} → ${fix.replacement}`, fix }));
+    if (!fixes.length || saved && answer !== undefined) {
+      const fix = await paste(state, line, sites, answer);
+      if (!fix) return;
+      fixes = [fix];
+      saved = true;
+    }
+    const choices = fixes.map(option);
+    if (!saved && canCompare(state) && fixes.length >= 2 && fixes.length <= core.maxRepairs) {
+      choices.unshift({ label: fixes.length === 2 ? 'Compare both fixes on a new input' :
+        `Compare all ${fixes.length} fixes on new inputs`, compare: true });
+    }
     const chosen = choices.length === 1 ? choices[0] : await window.showQuickPick(choices, { title: 'Choose a candidate to preview' });
     if (!chosen) return;
-    return showDiff(state, chosen.fix, `Qwain · ${result.total} examples pass in both interpreters`);
+    if (chosen.compare) {
+      assertCurrent(state);
+      return compareChecked(state, cli(), fixes.map(fix => ({ fix, report })));
+    }
+    const { fix } = chosen;
+    if (saved) {
+      const title = `Qwain · ${fix.path || state.doc.fileName.split(/[\\/]/).pop()}:${fix.line} · Unchecked proposal`;
+      return showDiff(state, fix, title, { line });
+    }
+    return checkedDiff(state, fix, report);
   }
-  async function showDiff(state, fix, title) {
+  const credit = origin => origin ? ' · #' + origin.number + ' ' + origin.label : '';
+  async function checkedDiff(state, fix, report, origin) {
+    const location = fix.path ? fix.path + ':' + fix.line : 'L' + fix.line;
+    const hint = repair.traceHint(fix);
+    const title = `Qwain · ${hint ? 'Review inputs · ' : ''}${report.failure.function} L${report.failure.line} → ${location} · ${report.total} passed in both interpreters`;
+    await showDiff(state, fix, title + credit(origin), { total: report.total, report, origin });
+    if (hint && current(state)) void window.showWarningMessage('Qwain · ' + hint);
+  }
+  async function showDiff(state, fix, title, options = {}) {
+    const { total, line, question } = options;
     assertCurrent(state);
     // Keep a clean source tab alive even if it originally opened in preview mode.
     await window.showTextDocument(state.doc, { preview: false });
     assertCurrent(state);
-    const edit = core.change(state.source, fix);
+    const edit = options.edit ?? (total || line ? repair.resolve(state, fix) :
+      { ...core.change(state.source, fix), uri: key(state.doc), before: state.source });
     const id = ++previewId;
-    const uri = side => Uri.parse(`qwain-preview:/${id}/${side}.qw`);
+    const scheme = question ? (question.example ? 'qwain-choice' : 'qwain-tie') : line ? 'qwain-proposal' : 'qwain-preview';
+    const comparable = options.report && canCompare(state);
+    const canAdd = question && !question.answers?.length && question.checked.length < core.maxRepairs;
+    const prefix = comparable ? 'repair-' : canAdd ? 'open-' : '';
+    const uri = side => Uri.parse(`${scheme}:/${id}/${prefix}${side}.qw`);
     const left = uri('before'), right = uri('proposed');
-    const item = { left, right, state, edit, fix };
+    const view = edit.caller ? repair.previewFiles(edit, edit.caller, false) : edit;
+    const item = { ...options, left, right, title, state, edit, view, fix, binary: cli() };
     previews.set(left.toString(), item);
     previews.set(right.toString(), item);
     try {
       await commands.executeCommand('vscode.diff', left, right, title, { preview: true });
-      window.setStatusBarMessage('Qwain · Use the check mark to apply this edit or close the diff to discard it.', 8000);
+      assertCurrent(state);
+      window.setStatusBarMessage(question ? title + (canAdd ? ' · Add Fix…' : '') +
+        (question.example ? ' · Answer Question…' : '') + ' · Reject All' :
+        line ? 'Qwain · Review the expression. Check Proposal runs the examples on a copy.' :
+        comparable ? 'Qwain · Compare Fixes with another proposal, apply, or close to discard.' :
+        total ? 'Qwain · Apply to the buffer and rerun examples, or close to discard.' :
+        'Qwain · Use the check mark to apply this edit or close the diff to discard it.', 8000);
     } catch (e) {
       forget(item);
       throw e;
     }
   }
-  async function finish(uri, apply) {
+  async function checkProposal({ state, line, fix, binary, checked, name }) {
+    const action = { doc: state.doc, controller: new AbortController() };
+    actions.add(action);
+    try {
+      const result = await progress(action.controller, 'Qwain · Checking proposal', async () => {
+        await state.index.project?.confirmDisk?.(binary, action.controller.signal);
+        assertCurrent(state);
+        if (cli() !== binary) throw new Error(core.stale);
+        return repair.replaySaved(state, line, fix, (mode, arg) =>
+          core.request(binary, state.source, mode, arg, action.controller.signal, state.index.project));
+      });
+      assertCurrent(state);
+      if (cli() !== binary) throw new Error(core.stale);
+      if (checked) return compareChecked(state, binary, [...checked, result], name);
+      return checkedDiff(state, result.fix, result.report);
+    } finally { actions.delete(action); }
+  }
+  function activePreview(uri) {
     const item = previews.get((uri || window.activeTextEditor?.document.uri)?.toString());
     if (!item) throw new Error(core.stale);
-    const { state, right, edit, fix } = item;
+    const { left, right } = item;
     const tab = window.tabGroups.all.flatMap(group => group.tabs).find(t =>
-      t.input instanceof vscode.TabInputTextDiff && t.input.modified.toString() === right.toString());
+      t.input instanceof vscode.TabInputTextDiff && t.input.modified.toString() === right.toString() &&
+      t.input.original.toString() === left.toString());
     if (!tab) throw new Error(core.stale);
+    return { item, tab };
+  }
+  async function closePreview(item) {
+    const { tab } = activePreview(item.right);
     forget(item);
-    await window.tabGroups.close(tab);
-    if (!apply) return;
+    if (!await window.tabGroups.close(tab)) throw new Error('Close the diff and open a fresh preview.');
+  }
+  function sameEditor({ state, binary }) {
     assertCurrent(state);
-    const editor = await window.showTextDocument(state.doc);
+    if (cli() !== binary) throw new Error(core.stale);
+  }
+  async function compareFixes(uri, input, adding = false) {
+    const { item } = activePreview(uri);
+    sameEditor(item);
+    const { state, binary, question } = item;
+    if (!!question !== adding || question?.answers?.length ||
+        question?.checked.length >= core.maxRepairs) throw new Error(core.stale);
+    const checked = question?.checked ?? [{ fix: item.fix, report: item.report, origin: item.origin }];
+    const { report } = checked[0];
+    if (!report || !canCompare(state)) throw new Error('Start from a checked repair with a supported function.');
+    const line = report.failure.line;
+    const alternatives = repair.candidates(state, report, line).filter(f => !checked.some(c => c.fix === f));
+    const selected = input !== undefined ? { paste: typeof input === 'string' } :
+      await window.showQuickPick([...alternatives.map(option),
+        { label: 'Paste a proposal…', paste: true }, { label: 'Open a saved review…' }],
+      { title: `Choose fix ${checked.length + 1} for the same failing example` });
+    if (!selected) return;
+    sameEditor(item);
+    let fix = selected.fix;
+    if (selected.paste) {
+      fix = await paste(state, line, report.sites, input);
+    } else if (!fix) {
+      const saved = await pickReview(state, input);
+      if (!saved) return;
+      if (saved.line !== line) throw new Error(`Choose a review of the same example on line ${line}.`);
+      if (!saved.fixes.length) fix = await paste(state, line, saved.sites);
+      else if (saved.fixes.length === 1) [fix] = saved.fixes;
+      else fix = (await window.showQuickPick(saved.fixes.map(option), { title: 'Choose another proposal' }))?.fix;
+    }
+    if (!fix) return;
+    sameEditor(item);
+    const next = repair.resolve(state, fix);
+    if (checked.some(c => {
+      const edit = repair.resolve(state, c.fix);
+      return next.uri === edit.uri && next.text === edit.text;
+    })) throw new Error('behavior.duplicate_repair');
+    await closePreview(item);
+    sameEditor(item);
+    if (selected.fix) return compareChecked(state, binary, [...checked, { fix, report }], question?.name);
+    const where = fix.path ? fix.path + ':' + fix.line + ' · ' : '';
+    const resume = () => {
+      sameEditor(item);
+      return question ? showDiff(state, null, item.title, { question, edit: item.edit }) :
+        checkedDiff(state, item.fix, report, item.origin);
+    };
+    return showDiff(state, fix, `Qwain · Fix ${checked.length + 1} · ${where}Unchecked proposal`,
+      { line, checked, name: question?.name, resume });
+  }
+  async function compareRequest(state, binary, title, run) {
+    sameEditor({ state, binary });
+    const action = { doc: state.doc, controller: new AbortController() };
+    actions.add(action);
+    try {
+      const { signal } = action.controller;
+      const project = state.index.project;
+      const result = await progress(action.controller, title, async () => {
+        await project?.confirmDisk?.(binary, signal);
+        sameEditor({ state, binary });
+        const reply = await run((source, mode, arg) => core.request(binary, source, mode, arg, signal, project));
+        await project?.confirmDisk?.(binary, signal);
+        return reply;
+      });
+      sameEditor({ state, binary });
+      return result;
+    } finally { actions.delete(action); }
+  }
+  async function compareChecked(state, binary, checked, previousName) {
+    sameEditor({ state, binary });
+    const choices = state.index.functions.filter(f => f.canDistinguish)
+      .map(f => ({ label: f.name, description: `L${f.line} · ${f.result}` }));
+    if (!choices.length) throw new Error('behavior.unsupported');
+    const name = previousName ?? (choices.length === 1 ? choices[0].label : (await window.showQuickPick(choices, {
+      title: 'Where should Qwain look for a different answer?', placeHolder: 'Choose a function or method with examples'
+    }))?.label);
+    if (!name) return false;
+    if (checked.length > 2) {
+      const group = repair.group(state, checked, name);
+      const round = await compareRequest(state, binary, 'Qwain · Comparing fixes',
+        run => repair.narrow(state, group, undefined, run));
+      return showRound(state, round);
+    }
+    const pair = repair.pair(state, ...checked);
+    let question;
+    try {
+      question = await compareRequest(state, binary, 'Qwain · Looking for a distinguishing input',
+        run => repair.ask(pair, name, run));
+    } catch (e) {
+      if (!['behavior.no_witness', 'behavior.ambiguous'].includes(e.message)) throw e;
+      sameEditor({ state, binary });
+      return showRound(state, { ...repair.group(state, checked, name), examples: [], example: null });
+    }
+    const hint = checked.map(({ fix }) => repair.traceHint(fix)).find(Boolean);
+    const where = pair.caller ? pair.caller.path + ' · ' : '';
+    await showDiff(state, null, 'Qwain · ' + where + repair.questionText(question), {
+      question: { ...question, checked }, edit: repair.previewFiles(pair.left, pair.right, true)
+    });
+    if (hint && current(state)) void window.showWarningMessage('Qwain · ' + hint);
+  }
+  function offerExamples(message, examples) {
+    const copy = examples.length === 1 ? 'Copy Example' : 'Copy Examples';
+    void window.showInformationMessage(message, ...(examples.length ? [copy] : []))
+      .then(async choice => {
+        if (choice !== copy) return;
+        try { await vscode.env.clipboard.writeText(examples.join('\n')); }
+        catch { void window.showErrorMessage('Qwain · Could not copy the examples.'); }
+      });
+  }
+  async function showRound(state, question) {
+    const { remaining, checked, examples, example, caller } = question;
+    if (!remaining.length) {
+      return offerExamples('No fix matches your answers. The original is unchanged.', examples);
+    }
+    const where = caller ? caller.path + ' · ' : '';
+    const prompt = example ? repair.questionText(question) : 'No single question found within the search limit';
+    const title = `Qwain · ${where}${prompt} · ${remaining.length} of ${checked.length} fixes`;
+    await showDiff(state, null, title, { question, edit: repair.comparisons(question) });
+    if (!example) offerExamples('Several fixes remain. Add an example to tell them apart.', examples);
+    const hint = remaining.map(i => repair.traceHint(checked[i].fix)).find(Boolean);
+    if (hint && current(state)) void window.showWarningMessage('Qwain · ' + hint);
+  }
+  async function answerQuestion(uri, answer) {
+    const { item } = activePreview(uri);
+    const { state, binary, question } = item;
+    if (!question?.example) throw new Error(core.stale);
+    sameEditor(item);
+    const text = answer ?? await window.showInputBox({
+      title: 'Qwain · ' + repair.questionText(question),
+      prompt: 'Enter the expected integer. Only fixes that match your answers will remain.',
+      validateInput: repair.answerError
+    });
+    if (text === undefined) return;
+    activePreview(item.right);
+    const result = await compareRequest(state, binary, 'Qwain · Checking your example',
+      run => question.answers ? repair.narrow(state, question, text, run) : repair.decide(question, text, run));
+    await closePreview(item);
+    sameEditor(item);
+    if (!result.fix) {
+      if (result.remaining) return showRound(state, result);
+      return offerExamples(`Neither fix passes ${result.example}. The original is unchanged.`, [result.example]);
+    }
+    const hint = repair.traceHint(result.fix);
+    const where = result.edit.caller ? result.edit.path + ' + ' + result.edit.caller.path + ' · ' : '';
+    const title = `Qwain · ${where}${question.name} · ${result.example.replace(/\s+/g, ' ')} · ${result.total} passed in both interpreters`;
+    await showDiff(state, result.fix, title + credit(result.origin), { total: result.total, edit: result.edit });
+    if (hint && current(state)) void window.showWarningMessage('Qwain · ' + hint);
+  }
+  async function finish(uri, command) {
+    const { item } = activePreview(uri);
+    if (command === 'apply' && item.line) throw new Error('Review the expression and choose Check Proposal first.');
+    if (command === 'apply' && item.question) throw new Error('Answer the question before applying a fix.');
+    if (command === 'check' && !item.line) throw new Error(core.stale);
+    const { state, edit, fix, total, binary } = item;
+    await closePreview(item);
+    if (command === 'discard') return item.resume?.();
     assertCurrent(state);
-    const range = new Range(state.doc.positionAt(edit.start), state.doc.positionAt(edit.end));
-    if (!await editor.edit(builder => builder.replace(range, fix.replacement))) throw new Error(core.stale);
+    if (cli() !== binary) throw new Error(core.stale);
+    if (command === 'check') {
+      try { return await checkProposal(item); }
+      catch (e) {
+        // A bad new proposal should not cost the user the entire comparison.
+        // Never restore a preview across a changed editor or project snapshot.
+        if (item.resume && e.core && current(state) && cli() === binary) {
+          await state.index.project?.confirmDisk?.(binary, state.controller.signal);
+          await item.resume();
+        }
+        throw e;
+      }
+    }
+    // A watcher can lag behind a disk write. Avoid opening an outdated import
+    // at all, then check again once both editor buffers are ready.
+    if (!states.has(edit.uri) && state.index?.project?.confirmDisk) {
+      await state.index.project.confirmDisk(binary, state.controller.signal);
+      sameEditor(item);
+    }
+    const doc = states.get(edit.uri)?.doc || await workspace.openTextDocument(Uri.parse(edit.uri));
+    assertCurrent(state);
+    if (!eligible(doc) || key(doc) !== edit.uri || doc.getText() !== edit.before) throw new Error(core.stale);
+    const target = core.snapshot(doc);
+    const editor = await window.showTextDocument(doc, { preview: false });
+    assertCurrent(state);
+    await state.index?.project?.confirmDisk?.(binary, state.controller.signal);
+    assertCurrent(state);
+    if (cli() !== binary || editor.document !== doc || !target.current()) throw new Error(core.stale);
+    const range = new Range(doc.positionAt(edit.start), doc.positionAt(edit.end));
+    if (edit.caller) {
+      const { caller } = edit;
+      if (key(state.doc) !== caller.uri || state.doc.getText() !== caller.before || state.doc === doc) {
+        throw new Error(core.stale);
+      }
+      const changes = new vscode.WorkspaceEdit();
+      changes.replace(doc.uri, range, fix.replacement);
+      changes.insert(state.doc.uri, state.doc.positionAt(caller.insert.at), caller.insert.value);
+      if (!await workspace.applyEdit(changes)) throw new Error(core.stale);
+    } else if (!await editor.edit(builder => {
+      builder.replace(range, fix.replacement);
+      if (edit.insert) builder.insert(doc.positionAt(edit.insert.at), edit.insert.value);
+    })) throw new Error(core.stale);
+    // Field additions are static quick fixes. Only a confirmed example repair
+    // authorizes running code, and only on the exact bytes shown in the diff.
+    if (total) return retest(state, edit, total, binary);
+  }
+  function recordResults(state, report, line) {
+    state.runProblem = undefined;
+    if (!line) state.results.clear();
+    for (const n of report.passed) state.results.set(n, null);
+    for (const row of report.failures) state.results.set(row.line, row);
+    publish(state);
+  }
+  function projectResults(state, report) {
+    for (const row of report.files) {
+      const member = [...state.group.members.values()].find(m => m.path === row.path);
+      const other = member && states.get(member.uri);
+      if (other?.group === state.group && current(other)) recordResults(other, row);
+    }
+  }
+  async function retest(previous, edit, total, binary) {
+    const state = states.get(key(previous.doc));
+    const action = { doc: previous.doc, controller: new AbortController() };
+    actions.add(action);
+    try {
+      if (!state || state === previous || state.doc !== previous.doc || cli() !== binary) throw new Error(core.stale);
+      await analyze(state);
+      assertCurrent(state);
+      if (!state.index) throw new Error(state.problems[0] || core.stale);
+      const expected = repair.snapshot(previous, edit);
+      repair.match(state, expected);
+      const project = state.index.project;
+      const report = await progress(action.controller, 'Qwain · Rechecking examples in both interpreters', () => {
+        assertCurrent(state);
+        if (cli() !== binary) throw new Error(core.stale);
+        return core.request(binary, state.source, 'verify', undefined, action.controller.signal, project);
+      });
+      assertCurrent(state);
+      repair.match(state, expected);
+      if (project) projectResults(state, report);
+      else recordResults(state, report);
+      const passed = project ? report.passed : report.passed.length;
+      if (passed !== total || (project ? report.total !== total : report.failures.length)) {
+        throw new Error('The rerun did not reproduce the preview. Check the example results.');
+      }
+      window.setStatusBarMessage(`Qwain · Applied · ${passed}/${total} passed in both interpreters`, 7000);
+      return { passed, total };
+    } catch (e) {
+      const reason = e.name === 'AbortError' ? 'Recheck canceled.' : core.commandError(e.message);
+      void window.showWarningMessage('Qwain · Edit applied to the buffer. ' + reason);
+    } finally { actions.delete(action); }
   }
   async function selectCall(state, run, first) {
     const index = state.index || await run('inspect');
@@ -431,8 +831,8 @@ function activate(context) {
         return;
       }
       if (!Number.isSafeInteger(i)) return;
-      if (i === -1 && !compare && !state.index?.project && report.status === 'failed') {
-        return commands.executeCommand('qwain.fix', state.doc.uri, state.version);
+      if (i === -1 && !compare && report.status === 'failed' && Number.isSafeInteger(report.example?.line)) {
+        return commands.executeCommand('qwain.fix', state.doc.uri, state.version, report.example.line);
       }
       const step = steps[i];
       if (!step) return;
@@ -467,7 +867,20 @@ function activate(context) {
       }
     }));
   }
-  register('applyFix', uri => finish(uri, true));
+  register('checkProposal', uri => finish(uri, 'check'));
+  // The editor toolbar can supply an editor group context after the URI.
+  register('compareFixes', (uri, proposal) => compareFixes(uri,
+    typeof proposal === 'string' || proposal instanceof Uri ? proposal : undefined));
+  register('addFix', (uri, proposal) => compareFixes(uri,
+    typeof proposal === 'string' || proposal instanceof Uri ? proposal : undefined, true));
+  register('rejectFixes', async uri => {
+    const { item } = activePreview(uri);
+    if (!item.question) throw new Error(core.stale);
+    await closePreview(item);
+    if (item.question.examples?.length) offerExamples('All fixes discarded.', item.question.examples);
+  });
+  register('answerQuestion', (uri, text) => answerQuestion(uri, typeof text === 'string' ? text : undefined));
+  register('applyFix', uri => finish(uri, 'apply'));
   register('useProject', () => {
     const doc = window.activeTextEditor?.document;
     if (!eligible(doc) || !core.projectPath(key(doc), key(doc))) throw new Error('Open the project entry file first.');
@@ -508,19 +921,7 @@ function activate(context) {
     if (!state.index?.project) throw new Error('Choose a file in the checked project.');
     const report = await state.group.session.tests.send(cli(), state.group);
     assertCurrent(state);
-    for (const row of report.files) {
-      const member = [...state.group.members.values()].find(m => m.path === row.path);
-      const other = member && states.get(member.uri);
-      if (other?.group !== state.group) continue;
-      await analyze(other);
-      assertCurrent(state);
-      assertCurrent(other);
-      other.runProblem = undefined;
-      other.results.clear();
-      for (const n of row.passed) other.results.set(n, null);
-      for (const failure of row.failures) other.results.set(failure.line, failure);
-      publish(other);
-    }
+    projectResults(state, report);
     const summary = report.passed + '/' + report.total + ' passed · ' +
       report.executed + ' executed · ' + report.reused + ' reused';
     const failed = report.files.flatMap(row => row.failures.map(f => ({ path: row.path, line: f.line })));
@@ -559,7 +960,7 @@ function activate(context) {
     const target = [...state.group.members.values()].find(m => m.path === row.item.path);
     if (target) await visit(state, target.uri, row.item.line);
   });
-  register('discardFix', uri => finish(uri, false));
+  register('discardFix', uri => finish(uri, 'discard'));
   async function connect(file) {
     if (!workspace.isTrusted) return;
     await core.request(file, 'fn check() -> int:\n\treturn 0\n', 'inspect');
@@ -578,39 +979,55 @@ function activate(context) {
     if (!picked) return;
     await connect(picked[0].fsPath);
   });
-  for (const name of ['test', 'why', 'compare', 'fix']) {
-    register(name, async (uri, version, line) => {
+  const ask = require('./ask.cjs').install(vscode, {
+    subs, register, cli, actions, sameEditor, progress,
+    async present(state, binary, checked) {
+      sameEditor({ state, binary });
+      if (checked.length > 1 && canCompare(state)) return compareChecked(state, binary, checked);
+      const selected = checked.length === 1 ? checked[0] :
+        (await window.showQuickPick(checked.map(item => ({ ...option(item.fix), item })),
+          { title: 'No supported comparison function. Choose a checked proposal to review.' }))?.item;
+      if (!selected) return false;
+      sameEditor({ state, binary });
+      await checkedDiff(state, selected.fix, selected.report, selected.origin);
+    }
+  });
+  for (const name of ['test', 'why', 'compare', 'fix', 'reviewRepair', 'askModels']) {
+    register(name, async (uri, version, line, answer) => {
       const doc = uri ? workspace.textDocuments.find(d => key(d) === uri.toString()) : window.activeTextEditor?.document;
       if (!eligible(doc)) throw new Error('Open a .qw or .qwain document first.');
       if (!core.validPath(cli())) throw new Error(core.setup);
       const state = states.get(key(doc));
       if (!state || version !== undefined && state.version !== version) throw new Error(core.stale);
-      if (state.group) {
+      const reviewing = name === 'fix' || name === 'reviewRepair' || name === 'askModels';
+      if (state.group || reviewing) {
         await analyze(state);
         assertCurrent(state);
-        if (!state.index) throw new Error(state.problems[0] || state.setupProblem || core.stale);
+        if (!state.index && !(name === 'fix' && state.addition)) throw new Error(state.problems[0] || state.setupProblem || core.stale);
       }
       const action = { doc, controller: new AbortController() };
       actions.add(action);
       async function run(mode, arg) {
         assertCurrent(state);
-        const result = state.index?.project ?
-          await core.projectRun(cli(), state.index, mode, arg, action.controller.signal) :
-          await core.request(cli(), state.source, mode, arg, action.controller.signal);
+        const request = () => state.index?.project ?
+          core.projectRun(cli(), state.index, mode, arg, action.controller.signal) :
+          core.request(cli(), state.source, mode, arg, action.controller.signal);
+        const result = reviewing ? await progress(action.controller, 'Qwain · Checking examples', request) : await request();
         assertCurrent(state);
         return result;
       }
       try {
-        if (name === 'fix') return await preview(state, run);
+        if (name === 'askModels') {
+          const failure = line ?? await failedLine(state, run);
+          if (failure !== undefined) await ask(state, failure, run, action.controller.signal);
+          return;
+        }
+        if (reviewing) return await preview(state, run, line, name === 'reviewRepair', answer);
         if (name === 'why' || name === 'compare') {
           return await explain(state, line, run, name === 'compare', action.controller);
         }
         const report = await run('test', line);
-        state.runProblem = undefined;
-        if (!line) state.results.clear();
-        for (const n of report.passed) state.results.set(n, null);
-        for (const row of report.failures) state.results.set(row.line, row);
-        publish(state);
+        recordResults(state, report, line);
         const n = report.passed.length, total = n + report.failures.length;
         window.setStatusBarMessage(total ? `Qwain · ${n}/${total} examples passed` : 'Qwain · No examples', 5000);
       } catch (e) {

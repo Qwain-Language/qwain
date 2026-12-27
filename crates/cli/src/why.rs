@@ -14,7 +14,7 @@ mod rank;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-fn label(action: &WhyAction) -> (&'static str, Option<&str>) {
+pub(super) fn label(action: &WhyAction) -> (&'static str, Option<&str>) {
     match action {
         WhyAction::Input(k) => ("input", Some(k)),
         WhyAction::Write(k) => ("write", Some(k)),
@@ -34,7 +34,7 @@ fn label(action: &WhyAction) -> (&'static str, Option<&str>) {
 }
 
 // Absence of a preview must be distinct from an observed Unit (JSON null).
-fn preview(key: &str, value: &Option<Value>) -> String {
+pub(super) fn preview(key: &str, value: &Option<Value>) -> String {
     value
         .as_ref()
         .map_or_else(String::new, |v| format!(r#","{key}":{}"#, json(v)))
@@ -142,7 +142,7 @@ fn short(text: &str) -> String {
     out
 }
 
-fn display(value: &Value) -> String {
+pub(super) fn display(value: &Value) -> String {
     match value {
         Value::Unit => "()".into(),
         Value::Variant(tag, values) if values.is_empty() => short(tag),

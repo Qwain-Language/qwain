@@ -44,7 +44,7 @@ Qwain keeps `>=` and adds **`50 => 0`** to the examples in `review/candidate.qw`
 
 ## Try it
 
-[Download the preview.8 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
+[Download the preview.9 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.9) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
 
 To install the CLI and VS Code extension together, run one command from the unpacked **editor kit**.
 
@@ -100,11 +100,17 @@ qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 
 `patch/candidate.qw` now matches `edit.qw`. For this snapshot, `e1` has to be a `bool`. Change the source and Qwain will reject the stale edit. Both commands accept `--json`.
 
+Already have a failing example? Run `qwain repair boundary.qw 4`. [Follow the $5 back to the condition](docs/repair.md). If two fixes pass, [compare them in VS Code](docs/repair.md#ask-in-vs-code) and turn your answer into a fourth example.
+
+[Ask several models for a fix in VS Code](docs/repair.md#ask-models-from-vs-code). Review one message, choose the recipients and decide which replies to run. If a formula overflows, [give its author a second try](docs/repair.md#can-the-model-try-again). When several pass, Qwain asks about an input where they disagree.
+
+What if the agent only sees one module? [Let the shop choose between two packing rules](docs/repair.md#ask-the-caller). The agent can see the box count. The price and its new example stay with the shop.
+
 ## Explore Qwain
 
 Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 
-[Add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. If a run stops at `limit.memory`, use [`--budget`](docs/quickstart.md#find-the-operation-that-ran-out-of-budget) to see which operation ran out of room. You can also [measure the cost of copying a matrix](docs/benchmarks.md) or [browse the examples](examples/README.md).
+[Add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. If a run stops at `limit.memory`, [`--budget`](docs/quickstart.md#find-the-operation-that-ran-out-of-budget) shows which operation ran out of room. [`--profile`](docs/quickstart.md#which-line-spent-the-budget) shows where the budget went. [Browse the examples](examples/README.md).
 
 ## Preview limits
 

@@ -69,7 +69,7 @@ impl Script {
             let mut functions: Vec<_> = self.local_functions().collect();
             functions.sort_by_key(|f| f.line);
             for f in functions {
-                match self.typed(&f.name) {
+                match self.compile_local(&f.name) {
                     Ok(plan) => collect(self, &positions, f, plan.instructions(), &mut map)?,
                     Err(message) => unsupported.push((f.name.clone(), message)),
                 }
@@ -91,6 +91,16 @@ impl ExpressionTargets<'_> {
             .find(|t| !t.address.index && t.function == function && t.line == line)
     }
 
+    pub(super) fn index_of(&self, root: &ExpressionTarget) -> Option<&ExpressionTarget> {
+        let address = Address {
+            index: true,
+            ..root.address
+        };
+        self.items
+            .iter()
+            .find(|t| t.function == root.function && t.address == address)
+    }
+
     pub fn items(&self) -> &[ExpressionTarget] {
         &self.items
     }
@@ -103,6 +113,23 @@ impl ExpressionTargets<'_> {
     /// Make a candidate, leaving the snapshot untouched. A complete type check
     /// is required, but the caller decides how to execute examples and tests.
     pub fn replace(&self, id: &str, text: &str) -> Result<String> {
+        Ok(self.replace_checked(id, text)?.source)
+    }
+
+    /// Keep the checked script for callers that will run its examples.
+    pub(super) fn replace_checked(&self, id: &str, text: &str) -> Result<Script> {
+        self.replace_with(id, text, Script::parse, |script| Ok(script))
+    }
+
+    /// Reparse in the caller's context, then check the edited module's body
+    /// and type before returning the candidate to either caller.
+    pub(super) fn replace_with<T: Send>(
+        &self,
+        id: &str,
+        text: &str,
+        reparse: impl FnOnce(&str) -> Result<T> + Send,
+        module: impl FnOnce(&T) -> Result<&Script> + Send,
+    ) -> Result<T> {
         let site = self
             .items
             .iter()
@@ -121,17 +148,18 @@ impl ExpressionTargets<'_> {
             *target = replacement;
             let mut source = self.script.source.clone();
             source.replace_range(site.offset..site.offset + site.expression.len(), text);
-            let revised = Script::parse(&source)?;
+            let candidate = reparse(&source)?;
+            let revised = module(&candidate)?;
             let f = revised.functions.get(&site.function).ok_or("edit.shape")?;
             // This also rejects a legal expression that would change how the
             // surrounding statement is parsed (e.g. split off an else clause).
             if f.body != intended {
                 return Err("edit.shape".into());
             }
-            let plan = revised.typed(&site.function)?;
+            let plan = revised.compile_local(&site.function)?;
             let mut next = Map::default();
             collect(
-                &revised,
+                revised,
                 &Positions::new(&source)?,
                 f,
                 plan.instructions(),
@@ -145,7 +173,7 @@ impl ExpressionTargets<'_> {
             if updated.expected != site.expected {
                 return Err("edit.type_changed".into());
             }
-            Ok(source)
+            Ok(candidate)
         })
     }
 }
@@ -284,7 +312,7 @@ impl Collector<'_> {
                     },
                     Action::Store(_, value)
                     | Action::Guard(_, _, value, _)
-                    | Action::Unpack(_, value),
+                    | Action::Unpack(_, _, value),
                 ) => {
                     if let Some((_, rhs)) = block::assignment(text) {
                         let raw = block::cut(rhs, " else ").map_or(rhs, |(s, _)| s);

@@ -19,6 +19,10 @@ shipping(50) => 5
 
 Line 7 excludes the exact amount the example promises to include. Execution skips line 8. Qwain tried changing the condition on a copy. Both interpreters agreed on all three examples. You still decide if the change fits the store's policy.
 
+Use `qwain why examples/shop/boundary.qw '@4' --view summary` to select the exact row. This matters when two examples supply the same arguments. Inside a project, use `qwain why examples/packing '@order.qw:9' --view trace`. Select a different entry with `--entry NAME`. You can compare two rows of the same function in one module, for example `qwain why examples/packing '@packing.qw:6' vs '@packing.qw:7' --view summary`.
+
+[Review a repair](repair.md) to check one expression against every reachable example for that entry. A skipped assignment can explain a retained value. For a direct assignment to a local name in the other arm of an `if`, the graph keeps the previous value as a data edge and the condition as a control edge. A fresh assignment discards that link. The graph does not explore nested skipped branches, field writes or calls that never ran.
+
 ## How much of the run do I need?
 
 Start with the answer and follow a numbered event when you need more detail. All three views use the same event numbers for a given execution. Each CLI command starts a new run. Switching views in VS Code uses the recording already open.
@@ -82,6 +86,8 @@ An ID belongs to one source snapshot. Start again if the file changed. An event 
 - A `target` of `null` marks an observation without an editable expression, such as a selected match arm. Keep it for review. Avoid guessing an ID from the line number.
 - `--probe` tries nearby integers and variations of arithmetic, range, comparison and logical operators. A non-null `witness` is the first trial expression at that site that passes every example without changing the inputs, expected values or expected state. These sites come first. The examples can still miss a bug. Review the change before keeping it.
 - `tried` counts trials at one site and `probes` counts them across the file. The limits are six per site and 24 overall. A round runs only if there is room for every participating site. `limited` flags a round skipped for budget reasons. A missing witness gives no guarantee that the expression is correct.
+
+The order of trials can matter. In the [tournament](../examples/quasimodo/tournament.qwain), two players tie on 183 points. Their best rounds are 94 and 92. If a change turns `peak > other_peak` into `peak < other_peak`, adding equality cannot fix that comparison. Why has already seen that the two peaks differ. It tries reversing the direction before trying `<=`. The same rule guides `repair`. It applies to integer comparisons when the operator occurs once in the expression. Mixed observations keep the usual order.
 
 Ranking accepts a single file with up to 64 examples on pure local functions and methods. It stops on unsupported calls or incomplete traces. It never writes a candidate or invokes a model. Keep trial replacements out of prompts when evaluating whether a model can generate its own fix.
 
@@ -225,8 +231,13 @@ The [VS Code extension](https://github.com/Qwain-Language/qwain/blob/main/editor
 | `qwain ide views` | Send a call or an example line such as `@4` before the source. Returns the full trace with view indexes. |
 | `qwain ide compare` | Send two selectors on separate lines, then the source. Returns both full traces and the comparison. |
 | `qwain ide fixes` | Original expression, byte offset and replacement for each candidate that passes every example in both engines. |
+| `qwain ide repair LINE [--sites]` | [A repair report](repair.md#read-a-repair-report) for that failing example. Use `--sites` to skip the search. |
+| `qwain ide repair LINE --replace ID` | Check one proposal. Send a single expression and LF before the unchanged source. |
+| `qwain ide verify` | Run every local example in both interpreters on the supplied buffer. |
 
 For a project, use `qwain ide project views PATH` or `qwain ide project compare PATH`. Put the same selector lines before the project frames. A selector fits in 4,096 bytes. An example line selects its own expectation, even if a different example has identical inputs.
+
+You can also use `qwain ide project repair PATH LINE [--sites]` and `qwain ide project repair PATH LINE --replace MODULE:ID`. The example's path and the edited module can differ. For `--replace`, send one expression followed by LF before the unchanged frames. These commands return `qwain.repair.v1` and exit 0 for a complete report, including `no_match`. Compare the chosen edit with a fresh reply before enabling Apply. After the edit, pass all current frames to `qwain ide project verify`. It returns `qwain.project.tests.v1` and runs all reachable examples in both interpreters without reusing passes.
 
 The `why` and `call` requests use `qwain.why.graph.v1`. The `views` and `compare` requests use the views schemas above. Inspection, tests and fixes use `qwain.ide.v1`. A completed report exits 0 even when it contains failed examples. A single-file request error exits 2 with an `error` field in `qwain.ide.v1`. Clients must keep the original snapshot, invalidate pending results on edits and ask before applying a replacement.
 

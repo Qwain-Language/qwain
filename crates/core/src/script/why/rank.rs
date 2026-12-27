@@ -59,6 +59,7 @@ impl ExpressionTargets<'_> {
             }
             let mut rows = vec![];
             let mut counts = BTreeMap::new();
+            let mut order = ProbeOrder::default();
             for f in self
                 .script
                 .local_functions()
@@ -67,22 +68,18 @@ impl ExpressionTargets<'_> {
                 for case in &f.examples {
                     let (row, trace) = self.script.trace_case(f, case, super::Recording::Graph)?;
                     let passed = row.passed();
-                    let steps = graph::backwards(&trace.steps, |step| {
-                        if step.depth != 0 {
-                            return false;
-                        }
-                        match &step.action {
-                            WhyAction::Return => passed || row.actual != row.expected,
-                            WhyAction::After(field) => passed || field_differs(&row, &field.name),
-                            _ => false,
-                        }
-                    })?;
+                    let steps = evidence(&row, &trace.steps)?;
                     let mut seen = BTreeSet::new();
                     for step in steps {
+                        // This file-local report has no project snapshot to replay.
+                        if !step.module.is_empty() {
+                            continue;
+                        }
+                        if probe && !passed {
+                            order.observe(step);
+                        }
                         let target = step.target(self);
-                        if target.is_none()
-                            && !(step.module.is_empty() && step.action == WhyAction::BlockValue)
-                        {
+                        if target.is_none() && step.action != WhyAction::BlockValue {
                             continue;
                         }
                         if !seen.insert(step.line) {
@@ -117,7 +114,7 @@ impl ExpressionTargets<'_> {
                 sites: counts.into_values().filter(|s| s.failing > 0).collect(),
             };
             if probe && report.failures != 0 {
-                report.check(self, &rows);
+                report.check(self, &rows, &order);
             }
             report.sites.sort_by(RankedSite::compare);
             let mut start = 0;
@@ -139,6 +136,19 @@ impl ExpressionTargets<'_> {
     }
 }
 
+// A method may return the right value but change the wrong field.
+pub(super) fn evidence<'a>(row: &ExampleResult, steps: &'a [WhyStep]) -> Result<Vec<&'a WhyStep>> {
+    let passed = row.passed();
+    graph::backwards(steps, |step| {
+        step.depth == 0
+            && match &step.action {
+                WhyAction::Return => passed || row.actual != row.expected,
+                WhyAction::After(field) => passed || field_differs(row, &field.name),
+                _ => false,
+            }
+    })
+}
+
 fn field_differs(row: &ExampleResult, field: &str) -> bool {
     if let (Some(Value::Record(_, actual)), Some(Value::Record(_, expected))) =
         (&row.actual_receiver, &row.expected_receiver)
@@ -152,7 +162,12 @@ fn field_differs(row: &ExampleResult, field: &str) -> bool {
 }
 
 impl WhyRanking {
-    fn check(&mut self, map: &ExpressionTargets<'_>, baseline: &[ExampleResult]) {
+    fn check(
+        &mut self,
+        map: &ExpressionTargets<'_>,
+        baseline: &[ExampleResult],
+        order: &ProbeOrder,
+    ) {
         let probes: Vec<_> = self
             .sites
             .iter()
@@ -161,88 +176,148 @@ impl WhyRanking {
                 let target = map.root_at(&site.function, site.line)?;
                 site.target
                     .as_ref()
-                    .map(|_| (i, target, alternatives(target)))
+                    .map(|_| (i, order.alternatives("", &target.expression, target.line)))
             })
             .collect();
-        // Never spend the last partial round on the first lines of the file.
-        for round in 0..=PER_SITE {
-            let ready = probes
-                .iter()
-                .filter(|(i, _, v)| self.sites[*i].witness.is_none() && round < v.len())
-                .count();
-            if ready == 0 {
-                break;
-            }
-            if self.probes + ready > MAX_PROBES || round == PER_SITE {
-                self.limited = true;
-                break;
-            }
-            for (i, t, variants) in &probes {
-                let site = &mut self.sites[*i];
-                let Some(change) = variants.get(round) else {
-                    continue;
-                };
-                if site.witness.is_some() {
-                    continue;
-                }
-                site.tried += 1;
-                self.probes += 1;
-                site.witness = map
-                    .replace(&t.id, change)
-                    .and_then(|code| Script::parse(&code))
-                    .and_then(|candidate| candidate.test_typed_all())
-                    .is_ok_and(|new| {
-                        same_examples(baseline, &new) && new.iter().all(ExampleResult::passed)
-                    })
-                    .then(|| change.clone());
-            }
+        (self.probes, self.limited) = search(probes, |i, change| {
+            let site = &mut self.sites[i];
+            site.tried += 1;
+            site.witness = map
+                .replace_checked(site.target.as_deref().unwrap(), change)
+                .and_then(|candidate| candidate.test_typed_all())
+                .is_ok_and(|new| {
+                    same_examples(baseline, &new) && new.iter().all(ExampleResult::passed)
+                })
+                .then(|| change.to_owned());
+            site.witness.is_some()
+        });
+    }
+}
+
+// Each site gets one trial per round until its first success. Never spend the
+// last partial round on just the first lines of a file or the first module.
+pub(super) fn search(
+    mut probes: Vec<(usize, Vec<String>)>,
+    mut check: impl FnMut(usize, &str) -> bool,
+) -> (usize, bool) {
+    let mut tried = 0;
+    for round in 0..=PER_SITE {
+        probes.retain(|(_, variants)| round < variants.len());
+        if probes.is_empty() {
+            break;
+        }
+        if tried + probes.len() > MAX_PROBES || round == PER_SITE {
+            return (tried, true);
+        }
+        tried += probes.len();
+        probes.retain(|(index, variants)| !check(*index, &variants[round]));
+    }
+    (tried, false)
+}
+
+#[derive(Default)]
+struct Pairs {
+    equal: bool,
+    different: bool,
+}
+
+impl Pairs {
+    // Alternative zero toggles equality. Alternative one reverses direction.
+    // Defer an edit only if it preserves every recorded comparison.
+    fn deferred(&self) -> Option<usize> {
+        match (self.equal, self.different) {
+            (true, false) => Some(1),
+            (false, true) => Some(0),
+            _ => None,
         }
     }
 }
 
-fn alternatives(t: &ExpressionTarget) -> Vec<String> {
-    let source = &t.expression;
-    let mut out = vec![];
-    let Ok(tokens) = expr::lex(source, t.line) else {
-        return out;
-    };
-    for token in tokens {
-        let changes: &[&str] = match token {
-            ">" => &[">=", "<"],
-            ">=" => &[">", "<="],
-            "<" => &["<=", ">"],
-            "<=" => &["<", ">="],
-            "==" => &["!="],
-            "!=" => &["=="],
-            "+" => &["-", "*"],
-            "-" => &["+", "*"],
-            "*" => &["+", "//"],
-            "//" => &["*", "%"],
-            "%" => &["//"],
-            ".." => &["..="],
-            "..=" => &[".."],
-            "and" => &["or"],
-            "or" => &["and"],
-            _ => &[],
+/// Keep two flags per ordering operator on the paths to failed results.
+/// Only trial order changes. Every proposed edit still needs a full check.
+#[derive(Default)]
+pub(super) struct ProbeOrder {
+    lines: BTreeMap<(String, usize), BTreeMap<String, Pairs>>,
+}
+
+impl ProbeOrder {
+    pub(super) fn observe(&mut self, step: &WhyStep) {
+        let Some(WhyOperation {
+            operator,
+            left: Some(Value::Int(left)),
+            right: Some(Value::Int(right)),
+        }) = &step.operation
+        else {
+            return;
         };
-        let offset = token.as_ptr() as usize - source.as_ptr() as usize;
-        let number = token.parse::<u64>().ok();
-        let numbers = number
-            .into_iter()
-            .flat_map(|n| [n.checked_sub(1), n.checked_add(1)])
-            .flatten();
-        for change in changes
-            .iter()
-            .map(|s| s.to_string())
-            .chain(numbers.map(|n| n.to_string()))
-        {
-            let mut variant = source.clone();
-            variant.replace_range(offset..offset + token.len(), &change);
-            out.push(variant);
-            if out.len() > PER_SITE {
-                return out;
-            }
+        if matches!(operator.as_str(), "<" | "<=" | ">" | ">=") {
+            let seen = self
+                .lines
+                .entry((step.module.clone(), step.line))
+                .or_default()
+                .entry(operator.clone())
+                .or_default();
+            seen.equal |= left == right;
+            seen.different |= left != right;
         }
     }
-    out
+
+    pub(super) fn alternatives(&self, module: &str, source: &str, line: usize) -> Vec<String> {
+        let pairs = self.lines.get(&(module.to_owned(), line));
+        let mut out = vec![];
+        let mut later = vec![];
+        let Ok(tokens) = expr::lex(source, line) else {
+            return out;
+        };
+        for &token in &tokens {
+            let changes: &[&str] = match token {
+                ">" => &[">=", "<"],
+                ">=" => &[">", "<="],
+                "<" => &["<=", ">"],
+                "<=" => &["<", ">="],
+                "==" => &["!="],
+                "!=" => &["=="],
+                "+" => &["-", "*"],
+                "-" => &["+", "*"],
+                "*" => &["+", "//"],
+                "//" => &["*", "%"],
+                "%" => &["//"],
+                ".." => &["..="],
+                "..=" => &[".."],
+                "and" => &["or"],
+                "or" => &["and"],
+                _ => &[],
+            };
+            let offset = token.as_ptr() as usize - source.as_ptr() as usize;
+            let number = token.parse::<u64>().ok();
+            let numbers = number
+                .into_iter()
+                .flat_map(|n| [n.checked_sub(1), n.checked_add(1)])
+                .flatten();
+            // An operator that occurs twice has no unique event binding.
+            let deferred = pairs
+                .and_then(|m| m.get(token))
+                .and_then(Pairs::deferred)
+                .filter(|_| tokens.iter().filter(|&&t| t == token).count() == 1);
+            for (index, change) in changes
+                .iter()
+                .map(|s| s.to_string())
+                .chain(numbers.map(|n| n.to_string()))
+                .enumerate()
+            {
+                let mut variant = source.to_owned();
+                variant.replace_range(offset..offset + token.len(), &change);
+                if deferred == Some(index) {
+                    later.push(variant);
+                    continue;
+                }
+                out.push(variant);
+                if out.len() > PER_SITE {
+                    return out;
+                }
+            }
+        }
+        out.extend(later.into_iter().take(PER_SITE + 1 - out.len()));
+        out
+    }
 }

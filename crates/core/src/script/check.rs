@@ -1,11 +1,26 @@
 //! Resolve lexical names, callable signatures and permissions before execution.
 //! Result and argument values are checked separately at the typed VM boundaries.
 use super::*;
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-pub(super) fn check(script: &Script) -> Result<()> {
+// A direct "each ... else" can either handle a failed call or a short list.
+// For an aggregate returning T the answer depends on the caller's element type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EachMode {
+    Values,
+    Propagate,
+    Infer,
+}
+
+pub(super) type GuardSites = BTreeMap<usize, EachMode>;
+
+pub(super) fn check(script: &Script) -> Result<BTreeSet<usize>> {
+    let generic_guards = RefCell::new(BTreeMap::new());
+    let mut result_sites = BTreeSet::new();
     let empty = Scope {
         script,
+        generic_guards: &generic_guards,
         function: None,
         loop_value: None,
         locals: BTreeMap::new(),
@@ -44,11 +59,19 @@ pub(super) fn check(script: &Script) -> Result<()> {
         }
         scope.function = Some(f);
         scope.block(&f.body)?;
-        if f.constraint.is_some() {
-            typed::check_contract_body(script, f)?;
+        let mut guards = generic_guards.take();
+        if f.constraint.is_some() || !guards.is_empty() {
+            typed::check_body(script, f, &mut guards)?;
+            for (line, mode) in guards {
+                match mode {
+                    EachMode::Propagate => { result_sites.insert(line); }
+                    EachMode::Values => (),
+                    EachMode::Infer => return Err(format!("{line} type.each_source (annotate the source list or group the each expression)")),
+                }
+            }
         }
     }
-    Ok(())
+    Ok(result_sites)
 }
 
 // Keep a receiver hint for declarations and direct record constructors. A loop
@@ -56,6 +79,7 @@ pub(super) fn check(script: &Script) -> Result<()> {
 #[derive(Clone)]
 struct Scope<'a> {
     script: &'a Script,
+    generic_guards: &'a RefCell<GuardSites>,
     // Only the function body can access runtime, never defaults, examples or contracts.
     function: Option<&'a Function>,
     loop_value: Option<bool>,
@@ -544,9 +568,7 @@ impl Scope<'_> {
             Name(n) if self.locals.contains_key(n) => (),
             Name(n) if n.starts_with(|c: char| c.is_ascii_uppercase()) => self.direct(n, &[])?,
             Name(n) => return Err(format!("name.unknown_variable {n}")),
-            Field(root, field) if matches!(&**root,Name(n) if n=="runtime") && field == "args" => {
-                self.effect("")?
-            }
+            Field(..) if value.is_runtime_args() => self.effect("")?,
             Field(e, key) => {
                 self.value(e)?;
                 if let Some(fields) = self.hint(e).and_then(|ty| self.script.records.get(ty)) {
@@ -635,7 +657,7 @@ impl Scope<'_> {
 
     fn block(&mut self, body: &Block) -> Result<()> {
         for row in body {
-            self.statement(&row.kind).map_err(|e| {
+            self.statement(row).map_err(|e| {
                 if e.starts_with(|c: char| c.is_ascii_digit()) {
                     e
                 } else {
@@ -646,8 +668,28 @@ impl Scope<'_> {
         Ok(())
     }
 
-    fn statement(&mut self, stmt: &Stmt) -> Result<()> {
-        match stmt {
+    // Source-only bodies can contain statements outside the typed subset.
+    // An annotated List[List[T]] still gives us T, even for an empty list.
+    fn mapped_result(&self, source: &Expr) -> Option<EachMode> {
+        let mut ty = self.hint(source)?;
+        for _ in 0..2 {
+            let item = ty.strip_prefix("List[")?.strip_suffix(']')?.trim();
+            ty = self.script.resolve_alias(item);
+        }
+        // hint(Call) can still contain the callee's unbound T. Only
+        // lowering the call can determine the caller's concrete item.
+        if ty == "T" {
+            return None;
+        }
+        Some(if ty.starts_with("Result[") {
+            EachMode::Propagate
+        } else {
+            EachMode::Values
+        })
+    }
+
+    fn statement(&mut self, row: &Statement) -> Result<()> {
+        match &row.kind {
             Stmt::Let {
                 mutable,
                 names,
@@ -656,6 +698,22 @@ impl Scope<'_> {
                 fallback,
             } => {
                 self.value(value)?;
+                if let (Expr::Each(name, source), Some(_)) = (value, fallback) {
+                    let owner = self.script.owner(name);
+                    if owner
+                        .functions
+                        .get(name)
+                        .is_some_and(|f| f.generic_item && owner.resolve_alias(&f.result) == "T")
+                    {
+                        let mode = self
+                            .mapped_result(source)
+                            .unwrap_or(match names.as_slice() {
+                                [Pattern::Bind(_) | Pattern::Wild] => EachMode::Propagate,
+                                _ => EachMode::Infer,
+                            });
+                        self.generic_guards.borrow_mut().insert(row.line, mode);
+                    }
+                }
                 if let Some(Fallback::Value(e) | Fallback::Return(Some(e))) = fallback {
                     self.value(e)?;
                     if let (Some(Fallback::Return(_)), Some(f)) = (fallback, self.function) {

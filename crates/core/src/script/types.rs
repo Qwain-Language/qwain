@@ -237,6 +237,24 @@ impl Script {
         }
     }
 
+    // An aggregate declares the type of one element, even though its caller
+    // supplies a list. Validate that boundary before binding or charging first.
+    pub(super) fn check_aggregate(&self, f: &Function, items: &Items) -> Result<()> {
+        let ty = f.params[0].ty.as_str();
+        let known = match ty {
+            "T" => true,
+            "int" => items.integers(),
+            "List[int]" => items.matrix(),
+            _ => false,
+        };
+        if !known {
+            for item in items.iter() {
+                self.ensure(ty, item)?;
+            }
+        }
+        self.check_items(f, items.iter())
+    }
+
     // Public entry points and ordinary calls both receive concrete values.
     // Every occurrence of T in one call must refer to the same record.
     pub(super) fn check_items<'a>(
