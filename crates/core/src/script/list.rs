@@ -364,6 +364,7 @@ impl Vm<'_> {
         self.charge_snapshot(value, true)
     }
 
+    #[inline]
     fn charge_snapshot(&mut self, value: &Value, returned: bool) -> Result<()> {
         let operation = if returned {
             Charge::Return

@@ -704,17 +704,42 @@ impl Vm<'_> {
                 let header = self.line;
                 let mut out = Vec::new();
                 let inputs = self.loop_inputs(sources, env)?;
-                let rows = self.zip_rows(&inputs)?;
+                let mut rows = self.zip_rows(&inputs)?;
                 let origin = self.graph().map(|g| g.current());
                 let control = self.graph().map(|g| g.push_control());
-                for row in rows {
-                    let flow = env.with_row(names, row, origin.as_ref(), |scope| {
-                        self.run_block(body, scope, needs_value)
+                // A flat body cannot introduce locals or leave the loop. Keep
+                // its immutable bindings until the last row, saving and
+                // restoring any outer names just once. A trace still opens
+                // a fresh scope per row to track each binding's origin.
+                let reuse = rows.len() > 1
+                    && origin.is_none()
+                    && body
+                        .iter()
+                        .all(|s| matches!(s.kind, Stmt::Assign(..) | Stmt::Expr(_)));
+                while let Some(row) = rows.next() {
+                    let flow = env.with_row(names, row, origin.as_ref(), |scope| loop {
+                        match self.run_block(body, scope, needs_value)? {
+                            Flow::Next(Some(v)) => out.push(v),
+                            Flow::Next(None) | Flow::Continue => (),
+                            exit => return Ok(exit),
+                        }
+                        if !reuse {
+                            return Ok(Flow::Next(None));
+                        }
+                        let Some(next) = rows.next() else {
+                            return Ok(Flow::Next(None));
+                        };
+                        // zip_rows fixes the width. with_row checked arity
+                        // and duplicate names on the first row.
+                        for (key, value) in names.iter().zip(next) {
+                            if key != "_" {
+                                *scope.vars.get_mut(key).expect("bound loop variable") = value;
+                            }
+                        }
                     })?;
                     match flow {
                         Flow::Break(None) => break,
-                        Flow::Continue | Flow::Next(None) => (),
-                        Flow::Next(Some(v)) => out.push(v),
+                        Flow::Next(_) => (),
                         _ => return Ok(flow),
                     }
                 }

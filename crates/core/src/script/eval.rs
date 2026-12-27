@@ -336,8 +336,16 @@ impl Vm<'_> {
         self.charge_for(value, Charge::Value)
     }
 
+    #[inline]
     pub(super) fn charge_for(&mut self, value: &Value, operation: Charge) -> Result<()> {
-        self.charge_at(value, 0, operation)
+        // Most expression results are scalars. Only a root can skip the
+        // depth check. Nested values always go through the recursive walk.
+        match value {
+            Value::Int(_) => self.take_bytes(size_of_val(value), operation, || "int"),
+            Value::Bool(_) => self.take_bytes(size_of_val(value), operation, || "bool"),
+            Value::Unit => self.take_bytes(size_of_val(value), operation, || "unit"),
+            _ => self.charge_at(value, 0, operation),
+        }
     }
 
     fn charge_at(&mut self, value: &Value, depth: usize, operation: Charge) -> Result<()> {
@@ -415,6 +423,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn expression_step(&mut self) -> Result<()> {
         self.tick()?;
         if self.eval_depth >= 128 {

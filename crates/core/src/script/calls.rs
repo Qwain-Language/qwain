@@ -34,6 +34,7 @@ impl<'a> Vm<'a> {
         }
     }
 
+    #[inline]
     pub(super) fn tick(&mut self) -> Result<()> {
         self.steps = self.steps.checked_sub(1).ok_or("limit.steps")?;
         Ok(())

@@ -186,6 +186,37 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn zipped_assignments_restore_the_outer_local_and_charge_every_operand() {
+    let src = r#"fn total(xs: List[int], base: int) -> int:
+    var x: int = base
+    var acc = 0
+    for x, factor in xs, [2, 3, 5]:
+        acc = acc + x * factor
+    x = x + acc
+    return x
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    return runtime.out.write(total([4, 5, 6, 7], 10) -> str)"#;
+    let script = Script::parse(src).unwrap();
+    let (p, usage, _) = compare(&script, Ok("63"));
+    let size = size_of::<Value>() as u64;
+    assert_eq!(paid(&p.main, 4, "iterate"), 6 * size);
+    assert_eq!(paid(&p.main, 5, "read"), 9 * size);
+    assert_eq!(paid(&p.main, 5, "value"), 6 * size);
+    assert_eq!(usage.steps, 49);
+    let trace = script.why_graph("total([4,5,6,7],10)").unwrap();
+    assert_eq!(trace.actual, Value::Int(63));
+    let assignments: Vec<_> = trace
+        .slice(None)
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.line == 5 && matches!(s.action, qwain_core::script::WhyAction::Assign(_)))
+        .map(|s| s.value.clone().unwrap())
+        .collect();
+    assert_eq!(assignments, [Value::Int(8), Value::Int(23), Value::Int(53)]);
+}
+
+#[test]
 fn zip_storage_materialization_and_detaching_pages_are_charged_once() {
     let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
     var xs = [1, 2, 3]
