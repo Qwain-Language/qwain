@@ -13,6 +13,7 @@ pub mod editor;
 mod eval;
 mod execute;
 mod expr;
+mod fold;
 mod list;
 pub use list::Items;
 mod modules;
@@ -21,6 +22,7 @@ mod predicate;
 mod profile;
 pub mod project;
 mod question;
+mod reduce;
 mod stream;
 mod targets;
 pub mod typed;
@@ -121,6 +123,14 @@ enum Expr {
 }
 
 impl Expr {
+    fn ungrouped(&self) -> &Self {
+        let mut expr = self;
+        while let Self::Group(inner) = expr {
+            expr = inner;
+        }
+        expr
+    }
+
     fn is_runtime_args(&self) -> bool {
         matches!(self, Self::Field(base, field) if field == "args"
             && matches!(&**base, Self::Name(root) if root == "runtime"))
@@ -286,6 +296,8 @@ pub struct Script {
     // Guarded each sites whose aggregate returns T and binds T to a Result.
     // A site belongs to this module, including when called via an import.
     generic_result_sites: std::collections::BTreeSet<usize>,
+    // Keyed by the declaration in this module, never by the local's spelling.
+    inferred_dicts: BTreeMap<usize, String>,
 }
 
 /// Script examples compare both the return value and the entire receiver.
@@ -445,13 +457,26 @@ impl Script {
 
     /// Invoke a function without granting filesystem or console access.
     pub fn call(&self, name: &str, args: Vec<Value>) -> Result<Value> {
+        self.with_caller(name, |call| call(args))
+    }
+
+    /// Run a series of independent calls on one stack worker. The callback
+    /// runs on that worker. Its borrowed function cannot escape the scope.
+    /// Each invocation starts with fresh limits, locals and no host access.
+    pub fn with_caller<T: Send>(
+        &self,
+        name: &str,
+        work: impl FnOnce(&dyn Fn(Vec<Value>) -> Result<Value>) -> Result<T> + Send,
+    ) -> Result<T> {
         with_stack(|| {
-            let mut vm = Vm::new(self, &[], None);
-            for value in &args {
-                vm.charge(value)?;
-            }
-            vm.call(name, args.into_iter().map(|v| (None, v)).collect(), None)
-                .map_err(|e| format!("{} {e}", vm.location(self)))
+            work(&|args| {
+                let mut vm = Vm::new(self, &[], None);
+                for value in &args {
+                    vm.charge(value)?;
+                }
+                vm.call(name, args.into_iter().map(|v| (None, v)).collect(), None)
+                    .map_err(|e| format!("{} {e}", vm.location(self)))
+            })
         })
     }
 

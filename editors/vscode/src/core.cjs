@@ -679,6 +679,18 @@ function explainError(message) {
   const field = details.join(' ');
   switch (key) {
     case 'type.expected': return 'Expected a value of type ' + field + '.';
+    case 'type.dict_conflict': {
+      const conflict = /^(\w+) got (.+) \(line (\d+) wrote (.+)\)$/.exec(field);
+      if (!conflict) return message;
+      const [, name, actual, line, earlier] = conflict;
+      return name + ' receives ' + actual + ' here and ' + earlier + ' on line ' + line +
+        '. Use one value type for both entries.';
+    }
+    case 'type.dict_key': {
+      const problem = /^(\w+) expected str got (.+)$/.exec(field);
+      return problem ? 'Dictionary keys must be strings. This key for ' + problem[1] + ' has type ' + problem[2] + '.' : message;
+    }
+    case 'typed.dict_annotation': return 'Give the empty dictionary a value type, for example var prices: Dict[str, int] = {}.';
     case 'edit.immutable': return (field ? field + ' is read-only.' : 'This value is read-only.') +
       ' Use var for a local copy you want to change.';
     case 'stream.reducer': return 'Pass the function name as the third argument to fold_lines, for example add.';

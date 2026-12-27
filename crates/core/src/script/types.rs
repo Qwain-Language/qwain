@@ -91,7 +91,7 @@ impl Script {
         Ok(())
     }
 
-    fn same_field_type<'a>(
+    pub(super) fn same_field_type<'a>(
         &'a self,
         left: &'a str,
         right: &'a str,

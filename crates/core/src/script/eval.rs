@@ -5,7 +5,7 @@ use super::*;
 use std::cmp::Ordering;
 use std::mem::size_of_val;
 
-const MAX_TEXT: usize = 1024 * 1024;
+pub(super) const MAX_TEXT: usize = 1024 * 1024;
 pub(super) const MAX_ITEMS: usize = 65_536;
 
 pub(super) fn success(value: Value) -> Value {
@@ -96,6 +96,7 @@ pub(super) fn str_sum(parts: impl Iterator<Item = Result<Value>>) -> Result<Valu
 
 pub(super) enum Fragment<'a> {
     Text(&'a str),
+    Local(&'a str),
     Field(String, Expr),
 }
 
@@ -106,7 +107,8 @@ pub(super) fn template(
     line: usize,
     mut visit: impl FnMut(Fragment<'_>) -> Result<()>,
 ) -> Result<()> {
-    while let Some(i) = text.find(['{', '}']) {
+    // Both delimiters are ASCII. A match always starts a UTF-8 character.
+    while let Some(i) = text.bytes().position(|b| matches!(b, b'{' | b'}')) {
         if i > 0 {
             visit(Fragment::Text(&text[..i]))?;
         }
@@ -117,6 +119,11 @@ pub(super) fn template(
         } else {
             let field = text.strip_prefix('{').ok_or("syntax.interpolation")?;
             let (source, rest) = field.split_once('}').ok_or("syntax.interpolation")?;
+            if expr::plain_name(source) {
+                visit(Fragment::Local(source))?;
+                text = rest;
+                continue;
+            }
             let path = expr(source, line)?;
             let mut root = &path;
             while let Expr::Field(base, _) = root {
@@ -150,6 +157,22 @@ pub(super) fn append(text: &mut String, more: &str) -> Result<()> {
     }
     text.push_str(more);
     Ok(())
+}
+
+// Template fields are reads. Format into the destination without cloning
+// a string or allocating a decimal buffer for every placeholder.
+pub(super) fn append_scalar(text: &mut String, value: &Value) -> Result<()> {
+    use std::fmt::Write;
+    match value {
+        Value::Str(s) => append(text, s),
+        Value::Bool(b) => append(text, if *b { "true" } else { "false" }),
+        Value::Int(n) if text.len() <= MAX_TEXT - 20 => {
+            write!(text, "{n}").expect("writing to a String cannot fail");
+            Ok(())
+        }
+        Value::Int(n) => append(text, &n.to_string()),
+        _ => Err("type.expected_scalar".into()),
+    }
 }
 
 pub(super) fn numeric(a: i64, op: &str, b: i64) -> Result<Value> {
@@ -241,14 +264,23 @@ pub(super) fn split_text(args: Args) -> Result<Value> {
     if separator.is_empty() {
         return Ok(failure("EmptySeparator"));
     }
-    let mut fields = Vec::new();
-    for field in raw.split(separator) {
-        if fields.len() == MAX_ITEMS {
+    // Let the list build its pages directly. Stop before allocating a
+    // string for the first field over the limit, including a trailing "".
+    fn collect_fields<'a>(mut fields: impl Iterator<Item = &'a str>) -> Result<Value> {
+        let items = fields
+            .by_ref()
+            .take(MAX_ITEMS)
+            .map(|s| Value::Str(s.into()))
+            .collect();
+        if fields.next().is_some() {
             return Err("limit.collection".into());
         }
-        fields.push(Value::Str(field.into()));
+        Ok(success(Value::List(items)))
     }
-    Ok(success(Value::List(fields.into())))
+    match separator.as_bytes() {
+        [byte] => collect_fields(raw.split(char::from(*byte))),
+        _ => collect_fields(raw.split(separator)),
+    }
 }
 
 // A method in an argument or index can change the receiver. Keep a snapshot
@@ -274,11 +306,8 @@ pub(super) fn stable_argument(expr: &Expr) -> bool {
     }
 }
 
-fn local_name(mut expr: &Expr) -> Option<&str> {
-    while let Expr::Group(inner) = expr {
-        expr = inner;
-    }
-    if let Expr::Name(name) = expr {
+fn local_name(expr: &Expr) -> Option<&str> {
+    if let Expr::Name(name) = expr.ungrouped() {
         Some(name)
     } else {
         None
@@ -286,6 +315,48 @@ fn local_name(mut expr: &Expr) -> Option<&str> {
 }
 
 impl Vm<'_> {
+    // s = s + part extends an owned buffer. The prefix stays in place.
+    // Charge its handle, the complete suffix and the newly written bytes
+    // in evaluation order. A copy (including the RHS in s = s + s) still
+    // pays for every byte. Never fall back after a partial debit.
+    pub(super) fn append_suffix(
+        &mut self,
+        prefix: &str,
+        suffix: &str,
+        operation: Charge,
+    ) -> Result<String> {
+        let unit = size_of::<Value>();
+        // Debit a complete append at once when all checks pass. On a
+        // tight budget the slow path identifies the exact failing step.
+        if self.trace.is_none()
+            && self.eval_depth < 127
+            && self.steps >= 3
+            && prefix.len().saturating_add(suffix.len()) <= MAX_TEXT
+            && self.bytes_left >= unit * 3 + suffix.len() * 2
+        {
+            self.steps -= 3;
+            self.debit(unit, Charge::Read, 1);
+            self.debit(unit + suffix.len(), operation, 1);
+            self.debit(unit + suffix.len(), Charge::Value, 1);
+            return Ok(suffix.to_owned());
+        }
+        self.expression_step()?;
+        self.expression_frame(false, |vm| {
+            vm.expression_step()?;
+            vm.take_bytes(unit, Charge::Read, || "str")?;
+            vm.expression_step()?;
+            if suffix.len() > MAX_TEXT {
+                return Err("limit.text".into());
+            }
+            vm.take_bytes(unit + suffix.len(), operation, || "str")
+        })?;
+        if prefix.len() > MAX_TEXT - suffix.len() {
+            return Err("limit.text".into());
+        }
+        self.take_bytes(unit + suffix.len(), Charge::Value, || "str")?;
+        Ok(suffix.to_owned())
+    }
+
     pub(super) fn list_method(
         &mut self,
         items: &mut Vec<Value>,
@@ -336,8 +407,16 @@ impl Vm<'_> {
         self.charge_for(value, Charge::Value)
     }
 
+    #[inline]
     pub(super) fn charge_for(&mut self, value: &Value, operation: Charge) -> Result<()> {
-        self.charge_at(value, 0, operation)
+        // Most expression results are scalars. Only a root can skip the
+        // depth check. Nested values always go through the recursive walk.
+        match value {
+            Value::Int(_) => self.take_bytes(size_of_val(value), operation, || "int"),
+            Value::Bool(_) => self.take_bytes(size_of_val(value), operation, || "bool"),
+            Value::Unit => self.take_bytes(size_of_val(value), operation, || "unit"),
+            _ => self.charge_at(value, 0, operation),
+        }
     }
 
     fn charge_at(&mut self, value: &Value, depth: usize, operation: Charge) -> Result<()> {
@@ -386,6 +465,17 @@ impl Vm<'_> {
                     }
                     return Ok(());
                 }
+                // Every row header and integer costs one Value. Only batch
+                // when the entire matrix fits. Otherwise the normal walk
+                // preserves the exact first refusal and partial debits.
+                if depth + 2 < 64 {
+                    if let Some(count) = items.matrix_entries() {
+                        if count <= self.bytes_left / size_of::<Value>() {
+                            self.debit(count * size_of::<Value>(), operation, count);
+                            return Ok(());
+                        }
+                    }
+                }
                 for item in items.iter() {
                     self.charge_at(item, depth + 1, operation)?;
                 }
@@ -415,6 +505,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline]
     pub(super) fn expression_step(&mut self) -> Result<()> {
         self.tick()?;
         if self.eval_depth >= 128 {
@@ -477,11 +568,11 @@ impl Vm<'_> {
         Ok(value)
     }
 
-    pub(super) fn expression_frame(
+    pub(super) fn expression_frame<T>(
         &mut self,
         call: bool,
-        evaluate: impl FnOnce(&mut Self) -> Result<Value>,
-    ) -> Result<Value> {
+        evaluate: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
         self.eval_depth += 1;
         if let Some(g) = self.graph() {
             g.begin(call);
@@ -669,14 +760,26 @@ impl Vm<'_> {
     }
 
     fn interpolate(&mut self, text: &str, env: &mut Env) -> Result<Value> {
-        let mut out = String::new();
+        // A short template usually has about as many bytes as its result.
+        // Bound the initial reservation for long or mostly empty fields.
+        let mut out = String::with_capacity(text.len().min(256));
         template(text, self.line, |part| match part {
             Fragment::Text(s) => append(&mut out, s),
+            Fragment::Local(name) => {
+                let value = env
+                    .vars
+                    .get(name)
+                    .ok_or_else(|| format!("name.unknown_variable {name}"))?;
+                self.expression_step()?;
+                self.charge_read(value)?;
+                self.trace_local(env, name);
+                append_scalar(&mut out, value)
+            }
             Fragment::Field(root, path) => {
                 if !env.vars.contains_key(&root) {
                     return Err(format!("name.unknown_variable {root}"));
                 }
-                append(&mut out, &scalar_text(self.eval(&path, env)?)?)
+                append_scalar(&mut out, &self.eval(&path, env)?)
             }
         })?;
         Ok(Value::Str(out))
@@ -1051,6 +1154,30 @@ mod tests {
     }
 
     #[test]
+    fn split_preserves_utf8_separators_empty_fields_and_the_last_paid_field() {
+        let split = |raw: &str, sep: &str| {
+            split_text(vec![
+                (None, Value::Str(raw.into())),
+                (None, Value::Str(sep.into())),
+            ])
+        };
+        for sep in ["|", "🙂", "::"] {
+            let raw = format!("{sep}Я{sep}{sep}");
+            let fields = ["", "Я", "", ""].map(|s| Value::Str(s.into()));
+            assert_eq!(
+                split(&raw, sep).unwrap(),
+                success(Value::List(fields.into()))
+            );
+        }
+        assert_eq!(split("x", "").unwrap(), failure("EmptySeparator"));
+        assert!(split(&"|".repeat(MAX_ITEMS - 1), "|").is_ok());
+        assert_eq!(
+            split(&"|".repeat(MAX_ITEMS), "|").unwrap_err(),
+            "limit.collection"
+        );
+    }
+
+    #[test]
     fn split_preserves_empty_fields_and_interpolation_never_executes_data() {
         let mut env = Env::default();
         env.vars.insert("input".into(), Str("{unknown}".into()));
@@ -1161,5 +1288,42 @@ mod tests {
         vm.bytes_left = 1 << 20;
         let nested = (0..64).fold(Int(1), |v, _| List(vec![v].into()));
         assert_eq!(vm.charge(&nested).unwrap_err(), "limit.value_depth");
+    }
+
+    #[test]
+    fn append_reports_the_first_unpaid_operand_or_result() {
+        let script = Script::default();
+        let unit = size_of::<Value>();
+        let part = "🙂";
+        let field = unit + part.len();
+        let cost = unit + 2 * field;
+        for (paid, request, op) in [
+            (0, unit, "read"),
+            (unit, field, "read"),
+            (unit + field, field, "value"),
+        ] {
+            let mut vm = Vm::new(&script, &[], None);
+            vm.bytes_left = paid + request - 1;
+            let err = vm.append_suffix("π", part, Charge::Read).unwrap_err();
+            assert_eq!(err, "limit.memory");
+            let failure = vm.memory_failure.unwrap();
+            assert_eq!(failure.operation, op);
+            assert_eq!(failure.requested_bytes, request as u64);
+            assert_eq!(vm.bytes_left, request - 1);
+            assert_eq!(vm.eval_depth, 0);
+        }
+        let mut vm = Vm::new(&script, &[], None);
+        vm.steps = 2;
+        vm.bytes_left = cost;
+        let err = vm.append_suffix("π", part, Charge::Read).unwrap_err();
+        assert_eq!(err, "limit.steps");
+        assert_eq!(
+            (vm.steps, vm.bytes_left, vm.eval_depth),
+            (0, cost - unit, 0)
+        );
+        vm.steps = 3;
+        vm.bytes_left = cost;
+        assert_eq!(vm.append_suffix("π", part, Charge::Read).unwrap(), part);
+        assert_eq!((vm.steps, vm.bytes_left, vm.eval_depth), (0, 0, 0));
     }
 }

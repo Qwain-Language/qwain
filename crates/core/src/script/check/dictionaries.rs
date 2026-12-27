@@ -1,0 +1,352 @@
+//! Collect evidence at writes in the lexical checker. All paths contribute,
+//! even a loop with no iterations. Never execute a value to discover its type.
+use super::{types, BTreeMap, BTreeSet, Expr, Fallback, RefCell, Result, Scope, Script};
+
+#[derive(Clone)]
+pub(super) enum Evidence {
+    Empty(usize),
+    Value(String),
+    Range,
+    WrappedRange,
+}
+
+// An empty list reveals the outer kind, but guessing its element type
+// would make the result depend on which branch the checker visited first.
+pub(super) enum Item {
+    Known(String),
+    Needs(&'static str),
+}
+
+impl Item {
+    fn kind(&self) -> &str {
+        match self {
+            Self::Known(ty) => types::components(ty).map_or(ty.as_str(), |(name, _)| name),
+            Self::Needs(kind) => kind,
+        }
+    }
+
+    fn label(&self) -> &str {
+        match self {
+            Self::Known(ty) => ty,
+            Self::Needs(kind) => kind,
+        }
+    }
+
+    fn compatible(&self, script: &Script, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Known(a), Self::Known(b)) => script.same_field_type(a, b, &mut BTreeSet::new()),
+            _ => self.kind() == other.kind(),
+        }
+    }
+}
+
+pub(super) type Writes = BTreeMap<usize, (usize, Item)>;
+
+pub(super) fn finish(writes: Writes) -> BTreeMap<usize, String> {
+    writes
+        .into_iter()
+        .filter_map(|(line, (_, item))| match item {
+            Item::Known(ty) => Some((line, format!("Dict[str, {ty}]"))),
+            Item::Needs(_) => None,
+        })
+        .collect()
+}
+
+#[derive(Clone)]
+pub(super) struct Dictionaries<'a> {
+    // Branches inherit visible names but share writes to the same declaration.
+    locals: BTreeMap<String, Evidence>,
+    writes: &'a RefCell<Writes>,
+}
+
+impl<'a> Dictionaries<'a> {
+    pub(super) fn new(writes: &'a RefCell<Writes>) -> Self {
+        Self {
+            locals: BTreeMap::new(),
+            writes,
+        }
+    }
+
+    pub(super) fn shadow(&mut self, name: &str) {
+        self.locals.remove(name);
+    }
+
+    pub(super) fn insert(&mut self, name: &str, evidence: Evidence) {
+        if name != "_" {
+            self.locals.insert(name.to_owned(), evidence);
+        }
+    }
+}
+
+impl Script {
+    pub(in crate::script) fn binding_type<'a>(
+        &'a self,
+        line: usize,
+        value: &Expr,
+        declared: Option<&'a str>,
+    ) -> Option<&'a str> {
+        if declared.is_none() && matches!(value.ungrouped(), Expr::Dict) {
+            self.inferred_dicts.get(&line).map(String::as_str)
+        } else {
+            declared
+        }
+    }
+}
+
+impl Scope<'_> {
+    // Ranges can name slices, but the language has no range annotation.
+    // Keep this fact separate from the types allowed in Dict[str, T].
+    fn is_range(&self, value: &Expr) -> bool {
+        match value.ungrouped() {
+            Expr::Range(..) => true,
+            Expr::Name(n) => matches!(self.dictionaries.locals.get(n), Some(Evidence::Range)),
+            Expr::If(_, yes, no) => self.is_range(yes) && self.is_range(no),
+            _ => false,
+        }
+    }
+
+    fn wrapped_range(&self, value: &Expr) -> bool {
+        match value.ungrouped() {
+            Expr::Name(n) => matches!(
+                self.dictionaries.locals.get(n),
+                Some(Evidence::WrappedRange)
+            ),
+            Expr::Call(base, args) if matches!(base.as_ref(), Expr::Name(n) if n == "Some" || n == "Ok") => {
+                args.first().is_some_and(|arg| self.is_range(arg.value()))
+            }
+            _ => false,
+        }
+    }
+
+    // Both xs[i] and xs.get(i) preserve the list type for slices.
+    // Only a known integer index identifies a single list element.
+    fn indexed_type(&self, base: &Expr, idx: &Expr) -> Option<String> {
+        let ty = self.evidence(base)?;
+        let (kind, parts) = types::components(&ty)?;
+        let item = match (kind, parts.as_slice()) {
+            ("List", [_]) if self.is_range(idx) => return Some(ty),
+            ("List", [item]) if self.evidence(idx)? == "int" => *item,
+            ("Dict", ["str", item]) => *item,
+            _ => return None,
+        };
+        Some(self.canonical(item).to_owned())
+    }
+
+    // An else value must match the success payload. An else return
+    // leaves only the payload, so the return expression is never evidence.
+    pub(super) fn guard_index(&self, value: &Expr, recovery: &Fallback) -> Option<Evidence> {
+        let integer = || Evidence::Value("int".to_owned());
+        if self.wrapped_range(value) {
+            return Some(Evidence::Range);
+        }
+        if let Expr::Call(base, args) = value.ungrouped() {
+            if let Expr::Field(list, method) = base.as_ref() {
+                if method == "get" {
+                    if let Some(ty) = self.indexed_type(list, args.first()?.value()) {
+                        return Some(Evidence::Value(ty));
+                    }
+                }
+            }
+        }
+        if let Some(ty) = self.evidence(value) {
+            let (kind, parts) = types::components(&ty)?;
+            return (matches!(kind, "Option" | "Result")
+                && self.canonical(parts.first()?) == "int")
+                .then(integer);
+        }
+        if matches!(value.ungrouped(), Expr::Cast(_, t) if t == "int") {
+            return Some(integer());
+        }
+        let Fallback::Value(default) = recovery else {
+            return None;
+        };
+        (self.evidence(default)? == "int").then(integer)
+    }
+
+    pub(super) fn dictionary_binding(
+        &self,
+        value: &Expr,
+        mutable: bool,
+        line: usize,
+        known: bool,
+    ) -> Option<Evidence> {
+        if mutable && matches!(value.ungrouped(), Expr::Dict) {
+            return Some(Evidence::Empty(line));
+        }
+        // An unannotated mutable local can change contents. Its initial
+        // scalar kind is stable, but a list need not keep its item type.
+        if known {
+            return None;
+        }
+        if self.is_range(value) {
+            return Some(Evidence::Range);
+        }
+        if self.wrapped_range(value) {
+            return Some(Evidence::WrappedRange);
+        }
+        let ty = self.evidence(value)?;
+        (!mutable || matches!(ty.as_str(), "int" | "str" | "bool")).then_some(Evidence::Value(ty))
+    }
+
+    // A later element can use the first element's context. For example,
+    // [] fits List[int] in [[1], []], but cannot be an int in [0, []].
+    // Check nested literals without requiring them to supply a type.
+    fn fits_item(&self, value: &Expr, expected: &str) -> bool {
+        let expected = self.canonical(expected);
+        match value.ungrouped() {
+            Expr::If(_, yes, no) => self.fits_item(yes, expected) && self.fits_item(no, expected),
+            Expr::List(xs) => {
+                let Some(("List", parts)) = types::components(expected) else {
+                    return false;
+                };
+                matches!(parts.as_slice(), [item] if xs.iter().all(|x| self.fits_item(x, item)))
+            }
+            Expr::Dict => expected.starts_with("Dict["),
+            Expr::Name(n) if n == "None" && !self.locals.contains_key(n) => {
+                expected.starts_with("Option[")
+            }
+            Expr::Call(base, args) if matches!(base.as_ref(), Expr::Name(n) if n == "Some") => {
+                let Some(("Option", parts)) = types::components(expected) else {
+                    return false;
+                };
+                matches!((parts.as_slice(), args.as_slice()), ([item], [arg]) if self.fits_item(arg.value(), item))
+            }
+            _ => self.evidence(value).is_some_and(|ty| {
+                self.script
+                    .same_field_type(expected, &ty, &mut BTreeSet::new())
+            }),
+        }
+    }
+
+    // Only use facts independent of evaluation order. A bare [], None or
+    // {} can consume context from another write but cannot supply it.
+    fn evidence(&self, value: &Expr) -> Option<String> {
+        match value.ungrouped() {
+            Expr::Name(name) => {
+                if let Some(Evidence::Value(ty)) = self.dictionaries.locals.get(name) {
+                    return Some(ty.clone());
+                }
+                if !self.locals.contains_key(name) {
+                    if let Some((owner, _)) = self.script.variants.get(name) {
+                        return Some(owner.clone());
+                    }
+                }
+            }
+            Expr::List(items) => {
+                let (first, rest) = items.split_first()?;
+                let item = self.evidence(first)?;
+                // A slice may exclude the first element. A heterogeneous
+                // literal supplies no reliable element type to its slices.
+                if !rest.iter().all(|other| self.fits_item(other, &item)) {
+                    return None;
+                }
+                let list = format!("List[{item}]");
+                self.script.validate_type(&list).ok()?;
+                return Some(list);
+            }
+            Expr::Call(base, args) if matches!(base.as_ref(), Expr::Name(n) if n == "Some") => {
+                let inner = self.evidence(args.first()?.value())?;
+                let option = format!("Option[{inner}]");
+                self.script.validate_type(&option).ok()?;
+                return Some(option);
+            }
+            Expr::Call(base, _) if matches!(base.as_ref(), Expr::Name(n) if self.script.variants.contains_key(n)) =>
+            {
+                return self.evidence(base);
+            }
+            Expr::If(_, yes, no) => {
+                let a = self.evidence(yes)?;
+                let b = self.evidence(no)?;
+                return (a == b).then_some(a);
+            }
+            Expr::Binary(a, op, b) if !matches!(op.as_str(), "and" | "or") => {
+                let left = self.evidence(a)?;
+                return (self.evidence(b)? == left).then_some(left);
+            }
+            Expr::Index(base, idx) => return self.indexed_type(base, idx),
+            Expr::Cast(_, t) if t == "str" => return Some(t.clone()),
+            _ => {}
+        }
+        let ty = self.hint(value)?;
+        // A generic result may depend on the arguments. Never treat T
+        // as a concrete type or substitute a guessed element type.
+        if ty
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|n| n == "T")
+        {
+            return None;
+        }
+        Some(ty.to_owned())
+    }
+
+    pub(super) fn loop_evidence(&self, inner: &mut Self, names: &[String], sources: &[Expr]) {
+        let mut types = Vec::new();
+        for src in sources {
+            if self.is_range(src) {
+                types.push("int".to_owned());
+                continue;
+            }
+            let Some(ty) = self.evidence(src) else { return };
+            let Some((kind, parts)) = types::components(&ty) else {
+                return;
+            };
+            match (kind, parts.as_slice()) {
+                ("List", [item]) => types.push(self.canonical(item).to_owned()),
+                ("Dict", ["str", item]) => {
+                    types.push("str".to_owned());
+                    types.push(self.canonical(item).to_owned());
+                }
+                _ => return,
+            }
+        }
+        if types.len() == names.len() {
+            for (name, ty) in names.iter().zip(types) {
+                inner.dictionaries.insert(name, Evidence::Value(ty));
+            }
+        }
+    }
+
+    pub(super) fn dictionary_write(&self, place: &Expr, value: &Expr, line: usize) -> Result<()> {
+        let Expr::Index(base, key) = place else {
+            return Ok(());
+        };
+        let Expr::Name(name) = base.as_ref() else {
+            return Ok(());
+        };
+        let Some(&Evidence::Empty(site)) = self.dictionaries.locals.get(name) else {
+            return Ok(());
+        };
+        if let Some(ty) = self.evidence(key) {
+            if ty != "str" {
+                return Err(format!("type.dict_key {name} expected str got {ty}"));
+            }
+        }
+        let item = match value.ungrouped() {
+            Expr::List(xs) if xs.is_empty() => Item::Needs("List"),
+            Expr::Dict => Item::Needs("Dict"),
+            Expr::Name(n) if n == "None" && !self.locals.contains_key(n) => Item::Needs("Option"),
+            _ => match self.evidence(value) {
+                Some(ty) => Item::Known(ty),
+                None => return Ok(()),
+            },
+        };
+        let mut writes = self.dictionaries.writes.borrow_mut();
+        if let Some((prior, expected)) = writes.get(&site) {
+            if !expected.compatible(self.script, &item) {
+                return Err(format!(
+                    "type.dict_conflict {name} got {} (line {prior} wrote {})",
+                    item.label(),
+                    expected.label()
+                ));
+            }
+            if matches!(expected, Item::Known(_)) {
+                return Ok(());
+            }
+        }
+        if let Item::Known(ty) = &item {
+            self.script.validate_type(&format!("Dict[str, {ty}]"))?;
+        }
+        writes.insert(site, (line, item));
+        Ok(())
+    }
+}

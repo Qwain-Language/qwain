@@ -48,21 +48,29 @@ impl Lower<'_> {
     pub(super) fn template(&mut self, text: &str) -> Result<Node> {
         let mut parts = vec![];
         eval::template(text, 0, |part| {
-            match part {
-                Fragment::Text(s) => parts.push(TypedExpr {
+            let value = match part {
+                Fragment::Text(s) => TypedExpr {
                     ty: Type::Str,
                     kind: Node::Constant(Value::Str(s.into())),
                     line: None,
-                }),
+                },
+                Fragment::Local(name) => {
+                    let slot = self.resolve(name)?;
+                    TypedExpr {
+                        ty: self.slots[slot].ty.clone(),
+                        kind: Node::Load(slot),
+                        line: None,
+                    }
+                }
                 Fragment::Field(root, path) => {
                     self.resolve(&root)?;
-                    let value = self.expr(&path)?;
-                    if !matches!(value.ty, Type::Str | Type::Bool | Type::Int) {
-                        return Err("type.expected_scalar".into());
-                    }
-                    parts.push(value)
+                    self.expr(&path)?
                 }
+            };
+            if !matches!(value.ty, Type::Str | Type::Bool | Type::Int) {
+                return Err("type.expected_scalar".into());
             }
+            parts.push(value);
             Ok(())
         })?;
         Ok(Node::Text(parts))

@@ -34,6 +34,7 @@ impl<'a> Vm<'a> {
         }
     }
 
+    #[inline]
     pub(super) fn tick(&mut self) -> Result<()> {
         self.steps = self.steps.checked_sub(1).ok_or("limit.steps")?;
         Ok(())
@@ -136,6 +137,15 @@ impl<'a> Vm<'a> {
         env: &mut Env,
         function: Option<&str>,
     ) -> Result<Fields> {
+        // A complete positional call already has the required order. Keep
+        // the general binder for constructors, named arguments and defaults.
+        if function.is_some() && args.len() == params.len() && args.iter().all(|(k, _)| k.is_none())
+        {
+            for (p, (_, v)) in params.iter().zip(args) {
+                self.bind_input(env, p, v)?;
+            }
+            return Ok(vec![]);
+        }
         let mut slots = vec![None; params.len()];
         for (i, (key, val)) in args.into_iter().enumerate() {
             let index = match key {
@@ -169,20 +179,26 @@ impl<'a> Vm<'a> {
                     default
                 }
             };
-            self.program.ensure(&p.ty, &v)?;
             if function.is_some() {
-                if self.depth == 1 && self.graph().is_some() {
-                    // A later default can read this parameter while binding.
-                    self.trace_input(&p.name, &v, env);
-                }
-                self.usage.list_bindings += u64::from(matches!(v, Value::List(_)));
-                env.vars.insert(p.name.clone(), v);
+                self.bind_input(env, p, v)?;
             } else {
+                self.program.ensure(&p.ty, &v)?;
                 env.vars.insert(p.name.clone(), v.clone());
                 fields.push((p.name.clone(), v));
             }
         }
         Ok(fields)
+    }
+
+    fn bind_input(&mut self, env: &mut Env, p: &Param, v: Value) -> Result<()> {
+        self.program.ensure(&p.ty, &v)?;
+        if self.depth == 1 && self.graph().is_some() {
+            // A later default can read this parameter while binding.
+            self.trace_input(&p.name, &v, env);
+        }
+        self.usage.list_bindings += u64::from(matches!(v, Value::List(_)));
+        env.vars.insert(p.name.clone(), v);
+        Ok(())
     }
 
     fn record_use(&mut self, name: &str, parameter: Option<usize>) {
@@ -315,7 +331,9 @@ impl<'a> Vm<'a> {
         };
         let returned_line = self.line;
         self.program.ensure(&f.result, &value)?;
-        env.vars.insert("result".into(), value.clone());
+        if !f.contracts.is_empty() {
+            env.vars.insert("result".into(), value.clone());
+        }
         if let Some(obj) = receiver {
             if !changes.is_empty()
                 && (!name.ends_with('!') || matches!(&value,Value::Variant(tag,_) if tag=="Err"))

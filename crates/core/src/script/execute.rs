@@ -404,7 +404,17 @@ impl Vm<'_> {
                     return Err("limit.collection".into());
                 }
             }
-            (Value::Record(_, fields), Value::Str(k)) => {
+            (Value::Record(owner, fields), Value::Str(k)) => {
+                // Inferred locals have no binding annotation to recheck on
+                // store. The record's own field type still applies, including
+                // aliases and integer ranges erased by typed lowering.
+                let field = self
+                    .program
+                    .records
+                    .get(owner)
+                    .and_then(|params| params.iter().find(|p| p.name == k))
+                    .ok_or("name.unknown_field")?;
+                self.program.ensure(&field.ty, &value)?;
                 let (_, v) = fields
                     .iter_mut()
                     .find(|(key, _)| *key == k)
@@ -415,6 +425,129 @@ impl Vm<'_> {
             _ => return Err("type.assignment".into()),
         }
         Ok(())
+    }
+
+    fn append_assignment(&mut self, env: &mut Env, name: &str, rhs: &Expr) -> Result<bool> {
+        let Expr::Binary(left, op, right) = rhs.ungrouped() else {
+            return Ok(false);
+        };
+        let right = right.ungrouped();
+        if op != "+"
+            || !matches!(right, Expr::Name(_) | Expr::Str(_))
+            || !matches!(left.ungrouped(), Expr::Name(n) if n == name)
+        {
+            return Ok(false);
+        }
+        let Some(Value::Str(prefix)) = env.vars.get(name) else {
+            return Ok(false);
+        };
+        if !env.mutable.contains(name)
+            || !matches!(env.types.get(name).map(String::as_str), None | Some("str"))
+        {
+            return Ok(false);
+        }
+        let (suffix, operation) = match right {
+            Expr::Str(s) if !s.contains(['{', '}']) => (s, Charge::Value),
+            Expr::Name(n) => {
+                let Some(Value::Str(s)) = env.vars.get(n) else {
+                    return Ok(false);
+                };
+                (s, Charge::Read)
+            }
+            _ => return Ok(false),
+        };
+        let part = self.append_suffix(prefix, suffix, operation)?;
+        self.trace_local(env, name);
+        if let Expr::Name(n) = right {
+            self.trace_local(env, n);
+        }
+        let Some(Value::Str(text)) = env.vars.get_mut(name) else {
+            unreachable!()
+        };
+        text.push_str(&part);
+        if self.trace.is_some() {
+            self.observe_root(|| WhyAction::Assign(name.into()), rhs, &env.vars[name]);
+            self.remember(env, name);
+        }
+        Ok(true)
+    }
+
+    fn count_body(&mut self, env: &mut Env, name: &str, body: &Block, count: usize) -> Option<()> {
+        let [stmt] = body.as_slice() else { return None };
+        let Stmt::Assign(Expr::Name(dst), rhs) = &stmt.kind else {
+            return None;
+        };
+        let Expr::Binary(left, op, right) = rhs.ungrouped() else {
+            return None;
+        };
+        if op != "+"
+            || dst == name
+            || !env.mutable.contains(dst)
+            || !matches!(left.ungrouped(), Expr::Name(n) if n == dst)
+            || !matches!(right.ungrouped(), Expr::Int(1))
+        {
+            return None;
+        }
+        self.count_each(
+            stmt.line,
+            env.vars.get_mut(dst)?,
+            env.types.get(dst).map(String::as_str),
+            count,
+        )
+    }
+
+    fn sum_loop(
+        &mut self,
+        env: &mut Env,
+        names: &[String],
+        inputs: &[Value],
+        body: &Block,
+        count: usize,
+    ) -> Option<()> {
+        use super::reduce::Sum;
+        use Expr::{Binary, Index, Name};
+        let [stmt] = body.as_slice() else { return None };
+        let Stmt::Assign(Name(dst), Binary(left, op, term)) = &stmt.kind else {
+            return None;
+        };
+        if op != "+"
+            || !matches!(&**left, Name(n) if n == dst)
+            || names.contains(dst)
+            || !env.mutable.contains(dst)
+            || names.iter().any(|n| n == "_")
+        {
+            return None;
+        }
+        let sum = match (names, &**term) {
+            ([x], Name(n)) if n == x => Sum::Items,
+            ([x], Index(base, key)) => {
+                let (Name(row), Name(i)) = (&**base, &**key) else {
+                    return None;
+                };
+                if i != x || row == x {
+                    return None;
+                }
+                Sum::Indexed(env.vars.get(row)?)
+            }
+            ([x, y], Binary(a, mul, b))
+                if mul == "*"
+                    && x != y
+                    && matches!((&**a, &**b), (Name(l), Name(r)) if l == x && r == y) =>
+            {
+                Sum::Product
+            }
+            _ => return None,
+        };
+        let result = sum.run(
+            self,
+            stmt.line,
+            env.vars.get(dst)?,
+            env.types.get(dst).map(String::as_str),
+            inputs,
+            count,
+        )?;
+        *env.vars.get_mut(dst).expect("live accumulator") = result;
+        Some(())
     }
 
     pub(super) fn block(&mut self, block: &Block, env: &mut Env) -> Result<Flow> {
@@ -429,7 +562,7 @@ impl Vm<'_> {
                 g.begin(false);
             }
             let last = index + 1 == block.len();
-            let flow = self.statement(&statement.kind, env, needs_value && last)?;
+            let flow = self.statement(statement, env, needs_value && last)?;
             if let Some(g) = self.graph() {
                 let result = last
                     && matches!(&flow, Flow::Next(Some(v)) if needs_value || *v != Value::Unit);
@@ -470,8 +603,8 @@ impl Vm<'_> {
         }
     }
 
-    fn statement(&mut self, stmt: &Stmt, env: &mut Env, needs_value: bool) -> Result<Flow> {
-        match stmt {
+    fn statement(&mut self, stmt: &Statement, env: &mut Env, needs_value: bool) -> Result<Flow> {
+        match &stmt.kind {
             Stmt::Expr(e) => {
                 let value = self.eval(e, env)?;
                 if self.graph().is_some() && (needs_value || value != Value::Unit) {
@@ -506,6 +639,11 @@ impl Vm<'_> {
                 return Ok(Flow::Return(value, self.eval_fields(changes, env)?));
             }
             Stmt::Assign(lhs, rhs) => {
+                if let Expr::Name(name) = lhs {
+                    if self.append_assignment(env, name, rhs)? {
+                        return Ok(Flow::Next(None));
+                    }
+                }
                 let value = self.eval(rhs, env)?;
                 if let Expr::Name(k) = lhs {
                     self.observe_root(|| WhyAction::Assign(k.clone()), rhs, &value);
@@ -520,6 +658,7 @@ impl Vm<'_> {
                 value,
                 fallback,
             } => {
+                let ty = self.program.binding_type(self.line, value, ty.as_deref());
                 let mut raw = match (value, fallback) {
                     (Expr::Each(name, source), Some(_)) => {
                         self.expression_step()?;
@@ -587,7 +726,7 @@ impl Vm<'_> {
                                 }
                                 self.observe(|| WhyAction::Bind(k.clone()), &v, None);
                             }
-                            env.define(k, v, *mutable, ty.as_deref())?;
+                            env.define(k, v, *mutable, ty)?;
                             self.remember(env, k);
                         }
                         Pattern::Wild => (),
@@ -630,7 +769,10 @@ impl Vm<'_> {
             }
             Stmt::Fields(_) => return Err("syntax.fields".into()),
             Stmt::If(test, yes, no) => {
-                let flag = truth(&self.eval(test, env)?)?;
+                let flag = match fold::condition(self, stmt, |k| env.vars.get(k)) {
+                    Some(flag) => flag,
+                    None => truth(&self.eval(test, env)?)?,
+                };
                 self.observe_root(|| WhyAction::Branch, test, &Value::Bool(flag));
                 let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
                 let control = self.graph().map(|g| {
@@ -704,17 +846,69 @@ impl Vm<'_> {
                 let header = self.line;
                 let mut out = Vec::new();
                 let inputs = self.loop_inputs(sources, env)?;
-                let rows = self.zip_rows(&inputs)?;
+                let mut rows = self.zip_rows(&inputs)?;
+                if !needs_value
+                    && self
+                        .sum_loop(env, names, &inputs, body, rows.len())
+                        .is_some()
+                {
+                    return Ok(Flow::Next(None));
+                }
+                if !needs_value {
+                    if let Some((dst, change)) = fold::run(
+                        self,
+                        names,
+                        &inputs,
+                        body,
+                        rows.len(),
+                        |k| env.vars.get(k),
+                        |k, ty| {
+                            if !env.mutable.contains(k) || env.types.get(k).is_some_and(|t| t != ty)
+                            {
+                                return None;
+                            }
+                            env.vars.get(k)
+                        },
+                    ) {
+                        change.apply(env.vars.get_mut(dst).expect("live accumulator"));
+                        return Ok(Flow::Next(None));
+                    }
+                }
                 let origin = self.graph().map(|g| g.current());
                 let control = self.graph().map(|g| g.push_control());
-                for row in rows {
-                    let flow = env.with_row(names, row, origin.as_ref(), |scope| {
-                        self.run_block(body, scope, needs_value)
+                // Branches own their nested scopes. If the body introduces
+                // no other locals, keep the loop bindings until the last
+                // row and restore outer names once. A trace still opens
+                // a fresh scope per row to track each binding's origin.
+                let reuse = rows.len() > 1
+                    && origin.is_none()
+                    && body
+                        .iter()
+                        .all(|s| matches!(s.kind, Stmt::Assign(..) | Stmt::Expr(_) | Stmt::If(..)));
+                while let Some(row) = rows.next() {
+                    let flow = env.with_row(names, row, origin.as_ref(), |scope| loop {
+                        match self.run_block(body, scope, needs_value)? {
+                            Flow::Next(Some(v)) => out.push(v),
+                            Flow::Next(None) | Flow::Continue => (),
+                            exit => return Ok(exit),
+                        }
+                        if !reuse {
+                            return Ok(Flow::Next(None));
+                        }
+                        let Some(next) = rows.next() else {
+                            return Ok(Flow::Next(None));
+                        };
+                        // zip_rows fixes the width. with_row checked arity
+                        // and duplicate names on the first row.
+                        for (key, value) in names.iter().zip(next) {
+                            if key != "_" {
+                                *scope.vars.get_mut(key).expect("bound loop variable") = value;
+                            }
+                        }
                     })?;
                     match flow {
                         Flow::Break(None) => break,
-                        Flow::Continue | Flow::Next(None) => (),
-                        Flow::Next(Some(v)) => out.push(v),
+                        Flow::Next(_) => (),
                         _ => return Ok(flow),
                     }
                 }
@@ -731,6 +925,9 @@ impl Vm<'_> {
             }
             Stmt::Each(body) => {
                 let (name, items) = env.aggregate.take().ok_or("agg.outside")?;
+                if self.count_body(env, &name, body, items.len()).is_some() {
+                    return Ok(Flow::Next(None));
+                }
                 let source = env.origins.get(&name).cloned().unwrap_or_default();
                 let control = self.graph().map(|g| g.add_control(source.sources.clone()));
                 for v in items {

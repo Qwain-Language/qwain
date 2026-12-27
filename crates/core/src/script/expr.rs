@@ -76,6 +76,14 @@ fn string(token: &str, line: usize) -> Result<Expr> {
     Ok(Expr::Str(value))
 }
 
+// An interpolation can contain a complete expression. Skip tokenization
+// only for one ordinary identifier, using the same rules as Parser::name.
+pub(super) fn plain_name(text: &str) -> bool {
+    text.len() <= 128
+        && identifier(text)
+        && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn identifier(token: &str) -> bool {
     token.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && !matches!(

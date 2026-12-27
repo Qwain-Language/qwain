@@ -44,7 +44,7 @@ Qwain keeps `>=` and adds **`50 => 0`** to the examples in `review/candidate.qw`
 
 ## Try it
 
-[Download the preview.9 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.9) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
+[Download the CLI or editor kit](https://github.com/Qwain-Language/qwain/releases) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
 
 To install the CLI and VS Code extension together, run one command from the unpacked **editor kit**.
 

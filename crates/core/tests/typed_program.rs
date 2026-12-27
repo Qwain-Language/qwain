@@ -3,6 +3,57 @@ use qwain_core::script::{Script, Value::*};
 const CUP: &str = include_str!("../../../examples/quasimodo/tournament.qwain");
 
 #[test]
+fn shared_worker_isolates_budgets_defaults_and_errors() {
+    use qwain_core::script::Value;
+    let script =
+        Script::parse("fn at(xs: List[int], i: int = 0) -> int:\n    return xs[i]").unwrap();
+    let plan = script.typed("at").unwrap();
+    let parent = std::thread::current().id();
+    let check = |call: &dyn Fn(Vec<Value>) -> Result<Value, String>| {
+        assert_ne!(std::thread::current().id(), parent);
+        assert!(call(vec![]).unwrap_err().ends_with("call.arity"));
+        assert!(call(vec![List([Int(7)].into()), Int(2)])
+            .unwrap_err()
+            .ends_with("bounds.index"));
+        assert_eq!(call(vec![List([Int(1), Int(9)].into()), Int(1)])?, Int(9));
+        // The host charge alone exceeds a single run's budget in aggregate.
+        let input = List(vec![Int(17); 4096].into());
+        for _ in 0..400 {
+            assert_eq!(call(vec![input.clone()])?, Int(17));
+        }
+        call(vec![List([Int(23)].into())])
+    };
+    assert_eq!(script.with_caller("at", check).unwrap(), Int(23));
+    assert_eq!(plan.with_caller(check).unwrap(), Int(23));
+    assert_eq!(
+        script
+            .call_typed("at", vec![List([Int(23)].into())])
+            .unwrap(),
+        Int(23)
+    );
+}
+
+#[test]
+fn shared_worker_has_no_implicit_file_access() {
+    let script = Script::parse(
+        r#"fn main() -> Result[Unit, IoError] uses [files.read]:
+    let lines = runtime.files.read_lines("private.txt") else return
+    return Ok(())"#,
+    )
+    .unwrap();
+    let expected = script.call("main", vec![]).unwrap_err();
+    let plan = script.typed_entry().unwrap();
+    assert_eq!(
+        script.with_caller("main", |call| call(vec![])).unwrap_err(),
+        expected
+    );
+    assert_eq!(
+        plan.with_caller(|call| call(vec![])).unwrap_err(),
+        plan.call(vec![]).unwrap_err()
+    );
+}
+
+#[test]
 fn tournament_draw_combines_generic_aggregation_defaults_and_recursion() {
     let source = Script::parse(include_str!("../../../examples/bracket.qw")).unwrap();
     assert_eq!(source.run(&[], |_| panic!()).unwrap(), "3");

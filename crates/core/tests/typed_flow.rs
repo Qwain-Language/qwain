@@ -13,6 +13,279 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn dictionaries_collect_evidence_from_both_paths_before_execution() {
+    let src = r#"fn price(flag: bool, n: int) -> int:
+    var prices = {}
+    let before = prices
+    if flag:
+        prices["coffee"] = n + 1
+    else:
+        prices["coffee"] = 150
+    let saved = prices
+    prices["coffee"] = 90
+    if "coffee" in before:
+        return -1
+    return saved["coffee"] + prices["coffee"]"#;
+    for (flag, expected) in [(true, 98), (false, 240)] {
+        same(src, "price", vec![Bool(flag), Int(7)], Int(expected));
+    }
+    let program = Script::parse(src).unwrap();
+    let plan = program.typed("price").unwrap();
+    let slot = plan.slots().iter().find(|s| s.name == "prices").unwrap();
+    assert_eq!(slot.ty.to_string(), "Dict[str, int]");
+    assert!(plan.to_string().contains("Dict[str, int]"));
+    let err = Script::parse(&src.replace("= 150", "= true")).unwrap_err();
+    assert_eq!(
+        err,
+        "7 type.dict_conflict prices got bool (line 5 wrote int)"
+    );
+    let err = Script::parse(&src.replace("= n + 1", "= true")).unwrap_err();
+    assert_eq!(
+        err,
+        "7 type.dict_conflict prices got int (line 5 wrote bool)"
+    );
+}
+
+#[test]
+fn dictionary_writes_distinguish_slices_from_elements_by_index_type() {
+    let src = r#"fn pick() -> int:
+    let xs = [2, 3, 4]
+    let span = 0..2
+    var groups = {}
+    groups["b"] = xs
+    groups["a"] = xs[span]
+    return groups["a"][1]"#;
+    for index in ["span", "(span)", "0..2", "0..=1"] {
+        let case = src.replace("xs[span]", &format!("xs[{index}]"));
+        same(&case, "pick", vec![], Int(3));
+        let only_slice = case.replace("    groups[\"b\"] = xs\n", "");
+        same(&only_slice, "pick", vec![], Int(3));
+    }
+    let conflict = src.replace("= xs[span]", "= xs[1]");
+    assert_eq!(
+        Script::parse(&conflict).unwrap_err(),
+        "6 type.dict_conflict groups got int (line 5 wrote List[int])"
+    );
+}
+
+#[test]
+fn range_aliases_follow_scope_and_loop_bindings_in_dictionary_writes() {
+    let src = r#"fn pick(flag: bool) -> int:
+    let xs = [2, 3, 4]
+    let span = if flag: 0..2 else: 1..3
+    let window = span
+    var groups = {}
+    var last = {}
+    for span in window:
+        last["x"] = xs[span]
+    groups["a"] = xs[span]
+    groups["b"] = xs[window]
+    return groups["a"][0] + groups["b"][1] + last["x"]"#;
+    same(src, "pick", vec![Bool(true)], Int(8));
+    same(src, "pick", vec![Bool(false)], Int(11));
+}
+
+#[test]
+fn guarded_integer_indices_and_ranges_keep_their_shape() {
+    let src = r#"fn pick() -> int:
+    let xs = [2, 3, 4]
+    let i = xs.get(0) else 0
+    var values = {}
+    values["a"] = xs[i]
+    return values["a"]"#;
+    for (guard, expected) in [
+        ("xs.get(0) else 0", 4),
+        ("xs.get(4) else 0", 2),
+        ("xs.get(0) else return 0", 4),
+        ("Some(1) else 0", 3),
+        (r#""1" -> int else 0"#, 3),
+    ] {
+        let case = src.replace("xs.get(0) else 0", guard);
+        same(&case, "pick", vec![], Int(expected));
+    }
+    let slice = src
+        .replace("xs.get(0) else 0", "Some(0..2) else return 0")
+        .replace("return values[\"a\"]", "return values[\"a\"][1]");
+    same(&slice, "pick", vec![], Int(3));
+}
+
+#[test]
+fn get_and_subscript_agree_on_slice_types_in_dictionary_writes() {
+    let src = r#"fn pick() -> int:
+    let xs = [2, 3, 4]
+    let span = 0..2
+    let part = xs.get(span) else return 0
+    var groups = {}
+    groups["b"] = xs
+    groups["a"] = part
+    return groups["a"][1]"#;
+    for index in ["span", "0..2"] {
+        let case = src.replace("get(span)", &format!("get({index})"));
+        same(&case, "pick", vec![], Int(3));
+    }
+    let nested = r#"fn pick() -> int:
+    var groups = {}
+    groups["a"] = [[1], []]
+    return groups["a"][0][0]"#;
+    same(nested, "pick", vec![], Int(1));
+    let wrapped = src.replace(
+        "let part = xs.get(span) else return 0",
+        "let saved = Some(span)\n    let i = saved else 0\n    let part = xs[i]",
+    );
+    let script = Script::parse(&wrapped).unwrap();
+    assert_eq!(script.call("pick", vec![]).unwrap(), Int(3));
+    // The fallback is an integer, so it cannot replace a range in typed code.
+    assert!(script.typed("pick").is_err());
+}
+
+#[test]
+fn sliced_literals_distinguish_empty_items_from_missing_type_information() {
+    let src = r#"fn pick() -> int:
+    let xs = [0, []]
+    var d = {}
+    d["b"] = [[1]]
+    d["a"] = xs[1..2]
+    return d["b"][0][0]"#;
+    for (item, seed) in [("[]", "[[1]]"), ("[[]]", "[[[1]]]"), ("None", "[Some(1)]")] {
+        let case = src
+            .replace("0, []", &format!("0, {item}"))
+            .replace("[[1]]", seed)
+            .replace("return d[\"b\"][0][0]", "return 1");
+        let script = Script::parse(&case).unwrap();
+        assert_eq!(script.call("pick", vec![]).unwrap(), Int(1));
+        assert!(script.typed("pick").is_err());
+    }
+    let script = Script::parse(src).unwrap();
+    assert_eq!(script.call("pick", vec![]).unwrap(), Int(1));
+    let nested = r#"fn pick() -> int:
+    var d = {}
+    d["a"] = [[[1]], [[]], []]
+    return d["a"][0][0][0]"#;
+    same(nested, "pick", vec![], Int(1));
+}
+
+#[test]
+fn conditional_list_items_pass_context_to_both_branches() {
+    let src = r#"fn pick(flag: bool) -> int:
+    var d = {}
+    d["a"] = [[1], if flag: [] else: [2]]
+    d["b"] = [["x"]]
+    return d["a"][0][0]"#;
+    for expr in ["if flag: [] else: [2]", "if flag: [2] else: []"] {
+        let case = src.replace("if flag: [] else: [2]", expr);
+        assert_eq!(
+            Script::parse(&case).unwrap_err(),
+            "4 type.dict_conflict d got List[List[str]] (line 3 wrote List[List[int]])"
+        );
+        let valid = case.replace("    d[\"b\"] = [[\"x\"]]\n", "");
+        for flag in [true, false] {
+            same(&valid, "pick", vec![Bool(flag)], Int(1));
+        }
+    }
+}
+
+#[test]
+fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
+    let src = r#"fn pick() -> str:
+    let xs = [0, "a", "b"]
+    var groups = {}
+    groups["b"] = ["a"]
+    groups["a"] = xs[1..3]
+    return groups["a"][1]"#;
+    let script = Script::parse(src).unwrap();
+    assert_eq!(script.call("pick", vec![]).unwrap(), Str("b".into()));
+    assert!(script.typed("pick").is_err());
+}
+
+#[test]
+fn writes_to_shadowing_names_never_supply_an_outer_type() {
+    let src = r#"fn price(n: int) -> int:
+    var d = {}
+    if n > 0:
+        var d = {}
+        d["a"] = true
+        if not d["a"]:
+            return -1
+    d["a"] = n
+    return d["a"]"#;
+    same(src, "price", vec![Int(12)], Int(12));
+    let unused = src.replace("    d[\"a\"] = n\n    return d[\"a\"]", "    return n");
+    let program = Script::parse(&unused).unwrap();
+    assert_eq!(program.call("price", vec![Int(12)]).unwrap(), Int(12));
+    assert_eq!(
+        program.typed("price").unwrap_err(),
+        "2 typed.dict_annotation"
+    );
+}
+
+#[test]
+fn infer_dict_values_from_loops_records_and_empty_list_context() {
+    let src = r#"type Product:
+    price: int
+
+fn price(xs: List[int]) -> int:
+    var numbers = {}
+    var items = {}
+    var offers = {}
+    offers["empty"] = []
+    for i, x in 0.., xs:
+        numbers["last"] = x + i
+        items["last"] = Product(x)
+        offers["last"] = [x -> str]
+    if offers["last"][0] != "7":
+        return -1
+    let last = items["last"]
+    return last.price + numbers["last"]"#;
+    same(
+        src,
+        "price",
+        vec![List(vec![Int(4), Int(7)].into())],
+        Int(15),
+    );
+}
+
+#[test]
+fn context_dependent_writes_do_not_choose_a_default_element_type() {
+    let src = r#"fn lookup(n: int) -> int:
+    var d = {}
+    d["empty"] = None
+    d["full"] = Some(n)
+    let v = d["full"] else 0
+    return v"#;
+    same(src, "lookup", vec![Int(12)], Int(12));
+    let reversed = src
+        .replace("None", "Some(n)")
+        .replace("full\"] = Some(n)", "full\"] = None");
+    same(&reversed, "lookup", vec![Int(12)], Int(0));
+    for (empty, kind) in [("None", "Option"), ("[]", "List"), ("{}", "Dict")] {
+        let invalid = src.replace("None", empty).replace("Some(n)", "n");
+        assert_eq!(
+            Script::parse(&invalid).unwrap_err(),
+            format!("4 type.dict_conflict d got int (line 3 wrote {kind})")
+        );
+    }
+}
+
+#[test]
+fn dictionary_diagnostics_preserve_key_types_and_explicit_constraints() {
+    let src = r#"type Score = int in 0..=9
+fn score(n: int) -> int:
+    var d = {}
+    d["a"] = n
+    return d["a"]"#;
+    assert_eq!(
+        Script::parse(&src.replace("d[\"a\"] =", "d[0] =")).unwrap_err(),
+        "4 type.dict_key d expected str got int"
+    );
+    let annotated = src.replace("var d =", "var d: Dict[str, Score] =");
+    same(&annotated, "score", vec![Int(9)], Int(9));
+    let p = Script::parse(&annotated).unwrap();
+    let err = p.call("score", vec![Int(10)]).unwrap_err();
+    assert_eq!(err, "4 type.expected Dict[str, Score]");
+    assert_eq!(p.call_typed("score", vec![Int(10)]).unwrap_err(), err);
+}
+
+#[test]
 fn field_defaults_see_earlier_fields_in_a_fresh_scope() {
     let src = "type Seed:
 \tn: int

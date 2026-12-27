@@ -325,7 +325,12 @@ impl Collector<'_> {
                     }
                 }
                 (Stmt::BindBlock(name, ..), _) => variables.push(name.clone()),
-                (Stmt::Assign(_, root), Action::Store(_, value) | Action::Write(_, _, value)) => {
+                (
+                    Stmt::Assign(_, root),
+                    Action::Store(_, value)
+                    | Action::Write(_, _, value)
+                    | Action::WriteField(_, _, value),
+                ) => {
                     if let Some((_, rhs)) = block::assignment(text) {
                         self.root(i, rhs, root, value, address, &variables)?;
                     }

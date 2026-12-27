@@ -8,7 +8,7 @@ The demo and your program run offline. All you need is the Qwain executable.
 
 If you already have `qwain` on your path, skip to [the shipping example](#who-pays-for-shipping).
 
-The [preview.9 downloads](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.9) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
+The [Qwain downloads](https://github.com/Qwain-Language/qwain/releases) include a standalone CLI and an editor kit for each platform. The kit includes the same CLI plus the VS Code extension and a language server. Unpack one ZIP on Windows or one tarball on Linux into an empty directory.
 
 **Upgrading from preview.7?** Rerun any typed code that built a dictionary in a parameter's default expression. In preview.7 the loop variable could take a parameter's place. A call could read the wrong argument and still exit successfully. Preview.8 reserves each parameter's place before compiling its default.
 
@@ -47,7 +47,7 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.9.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.10.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -65,7 +65,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
-If you're moving a program from preview.8 to preview.9, [check your loops, aggregates and constructor names](#moving-a-program-from-preview8).
+If you're upgrading, see [what changed in preview.10](#moving-a-program-from-preview9) or [check your loops, aggregates and constructor names](#moving-a-program-from-preview8) for older programs.
 
 ## Who pays for shipping?
 
@@ -191,6 +191,8 @@ Each completed file survives a later error. Killing the process during a write c
 Across all folds, one run can attempt 128 opens and read up to 65,536 lines or 64 MiB, whichever comes first. Each line can hold 64 KiB of UTF-8 text. Line endings count towards the total. Qwain budgets up to 4 MiB for the carried value, including its nested values.
 
 Each row gets up to two million steps and 64 MiB of cumulative value charges. All rows together share a budget of one billion steps and 64 GiB of charges. These counters add up the sizes of values as Qwain evaluates them. Peak memory use can be much lower. Writes share a limit of 128 attempts and 4 MiB in total, with at most 1 MiB per string.
+
+A direct `text = text + part` can reuse the existing string buffer. See [what an append costs](benchmarks.md#what-does-an-append-cost) for the exact rule and a runnable example.
 
 ## Inspect a list update
 
@@ -332,6 +334,14 @@ At the repository root, run `qwain run examples/bracket.qw --typed`. Expect `3`.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
 
+## Moving a program from preview.9
+
+Check assignments to record fields with a restricted range. Both interpreters now enforce the field's declared bounds even when you let Qwain infer the type of the record variable. A write outside the range fails on the assignment.
+
+An empty local dictionary can take its value type from later writes. If different branches assign incompatible values, checking can fail before the function runs. The diagnostic points to both writes.
+
+If you track `--budget` totals, expect smaller charges for [direct string appends](benchmarks.md#what-does-an-append-cost). Repeated calls and optimized loops still check the same limits. To see the individual operations in a loop, use [Why](why.md).
+
 ## Moving a program from preview.8
 
 These changes apply to a build from this checkout.
@@ -361,7 +371,22 @@ The caller's item type decides what the direct `each … else` handles, even for
 
 **Which declaration owns a name?** A record, variant and function or aggregate can no longer compete for the same constructor name. This check also covers built-in tags such as `Ok` and declarations the program never calls. Rename one of the declarations. In a module that defines or imports an aggregate with `[T]`, use a different name for a concrete type or alias called `T`.
 
-**Why does typed mode ask for an annotation?** An empty dictionary gives the checker no evidence for its value type. Declare it explicitly, for example `var prices: Dict[str, int] = {}`. At an aggregate call, check that each element satisfies the declared item type, including any integer range.
+**How does Qwain type an empty dictionary?** For a local `var`, Qwain checks writes in the whole scope before running the function. Save this as `prices.qw` and run `qwain test prices.qw --typed`.
+
+```qwain
+fn price(drink: str) -> int:
+	examples:
+		"coffee" => 150
+		"tea" => 90
+	var prices = {}
+	prices["coffee"] = 150
+	prices["tea"] = 90
+	return prices[drink]
+```
+
+Both writes tell Qwain that `prices` holds integers under string keys. Change `90` on line 7 to `"90"`. Both modes report `type.dict_conflict` on line 7 and point back to the integer on line 6. Writes in separate branches must agree, even when the examples take only one branch. A nested declaration with the same name starts a separate dictionary.
+
+Use `var prices: Dict[str, int] = {}` when no write establishes the value type. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
 
 Rust tools that inspect the typed plan should read the rest position from `Action::Unpack`. Statement loops use `Action::While`. A value loop now appears as `Node::While` inside its initializer, with the binding in `Action::Store`. `Loop::otherwise` holds the matching kind of fallback and the old `destination` field is gone. `Node::Statements` represents a branch that ends without a value or transfers control.
 

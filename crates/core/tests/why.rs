@@ -3,6 +3,109 @@ use qwain_core::script::{Script, Value, WhyAction};
 const SOURCE: &str = include_str!("../../../examples/shop/boundary.qw");
 
 #[test]
+fn why_keeps_taken_arms_and_separator_writes_in_order() {
+    let script = Script::parse(
+        r#"fn render() -> str:
+    var n = 0
+    for x in [2,0,3]:
+        if x > 0:
+            n = n + x
+        else:
+            n = n - 1
+    var s = ""
+    for i, part in 0.., ["a", "b"]:
+        if i > 0:
+            s = s + "|"
+        s = s + part
+    return "{s}/{n}""#,
+    )
+    .unwrap();
+    let why = script.why("render()").unwrap();
+    assert_eq!(why.actual, Value::Str("a|b/4".into()));
+    let writes: Vec<_> = why
+        .steps
+        .iter()
+        .filter(|s| matches!(s.action, WhyAction::Assign(_)))
+        .map(|s| s.value.clone().unwrap())
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            Value::Int(2),
+            Value::Int(1),
+            Value::Int(4),
+            Value::Str("a".into()),
+            Value::Str("a|".into()),
+            Value::Str("a|b".into())
+        ]
+    );
+}
+
+#[test]
+fn why_observes_counter_assignments_and_long_text_uses_the_same_budget() {
+    let code = Script::parse(
+        r#"agg tally[T](x: T) -> int:
+    var n = 0
+    each:
+        n = n + 1
+    return n
+
+fn size() -> int:
+    return tally([3, 4, 5])
+
+fn build(part: str) -> str:
+    var text = ""
+    for i in 0..10000:
+        text = text + part
+    return text"#,
+    )
+    .unwrap();
+    let why = code.why("size()").unwrap();
+    let values: Vec<_> = why
+        .steps
+        .iter()
+        .filter(|s| matches!(s.action, WhyAction::Assign(_)))
+        .map(|s| s.value.clone().unwrap())
+        .collect();
+    assert_eq!(values, [Value::Int(1), Value::Int(2), Value::Int(3)]);
+    let trace = code.why("build(\"ab\")").unwrap();
+    assert_eq!(trace.actual, Value::Str("ab".repeat(10000)));
+    assert!(trace.truncated);
+}
+
+#[test]
+fn why_keeps_each_accumulator_write_even_when_execution_can_batch_it() {
+    let src = r#"fn report(n: int) -> str:
+    let row = [n, -1]
+    var total = 0
+    for i in [0, 1, 0]:
+        total = total + row[i]
+    var text = ""
+    let mark = "!"
+    for i in 0..2:
+        text = text + mark
+    return "{total}{text}""#;
+    let why = Script::parse(src).unwrap().why("report(4)").unwrap();
+    assert_eq!(why.actual, Value::Str("7!!".into()));
+    let writes: Vec<_> = why
+        .steps
+        .iter()
+        .filter(|s| matches!(s.action, WhyAction::Assign(_)))
+        .map(|s| s.value.clone().unwrap())
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            Value::Int(4),
+            Value::Int(3),
+            Value::Int(7),
+            Value::Str("!".into()),
+            Value::Str("!!".into())
+        ]
+    );
+}
+
+#[test]
 fn the_failed_example_explains_the_taken_path_and_rechecks_the_edit() {
     let code = Script::parse(SOURCE).unwrap();
     let r = code.why("shipping(50)").unwrap();

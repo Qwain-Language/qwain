@@ -37,6 +37,35 @@ fn executable_examples_agree_and_keep_the_original_record() {
 }
 
 #[test]
+fn flat_for_keeps_each_result_in_order_and_skips_empty_sources() {
+    let src = "fn collect(xs: List[int]) -> List[int]:
+    let results: List[int]
+        for x in xs:
+            x + 1
+    return results";
+    for len in 0..=4 {
+        let xs = List((0..len).map(Int).collect());
+        let expected = List((1..=len).map(Int).collect());
+        same(src, "collect", vec![xs], expected);
+    }
+}
+
+#[test]
+fn a_later_row_can_fail_after_an_earlier_assignment() {
+    let src = "fn divide(xs: List[int]) -> int:
+    var n = 24
+    for x in xs:
+        n = n // x
+    return n";
+    both_reject(
+        src,
+        "divide",
+        vec![List(vec![Int(3), Int(0), Int(2)].into())],
+        "runtime.division_by_zero",
+    );
+}
+
+#[test]
 fn empty_skips_the_body_and_first_does_not_consume_the_item() {
     let source = "agg total(n: int) -> int else None:
 \tvar sum = 10 // first

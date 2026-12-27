@@ -582,7 +582,7 @@ pub(super) fn module(
         script.validate_exports()?;
     }
     check_function_names(&script)?;
-    script.generic_result_sites = check::check(&script)?;
+    check::check(&mut script)?;
     Ok(script)
 }
 
