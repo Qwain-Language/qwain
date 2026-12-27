@@ -57,6 +57,15 @@ def append_text(part, repeats):
     return text
 
 
+def positives(xs):
+    total = 0
+    for x in xs:
+        if x <= 0:
+            continue
+        total += x
+    return total
+
+
 def cases():
     xs = [i * 37 % 251 - 125 for i in range(60000)]
     ys = [i * 17 % 107 - 53 for i in range(60000)]
@@ -67,6 +76,7 @@ def cases():
     yield "dot", dot, (xs, ys), sum(a * b for a, b in zip(xs, ys))
     yield "sparse", sparse, (xs, indices), sum(xs[i] for i in indices)
     yield "branch", branch, (xs,), sum(x if x > 0 else -1 for x in xs)
+    yield "positives", positives, (xs,), sum(x for x in xs if x > 0)
     yield "append_text", append_text, ("Яя", 30000), "Яя" * 30000
     yield "join_text", "|".join, (parts,), "Яя||ab|🙂|" * 1023 + "Яя||ab|🙂"
 
@@ -120,7 +130,7 @@ def startup(cli, host, folder, rng, rounds):
     return samples
 
 
-def sample(host, case, rng, rounds):
+def sample(host, case, rng, rounds, reuse_worker):
     name, function, args, expected = case
     answer = str(expected).encode()
     if function(*args) != expected:
@@ -139,6 +149,8 @@ def sample(host, case, rng, rounds):
                     if function(*args) != expected:
                         raise ValueError(name)
                     return duration
+                if reuse_worker and engine in ("source", "typed"):
+                    engine += "_shared"
                 worker.stdin.write(f"{engine} {n}\n".encode())
                 worker.stdin.flush()
                 return int(worker.stdout.readline())
@@ -169,6 +181,8 @@ def sample(host, case, rng, rounds):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, default=12)
+    parser.add_argument("--reuse-worker", action="store_true",
+                        help="run a series of independent Qwain calls on one stack worker")
     parser.add_argument("--out", type=Path, required=True, help="fresh JSON file")
     args = parser.parse_args()
     if args.rounds < 4 or args.rounds % 4:
@@ -180,16 +194,18 @@ def main():
         folder = Path(tmp)
         cli, host = build(folder)
         report = {"system": platform.platform(), "rounds": args.rounds,
+                  "reuse_worker": args.reuse_worker,
                   "python": platform.python_implementation() + " " + platform.python_version(),
                   "rustc": sp.check_output(["rustc", "-V"], text=True).strip(),
                   "cli": hashlib.sha256(cli.read_bytes()).hexdigest(),
                   "files": {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
                             for p in (HERE / "run.rs", HERE / "cases.qw", Path(__file__))},
                   "startup_ns": startup(cli, host, folder, rng, args.rounds), "results": []}
-        print("Median microseconds per call, including the Qwain worker thread")
+        print("Median microseconds per call,",
+              "one Qwain worker per batch" if args.reuse_worker else "one Qwain worker per call")
         print("case", *ENGINES)
         for case in cases():
-            row = sample(host, case, rng, args.rounds)
+            row = sample(host, case, rng, args.rounds, args.reuse_worker)
             report["results"].append(row)
             print(row["case"], *(f"{statistics.median(row['batch_ns'][e]) / row['calls_per_sample'][e] / 1000:.4f}"
                                  for e in ENGINES), flush=True)

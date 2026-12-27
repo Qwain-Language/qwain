@@ -134,6 +134,86 @@ fn reductions_stop_on_the_first_invalid_iteration() {
 }
 
 #[test]
+fn branching_and_join_keep_each_lines_steps_and_charges() {
+    let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let xs = [1,0,2,-1]
+    var n = 0
+    var word = ""
+    for x in xs:
+        if x > 0:
+            n = n + x
+        else:
+            n = n - 1
+    let parts = ["x","яя","🙂",""]
+    let sep = "|"
+    for i, part in 0.., parts:
+        if i > 0:
+            word = word + sep
+        word = word + part
+    return runtime.out.write("{word}/{n}")"#;
+    let (p, usage, _) = compare(&Script::parse(src).unwrap(), Ok("x|яя|🙂|/1"));
+    let size = size_of::<Value>() as u64;
+    assert_eq!(usage.steps, 114);
+    for (line, reads, values, payload) in [
+        (6, 4, 8, 0),
+        (7, 4, 2, 0),
+        (9, 2, 4, 0),
+        (13, 4, 8, 0),
+        (14, 6, 3, 3),
+        (15, 8, 4, 9),
+    ] {
+        assert_eq!(paid(&p.main, line, "read"), reads * size + payload);
+        assert_eq!(paid(&p.main, line, "value"), values * size + payload);
+    }
+    let overflow = src.replace("n = 0", "n = 9223372036854775807");
+    compare(
+        &Script::parse(&overflow).unwrap(),
+        Err("7 runtime.overflow"),
+    );
+    let constrained = format!(
+        "type Small = int in 0..=1\n{}",
+        src.replace("n = 0", "n: Small = 0")
+    );
+    compare(
+        &Script::parse(&constrained).unwrap(),
+        Err("8 type.expected Small"),
+    );
+}
+
+#[test]
+fn folds_respect_outer_names_changing_bounds_and_early_exits() {
+    let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let i = 99
+    let limit = 2
+    var total = 0
+    for i in 0..6:
+        if i >= limit:
+            total = total + i
+    for x in [9, 6, 1]:
+        if x < total:
+            total = total - x
+    for x in [3,0,4]:
+        if x == 0:
+            continue
+        if x > 0:
+            let i = x
+            total = total + i
+    var text = "π"
+    for i, part in 0..2, ["A", "", "skipped"]:
+        if i != 0:
+            text = text + "🙂"
+        text = text + part
+    let saved = text
+    for j in 0..2:
+        text = text + text
+    return runtime.out.write("{total}/{i}/{saved}/{text}")"#;
+    compare(
+        &Script::parse(src).unwrap(),
+        Ok("11/99/πA🙂/πA🙂πA🙂πA🙂πA🙂"),
+    );
+}
+
+#[test]
 fn string_appends_charge_utf8_bytes_and_keep_prior_values() {
     let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
     var text = "Я"

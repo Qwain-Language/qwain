@@ -99,9 +99,10 @@ From the checkout root, use Python 3.11 or later and the Rust toolchain you use 
 
 ```sh
 python -B tools/languages/benchmark.py --rounds 12 --out languages.json
+python -B tools/languages/benchmark.py --rounds 12 --reuse-worker --out reused.json
 ```
 
-The [Qwain functions](../tools/languages/cases.qw), [Python driver](../tools/languages/benchmark.py) and [Rust worker](../tools/languages/run.rs) share the same inputs and expected answers. Each batch checks the full result outside the timer. Read a row by dividing the median of `batch_ns` by `calls_per_sample` for that engine. The driver warms up each case, sizes each batch independently and rotates the order over groups of four rounds.
+The Qwain functions, Python driver and Rust worker live in `tools/languages` in the source checkout. They share the same inputs and expected answers. Each batch checks the full result outside the timer. Read a row by dividing the median of `batch_ns` by `calls_per_sample` for that engine. The driver warms up each case, sizes each batch independently and rotates the order over groups of four rounds.
 
 | Case | Work per call |
 | --- | --- |
@@ -110,12 +111,35 @@ The [Qwain functions](../tools/languages/cases.qw), [Python driver](../tools/lan
 | `dot` | Multiply and sum 60,000 integer pairs. |
 | `sparse` | Read 30,000 positions from 60,000 weights and sum them. |
 | `branch` | Visit 60,000 integers. Add each positive number and subtract one for each other number. |
+| `positives` | Use `continue` to skip nonpositive values. This exercises the general loop even when `branch` can use a specialized sum. |
 | `append_text` | Append `"Яя"` 30,000 times, returning 120,000 UTF-8 bytes. |
 | `join_text` | Join 4,096 strings with a vertical bar, including empty strings and emoji. |
 
-The worker loads the code and prepares the inputs before timing. Each Qwain call includes passing the arguments through the public API, creating a worker thread and enforcing runtime limits. Python calls a function in the running interpreter. Rust uses optimized native code with `black_box` on inputs and results. The loops use integer arithmetic within the signed 64-bit range. Python and Rust use library joins. Qwain runs the loop in `std.text.join`.
+The driver prepares code and inputs before timing. By default each Qwain call includes creating a worker thread. With `--reuse-worker`, the timer starts inside a worker that handles the whole batch. Both runs include passing arguments through the public API and enforcing runtime limits. Python calls a function in the running interpreter. Rust uses optimized native code with `black_box` on inputs and results. The loops use integer arithmetic within the signed 64-bit range.
+
+Both Qwain interpreters can combine a loop's repeated operations. One example is an integer sum with a comparison and a single addition or subtraction in each arm. Another is the separator loop in `std.text.join`. The interpreter checks the loop body, so the same code in your own function qualifies. Each operation still counts against its original line. A trace, a possible overflow or a tight budget sends execution through the ordinary loop to preserve event order and the location of the first error.
 
 The separate `startup_ns` series times a fresh process through exit. Qwain loads an empty program in each mode, Python runs `-I -S -c pass` and the compiled Rust worker exits before loading a program. Keep both controls separate from the task times. Subtracting them can hide the cost of running short functions.
+
+## Call a Qwain function repeatedly from Rust
+
+When you already have the inputs, put the host loop inside `with_caller`. The callback runs on a worker with space for the interpreter stack. Each call starts with fresh variables, step and memory limits, and no host permissions.
+
+```rust
+use qwain_core::script::{Script, Value::Int};
+
+fn main() -> Result<(), String> {
+    let script = Script::parse("fn next(n: int) -> int:\n    return n + 1")?;
+    let plan = script.typed("next")?;
+    let values = plan.with_caller(|call| {
+        (0..3).map(|n| call(vec![Int(n)])).collect::<Result<Vec<_>, _>>()
+    })?;
+    assert_eq!(values, [Int(1), Int(2), Int(3)]);
+    Ok(())
+}
+```
+
+For the source interpreter use `script.with_caller("next", |call| ...)`. The callback controls how many inputs it processes and which results it keeps. A host handling untrusted requests should bound the whole batch as well. Calls between Qwain functions already share a worker and a single budget.
 
 ## Measure the cost of profiling
 

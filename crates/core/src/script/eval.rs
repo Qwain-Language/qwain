@@ -5,7 +5,7 @@ use super::*;
 use std::cmp::Ordering;
 use std::mem::size_of_val;
 
-const MAX_TEXT: usize = 1024 * 1024;
+pub(super) const MAX_TEXT: usize = 1024 * 1024;
 pub(super) const MAX_ITEMS: usize = 65_536;
 
 pub(super) fn success(value: Value) -> Value {

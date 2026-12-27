@@ -41,6 +41,17 @@ fn branch(xs: &[i64]) -> i64 {
     total
 }
 
+fn positives(xs: &[i64]) -> i64 {
+    let mut total = 0;
+    for &x in xs {
+        if x <= 0 {
+            continue;
+        }
+        total += x;
+    }
+    total
+}
+
 fn append_text(part: &str, repeats: i64) -> String {
     let mut text = String::new();
     for _ in 0..repeats {
@@ -77,7 +88,7 @@ fn main() {
         "count_many" => vec![list(&xs[..256]), Value::Int(1024)],
         "dot" => vec![list(&xs), list(&ys)],
         "sparse" => vec![list(&xs), list(&indices)],
-        "branch" => vec![list(&xs)],
+        "branch" | "positives" => vec![list(&xs)],
         "append_text" => vec![Value::Str("Яя".into()), Value::Int(30000)],
         "join_text" => vec![Value::List(
             parts.iter().map(|s| Value::Str((*s).into())).collect(),
@@ -98,6 +109,16 @@ fn main() {
         let n: usize = count.parse().unwrap();
         assert!((1..=16_777_216).contains(&n));
         let elapsed = match (engine, name.as_str(), &expected) {
+            ("source_shared", _, _) => code
+                .with_caller(&name, |call| {
+                    Ok(measure(n, || call(args.clone()).unwrap(), expected.clone()))
+                })
+                .unwrap(),
+            ("typed_shared", _, _) => plan
+                .with_caller(|call| {
+                    Ok(measure(n, || call(args.clone()).unwrap(), expected.clone()))
+                })
+                .unwrap(),
             ("source", _, _) => measure(
                 n,
                 || code.call(&name, args.clone()).unwrap(),
@@ -115,6 +136,7 @@ fn main() {
                 measure(n, || sparse(black_box(&xs), black_box(&indices)), *v)
             }
             ("rust", "branch", Value::Int(v)) => measure(n, || branch(black_box(&xs)), *v),
+            ("rust", "positives", Value::Int(v)) => measure(n, || positives(black_box(&xs)), *v),
             ("rust", "append_text", Value::Str(v)) => measure(
                 n,
                 || append_text(black_box("Яя"), black_box(30000)),

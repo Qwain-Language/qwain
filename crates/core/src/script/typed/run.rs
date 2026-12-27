@@ -13,7 +13,7 @@ impl Script {
     /// Lower and execute one function. Unsupported code is an error.
     /// Retain the result of Script::typed to run the same function repeatedly.
     pub fn call_typed(&self, name: &str, args: Vec<Value>) -> Result<Value> {
-        self.typed(name)?.call(args)
+        with_stack(|| self.compile_local(name)?.invoke(args, None))
     }
 
     /// Build the complete main call graph before accepting any host operation.
@@ -45,7 +45,16 @@ impl Script {
 impl<'script> TypedFunction<'script> {
     /// Every call gets fresh locals, budgets and an empty set of host capabilities.
     pub fn call(&self, args: Vec<Value>) -> Result<Value> {
-        with_stack(move || self.invoke(args, None))
+        self.with_caller(|call| call(args))
+    }
+
+    /// Share a stack worker for the duration of a host callback. The plan
+    /// is shared. Each invocation gets its own VM and has no host access.
+    pub fn with_caller<T: Send>(
+        &self,
+        work: impl FnOnce(&dyn Fn(Vec<Value>) -> Result<Value>) -> Result<T> + Send,
+    ) -> Result<T> {
+        with_stack(|| work(&|args| self.invoke(args, None)))
     }
 
     /// Commit the new receiver only after all type and contract checks pass.
@@ -62,12 +71,12 @@ impl<'script> TypedFunction<'script> {
         if self.slots()[self.result_slot()].ty != Type::Bool {
             return Err("typed.predicate_result".into());
         }
-        with_stack(move || {
+        self.with_caller(move |call| {
             inputs
                 .into_iter()
                 .enumerate()
                 .map(|(index, args)| {
-                    self.invoke(args, None)
+                    call(args)
                         .and_then(|value| truth(&value))
                         .map_err(|e| format!("batch.input {} {e}", index + 1))
                 })
@@ -107,7 +116,7 @@ impl<'script> Plan<'script> {
     fn execute(
         &self,
         graph: &[Plan<'script>],
-        args: Vec<Option<Value>>,
+        mut args: Vec<Option<Value>>,
         budget: &mut Vm<'script>,
         receiver: Option<&mut Value>,
     ) -> Result<Value> {
@@ -121,18 +130,25 @@ impl<'script> Plan<'script> {
         let caller = budget.program;
         budget.program = self.script;
         budget.line = self.line;
+        if args.len() > self.result_slot {
+            return Err("call.arity".into());
+        }
+        // The lowering pass reserves the parameter prefix before allocating
+        // result, default-expression and body slots. Reuse the argument
+        // buffer and validate that prefix in declaration order.
+        args.resize_with(self.slots.len(), || None);
         budget.depth += 1;
         let result = Frame {
             plan: self,
             graph,
             layout: &self.slots,
-            slots: vec![None; self.slots.len()],
+            slots: args,
             locals: vec![],
             scoped: false,
             budget,
             changes: vec![],
         }
-        .run(args, receiver);
+        .run(receiver);
         budget.depth -= 1;
         if result.is_ok() {
             budget.program = caller;
@@ -172,14 +188,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         Ok(&self.graph[index])
     }
 
-    fn run(&mut self, args: Vec<Option<Value>>, receiver: Option<&mut Value>) -> Result<Value> {
+    fn run(&mut self, receiver: Option<&mut Value>) -> Result<Value> {
         let plan = self.plan;
-        if args.len() > plan.result_slot {
-            return Err("call.arity".into());
-        }
-        let mut args = args.into_iter();
         for (index, default) in plan.defaults.iter().enumerate() {
-            let value = match args.next().flatten() {
+            let value = match self.slots[index].take() {
                 Some(input) => input,
                 None => self.eval(default.as_ref().ok_or("call.arity")?)?,
             };
@@ -577,6 +589,24 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     if self.sum_loop(slots, &inputs, body, rows.len()).is_some() {
                         continue;
                     }
+                    if let Some((dst, change)) = crate::script::fold::run(
+                        self.budget,
+                        slots,
+                        &inputs,
+                        body,
+                        rows.len(),
+                        |k| self.slots[*k].as_ref(),
+                        |k, ty| {
+                            let slot = &self.layout[*k];
+                            if !slot.mutable || slot.declared.as_ref().is_some_and(|t| t != ty) {
+                                return None;
+                            }
+                            self.slots[*k].as_ref()
+                        },
+                    ) {
+                        change.apply(self.slots[*dst].as_mut().expect("live accumulator"));
+                        continue;
+                    }
                     for row in rows {
                         let flow = self.scoped(|s| {
                             s.bind(slots, row)?;
@@ -591,7 +621,13 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
                 Action::Return(expr) => return self.eval(expr).map(Exit::Return).map(Some),
                 Action::If(test, yes, no) => {
-                    let branch = if self.condition(test)? { yes } else { no };
+                    let flag = match crate::script::fold::condition(self.budget, instruction, |k| {
+                        self.slots[*k].as_ref()
+                    }) {
+                        Some(flag) => flag,
+                        None => self.condition(test)?,
+                    };
+                    let branch = if flag { yes } else { no };
                     if let Some(value) = self.scoped(|s| s.block(branch))? {
                         return Ok(Some(value));
                     }
@@ -689,10 +725,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
     // skipped parameters can evaluate their defaults in the callee's frame.
     fn arguments(
         &mut self,
-        size: usize,
+        target: &Plan<'_>,
         args: &[(usize, TypedExpr)],
     ) -> Result<Vec<Option<Value>>> {
-        let mut values = vec![None; size];
+        let mut values = Vec::with_capacity(target.slots.len());
+        values.resize_with(target.result_slot, || None);
         self.fill_arguments(&mut values, args)?;
         Ok(values)
     }
@@ -1045,14 +1082,14 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
             Node::Call(name, args) => {
                 let target = self.target(name)?;
-                let values = self.arguments(target.result_slot, args)?;
+                let values = self.arguments(target, args)?;
                 target.execute(self.graph, values, self.budget, None)
             }
             Node::Method(slot, name, args) => {
                 let target = self.target(name)?;
                 self.budget.expression_step()?;
                 let mut owner = self.load(*slot)?;
-                let values = self.arguments(target.result_slot, args)?;
+                let values = self.arguments(target, args)?;
                 let result = target.execute(self.graph, values, self.budget, Some(&mut owner))?;
                 if name.ends_with('!') {
                     self.store(*slot, owner)?;

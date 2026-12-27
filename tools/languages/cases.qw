@@ -31,6 +31,14 @@ fn branch(xs: List[int]) -> int:
 			total = total - 1
 	return total
 
+fn positives(xs: List[int]) -> int:
+	var total = 0
+	for x in xs:
+		if x <= 0:
+			continue
+		total = total + x
+	return total
+
 fn append_text(part: str, repeats: int) -> str:
 	var text = ""
 	for i in 0..repeats:

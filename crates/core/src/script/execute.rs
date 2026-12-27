@@ -562,7 +562,7 @@ impl Vm<'_> {
                 g.begin(false);
             }
             let last = index + 1 == block.len();
-            let flow = self.statement(&statement.kind, env, needs_value && last)?;
+            let flow = self.statement(statement, env, needs_value && last)?;
             if let Some(g) = self.graph() {
                 let result = last
                     && matches!(&flow, Flow::Next(Some(v)) if needs_value || *v != Value::Unit);
@@ -603,8 +603,8 @@ impl Vm<'_> {
         }
     }
 
-    fn statement(&mut self, stmt: &Stmt, env: &mut Env, needs_value: bool) -> Result<Flow> {
-        match stmt {
+    fn statement(&mut self, stmt: &Statement, env: &mut Env, needs_value: bool) -> Result<Flow> {
+        match &stmt.kind {
             Stmt::Expr(e) => {
                 let value = self.eval(e, env)?;
                 if self.graph().is_some() && (needs_value || value != Value::Unit) {
@@ -769,7 +769,10 @@ impl Vm<'_> {
             }
             Stmt::Fields(_) => return Err("syntax.fields".into()),
             Stmt::If(test, yes, no) => {
-                let flag = truth(&self.eval(test, env)?)?;
+                let flag = match fold::condition(self, stmt, |k| env.vars.get(k)) {
+                    Some(flag) => flag,
+                    None => truth(&self.eval(test, env)?)?,
+                };
                 self.observe_root(|| WhyAction::Branch, test, &Value::Bool(flag));
                 let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
                 let control = self.graph().map(|g| {
@@ -851,17 +854,37 @@ impl Vm<'_> {
                 {
                     return Ok(Flow::Next(None));
                 }
+                if !needs_value {
+                    if let Some((dst, change)) = fold::run(
+                        self,
+                        names,
+                        &inputs,
+                        body,
+                        rows.len(),
+                        |k| env.vars.get(k),
+                        |k, ty| {
+                            if !env.mutable.contains(k) || env.types.get(k).is_some_and(|t| t != ty)
+                            {
+                                return None;
+                            }
+                            env.vars.get(k)
+                        },
+                    ) {
+                        change.apply(env.vars.get_mut(dst).expect("live accumulator"));
+                        return Ok(Flow::Next(None));
+                    }
+                }
                 let origin = self.graph().map(|g| g.current());
                 let control = self.graph().map(|g| g.push_control());
-                // A flat body cannot introduce locals or leave the loop. Keep
-                // its immutable bindings until the last row, saving and
-                // restoring any outer names just once. A trace still opens
+                // Branches own their nested scopes. If the body introduces
+                // no other locals, keep the loop bindings until the last
+                // row and restore outer names once. A trace still opens
                 // a fresh scope per row to track each binding's origin.
                 let reuse = rows.len() > 1
                     && origin.is_none()
                     && body
                         .iter()
-                        .all(|s| matches!(s.kind, Stmt::Assign(..) | Stmt::Expr(_)));
+                        .all(|s| matches!(s.kind, Stmt::Assign(..) | Stmt::Expr(_) | Stmt::If(..)));
                 while let Some(row) = rows.next() {
                     let flow = env.with_row(names, row, origin.as_ref(), |scope| loop {
                         match self.run_block(body, scope, needs_value)? {

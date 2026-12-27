@@ -13,6 +13,7 @@ pub mod editor;
 mod eval;
 mod execute;
 mod expr;
+mod fold;
 mod list;
 pub use list::Items;
 mod modules;
@@ -456,13 +457,26 @@ impl Script {
 
     /// Invoke a function without granting filesystem or console access.
     pub fn call(&self, name: &str, args: Vec<Value>) -> Result<Value> {
+        self.with_caller(name, |call| call(args))
+    }
+
+    /// Run a series of independent calls on one stack worker. The callback
+    /// runs on that worker. Its borrowed function cannot escape the scope.
+    /// Each invocation starts with fresh limits, locals and no host access.
+    pub fn with_caller<T: Send>(
+        &self,
+        name: &str,
+        work: impl FnOnce(&dyn Fn(Vec<Value>) -> Result<Value>) -> Result<T> + Send,
+    ) -> Result<T> {
         with_stack(|| {
-            let mut vm = Vm::new(self, &[], None);
-            for value in &args {
-                vm.charge(value)?;
-            }
-            vm.call(name, args.into_iter().map(|v| (None, v)).collect(), None)
-                .map_err(|e| format!("{} {e}", vm.location(self)))
+            work(&|args| {
+                let mut vm = Vm::new(self, &[], None);
+                for value in &args {
+                    vm.charge(value)?;
+                }
+                vm.call(name, args.into_iter().map(|v| (None, v)).collect(), None)
+                    .map_err(|e| format!("{} {e}", vm.location(self)))
+            })
         })
     }
 
