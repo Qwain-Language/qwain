@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 
@@ -115,6 +116,8 @@ def verify(binary, version):
         {"target": "e1", "line": 7, "replacement": "total >= 50", "examples": 3}
     ]:
         raise SystemExit(f"Unexpected boundary explanation: {check!r}")
+    # Both the CLI and editor packagers call verify on the unpacked executable.
+    subprocess.run([sys.executable, "-B", ROOT / "tools/check_workloads.py", binary], check=True)
 
 
 def main():

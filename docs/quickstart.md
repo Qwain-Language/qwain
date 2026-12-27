@@ -234,4 +234,6 @@ From the repository root on x86-64 Windows (MSVC) or Linux (GNU), run the packag
 python -B tools/package_cli.py --out target/cli-bundle
 ```
 
-The script builds for the host, unpacks the archive into a temporary directory and runs the new program and shipping example with an empty `PATH`. After those checks pass, it writes the archive and a SHA-256 checksum into the new output directory. Choose a fresh directory for each build.
+The script builds for the host and tests the unpacked executable with an empty `PATH`. It checks the shipping example, list indexing, checkpoint resume and a long Why trace. Once the checks pass, it writes the archive and a SHA-256 checksum to a new directory. Choose a fresh directory for each build.
+
+To run the workload checks on an existing build, use `python -B tools/check_workloads.py target/debug/qwain` from the checkout. The script generates its own inputs in a temporary directory. It checks answers under the interpreter's execution limits. It does not measure process memory or require any training data.
