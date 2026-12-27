@@ -48,13 +48,15 @@ All three examples in `packing.qw` pass. An order for `9223372036854775807` item
 
 Choose **Retry with feedback** for the rejected formula. This runs the shared file on its own. Qwain checks its examples and tries a fixed boundary input. Here the original division works, but the proposed addition overflows on `boxes(9223372036854775807, 5)`. The new message includes that generated call, the shared source and the model's own formula. The order, price and other models' replies stay local.
 
-If a model writes `elif` inside a one-line expression, the parser can reject it before any example runs. The retry shows how to nest the second condition.
+If a model writes `elif` inside a one-line expression, the parser can reject it before any example runs. When Qwain recognizes this pattern, the retry shows how to nest the second condition.
 
 ```qwain
 if total >= 35: 10 else: if total >= 20: 6 else: 0
 ```
 
-For `a if test else b`, the retry shows how to write `if test: a else: b`. When `and` and `or` share an expression, it suggests grouping them with parentheses. If a dictionary write changes the value type, the hint asks for a value that matches the other entries. Qwain selects a fixed hint locally. The raw diagnostic stays on your machine.
+For `a if test else b`, Qwain can suggest `if test: a else: b`. It skips both conditional rewrites when the expression contains quotes or `#`. A word like `if` could be part of a string or a comment, so you may see **Check Qwain syntax** instead.
+
+When `and` and `or` share an expression, the retry suggests grouping them with parentheses. If a dictionary write changes the value type, the hint asks for a value that matches the other entries. Qwain selects a fixed hint locally. The raw diagnostic stays on your machine.
 
 Read the new tab before choosing **Send to Models…** again. The recipient stays the same. You can make two more requests after the first round, one model per retry. Each new reply needs your approval to run. Choose **Review Passing Proposals** to return to the fixes that already passed, even if you decide against sending the next request. Close the tab to stop.
 
