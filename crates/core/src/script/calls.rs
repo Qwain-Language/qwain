@@ -7,8 +7,12 @@ impl<'a> Vm<'a> {
     pub(super) fn new(
         program: &'a Script,
         args: &'a [String],
-        host: Option<&'a mut dyn FileHost>,
+        mut host: Option<&'a mut dyn FileHost>,
     ) -> Self {
+        let profile = host
+            .as_mut()
+            .and_then(|h| h.memory_profile())
+            .map(|_| Box::new(profile::Collector::new(program)));
         Self {
             program,
             args,
@@ -16,6 +20,7 @@ impl<'a> Vm<'a> {
             streams: stream::Budget::default(),
             usage: Usage::default(),
             memory_failure: None,
+            profile,
             output: String::new(),
             in_main: false,
             trace: None,

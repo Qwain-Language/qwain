@@ -333,14 +333,14 @@ impl Vm<'_> {
     /// nested data prevents shallow copies like `xs = [xs, xs]` from escaping
     /// the item limit. This is a work budget, not an allocator's peak usage.
     pub(super) fn charge(&mut self, value: &Value) -> Result<()> {
-        self.charge_for(value, "value")
+        self.charge_for(value, Charge::Value)
     }
 
-    pub(super) fn charge_for(&mut self, value: &Value, operation: &'static str) -> Result<()> {
+    pub(super) fn charge_for(&mut self, value: &Value, operation: Charge) -> Result<()> {
         self.charge_at(value, 0, operation)
     }
 
-    fn charge_at(&mut self, value: &Value, depth: usize, operation: &'static str) -> Result<()> {
+    fn charge_at(&mut self, value: &Value, depth: usize, operation: Charge) -> Result<()> {
         if depth >= 64 {
             return Err("limit.value_depth".into());
         }
@@ -375,7 +375,7 @@ impl Vm<'_> {
                     // The cached shape proves that each element is a scalar
                     // of exactly the same cost. Preserve partial charges on error.
                     let paid = items.len().min(self.bytes_left / size_of::<Value>());
-                    self.bytes_left -= paid * size_of::<Value>();
+                    self.debit(paid * size_of::<Value>(), operation, paid);
                     if paid < items.len() {
                         // Report the same first unpaid element as a scalar walk.
                         return Err(self.refused_charge(

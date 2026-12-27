@@ -18,6 +18,7 @@ pub use list::Items;
 mod modules;
 mod parse;
 mod predicate;
+mod profile;
 pub mod project;
 mod question;
 mod stream;
@@ -31,6 +32,8 @@ pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
 use expr::expr;
 pub use modules::MAX_MODULE_FILES;
 pub use predicate::{ComparisonSite, Observation, Predicate};
+use profile::Charge;
+pub use profile::{MemoryLine, MemoryProfile, MemoryScope};
 pub use question::{ComparisonDecision, ComparisonQuestion};
 pub use targets::{ExpressionTarget, ExpressionTargets};
 pub use why::{
@@ -208,6 +211,7 @@ struct Vm<'a> {
     streams: stream::Budget,
     usage: Usage,
     memory_failure: Option<MemoryFailure>,
+    profile: Option<Box<profile::Collector<'a>>>,
     in_main: bool,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,

@@ -104,6 +104,7 @@ fn help_and_version_work_without_a_project() {
     assert_eq!(run, invoke(root, &["run", "--help"], "", 0));
     for hint in [
         "--budget",
+        "--profile",
         "stderr",
         "hard links",
         "--allow-read",

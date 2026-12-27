@@ -26,6 +26,7 @@ BUNDLE_FILES = (
     "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
     "examples/bracket.qw", "examples/warehouse.qw", "examples/records.qw",
     "examples/total.qw", "examples/stream.qw", "examples/amounts.txt",
+    "examples/orders/before.qw", "examples/orders/after.qw",
     "examples/list-values.qw", "examples/impact/main.qw", "examples/impact/graph.qw",
     "examples/quasimodo/tournament.qwain", "examples/quasimodo/cup.txt",
     "examples/quasimodo/expected.txt", "std/stats.qw", "std/text.qw",
@@ -88,10 +89,12 @@ def verify_stream(binary):
     run("--allow-read", "examples/amounts.txt", expected=1, error=b"effect.create_denied")
     if output.exists():
         raise SystemExit("A denied run created an output directory")
-    result = run("--typed", "--budget", *grants)
+    result = run("--typed", "--profile", "--budget", *grants)
     budget = json.loads(result.stderr)
     if (result.stdout != b"42\n" or budget["schema"] != "qwain.budget.v1"
-            or budget["rows"] != 3 or budget["row_bytes"] <= 0):
+            or budget["rows"] != 3 or budget["row_bytes"] <= 0
+            or budget["profile"]["schema"] != "qwain.profile.v1"
+            or not budget["profile"]["rows"]["lines"]):
         raise SystemExit(f"Unexpected stream result or budget: {result!r}")
     run(*grants, expected=2, error=b"output.exists")
     if list(output.iterdir()) != [output / "sum.txt"] or (output / "sum.txt").read_bytes() != b"42\n":
@@ -144,6 +147,8 @@ def verify(binary, version):
     run("run", "examples/total.qw", "--typed", expected="45")
     run("test", "examples/total.qw", "--typed", expected="3/3 examples passed")
     run("test", "examples/list-values.qw", "--typed", expected="8/8 examples passed")
+    for version in ("before", "after"):
+        run("test", f"examples/orders/{version}.qw", "--typed", expected="4/4 examples passed")
     run("why", "examples/list-values.qw", "update(1)", "vs", "update(2)", "--view", "trace",
         expected="edit found row => false")
     run("test", "examples/stream.qw", "--typed", expected="2/2 examples passed")

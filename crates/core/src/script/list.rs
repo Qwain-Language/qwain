@@ -1,6 +1,6 @@
 //! List snapshots share pages. A point update detaches at most one page
 //! and the table of page references, even when the caller still owns a row.
-use super::{Result, Value, Vm};
+use super::{Charge, Result, Value, Vm};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -313,7 +313,7 @@ impl Vm<'_> {
 
     pub(super) fn charge_materialized(&mut self, value: &Value) -> Result<()> {
         if matches!(value, Value::List(items) if items.integers() || items.matrix()) {
-            self.charge_for(value, "materialize")?;
+            self.charge_for(value, Charge::Materialize)?;
         }
         Ok(())
     }
@@ -365,7 +365,11 @@ impl Vm<'_> {
     }
 
     fn charge_snapshot(&mut self, value: &Value, returned: bool) -> Result<()> {
-        let operation = if returned { "return" } else { "read" };
+        let operation = if returned {
+            Charge::Return
+        } else {
+            Charge::Read
+        };
         if let Value::List(items) = value {
             if items.integers() || items.matrix() {
                 self.take_bytes(size_of_val(value), operation, || "list")?;
@@ -391,14 +395,14 @@ impl Vm<'_> {
         };
         let bytes = items.detach_cost(range, parent_shared);
         if bytes != 0 && !(items.integers() || items.matrix()) {
-            self.charge_for(target, "detach")?;
+            self.charge_for(target, Charge::Detach)?;
             return Ok(0);
         }
         Ok(bytes)
     }
 
     fn detach(&mut self, bytes: usize) -> Result<()> {
-        self.take_bytes(bytes, "detach", || "pages")?;
+        self.take_bytes(bytes, Charge::Detach, || "pages")?;
         self.usage.detach_bytes += bytes as u64;
         Ok(())
     }

@@ -1,9 +1,10 @@
 # Qwain examples
 
-Start in the root of the preview.8 archive or the repository with `qwain` on your PATH.
+Start in the root of the archive or the repository with `qwain` on your PATH.
 
 | Program | Try changing one rule |
 | --- | --- |
+| [Orders above average](orders/before.qw) | [Profile the loop](../docs/quickstart.md#which-line-spent-the-budget) with 512 orders, then try 640. How many times does the [second version](orders/after.qw) add up the orders? |
 | [A file of payments](stream.qw) | Change the second number in [amounts.txt](amounts.txt) to `two`. [Run it again](../docs/quickstart.md#read-one-line-at-a-time) and see which line stops the fold. |
 | [A saved matrix](list-values.qw) | In `repeated`, change the first row and predict the two other rows. Check all eight examples with `qwain test examples/list-values.qw --typed`. |
 | [Picking a winner](podium.qw) | Change `>=` to `>` in `better`. Which participant wins a tie? |

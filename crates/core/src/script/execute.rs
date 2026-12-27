@@ -246,9 +246,9 @@ impl Vm<'_> {
             .saturating_mul(width as u64)
             .saturating_mul(std::mem::size_of::<Value>() as u64);
         if storage > self.bytes_left as u64 {
-            return Err(self.refused_charge(storage, "iterate", "bindings"));
+            return Err(self.refused_charge(storage, Charge::Iterate, "bindings"));
         }
-        self.bytes_left -= storage as usize;
+        self.debit(storage as usize, Charge::Iterate, 1);
         // Charge the same complete zip before running any user code. An
         // unbounded range may overflow before the shortest source ends.
         // Its first bad row still consumes a step, even with an early break.

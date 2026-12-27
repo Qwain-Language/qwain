@@ -1,0 +1,28 @@
+import std.stats.count
+import std.stats.sum
+
+fn above_average(orders: List[int]) -> int:
+	examples:
+		[] => 0
+		[20] => 0
+		[10, 20, 30] => 1
+		[10, 11, 11] => 2
+
+	let size = count(orders)
+	let revenue = sum(orders)
+	var hits = 0
+	for amount in orders:
+		if amount * size > revenue:
+			hits = hits + 1
+	return hits
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let raw = runtime.args.get(0) else "512"
+	let n = raw -> int else return Err("Expected an order count")
+	if n < 0:
+		return Err("Expected a nonnegative order count")
+	var orders: List[int] = []
+	for i in 0..n:
+		orders.push!(10 + (i * 37) % 101)
+	let hits = above_average(orders)
+	return runtime.out.write("{hits} of {n} orders above average\n")

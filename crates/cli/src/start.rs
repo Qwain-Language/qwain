@@ -10,7 +10,7 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain install [--vscode] [--no-path]  Install for this user from the extracted kit.
   qwain demo [--out NEW_DIR]           Review one change to a checkout rule.
   qwain new DIR [--project]            Add --project to create qwain.toml.
-  qwain run [FILE|DIR] [--entry NAME] [--typed]    Use qwain.toml or a main file.
+  qwain run [FILE|DIR] [--entry NAME] [--typed] [--profile] [--budget]
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
@@ -30,7 +30,7 @@ Execution
   qwain project FILE [--module PATH]... --test [--json]
   qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH]   Read a project from stdin.
   qwain ide inspect|test [LINE]|why LINE|call|views|compare|fixes   Read one editor snapshot from stdin.
-  qwain run FILE [--typed] [--module PATH]... [--budget] [--allow-read PATH]... [--out NEW_DIR] [--] [ARGS...]
+  qwain run FILE [--typed] [--module PATH]... [--profile] [--budget] [--allow-read PATH]... [--out NEW_DIR] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
   qwain check FILE [--module PATH]...
   qwain test FILE [--typed] [--module PATH]... [FUNCTION]
@@ -73,7 +73,9 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                 "\nUse -- before program arguments to pass them without granting file access.\n\
                  --allow-read PATH grants one input. Repeat for each file.\n\
                  --out NEW_DIR lets files.create write new files. The filesystem must support hard links.\n\
-                 --budget writes JSON counters to stderr. Byte charges accumulate during execution.\n\
+                 --profile shows the lines that spent the most memory budget on stderr.\n\
+                 --budget writes JSON counters to stderr. Add --profile to include per-line costs.\n\
+                 Byte charges accumulate during execution. Measure peak RAM separately.\n\
                  --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
             );
         }

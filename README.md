@@ -104,7 +104,7 @@ qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 
 Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 
-[Add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. If a run stops at `limit.memory`, use [`--budget`](docs/quickstart.md#find-the-operation-that-ran-out-of-budget) to see which operation ran out of room. You can also [measure the cost of copying a matrix](docs/benchmarks.md) or [browse the examples](examples/README.md).
+[Add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. If a run stops at `limit.memory`, [`--budget`](docs/quickstart.md#find-the-operation-that-ran-out-of-budget) shows which operation ran out of room. In a source build, [`--profile`](docs/quickstart.md#which-line-spent-the-budget) shows where the budget went. [Browse the examples](examples/README.md).
 
 ## Preview limits
 

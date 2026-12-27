@@ -212,6 +212,49 @@ The last three rows explain parts of the work already counted above. Adding thei
 
 For Rust embedders, `script::Value::List` now holds `script::Items`. Construct it with `Value::List(values.into())` from a `Vec<Value>`, or collect an iterator directly. Calling `.iter()` borrows the elements. Cloning the list shares its storage until a write.
 
+## Which line spent the budget?
+
+How many of 512 orders were above average? Both programs say **257**. Try them with a [build from this checkout](#install-a-local-build). The preview.8 downloads predate `--profile`.
+
+```sh
+qwain run examples/orders/before.qw --profile -- 512
+qwain run examples/orders/after.qw --profile -- 512
+```
+
+The [first version](../examples/orders/before.qw#L14) spends 99.1% of its main memory budget on line 14. Look at the right side of the comparison.
+
+```qwain
+for amount in orders:
+	if amount * size > sum(orders):
+		hits = hits + 1
+```
+
+The sum stays the same for every order. [Compute it once](../examples/orders/after.qw#L12) and the charge for the whole run drops from 44,715,881 to 647,297 bytes on a 64-bit build. Try 640 orders. The first version stops at `limit.memory`. The second prints `323 of 640 orders above average`.
+
+The program writes its answer to stdout. The table on stderr shows the eight costliest lines in each budget. The main table covers ordinary calls. A second table combines all rows processed by `fold_lines`. Each percentage uses the amount spent in its own table. A line calling `std.stats.sum` includes the work inside `sum`. Project functions keep their own module and line numbers.
+
+Each charge counts one piece of interpreter work. Reading a record can charge its header, keys and values separately. The `charges` column counts those pieces. The `top operation` column names the operation that spent the most bytes on that line. Use a clock to measure time and the OS to measure peak RAM.
+
+### Read a profile from a tool
+
+```sh
+qwain run examples/orders/before.qw --typed --budget --profile -- 512
+```
+
+Read the first stderr line as JSON. `--budget` alone keeps its original format. Adding `--profile` puts one `profile` object (schema `qwain.profile.v1`) inside the same `qwain.budget.v1` record. Later stderr lines can contain diagnostics. Parse errors and rejected typed plans happen before the interpreter starts and produce no budget.
+
+| Field | Meaning |
+| --- | --- |
+| `profile.main` and `profile.rows` | Each holds `lines`, `other_lines` and `other_bytes`. Add the listed byte counts to `other_bytes` to recover `main_bytes` or `row_bytes`. |
+| `lines` | Up to 16 entries, largest cost first. Equal costs sort by module, then line. |
+| `module`, `line` | The entry module is 0. Number reachable project imports from 1 in sorted dotted-name order. Source lines start at 1. The JSON profile omits names, paths, source text and program values. |
+| `bytes`, `charges` | Total bytes and count of paid, nonzero charges. A refused operation can leave earlier charges on the same line. |
+| `operations` | Byte counts by operation. Their sum equals `bytes`. Zero entries are omitted. |
+
+`read` and `return` cover snapshots. `iterate` reserves loop bindings, `materialize` charges a full numeric list or matrix and `detach` covers copies made by a write. `carry` and `input` belong to the line that called `fold_lines`, in the row budget. `value` covers other evaluated values. The [first unpaid charge](#find-the-operation-that-ran-out-of-budget) stays separate.
+
+Rust hosts can return `Some(&mut self.profile)` from `FileHost::memory_profile`. Qwain fills the `MemoryProfile` before calling `report_run`. Use `Script::profile_modules()` to look up module numbers.
+
 ## Find the operation that ran out of budget
 
 On `limit.memory`, the first stderr line from `qwain run FILE --budget` includes a `memory_failure` object. The next line locates the failure. For example, `main.qw:7 std.text:15 limit.memory` means line 7 called a library function that ran out of budget on line 15 of [std.text](../std/text.qw).

@@ -35,10 +35,11 @@ Use the same machine and power settings for both programs. A run that stops befo
 
 Run `qwain test examples/list-values.qw --typed`. The [eight examples](../examples/list-values.qw) check what happens to a saved list, a slice, a dictionary entry and a record field after a write. In `repeated`, both rows start out equal. Updating one cell leaves the other row and the saved matrix alone.
 
-For a reproducible check of larger inputs, run the [workload suite](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.8/tools/check_workloads.py) from the source checkout.
+For a reproducible check of larger inputs, build the CLI and run the workload suite from the same source checkout. This also checks the [orders profile](quickstart.md#which-line-spent-the-budget) in both interpreters. To check a published binary, use the matching Git tag.
 
 ```sh
-python -B tools/check_workloads.py v8/qwain
+cargo build --release --frozen --bin qwain
+python -B tools/check_workloads.py target/release/qwain
 ```
 
 The suite makes 12,000 writes to one cell in a 128 × 128 matrix. It checks the new value, the original and a neighbour, then verifies that copying stays bounded even when each iteration saves a local snapshot. It also checks checkpoint recovery and long Why recordings. CI checks results and resource limits on both platforms. Timing varies by machine, so it has no pass mark.

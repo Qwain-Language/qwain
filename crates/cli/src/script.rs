@@ -1,7 +1,7 @@
 //! Host for the script interpreter. Paths from a program are never used
 //! directly to open files. Only an argument supplied by the user can be read.
-use super::{answer::quoted, manifest};
-use qwain_core::script::{FileHost, MemoryFailure, Script, Usage, MAX_MODULE_FILES};
+use super::{budget, manifest};
+use qwain_core::script::{FileHost, MemoryFailure, MemoryProfile, Script, Usage, MAX_MODULE_FILES};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::Path;
@@ -171,6 +171,10 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
                 host.report = true;
                 options = rest;
             }
+            "--profile" if host.profile.is_none() => {
+                host.profile = Some(MemoryProfile::default());
+                options = rest;
+            }
             "--" => {
                 options = rest;
                 break;
@@ -208,6 +212,9 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
             }
         }
     }
+    if host.profile.is_some() && !host.report {
+        host.modules = program.profile_modules();
+    }
     let result = if typed {
         program.run_typed_with_host(options, host)
     } else {
@@ -229,40 +236,23 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
 #[derive(Default)]
 struct Files<'a> {
     report: bool,
+    profile: Option<MemoryProfile>,
+    modules: Vec<&'a str>,
     permits: Vec<&'a String>,
     out: Option<&'a Path>,
     output_dir: Option<File>,
 }
 
 impl FileHost for Files<'_> {
+    fn memory_profile(&mut self) -> Option<&mut MemoryProfile> {
+        self.profile.as_mut()
+    }
+
     fn report_run(&mut self, u: Usage, failure: Option<MemoryFailure>) {
         if self.report {
-            let detail = failure.map(|f| {
-                let library = f.standard_call.map(|(module, line)| {
-                    format!(r#","library":{},"caller_line":{line}"#, quoted(module))
-                }).unwrap_or_default();
-                format!(
-                    concat!(
-                        r#","memory_failure":{{"scope":{},"operation":{},"component":{},"#,
-                        r#""line":{}{},"input_line":{},"requested_bytes":{},"remaining_bytes":{}}}"#
-                    ),
-                    quoted(f.scope), quoted(f.operation), quoted(f.component), f.line, library,
-                    f.input_line.map_or_else(|| "null".into(), |n| n.to_string()),
-                    f.requested_bytes, f.remaining_bytes,
-                )
-            }).unwrap_or_default();
-            eprintln!(
-                r#"{{"schema":"qwain.budget.v1","main_bytes":{},"row_bytes":{},"rows":{},"steps":{},"shared_read_bytes":{},"list_bindings":{},"detach_bytes":{},"shared_return_bytes":{}{}}}"#,
-                u.main_bytes,
-                u.row_bytes,
-                u.rows,
-                u.steps,
-                u.shared_read_bytes,
-                u.list_bindings,
-                u.detach_bytes,
-                u.shared_return_bytes,
-                detail
-            );
+            eprintln!("{}", budget::json(u, failure, self.profile.as_ref()));
+        } else if let Some(profile) = &self.profile {
+            budget::show(u, profile, &self.modules);
         }
     }
 

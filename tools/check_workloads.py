@@ -217,6 +217,59 @@ def matrix_writes(binary, folder):
     print("12,000 point updates preserved the snapshot and adjacent row with bounded copies.")
 
 
+def check_profile(budget):
+    profile = budget["profile"]
+    if profile["schema"] != "qwain.profile.v1":
+        raise SystemExit("Missing line profile")
+    for key, total in (("main", "main_bytes"), ("rows", "row_bytes")):
+        scope = profile[key]
+        lines = scope["lines"]
+        if (len(lines) > 16 or (len(lines) < 16 and scope["other_lines"])
+                or bool(scope["other_lines"]) != bool(scope["other_bytes"])
+                or len({(row["module"], row["line"]) for row in lines}) != len(lines)
+                or sorted(lines, key=lambda row: (-row["bytes"], row["module"], row["line"])) != lines
+                or sum(row["bytes"] for row in lines) + scope["other_bytes"] != budget[total]):
+            raise SystemExit(f"Unbalanced or unordered {key} profile: {scope}")
+        for row in lines:
+            if (not 0 < row["charges"] <= row["bytes"]
+                    or sum(row["operations"].values()) != row["bytes"]):
+                raise SystemExit(f"Incorrect charges at {row}")
+
+
+def orders(binary, folder):
+    # Keep program output, budget accounting and line attribution connected.
+    # The repeated call to std.stats.sum must point back to the user's loop.
+    root = Path(__file__).resolve().parents[1] / "examples/orders"
+    costs = []
+    for version in ("before", "after"):
+        source = root / f"{version}.qw"
+        first = None
+        for mode in ([], ["--typed"]):
+            def measure(*flags):
+                return subprocess.run(
+                    [binary, "run", source, *mode, *flags, "--", "512"], cwd=folder, timeout=30,
+                    env=dict(os.environ, PATH=""), stdin=subprocess.DEVNULL, capture_output=True, check=True
+                )
+            plain = measure("--budget")
+            detailed = measure("--budget", "--profile")
+            report = json.loads(detailed.stderr)
+            check_profile(report)
+            if (plain.stdout != b"257 of 512 orders above average\n" or detailed.stdout != plain.stdout
+                    or json.loads(plain.stderr) != {k: v for k, v in report.items() if k != "profile"}
+                    or (first is not None and report != first)):
+                raise SystemExit(f"Inconsistent budget for {version} {mode}")
+            first = report
+        if version == "before":
+            top = first["profile"]["main"]["lines"][0]
+            statement = source.read_text(encoding="utf-8").splitlines()[top["line"] - 1]
+            if top["module"] != 0 or "sum(orders)" not in statement or top["bytes"] * 10 < first["main_bytes"] * 9:
+                raise SystemExit(f"Missed the repeated sum: {top}")
+        costs.append(first["main_bytes"])
+    if costs[1] * 10 > costs[0]:
+        raise SystemExit(f"Moving the sum outside the loop did not save enough work: {costs}")
+    print("Both interpreters identified the repeated sum and agreed on both line profiles.")
+
+
 def cumulative_budget(binary, folder):
     # Repeatedly reading one large string exhausts cumulative charges even
     # though only a handful of strings are live. Retaining 16 copies fits.
@@ -264,13 +317,14 @@ def cumulative_budget(binary, folder):
         first = None
         for mode in ([], ["--typed"]):
             result = subprocess.run(
-                [binary, "run", file, *mode, "--budget"], cwd=folder, timeout=30,
+                [binary, "run", file, *mode, "--budget", "--profile"], cwd=folder, timeout=30,
                 stdin=subprocess.DEVNULL, capture_output=True, env=dict(os.environ, PATH="")
             )
             where = f"{file}:{line} limit.memory".encode()
             if result.returncode != 2 or result.stdout or where not in result.stderr.splitlines():
                 raise SystemExit(f"Expected {where!r} for {mode}, got {result.stderr[:600]!r}")
             report = json.loads(result.stderr.splitlines()[0])
+            check_profile(report)
             failure = report["memory_failure"]
             left = failure["remaining_bytes"]
             if (report["schema"] != "qwain.budget.v1"
@@ -372,6 +426,7 @@ def verify_workloads(binary):
     with TemporaryDirectory(prefix="qwain workloads ") as tmp:
         isolation(binary, Path(tmp))
         indices(binary, Path(tmp))
+        orders(binary, Path(tmp))
         cumulative_budget(binary, Path(tmp))
         snapshots(binary, Path(tmp))
         matrices(binary, Path(tmp))
