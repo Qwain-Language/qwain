@@ -82,7 +82,38 @@ pub struct ProjectQuestion {
     total: usize,
 }
 
+mod selection;
+pub use selection::{RepairSelection, MAX_REPAIRS};
+
 impl Snapshot {
+    fn check_caller(
+        &self,
+        path: &str,
+        source: &str,
+        expected: usize,
+    ) -> Result<Vec<ExampleResult>> {
+        let files: Vec<_> = self
+            .files()
+            .map(|(p, s)| (p, if p == path { source } else { s.source() }))
+            .collect();
+        let revised = Snapshot::refresh(Some(self), self.entry(), &files)?;
+        let mut caller = Vec::new();
+        let mut total = 0;
+        for (file, script) in revised.files() {
+            let rows = script.test_typed_all().map_err(|e| format!("{file}:{e}"))?;
+            total += rows.len();
+            if file == path {
+                caller = rows;
+            } else if rows.iter().any(|r| !r.passed()) {
+                return Err("question.survivors_changed".into());
+            }
+        }
+        if total != expected {
+            return Err("question.survivors_changed".into());
+        }
+        Ok(caller)
+    }
+
     /// Replay two single-expression repairs against one failing example.
     /// Only the module containing that example can receive the new requirement.
     pub fn compare_repairs(
@@ -151,26 +182,7 @@ impl ProjectQuestion {
                 BehaviorSide::Left => left,
                 BehaviorSide::Right => right,
             };
-            let files: Vec<_> = base
-                .files()
-                .map(|(p, s)| (p, if p == path { source } else { s.source() }))
-                .collect();
-            let revised = Snapshot::refresh(Some(base), base.entry(), &files)?;
-            let mut caller = Vec::new();
-            let mut total = 0;
-            for (file, script) in revised.files() {
-                let rows = script.test_typed_all().map_err(|e| format!("{file}:{e}"))?;
-                total += rows.len();
-                if file == path {
-                    caller = rows;
-                } else if rows.iter().any(|r| !r.passed()) {
-                    return Err("question.survivors_changed".into());
-                }
-            }
-            if total != self.total + 1 {
-                return Err("question.survivors_changed".into());
-            }
-            Ok(caller)
+            base.check_caller(path, source, self.total + 1)
         };
         let decision =
             left.file(path)?
@@ -313,18 +325,7 @@ impl Script {
             return Err("question.stale_revision".into());
         }
         let name = question.function();
-        let ty = match question.field() {
-            None => &self.functions[name].result,
-            Some(field) => {
-                let owner = name.split_once('.').ok_or("behavior.field")?.0;
-                &self.records[owner]
-                    .iter()
-                    .find(|p| p.name == field)
-                    .ok_or("behavior.field")?
-                    .ty
-            }
-        };
-        self.ensure(ty, &Value::Int(answer))?;
+        self.ensure_answer(name, question.field(), answer)?;
         let example = question.example.replace('?', &answer.to_string());
         let requirements = self.insert_example(name, &example)?;
         let alternative = other.insert_example(name, &example)?;
@@ -359,6 +360,21 @@ impl Script {
             example,
             candidate,
         })
+    }
+
+    fn ensure_answer(&self, name: &str, field: Option<&str>, answer: i64) -> Result<()> {
+        let ty = match field {
+            None => &self.functions[name].result,
+            Some(field) => {
+                let owner = name.split_once('.').ok_or("behavior.field")?.0;
+                &self.records[owner]
+                    .iter()
+                    .find(|p| p.name == field)
+                    .ok_or("behavior.field")?
+                    .ty
+            }
+        };
+        self.ensure(ty, &Value::Int(answer))
     }
 
     fn behavior_function(&self, name: &str) -> Result<&Function> {

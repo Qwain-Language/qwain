@@ -40,7 +40,8 @@ function proposalAddress(project, path, target, replacement) {
   return path ? path + ':' + target : target;
 }
 
-function comparisonFrame(mode, left, { right, name, answer, example, fixes } = {}, project) {
+const maxRepairs = 8;
+function comparisonFrame(mode, left, { right, name, answer, example, fixes, answers } = {}, project) {
   const valid = s => typeof s === 'string' && s.length && Buffer.byteLength(s) <= maxSource &&
     Buffer.from(s).toString('utf8') === s;
   if (!valid(name) || /[\r\n\0]/.test(name) || Buffer.byteLength(name) > 4096) throw new Error(stale);
@@ -48,10 +49,20 @@ function comparisonFrame(mode, left, { right, name, answer, example, fixes } = {
   if (confirm && (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,20}$/.test(answer))) {
     throw new Error('behavior.expected_integer');
   }
-  if (project) {
-    if (!Array.isArray(fixes) || fixes.length !== 2) throw new Error(stale);
+  if (project || mode === 'narrow') {
+    if (!Array.isArray(fixes) || fixes.length < 2 || fixes.length > (mode === 'narrow' ? maxRepairs : 2)) {
+      throw new Error(stale);
+    }
     const proposals = fixes.map(({ path, target, replacement }) =>
       proposalAddress(project, path, target, replacement) + ' ' + replacement + '\n').join('');
+    if (mode === 'narrow') {
+      if (!Array.isArray(answers) || answers.length >= fixes.length) throw new Error(stale);
+      const history = answers.map(({ example, answer }) => {
+        if (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,19}$/.test(answer)) throw new Error(stale);
+        return answer + ' ' + Buffer.byteLength(example) + '\n' + example;
+      }).join('');
+      return name + '\n' + fixes.length + ' ' + answers.length + '\n' + proposals + history + left;
+    }
     const shown = confirm ? answer + ' ' + Buffer.byteLength(example) + '\n' + example : '';
     return name + '\n' + proposals + shown + left;
   }
@@ -78,18 +89,18 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--impact', argument.id);
         if (argument.param) args.push('--default', argument.param);
       } else if (mode !== 'inspect') {
-        if (!['test', 'why', 'call', 'views', 'compare', 'repair', 'verify', 'distinguish', 'confirm'].includes(mode)) {
+        if (!['test', 'why', 'call', 'views', 'compare', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
           throw new Error('Use single-file mode for this command.');
         }
         args.push(mode);
         if (mode !== 'verify') args.push(project.path);
       }
     } else args.push(mode);
-    if (['repair', 'verify', 'distinguish', 'confirm'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
+    if (['repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
       throw new Error('The buffer contains invalid Unicode. Repair it before continuing.');
     }
-    if (mode === 'distinguish' || mode === 'confirm') {
-      if (project) {
+    if (['distinguish', 'confirm', 'narrow'].includes(mode)) {
+      if (project || mode === 'narrow') {
         if (!Number.isSafeInteger(argument?.line) || argument.line < 1) throw new Error('example.unknown');
         args.push(String(argument.line));
       }
@@ -135,12 +146,13 @@ function request(file, source, mode, argument, signal, project) {
         project && mode === 'verify' ? 'qwain.project.tests.v1' :
         mode === 'distinguish' ? 'qwain.behavior-question.v1' :
         mode === 'confirm' ? 'qwain.ide.decision.v1' :
+        mode === 'narrow' ? 'qwain.ide.selection.v1' :
         mode === 'repair' ? 'qwain.repair.v1' :
         mode === 'views' ? 'qwain.why.views.v1' :
         mode === 'compare' ? 'qwain.why.views.compare.v1' :
         ['why', 'call'].includes(mode) ? 'qwain.why.graph.v1' : 'qwain.ide.v1';
       if (['qwain.ide.v1', 'qwain.project.v1'].includes(reply?.schema) && typeof reply.error === 'string') {
-        if (['distinguish', 'confirm'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
+        if (['distinguish', 'confirm', 'narrow'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
           return reject(new Error('This CLI cannot compare repairs in the editor. Choose the matching CLI with Qwain: Select CLI…'));
         }
         if (['repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
@@ -693,6 +705,8 @@ function explainError(message) {
     case 'behavior.unsupported': case 'behavior.unsupported_type': case 'behavior.width':
       return 'Choose a supported pure function or method with examples and scalar inputs. Qwain needs one integer result or changed field to compare.';
     case 'behavior.expected_integer': return 'Enter a signed 64-bit integer.';
+    case 'behavior.group_size': return 'Compare two to eight fixes before answering.';
+    case 'behavior.duplicate_repair': return 'This fix is already in the comparison.';
     case 'question.stale_revision': return stale;
     case 'edit.invalid_expression': return 'Enter one expression of up to 4096 UTF-8 bytes.';
     case 'edit.unchanged': return 'That expression already has the same syntax tree.';
@@ -721,4 +735,4 @@ function commandError(message) {
 
 module.exports = { installedPath, request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
   projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, commandError,
-  fieldEdit, originAt, point, symbols, symbolAt, rename };
+  fieldEdit, originAt, point, symbols, symbolAt, rename, maxRepairs };

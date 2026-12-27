@@ -129,6 +129,46 @@ exports.run = async function () {
     assert.ok(!diffFor('qwain-preview'));
     assert.equal(doc.getText(), input);
     log('Blind question, invalid number, confirmed example, one Undo, reject both and discard OK');
+    async function addFix(uri, target, replace) {
+      await commands.executeCommand('qwain.addFix', uri, JSON.stringify({ target, replace }));
+      const proposal = await until(() => diffFor('qwain-proposal'), 'extra unchecked proposal');
+      await commands.executeCommand('qwain.checkProposal', proposal.input.modified);
+      return until(() => diffFor('qwain-choice'), 'question across fixes');
+    }
+    const originalPair = await shipping();
+    const restored = await addFix(originalPair.input.modified, 'e1', 'total >= 51');
+    assert.equal(restored.label, originalPair.label);
+    assert.equal(doc.getText(), input);
+    const three = await addFix(restored.input.modified, 'e1', 'total >= 48');
+    assert.match(three.label, /shipping\(49\) => \? · 3 of 3/);
+    assert.match((await workspace.openTextDocument(three.input.modified)).getText(), /Fix 3.*\ntotal >= 48/);
+    await commands.executeCommand('qwain.answerQuestion', three.input.modified, '0');
+    const next = await until(() => diffFor('qwain-choice'), 'second blind question');
+    assert.match(next.label, /shipping\(48\) => \? · 2 of 3/);
+    assert.ok(!next.input.modified.path.includes('open-'));
+    await commands.executeCommand('qwain.addFix', next.input.modified, JSON.stringify({ target: 'e1', replace: 'total >= 47' }));
+    assert.ok(!diffFor('qwain-proposal'));
+    await commands.executeCommand('qwain.answerQuestion', next.input.modified, '5');
+    const winner = await until(() => diffFor('qwain-preview'), 'unique fix');
+    assert.equal(doc.getText(), input);
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix', winner.input.modified), { passed: 5, total: 5 });
+    assert.equal(doc.getText(), input.replace('> 50', '>= 49').replace('80 => 0', '80 => 0\n\t\t49 => 0\n\t\t48 => 5'));
+    await commands.executeCommand('undo');
+    await until(() => doc.getText() === input, 'undo both answers and one expression');
+    const four = await addFix((await addFix((await shipping()).input.modified, 'e1', 'total >= 48')).input.modified,
+      'e1', 'total >= 47');
+    assert.match(four.label, /shipping\(48\) => \? · 4 of 4/);
+    await commands.executeCommand('qwain.rejectFixes', four.input.modified);
+    assert.ok(!diffFor('qwain-choice') && !diffFor('qwain-preview'));
+    const equivalent = await addFix((await shipping()).input.modified, 'e1', 'total > 49');
+    await commands.executeCommand('qwain.answerQuestion', equivalent.input.modified, '5');
+    const tie = await until(() => diffFor('qwain-tie'), 'no winner');
+    assert.match(tie.label, /2 of 3 fixes/);
+    await commands.executeCommand('qwain.applyFix', tie.input.modified);
+    assert.ok(!diffFor('qwain-preview'));
+    await commands.executeCommand('qwain.rejectFixes', tie.input.modified);
+    assert.equal(doc.getText(), input);
+    log('Three fixes, two answers, one Undo, balanced four-way question, reject all and unresolved tie OK');
     const staleQuestion = await shipping();
     const alter = new vscode.WorkspaceEdit();
     alter.insert(doc.uri, new Position(0, 0), '# newer\n');
@@ -381,6 +421,22 @@ exports.run = async function () {
     await commands.executeCommand('undo');
     await until(() => boxes.getText() === old && order.getText() === originalOrder, 'undo both project edits');
     log('One undo restores the project example and its imported expression OK');
+    const groupQuestion = await addFix(await quoteQuestion(), 'packing.qw:e1',
+      'if count in 3..capacity: count else: ' + formula);
+    assert.match(groupQuestion.label, /order\.qw · quote\(2, 7\) => \? · 3 of 3/);
+    await commands.executeCommand('qwain.answerQuestion', groupQuestion.input.modified, '4');
+    const finalQuestion = await until(() => diffFor('qwain-choice'), 'second project question');
+    assert.match(finalQuestion.label, /quote\(6, 7\) => \? · 2 of 3/);
+    await commands.executeCommand('qwain.answerQuestion', finalQuestion.input.modified, '4');
+    const projectWinner = await until(() => diffFor('qwain-preview'), 'project winner');
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix', projectWinner.input.modified), { passed: 15, total: 15 });
+    assert.equal(boxes.getText(), old.replace('count // capacity', formula));
+    assert.equal(order.getText(), originalOrder.replace('\treturn boxes', '\t\t(2, 7) => 4\n\t\t(6, 7) => 4\n\treturn boxes'));
+    assert.equal(fs.readFileSync(boxes.fileName, 'utf8'), old);
+    assert.equal(fs.readFileSync(order.fileName, 'utf8'), originalOrder);
+    await commands.executeCommand('undo');
+    await until(() => boxes.getText() === old && order.getText() === originalOrder, 'undo project rounds');
+    log('Three project repairs, two caller examples, 15 passed and one Undo OK');
     await commands.executeCommand('qwain.closeProject');
     log('Packing proposal checked with private caller cases, rejected overflow, 13 passed and undo OK');
     // The launcher optionally supplies a disposable copy of examples/league.

@@ -192,7 +192,7 @@ function questionText({ name, example }) {
   return name + (args.startsWith('(') ? args : '(' + args + ')') + ' => ?';
 }
 
-// Convert the single extra example in the checked source to an insertion
+// Convert the extra examples in the checked source to one insertion
 // in the original document. The expression can be before or after it.
 function withExample(edit, text, example) {
   if (typeof text !== 'string' || Buffer.byteLength(text) > core.maxSource ||
@@ -227,12 +227,71 @@ async function decide(question, text, request) {
       decision.total !== first.report.total + 1) throw new Error(core.stale);
   const selected = decision.selected === 'left' ? first : second;
   const chosen = question[decision.selected];
-  const { caller } = question;
+  return winner(selected.fix, chosen, question.caller, decision.source, decision.example, decision.total);
+}
+
+function winner(fix, chosen, caller, source, example, total) {
   const edit = caller && caller.uri !== chosen.uri ?
-    { ...chosen, caller: withExample(caller, decision.source, decision.example) } :
-    withExample(chosen, decision.source, decision.example);
-  return { fix: selected.fix, edit, example: decision.example, total: decision.total };
+    { ...chosen, caller: withExample(caller, source, example) } :
+    withExample(chosen, source, example);
+  return { fix, edit, example, total };
+}
+
+function group(state, checked, name) {
+  if (checked.length < 2 || checked.length > core.maxRepairs) throw new Error('behavior.group_size');
+  const { left, right, caller } = pair(state, checked[0], checked[1]);
+  const edits = [left, right];
+  const { total, failure: { line } } = checked[0].report;
+  for (const { fix, report } of checked.slice(2)) {
+    if (report.total !== total || !candidates(state, report, line).includes(fix)) throw new Error(core.stale);
+    const edit = resolve(state, fix);
+    if (edits.some(e => e.uri === edit.uri && e.text === edit.text)) throw new Error('behavior.duplicate_repair');
+    edits.push(edit);
+  }
+  return { name, checked, edits, caller, line, total, answers: [], remaining: checked.map((_, i) => i) };
+}
+
+// Keep identifiers stable as the set shrinks. The view is never an edit.
+function comparisons({ remaining, checked, examples }) {
+  const view = field => [
+    ...examples.map(example => '# Confirmed · ' + example.replace(/\n\t+/g, '  ')),
+    ...remaining.map(i => {
+      const { fix } = checked[i];
+      return `# Fix ${i + 1} · ${fix.path || fix.function} L${fix.line} · ${fix.target}\n${fix[field]}`;
+    })
+  ].join('\n\n');
+  return { before: view('original'), text: view('replacement') };
+}
+
+async function narrow(state, round, text, request) {
+  const { name, checked, edits, caller, line, remaining: previous } = round;
+  const answers = [...round.answers];
+  if (text !== undefined) {
+    const error = answerError(text);
+    if (error) throw new Error(error);
+    if (!round.example) throw new Error(core.stale);
+    answers.push({ example: round.example, answer: BigInt(text.trim()).toString() });
+  } else if (answers.length) throw new Error(core.stale);
+  const fixes = checked.map(c => c.fix);
+  const result = await request(state.source, 'narrow', { name, line, fixes, answers });
+  const { remaining, question, examples, total, source } = result;
+  if (result.function !== name || total !== round.total + answers.length ||
+      !Array.isArray(remaining) || remaining.some((i, j) =>
+        !previous.includes(i) || j > 0 && i <= remaining[j - 1]) ||
+      (answers.length ? remaining.length >= previous.length : remaining.length !== previous.length) ||
+      !Array.isArray(examples) || examples.length !== answers.length ||
+      answers.some(({ example, answer }, i) => examples[i] !== example.replace('?', answer))) {
+    throw new Error(core.stale);
+  }
+  if (remaining.length === 1) {
+    if (question !== null) throw new Error(core.stale);
+    const i = remaining[0];
+    return winner(fixes[i], edits[i], caller, source, examples.join('\n'), total);
+  }
+  if (source !== null || question !== null && (!remaining.length || typeof question !== 'string' ||
+      question.split('?').length !== 2 || answers.some(a => a.example === question))) throw new Error(core.stale);
+  return { ...round, remaining, answers, examples, example: question };
 }
 
 module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay, traceHint,
-  pair, previewFiles, ask, questionText, answerError, decide };
+  pair, previewFiles, ask, questionText, answerError, decide, group, comparisons, narrow };

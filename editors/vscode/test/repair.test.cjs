@@ -55,6 +55,54 @@ test('a blind shipping question can select either checked repair or reject both'
   }
 });
 
+test('three fixes keep both confirmed examples in one exact CRLF insertion', { skip: !cli }, async () => {
+  const source = '# 🛒\r\n' + boundary.trimEnd().replace(/\r?\n/g, '\r\n').replaceAll('\t', '    ');
+  const local = state(source);
+  const checked = await Promise.all([50, 49, 48].map(n => trial(source, 5, 'e1', 'total >= ' + n)));
+  const group = repair.group(local, checked, 'shipping');
+  const q = await repair.narrow(local, group, undefined, request);
+  assert.equal(q.example, '49 => ?');
+  assert.deepEqual(q.remaining, [0, 1, 2]);
+  const next = await repair.narrow(local, q, '+00', request);
+  assert.equal(next.example, '48 => ?');
+  assert.deepEqual(next.remaining, [1, 2]);
+  assert.equal(next.edit, undefined);
+  const view = repair.comparisons(next).text;
+  assert.ok(view.includes('49 => 0') && view.includes('Fix 3') && !view.includes('Fix 1'));
+  const winner = await repair.narrow(local, next, '5', request);
+  assert.equal(winner.fix, checked[1].fix);
+  assert.equal(applied(winner), winner.edit.text);
+  assert.equal(winner.edit.text, source.replace('80 => 0', '80 => 0\r\n        49 => 0\r\n        48 => 5')
+    .replace('> 50', '>= 49'));
+  assert.equal((await request(winner.edit.text, 'verify')).passed.length, 5);
+  const none = await repair.narrow(local, next, '-9223372036854775808', request);
+  assert.deepEqual(none.remaining, []);
+  assert.deepEqual(none.examples, ['49 => 0', '48 => -9223372036854775808']);
+  assert.equal(none.edit, undefined);
+  await assert.rejects(repair.narrow(local, { ...next, example: q.example }, '0', request), /stale_revision/);
+  assert.throws(() => repair.group(local, [...checked, checked[2]], 'shipping'), /duplicate_repair/);
+  assert.throws(() => repair.group(local, Array(9).fill(checked[0]), 'shipping'), /group_size/);
+  const good = { function: 'shipping', remaining: [1], examples: ['49 => 0', '48 => 5'],
+    source: winner.edit.text, total: 5, question: null };
+  for (const changed of [{ source }, { source: good.source + '#' }, { total: 4 }, { remaining: [0] },
+    { remaining: [1, 1] }, { examples: good.examples.slice(1) }, { question: '9 => ?' }]) {
+    await assert.rejects(repair.narrow(local, next, '5', async () => ({ ...good, ...changed })), /changed/);
+  }
+});
+
+test('a tie stays read-only and the first proposal gets no preference', { skip: !cli }, async () => {
+  const local = state(boundary);
+  const checked = await Promise.all(['total > 49', 'total >= 49', 'total >= 50']
+    .map(expr => trial(boundary, 4, 'e1', expr)));
+  const q = await repair.narrow(local, repair.group(local, checked, 'shipping'), undefined, request);
+  const tie = await repair.narrow(local, q, '5', request);
+  assert.equal(tie.example, null);
+  assert.deepEqual(tie.remaining, [0, 2]);
+  assert.deepEqual(tie.examples, ['49 => 5']);
+  assert.equal(tie.edit, undefined);
+  await assert.rejects(repair.narrow(local, tie, '5', request), /changed/);
+});
+
 test('one automatic search can supply both sides of a comparison', { skip: !cli }, async () => {
   const source = 'fn fee(total: int) -> int:\n\texamples:\n\t\t50 => 0\n\tif total > 50:\n\t\treturn 0\n\treturn 1\n';
   const report = await request(source, 'repair', { line: 3 });
@@ -116,6 +164,12 @@ test('method questions insert the full receiver and unchanged context with one n
   const result = await repair.decide(q, '3', request);
   assert.equal(applied(result), result.edit.text);
   assert.equal((await request(result.edit.text, 'verify')).passed.length, 3);
+  const c = await trial(source, line, target, 'self.held + 6 - amount');
+  const many = await repair.narrow(state(source), repair.group(state(source), [a,b,c], 'Stock.reserve!'), undefined, request);
+  assert.match(many.example, /free: 9\n\t\theld: \?/);
+  const unique = await repair.narrow(state(source), many, '3', request);
+  assert.equal(unique.fix, a.fix);
+  assert.equal(applied(unique), unique.edit.text);
 });
 
 test('answer validation and menu visibility keep an undecided pair read-only', () => {
@@ -127,6 +181,8 @@ test('answer validation and menu visibility keep an undecided pair read-only', (
     assert.equal(when('answerQuestion'), 'resourceScheme == qwain-choice');
     assert.equal(when('applyFix'), 'resourceScheme == qwain-preview');
     assert.match(when('compareFixes'), /repair-/);
+    assert.match(when('addFix'), /open-/);
+    assert.match(when('rejectFixes'), /qwain-tie/);
   }
 });
 
@@ -247,6 +303,16 @@ test('a private caller keeps its question under agent.read and binds a closed mo
   const request = (_, mode, arg) => core.projectRun(cli, index, mode, arg);
   const a = await projectTrial(local, 9, 'packing.qw', 'if count == 0: 0 else: (count - 1) // capacity + 1');
   const b = await projectTrial(local, 9, 'packing.qw', 'if count in 0..capacity: count else: (count - 1) // capacity + 1');
+  const c = await projectTrial(local, 9, 'packing.qw', 'if count in 0..capacity: (count + 1) // 2 else: (count - 1) // capacity + 1');
+  const many = await repair.narrow(local, repair.group(local, [a,b,c], 'quote'), undefined, request);
+  assert.equal(repair.questionText(many), 'quote(6, 7) => ?');
+  for (const [price, expected] of [['4', a], ['24', b], ['12', c]]) {
+    const selected = await repair.narrow(local, many, price, request);
+    assert.equal(selected.fix, expected.fix);
+    assert.equal(selected.total, 14);
+    assert.equal(selected.edit.caller.text, source.replace('\treturn boxes', '\t\t(6, 7) => ' + price + '\r\n\treturn boxes'));
+  }
+  assert.deepEqual(exported(), [{ path: 'packing.qw', source: original('packing.qw') }]);
   const pair = repair.pair(local, a, b);
   const q = await repair.ask(pair, 'quote', request);
   assert.equal(repair.questionText(q), 'quote(2, 7) => ?');

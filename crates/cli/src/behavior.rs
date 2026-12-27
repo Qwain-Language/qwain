@@ -9,6 +9,7 @@ use super::{
 use qwain_core::{
     script::{
         BehaviorDecision, BehaviorQuestion, BehaviorSide, RepairMode, Script, MAX_MODULE_FILES,
+        MAX_REPAIRS,
     },
     MAX_SOURCE,
 };
@@ -145,7 +146,7 @@ pub(super) fn project_ide(path: &str, line: usize, confirm: bool) -> Result<Stri
     } else {
         (None, rest)
     };
-    let proposals = [proposal(a)?, proposal(b)?];
+    let proposals = [proposal(a, true)?, proposal(b, true)?];
     let base = super::project::snapshot(data, None)?;
     let pair = base.compare_repairs(path, line, name, proposals)?;
     let Some((value, shown)) = answer else {
@@ -158,10 +159,14 @@ pub(super) fn project_ide(path: &str, line: usize, confirm: bool) -> Result<Stri
     decision_json(decision, Some(total))
 }
 
-fn proposal(text: &str) -> Result<RepairMode<'_>> {
+fn proposal(text: &str, project: bool) -> Result<RepairMode<'_>> {
     let invalid = "behavior.invalid_frame";
     let (address, replacement) = text.split_once(' ').ok_or(invalid)?;
-    let (path, target) = address.split_once(':').ok_or(invalid)?;
+    let (path, target) = if project {
+        address.split_once(':').ok_or(invalid)?
+    } else {
+        ("", address)
+    };
     if path.len() > 262
         || target.len() > 8
         || replacement.is_empty()
@@ -175,6 +180,75 @@ fn proposal(text: &str) -> Result<RepairMode<'_>> {
         target,
         replacement,
     })
+}
+
+// function LF, proposal/answer counts LF, proposals LF, then a sequence
+// of "answer bytes LF question" records and the original source or project.
+pub(super) fn narrow(path: Option<&str>, line: usize) -> Result<String> {
+    let invalid = "behavior.invalid_frame";
+    let source_limit = if path.is_some() {
+        (MAX_SOURCE + 270) * MAX_MODULE_FILES
+    } else {
+        MAX_SOURCE
+    };
+    let limit =
+        source_limit + 4128 + MAX_REPAIRS * (4096 + 272) + (MAX_REPAIRS - 1) * (MAX_SOURCE + 64);
+    let mut input = String::new();
+    io::stdin()
+        .take(limit as u64 + 1)
+        .read_to_string(&mut input)?;
+    if input.len() > limit {
+        return Err(invalid.into());
+    }
+    let (name, data) = super::ide::split_query(&input, "call")?;
+    let (header, mut data) = data.split_once('\n').ok_or(invalid)?;
+    let (n, k) = header.split_once(' ').ok_or(invalid)?;
+    let n = n.parse::<usize>().map_err(|_| invalid)?;
+    let k = k.parse::<usize>().map_err(|_| invalid)?;
+    if !(2..=MAX_REPAIRS).contains(&n) || k >= n {
+        return Err("behavior.group_size".into());
+    }
+    let mut proposals = Vec::new();
+    for _ in 0..n {
+        let (text, rest) = data.split_once('\n').ok_or(invalid)?;
+        proposals.push(proposal(text, path.is_some())?);
+        data = rest;
+    }
+    let mut answers = Vec::new();
+    for _ in 0..k {
+        let (header, rest) = data.split_once('\n').ok_or(invalid)?;
+        let (value, length) = header.split_once(' ').ok_or(invalid)?;
+        let value = value
+            .parse::<i64>()
+            .map_err(|_| "behavior.expected_integer")?;
+        let length = length
+            .parse::<usize>()
+            .ok()
+            .filter(|n| (1..=MAX_SOURCE).contains(n))
+            .ok_or(invalid)?;
+        let (shown, rest) = rest.split_at_checked(length).ok_or(invalid)?;
+        answers.push((shown, value));
+        data = rest;
+    }
+    if data.len() > source_limit {
+        return Err(invalid.into());
+    }
+    let result = if let Some(path) = path {
+        super::project::snapshot(data, None)?
+            .narrow_repairs(path, line, name, &proposals, &answers)?
+    } else {
+        Script::parse(data)?.narrow_repairs(line, name, &proposals, &answers)?
+    };
+    let nullable = |s: Option<String>| s.map_or_else(|| "null".into(), |s| quoted(&s));
+    Ok(format!(
+        r#"{{"schema":"qwain.ide.selection.v1","function":{},"remaining":[{}],"examples":[{}],"question":{},"source":{},"total":{}}}"#,
+        quoted(name),
+        join(&result.remaining, usize::to_string),
+        join(&result.examples, |s| quoted(s)),
+        nullable(result.question),
+        nullable(result.source),
+        result.total
+    ))
 }
 
 fn show(q: &BehaviorQuestion) {

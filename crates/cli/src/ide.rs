@@ -238,6 +238,11 @@ fn selector_limit_counts_bytes_without_the_line_ending() {
 }
 
 fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String> {
+    if let [cmd, line] = args {
+        if cmd == "narrow" {
+            return super::behavior::narrow(None, line.parse()?);
+        }
+    }
     if let [cmd] = args {
         if matches!(cmd.as_str(), "distinguish" | "confirm") {
             return super::behavior::ide(cmd == "confirm");

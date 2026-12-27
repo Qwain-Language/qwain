@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the CLI from this source build with the matching VS Code extension (0.8.3). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the CLI from this source build with the matching VS Code extension (0.8.4). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -43,6 +43,45 @@ Enter `5` to keep free shipping at $50. The final diff changes the condition and
 Enter `0` instead and the threshold moves to $49. Enter `6` and both fixes fail. **Copy Example** lets you keep `49 => 6` for a new attempt. The file stays untouched.
 
 If the built-in search finds exactly two passing fixes, choose **Compare both fixes on a new input**. The editor looks for a difference in the file with the failing example. Choose a function or method if several qualify. The search accepts scalar inputs and asks for one integer, either a result or a field value. Qwain tries up to 256 probes. An unsuccessful search leaves the choice open.
+
+### Three agents, three free shipping thresholds
+
+Start with the same two fixes. Before answering the question, choose **Add Fix… → Paste a proposal…** and paste `{"target":"e1","replace":"total >= 48"}`. Review the expression and choose **Check Proposal**. All three versions pass the shop's examples.
+
+| What the shop decides | Thresholds still possible |
+| --- | --- |
+| Free shipping on a $49 order | $48, $49 |
+| A $48 order costs $5 to ship | $49 |
+
+Enter `0` for `shipping(49)` and `5` for `shipping(48)`. The final diff changes the guard to `total >= 49` and adds both examples. **Apply Fix** runs all five examples. One Undo restores the original file.
+
+Try a fourth threshold, `total >= 47`, before answering. This time Qwain asks about $48 first. Either price leaves two fixes. Asking about $49 could leave three.
+
+Qwain accepts up to eight fixes for the same failing example. You can paste expressions or open saved reviews. The first answer closes the list. Each new question minimizes the largest group that could survive an answer among the inputs Qwain tried. For ties it prefers a smaller sum of squared group sizes, then the first input in search order. A runtime error on a probe rules out that question for the current round. Exhausting a VM budget stops the request.
+
+**Reject All Fixes** ends the comparison at any question. An answer that no fix satisfies also ends it. If several fixes remain and the search finds no further question, Qwain shows them without picking a winner. In all three cases your files stay untouched. You can copy any examples you confirmed.
+
+### Replay a comparison from an editor
+
+The editor uses `qwain ide narrow LINE` or `qwain ide project narrow PATH LINE`. Send UTF-8 on standard input. Each request includes the original snapshot, all local proposals in their original order and the full sequence of answered questions. For example, to replay the first answer from the shop, send these bytes followed immediately by the original contents of `examples/shop/boundary.qw`. There is **no newline** between the question mark and `fn shipping`.
+
+```text
+shipping
+3 1
+e1 total >= 50
+e1 total >= 49
+e1 total >= 48
+0 7
+49 => ?
+```
+
+The second line counts proposals and answers. Each proposal occupies one line. Each answer gives a signed integer and the UTF-8 byte length of the exact question, then LF and those bytes. For a project, qualify each target (e.g. `packing.qw:e1`) and append the usual project frame instead of a single source file. Keep this request local. It can contain private modules.
+
+```json
+{"schema":"qwain.ide.selection.v1","function":"shipping","remaining":[1,2],"examples":["49 => 0"],"question":"48 => ?","source":null,"total":4}
+```
+
+Positions start at zero. `total` counts the original examples plus confirmed answers. Only one remaining position permits a preview. Then `source` contains the file with the new examples. If the winning expression lives in another file, preview its checked edit alongside that file. Core recomputes the questions and checks the answers on both interpreters. The client must still check that the original snapshot is current before applying anything.
 
 ### Ask in a terminal
 

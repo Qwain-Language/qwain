@@ -54,6 +54,94 @@ fn ide(args: &[&str], source: &str, code: i32) -> String {
 }
 
 #[test]
+fn narrow_balances_questions_without_exposing_predictions() {
+    let source = include_str!("../../../examples/shop/boundary.qw");
+    let ask = |fixes: &[i32], history: &str, count: usize, code| {
+        let edits = fixes
+            .iter()
+            .map(|n| format!("e1 total >= {n}\n"))
+            .collect::<String>();
+        ide(
+            &["narrow", "4"],
+            &format!(
+                "shipping\n{} {count}\n{edits}{history}{source}",
+                fixes.len()
+            ),
+            code,
+        )
+    };
+    for order in [[50, 49, 48, 47], [47, 49, 50, 48]] {
+        // 49 is easier to find, but it would leave three candidates on one side.
+        let initial = ask(&order, "", 0, 0);
+        assert_eq!(
+            initial.trim(),
+            r#"{"schema":"qwain.ide.selection.v1","function":"shipping","remaining":[0,1,2,3],"examples":[],"question":"48 => ?","source":null,"total":3}"#
+        );
+        let next = ask(&order, "5 7\n48 => ?", 1, 0);
+        assert!(next.contains(r#""examples":["48 => 5"],"question":"49 => ?","source":null"#));
+        let result = ask(&order, "5 7\n48 => ?0 7\n49 => ?", 2, 0);
+        assert!(
+            result.contains(r#""remaining":[1],"examples":["48 => 5","49 => 0"],"question":null"#)
+        );
+        assert!(result.contains(r#"\t\t48 => 5\n\t\t49 => 0\n\n\tif total >= 49:"#));
+        assert!(result.contains(r#""total":5"#));
+        let rejected = ask(&order, "5 7\n48 => ?6 7\n49 => ?", 2, 0);
+        assert!(rejected.contains(
+            r#""remaining":[],"examples":["48 => 5","49 => 6"],"question":null,"source":null"#
+        ));
+    }
+    let eight = [50, 49, 48, 47, 46, 45, 44, 43];
+    assert!(ask(&eight, "", 0, 0).contains(r#""question":"46 => ?""#));
+    assert!(ask(&eight, "0 7\n49 => ?", 1, 2).contains("question.stale_revision"));
+    assert!(
+        ask(&[50, 49, 48], "5 7\n49 => ?0 7\n48 => ?", 2, 2).contains("question.stale_revision")
+    );
+    assert!(ask(&[49, 50, 49], "", 0, 2).contains("behavior.duplicate_repair"));
+    assert!(ask(&[49, 50, 51], "", 0, 2).contains("repair.example_failed"));
+}
+
+#[test]
+fn narrow_skips_partial_observations_and_never_chooses_by_position() {
+    let source = include_str!("../../../examples/shop/boundary.qw");
+    let ask = |third, history, count| {
+        ide(
+            &["narrow", "4"],
+            &format!(
+        "shipping\n3 {count}\ne1 total >= 50\ne1 total >= 49\ne1 {third}\n{history}{source}"
+    ),
+            0,
+        )
+    };
+    let tied = ask("total > 49", "5 7\n49 => ?", 1);
+    assert!(
+        tied.contains(r#""remaining":[0,2],"examples":["49 => 5"],"question":null,"source":null"#)
+    );
+    let partial = "total >= 48 and 1 // (total - 49) < 2";
+    assert!(ask(partial, "", 0).contains(r#""question":"48 => ?""#));
+    let next = ask(partial, "5 7\n48 => ?", 1);
+    assert!(next.contains(r#""remaining":[0,1],"examples":["48 => 5"],"question":"49 => ?""#));
+}
+
+#[test]
+fn narrow_rejects_bad_counts_lengths_and_integer_answers() {
+    for header in ["1 0", "9 0", "3 3", "2 18446744073709551615"] {
+        assert!(ide(&["narrow", "4"], &format!("shipping\n{header}\n"), 2)
+            .contains("behavior.group_size"));
+    }
+    for history in [
+        "0 1\né",
+        "0 0\n",
+        "0 50\nx",
+        "0 -2\nx",
+        "0 x\n",
+        "9223372036854775808 1\n?",
+    ] {
+        let data = format!("shipping\n2 1\ne1 total >= 50\ne1 total >= 49\n{history}");
+        assert!(ide(&["narrow", "4"], &data, 2).contains("behavior."));
+    }
+}
+
+#[test]
 fn editor_offers_only_supported_comparison_targets() {
     let xor = include_str!("../../../examples/why-xor/xor.qw");
     let index = ide(&["inspect"], xor, 0);

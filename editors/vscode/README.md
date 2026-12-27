@@ -25,7 +25,7 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 ## Two fixes pass. Which one would you keep?
 
-Use extension 0.8.3 and the CLI from the same source build. The published preview.8 predates the repair commands.
+Use extension 0.8.4 and the CLI from the same source build. The published preview.8 predates the repair commands.
 
 Undo the fix above and open **Preview fix…** again. Choose **Compare Fixes…** in the diff toolbar, then **Paste a proposal…**.
 
@@ -42,6 +42,18 @@ shipping(49) => ?
 Choose **Answer Question…**. Enter `5`. The final diff keeps `total >= 50` and adds `49 => 5`. **Apply Fix** reruns all four examples. One Undo removes both edits.
 
 Try `0` to pick the other fix. Try `6` to reject both and copy the new example. Qwain looks near existing examples and can miss a difference.
+
+## Add a third fix
+
+Repeat the comparison above. Before answering, choose **Add Fix… → Paste a proposal…**.
+
+```json
+{"target":"e1","replace":"total >= 48"}
+```
+
+Review the change and choose **Check Proposal**. The diff lists the three guards. Answer `0` for `shipping(49)`. Two guards remain. Answer `5` for `shipping(48)`. Review `total >= 49` and both new examples together. **Apply Fix** checks all five examples. One Undo removes the entire change.
+
+Add up to eight fixes before the first answer. With a fourth threshold of $47, Qwain starts at $48 to split the four fixes evenly. **Reject All Fixes** stops the comparison. If the search runs out of questions, the remaining fixes stay open for review. Only a single matching fix can reach **Apply Fix**.
 
 ## Check an agent's proposal
 
@@ -144,7 +156,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.8.3.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.8.4.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -173,7 +185,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.8.3.vsix
+npm run package -- --out qwain-vscode-0.8.4.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.
