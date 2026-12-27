@@ -2,7 +2,7 @@
   "name": "qwain",
   "displayName": "Qwain",
   "description": "Test inline examples, trace a result with Why and review edits checked by Qwain Core.",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "main": "./src/extension.cjs",
   "activationEvents": ["onLanguage:qwain", "workspaceContains:qwain.toml"],
   "capabilities": {
@@ -48,17 +48,20 @@
       { "command": "qwain.compare", "category": "Qwain", "title": "Compare Two Calls…" },
       { "command": "qwain.fix", "category": "Qwain", "title": "Preview Fix" },
       { "command": "qwain.reviewRepair", "category": "Qwain", "title": "Review Saved Repair…" },
+      { "command": "qwain.checkProposal", "category": "Qwain", "title": "Check Proposal", "icon": "$(beaker)" },
       { "command": "qwain.applyFix", "category": "Qwain", "title": "Apply Fix", "icon": "$(check)" },
       { "command": "qwain.discardFix", "category": "Qwain", "title": "Discard Fix", "icon": "$(close)" }
     ],
     "menus": {
       "editor/title": [
+        { "command": "qwain.checkProposal", "when": "resourceScheme == qwain-proposal", "group": "navigation@1" },
         { "command": "qwain.applyFix", "when": "resourceScheme == qwain-preview", "group": "navigation@1" },
-        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview", "group": "navigation@2" }
+        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview || resourceScheme == qwain-proposal", "group": "navigation@2" }
       ],
       "commandPalette": [
+        { "command": "qwain.checkProposal", "when": "resourceScheme == qwain-proposal" },
         { "command": "qwain.applyFix", "when": "resourceScheme == qwain-preview" },
-        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview" }
+        { "command": "qwain.discardFix", "when": "resourceScheme == qwain-preview || resourceScheme == qwain-proposal" }
       ]
     },
     "configuration": {

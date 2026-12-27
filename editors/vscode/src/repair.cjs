@@ -1,6 +1,6 @@
 'use strict';
 // Saved reviews are suggestions. Only files already in this editor snapshot
-// can be targets. Core replays the chosen expression before the diff opens.
+// can be targets. Core must replay the expression before it can be applied.
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const core = require('./core.cjs');
@@ -34,22 +34,45 @@ function resolve(state, fix) {
   const member = project ? [...project.members.values()].find(m => m.path === fix.path) :
     fix.path === '' && { uri: state.doc.uri.toString(), text: state.source };
   if (!member || typeof fix.target !== 'string' || !/^e[1-9]\d{0,6}$/.test(fix.target) ||
-      typeof fix.replacement !== 'string' || !fix.replacement || /[\r\n\0]/.test(fix.replacement) ||
-      Buffer.byteLength(fix.replacement) > 4096 || /[\r\n\0]/.test(fix.original)) throw new Error(core.stale);
+      typeof fix.original !== 'string' || /[\r\n\0]/.test(fix.original)) throw new Error(core.stale);
+  if (typeof fix.replacement !== 'string' || !fix.replacement.trim() ||
+      /[\x00-\x08\x0a-\x1f\x7f\u0085\u2028\u2029\u202a-\u202e\u2066-\u2069]/.test(fix.replacement) ||
+      Buffer.byteLength(fix.replacement) > 4096 || Buffer.from(fix.replacement).toString() !== fix.replacement) {
+    throw new Error('edit.invalid_expression');
+  }
   const edit = core.change(member.text, fix);
   if (core.point(member.text, edit.start).line + 1 !== fix.line) throw new Error(core.stale);
   return { ...edit, uri: member.uri, before: member.text };
 }
 
-function candidates(state, report, line) {
+function candidates(state, report, line, allowSites = false) {
   if (report?.schema !== 'qwain.repair.v1' || report.path !== (state.index?.project?.path || '') ||
       !Number.isSafeInteger(line) || line < 1 || report.failure?.line !== line ||
       !Array.isArray(report.sites) || report.sites.length > 64 ||
       !Number.isSafeInteger(report.total) || report.total < 1 || report.total > 256) throw new Error(core.stale);
+  if (report.sites.some(s => !s || typeof s.original !== 'string' || typeof s.path !== 'string' ||
+      typeof s.target !== 'string')) throw new Error(core.stale);
   const options = report.sites.filter(site => site.replacement !== undefined);
+  if (allowSites && !options.length && report.status === 'inspected') return [];
   if (report.status !== (options.length ? 'verified' : 'no_match')) throw new Error(core.stale);
   for (const fix of options) resolve(state, fix);
   return options;
+}
+
+// A model supplies just an address and an expression. All source ranges
+// come from the selected local snapshot, including the module qualifier.
+function proposal(state, sites, text) {
+  const format = 'Paste one JSON object with only "target" and "replace".';
+  if (typeof text !== 'string' || Buffer.byteLength(text) > 32 * 1024) throw new Error(format);
+  let answer;
+  try { answer = JSON.parse(text); } catch { throw new Error(format); }
+  if (typeof answer?.target !== 'string' || typeof answer.replace !== 'string' ||
+      Object.keys(answer).length !== 2) throw new Error(format);
+  const found = sites.filter(s => (s.path ? s.path + ':' : '') + s.target === answer.target);
+  if (found.length !== 1) throw new Error('repair.outside_slice');
+  const fix = { ...found[0], replacement: answer.replace };
+  resolve(state, fix);
+  return fix;
 }
 
 async function read(file, limit) {
@@ -74,12 +97,10 @@ async function saved(state, file) {
     throw new Error('Choose review.json from a local Qwain repair directory.');
   }
   const dir = path.dirname(file);
+  if (!(await fs.lstat(dir)).isDirectory()) throw new Error(core.stale);
   const report = core.parse(await read(file, 1024 * 1024));
   const line = report.failure?.line;
-  if (report.schema === 'qwain.repair.v1' && report.status === 'inspected') {
-    throw new Error('This review lists possible targets. Run qwain repair with --replace to check an expression.');
-  }
-  const fixes = candidates(state, report, line);
+  const fixes = candidates(state, report, line, true);
   // Only fixed siblings of the selected file. Ignore any candidate source or
   // paths the report might supply, even when the report claims a passing run.
   const saved = JSON.parse(await read(path.join(dir, 'snapshot.json'), 16 * 1024 * 1024));
@@ -90,8 +111,8 @@ async function saved(state, file) {
   const sites = report.sites.map(s =>
     (s.path ? s.path + ':' : '') + s.target + ' ' + s.offset + ' ' + Buffer.byteLength(s.original)).join(',');
   if (sites !== await read(path.join(dir, 'sites.txt'), 4 * core.maxSource)) throw new Error(core.stale);
-  if (!fixes.length) throw new Error('This review has no proposed expression. Run qwain repair with --replace.');
-  return { line, fixes };
+  if (!report.sites.length) throw new Error('No editable expression contributed to this failure.');
+  return { line, fixes, sites: report.sites };
 }
 
 async function replay(state, line, chosen, run) {
@@ -103,4 +124,4 @@ async function replay(state, line, chosen, run) {
   return { fix: fixes[0], report };
 }
 
-module.exports = { snapshot, match, resolve, candidates, saved, replay };
+module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay };

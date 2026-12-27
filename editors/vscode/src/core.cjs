@@ -107,6 +107,9 @@ function request(file, source, mode, argument, signal, project) {
         mode === 'compare' ? 'qwain.why.views.compare.v1' :
         ['why', 'call'].includes(mode) ? 'qwain.why.graph.v1' : 'qwain.ide.v1';
       if (['qwain.ide.v1', 'qwain.project.v1'].includes(reply?.schema) && typeof reply.error === 'string') {
+        if (['repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
+          return reject(new Error('This CLI does not support example repairs. Use Qwain: Select CLI… to choose the executable from the same build as the extension.'));
+        }
         return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix }));
       }
       if (error || reply?.schema !== schema) {
@@ -640,6 +643,7 @@ function explainError(message) {
     case 'limit.calls': return 'Qwain reached the call depth limit. Check the stopping condition for recursive calls.';
     case 'limit.collection': return 'A collection exceeded the item limit. Try a smaller range or list.';
     case 'limit.text': return 'A string exceeded the text limit. Check repeated concatenation.';
+    case 'runtime.overflow': return 'An intermediate result is outside the range of int. Check the order of the arithmetic.';
     case 'repair.passed': return 'This example already passes. Select a failing example.';
     case 'repair.outside_slice': return 'Choose an expression that contributed to this failure.';
     case 'repair.changed_example': return 'The edit changes an example’s inputs, receiver or expectations.';
@@ -658,13 +662,13 @@ function explainError(message) {
 // A runtime limit includes the function between the line and error code.
 // Keep it in the message while exposing the same code in both editors.
 function diagnostic(message) {
-  const [, line, fn, raw] = /^(?:(\d+):? )?(?:([\w.]+!?) (?=limit\.))?(.*)$/s.exec(message);
+  const [, line, fn, raw] = /^(?:(\d+):? )?(?:([\w.]+!?) (?=(?:limit|runtime)\.))?(.*)$/s.exec(message);
   const code = raw.split(' ', 1)[0];
   return { line: Number(line || 1), code, raw, message: (fn ? fn + ' · ' : '') + explainError(raw) };
 }
 
 function commandError(message) {
-  const project = /^((?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?):(\d+ .+)$/s.exec(message);
+  const project = /^((?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?(?::[\w.]+)?):(\d+ .+)$/s.exec(message);
   const local = project?.[2] || message;
   const d = diagnostic(local);
   if (d.message === d.raw) return message;

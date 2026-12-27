@@ -60,7 +60,21 @@ test('a saved repair requires exact sources and a new trial, even with a passing
   const file = path.join(dir, 'review/review.json');
   fs.writeFileSync(path.join(dir, 'input.qw'), boundary);
   execFileSync(cli, ['repair', 'input.qw', '4', '--sites', '--out', 'sites'], { cwd: dir, windowsHide: true });
-  await assert.rejects(repair.saved(state(boundary), path.join(dir, 'sites/review.json')), /--replace/);
+  const inspected = await repair.saved(state(boundary), path.join(dir, 'sites/review.json'));
+  assert.deepEqual(inspected.fixes, []);
+  const paste = text => repair.proposal(state(boundary), inspected.sites, text);
+  const proposal = paste('{"target":"e1","replace":"total >= 50"}');
+  assert.equal(proposal.original, 'total > 50');
+  assert.equal(proposal.replacement, 'total >= 50');
+  for (const bad of ['{', 'null', '[]', '{}', '{"target":"e1","replace":"true","offset":0}',
+    '{"target":"e1","replace":"true","command":"apply"}', ' '.repeat(32769)]) {
+    assert.throws(() => paste(bad), /Paste one JSON/);
+  }
+  for (const replace of [' ', 'true\nfalse', '\ud800', '\u202e', '🌌'.repeat(1025)]) {
+    assert.throws(() => paste(JSON.stringify({ target: 'e1', replace })), /invalid_expression/);
+  }
+  assert.throws(() => paste('{"target":"e2","replace":"5"}'), /outside_slice/);
+  assert.throws(() => paste('{"target":"../file:e1","replace":"true"}'), /outside_slice/);
   execFileSync(cli, ['repair', 'input.qw', '4', '--out', 'review'], { cwd: dir, windowsHide: true });
   const read = () => repair.saved(state(boundary), file);
   const run = (mode, arg) => core.request(cli, boundary, mode, arg);
@@ -96,7 +110,11 @@ test('a saved project edit names its module and binds every source, including un
     const project = { ...group, path: 'main.qw' };
     const local = { index: { project } };
     const file = path.join(dir, 'review/review.json');
-    const { fixes, line } = await repair.saved(local, file);
+    const { fixes, line, sites } = await repair.saved(local, file);
+    const answer = { target: rules + ':' + fixes[0].target, replace: fixes[0].replacement };
+    assert.deepEqual(repair.proposal(local, sites, JSON.stringify(answer)), fixes[0]);
+    assert.throws(() => repair.proposal(local, sites, JSON.stringify({ ...answer, target: fixes[0].target })),
+      /outside_slice/);
     const run = (mode, arg) => core.projectRun(cli, local.index, mode, arg);
     const { fix, report } = await repair.replay(local, line, fixes[0], run);
     assert.equal(report.files, 3);
@@ -159,6 +177,8 @@ test('a shared module gets fresh callers without mutating earlier navigation res
 });
 
 test('a post-edit check requires the full frame and each source exactly once', () => {
+  assert.match(core.commandError('order.qw:packing:8 quote runtime.overflow'),
+    /^order\.qw:packing:8 · quote · An intermediate result.*\(runtime\.overflow\)$/);
   assert.match(core.commandError('cup/rules.qw:7 repair.changed_example'),
     /^cup\/rules\.qw:7 · The edit changes.*\(repair\.changed_example\)$/);
   const a = { path: 'a.qw', source: '' }, b = { path: 'b.qw', source: '' };
