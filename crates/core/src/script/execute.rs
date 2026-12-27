@@ -553,10 +553,16 @@ impl Vm<'_> {
                 };
                 let bindings = match separated {
                     Some(v) => v,
+                    // The discarded payload can alias a mutable list. A
+                    // fallback may change that list, so release the payload
+                    // before evaluating it. Bare propagation needs it intact.
                     None => match fallback {
                         Some(Fallback::Return(ret)) => {
                             let returned = match ret {
-                                Some(e) => self.eval(e, env)?,
+                                Some(e) => {
+                                    drop(raw);
+                                    self.eval(e, env)?
+                                }
                                 None => raw,
                             };
                             if self.graph().is_some() {
@@ -566,6 +572,7 @@ impl Vm<'_> {
                             return Ok(Flow::Return(returned, vec![]));
                         }
                         Some(Fallback::Value(e)) => {
+                            drop(raw);
                             let alternative = self.eval(e, env)?;
                             self.unpack(names, alternative)?.ok_or("pattern.arity")?
                         }

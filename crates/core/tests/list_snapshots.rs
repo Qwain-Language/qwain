@@ -397,6 +397,55 @@ fn a_slice_crossing_pages_detaches_each_affected_page_once() {
 }
 
 #[test]
+fn rejected_payloads_and_overridden_fields_do_not_keep_a_list_alive() {
+    let recover = r#"fn fail(xs: List[int]) -> Result[Unit, List[int]]:
+    return Err(xs)
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = [0]
+    for i in 0..1080:
+        let _ = fail(xs) else xs.push!(i)
+    return runtime.out.write("ok")"#;
+    let early = r#"fn fail(xs: List[int]) -> Result[Unit, List[int]]:
+    return Err(xs)
+fn recover() -> Unit:
+    var xs = [0]
+    let _ = fail(xs) else return xs.push!(1)
+    return ()
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let _ = recover()
+    return runtime.out.write("ok")"#;
+    let replace = r#"type Bag:
+    values: List[int]
+fn fresh(dummy: Unit) -> List[int]:
+    return []
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = [0]
+    for i in 0..1520:
+        let _ = Bag(..Bag(xs), values: fresh(xs.push!(i)))
+    return runtime.out.write("ok")"#;
+    for code in [recover, early, replace] {
+        assert_eq!(run(code, "ok").detach_bytes, 0, "{code}");
+    }
+}
+
+#[test]
+fn a_retained_field_still_owns_its_snapshot_during_argument_evaluation() {
+    let code = r#"import std.stats.count
+type Bag:
+    values: List[int]
+    label: int
+fn label(dummy: Unit) -> int:
+    return 17
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = [0]
+    let bag = Bag(..Bag(xs, 0), label: label(xs.push!(1)))
+    let n = count(bag.values)
+    let m = count(xs)
+    return runtime.out.write("{n} {m}")"#;
+    assert!(run(code, "1 2").detach_bytes > 0);
+}
+
+#[test]
 fn failed_writeback_and_record_construction_point_to_the_same_source_line() {
     let update = r#"type Score = int in 0..=9
 type Board = List[List[Score]]

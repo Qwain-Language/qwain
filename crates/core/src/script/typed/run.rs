@@ -585,13 +585,22 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         args: &[(usize, TypedExpr)],
     ) -> Result<Vec<Option<Value>>> {
         let mut values = vec![None; size];
+        self.fill_arguments(&mut values, args)?;
+        Ok(values)
+    }
+
+    fn fill_arguments(
+        &mut self,
+        values: &mut [Option<Value>],
+        args: &[(usize, TypedExpr)],
+    ) -> Result<()> {
         for (index, expr) in args {
             let slot = values.get_mut(*index).ok_or("call.arity")?;
             if slot.replace(self.eval(expr)?).is_some() {
                 return Err("call.duplicate_argument".into());
             }
         }
-        Ok(values)
+        Ok(())
     }
 
     fn constructor(&mut self) -> Result<()> {
@@ -615,17 +624,24 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         } else {
             script.records.get(name).ok_or("type.expected_record")?
         };
-        let copied = spread.map(|base| self.eval(base)).transpose()?;
-        let mut values = self.arguments(params.len(), args)?;
-        if let Some(Value::Record(_, fields)) = copied {
+        let mut values = vec![None; params.len()];
+        if let Some(base) = spread {
+            let Value::Record(_, fields) = self.eval(base)? else {
+                return Err("type.expected_record".into());
+            };
+            // Only keep the fields being copied. An overridden field must
+            // not force a page copy if a later argument updates its list.
             for (field, v) in fields {
                 let i = params
                     .iter()
                     .position(|p| p.name == field)
                     .ok_or("name.unknown_field")?;
-                values[i].get_or_insert(v);
+                if !args.iter().any(|(slot, _)| *slot == i) {
+                    values[i] = Some(v);
+                }
             }
         }
+        self.fill_arguments(&mut values, args)?;
         self.constructor()?;
         if values.iter().any(Option::is_none) {
             let defaults = self.plan.constructors.get(name).ok_or("call.arity")?;
