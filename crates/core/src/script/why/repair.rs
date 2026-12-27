@@ -109,25 +109,15 @@ impl<'a> Scope<'a> {
             let mut rows = Suite::new();
             let mut budget = Vm::new(files[0].1, &[], None);
             for (path, script) in files {
-                for f in script.local_functions().filter(|f| !f.examples.is_empty()) {
-                    let plan = script.typed(&f.name).map_err(|e| located(path, &e))?;
-                    for case in &f.examples {
-                        let (row, _) = script
-                            .check_case(f, case, Some(&plan), false)
-                            .map_err(|e| located(path, &e))?;
+                script
+                    .visit_typed_examples(|row| {
                         let key = (path.to_owned(), row.line);
                         if let Some(before) = baseline {
                             if !before.get(&key).is_some_and(|old| same_example(old, &row)) {
-                                return Err(located(
-                                    path,
-                                    &format!("{} repair.changed_example", row.line),
-                                ));
+                                return Err(format!("{} repair.changed_example", row.line));
                             }
                             if !row.passed() {
-                                return Err(located(
-                                    path,
-                                    &format!("{} repair.example_failed", row.line),
-                                ));
+                                return Err(format!("{} repair.example_failed", row.line));
                             }
                         } else {
                             for value in row
@@ -144,8 +134,9 @@ impl<'a> Scope<'a> {
                                 return Err("repair.ambiguous_example".into());
                             }
                         }
-                    }
-                }
+                        Ok(())
+                    })
+                    .map_err(|e| located(path, &e))?;
             }
             Ok(rows)
         })

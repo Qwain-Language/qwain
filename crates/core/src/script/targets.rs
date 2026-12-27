@@ -69,7 +69,7 @@ impl Script {
             let mut functions: Vec<_> = self.local_functions().collect();
             functions.sort_by_key(|f| f.line);
             for f in functions {
-                match self.typed(&f.name) {
+                match self.compile_local(&f.name) {
                     Ok(plan) => collect(self, &positions, f, plan.instructions(), &mut map)?,
                     Err(message) => unsupported.push((f.name.clone(), message)),
                 }
@@ -146,7 +146,7 @@ impl ExpressionTargets<'_> {
             if f.body != intended {
                 return Err("edit.shape".into());
             }
-            let plan = revised.typed(&site.function)?;
+            let plan = revised.compile_local(&site.function)?;
             let mut next = Map::default();
             collect(
                 revised,

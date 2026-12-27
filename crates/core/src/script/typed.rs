@@ -293,8 +293,13 @@ impl Script {
     /// Lower the selected function or method and all of its reachable callees.
     /// Unrelated declarations may use the rest of the script language.
     pub fn typed(&self, name: &str) -> Result<TypedFunction<'_>> {
+        with_stack(|| self.compile_local(name))
+    }
+
+    /// Call only inside with_stack, including when compiling a batch.
+    pub(super) fn compile_local(&self, name: &str) -> Result<TypedFunction<'_>> {
         self.local_function(name)?;
-        with_stack(|| link::compile(self, name))
+        link::compile(self, name)
     }
 
     pub fn typed_entry(&self) -> Result<TypedFunction<'_>> {

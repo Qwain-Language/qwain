@@ -75,7 +75,12 @@ impl<'script> TypedFunction<'script> {
         })
     }
 
-    fn invoke(&self, args: Vec<Value>, receiver: Option<&mut Value>) -> Result<Value> {
+    // The public call APIs and the example runner already own a stack worker.
+    pub(in crate::script) fn invoke(
+        &self,
+        args: Vec<Value>,
+        receiver: Option<&mut Value>,
+    ) -> Result<Value> {
         let mut budget = Vm::new(self.plan().script, &[], None);
         for value in &args {
             budget.charge(value)?;
