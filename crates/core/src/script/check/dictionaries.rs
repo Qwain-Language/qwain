@@ -188,6 +188,35 @@ impl Scope<'_> {
         (!mutable || matches!(ty.as_str(), "int" | "str" | "bool")).then_some(Evidence::Value(ty))
     }
 
+    // A later element can use the first element's context. For example,
+    // [] fits List[int] in [[1], []], but cannot be an int in [0, []].
+    // Check nested literals without requiring them to supply a type.
+    fn fits_item(&self, value: &Expr, expected: &str) -> bool {
+        let expected = self.canonical(expected);
+        match value.ungrouped() {
+            Expr::List(xs) => {
+                let Some(("List", parts)) = types::components(expected) else {
+                    return false;
+                };
+                matches!(parts.as_slice(), [item] if xs.iter().all(|x| self.fits_item(x, item)))
+            }
+            Expr::Dict => expected.starts_with("Dict["),
+            Expr::Name(n) if n == "None" && !self.locals.contains_key(n) => {
+                expected.starts_with("Option[")
+            }
+            Expr::Call(base, args) if matches!(base.as_ref(), Expr::Name(n) if n == "Some") => {
+                let Some(("Option", parts)) = types::components(expected) else {
+                    return false;
+                };
+                matches!((parts.as_slice(), args.as_slice()), ([item], [arg]) if self.fits_item(arg.value(), item))
+            }
+            _ => self.evidence(value).is_some_and(|ty| {
+                self.script
+                    .same_field_type(expected, &ty, &mut BTreeSet::new())
+            }),
+        }
+    }
+
     // Only use facts independent of evaluation order. A bare [], None or
     // {} can consume context from another write but cannot supply it.
     fn evidence(&self, value: &Expr) -> Option<String> {
@@ -207,10 +236,8 @@ impl Scope<'_> {
                 let item = self.evidence(first)?;
                 // A slice may exclude the first element. A heterogeneous
                 // literal supplies no reliable element type to its slices.
-                for other in rest {
-                    if self.evidence(other).is_some_and(|ty| ty != item) {
-                        return None;
-                    }
+                if !rest.iter().all(|other| self.fits_item(other, &item)) {
+                    return None;
                 }
                 let list = format!("List[{item}]");
                 self.script.validate_type(&list).ok()?;

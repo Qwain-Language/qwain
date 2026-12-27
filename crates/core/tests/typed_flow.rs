@@ -139,6 +139,32 @@ fn get_and_subscript_agree_on_slice_types_in_dictionary_writes() {
 }
 
 #[test]
+fn sliced_literals_distinguish_empty_items_from_missing_type_information() {
+    let src = r#"fn pick() -> int:
+    let xs = [0, []]
+    var d = {}
+    d["b"] = [[1]]
+    d["a"] = xs[1..2]
+    return d["b"][0][0]"#;
+    for (item, seed) in [("[]", "[[1]]"), ("[[]]", "[[[1]]]"), ("None", "[Some(1)]")] {
+        let case = src
+            .replace("0, []", &format!("0, {item}"))
+            .replace("[[1]]", seed)
+            .replace("return d[\"b\"][0][0]", "return 1");
+        let script = Script::parse(&case).unwrap();
+        assert_eq!(script.call("pick", vec![]).unwrap(), Int(1));
+        assert!(script.typed("pick").is_err());
+    }
+    let script = Script::parse(src).unwrap();
+    assert_eq!(script.call("pick", vec![]).unwrap(), Int(1));
+    let nested = r#"fn pick() -> int:
+    var d = {}
+    d["a"] = [[[1]], [[]], []]
+    return d["a"][0][0][0]"#;
+    same(nested, "pick", vec![], Int(1));
+}
+
+#[test]
 fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
     let src = r#"fn pick() -> str:
     let xs = [0, "a", "b"]
