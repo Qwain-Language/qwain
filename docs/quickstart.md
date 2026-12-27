@@ -183,7 +183,9 @@ The last argument names a function. It takes the current state and a UTF-8 line 
 
 Writing requires `files.create` and `--out NEW_DIR`. Choose a trusted parent directory on a filesystem that supports hard links. For example, on Windows you can read from an exFAT drive and write to an NTFS directory with `--out "$env:LOCALAPPDATA\qwain-payments"` in PowerShell.
 
-The CLI creates the directory on the first write. It accepts simple filenames only and refuses overwrites. Each completed file survives a later error. Killing the process during a write can leave a temporary `.qwain-partial` file. To resume, grant read access to a completed checkpoint and choose a fresh `--out` directory.
+The CLI creates the directory on the first write and keeps it open until the run ends. You need permission to read and write that directory. Keep its parent path stable throughout the run. The CLI accepts simple filenames only and refuses overwrites.
+
+Each completed file survives a later error. Killing the process during a write can leave a temporary `.qwain-partial` file. To resume, grant read access to a completed checkpoint and choose a fresh `--out` directory.
 
 Across all folds, one run can attempt 128 opens and read up to 65,536 lines or 64 MiB, whichever comes first. Each line can hold 64 KiB of UTF-8 text. Line endings count towards the total. Qwain budgets up to 4 MiB for the carried value, including its nested values.
 

@@ -197,13 +197,18 @@ impl<'a> Vm<'a> {
             ));
         }
         if let Some(params) = self.program.records.get(name) {
-            if let Some(g) = self.graph() {
-                g.construct(params, &args);
+            // Defaults can use earlier fields. Seed their environment with
+            // explicit inputs and capture the complete map only after binding.
+            let traced = self
+                .graph()
+                .is_some_and(|g| g.record_args(params, &args, &mut env));
+            let fields = self.bind(params, args, &mut env, None)?;
+            if traced {
+                if let Some(g) = self.graph() {
+                    g.replace(why::graph::Origin::record(env.origins));
+                }
             }
-            return Ok(Value::Record(
-                name.into(),
-                self.bind(params, args, &mut env, None)?,
-            ));
+            return Ok(Value::Record(name.into(), fields));
         }
         if let Some((_, params)) = self.program.variants.get(name) {
             let fields = self.bind(params, args, &mut env, None)?;

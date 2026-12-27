@@ -19,7 +19,15 @@ pub(crate) struct Origin {
     pub sources: Sources,
     // Preserve independent producers of individual record fields across a
     // constructor, return and binding. A collection is one value.
-    fields: Option<Arc<BTreeMap<String, Sources>>>,
+    fields: Option<Arc<FieldOrigins>>,
+}
+
+// Keep nested fields shared. When a branch produced a record, a later
+// projection inherits the branch even if it reads several fields deep.
+#[derive(Clone, Debug)]
+struct FieldOrigins {
+    entries: Arc<BTreeMap<String, Origin>>,
+    control: Sources,
 }
 
 impl Origin {
@@ -38,19 +46,34 @@ impl Origin {
         }
     }
     pub fn field(&self, name: &str) -> Self {
-        Self::sources(
-            self.fields
-                .as_ref()
-                .and_then(|v| v.get(name))
-                .unwrap_or(&self.sources)
-                .clone(),
-        )
+        if let Some(fields) = &self.fields {
+            if let Some(value) = fields.entries.get(name) {
+                let mut field = value.clone();
+                field.sources.extend(&fields.control);
+                field.guard_fields(&fields.control);
+                return field;
+            }
+        }
+        Self::sources(self.sources.clone())
     }
-    pub fn record(fields: BTreeMap<String, Sources>) -> Self {
-        let sources = fields.values().flatten().copied().collect();
+    fn guard_fields(&mut self, control: &Sources) {
+        if !control.is_empty() {
+            if let Some(fields) = &mut self.fields {
+                Arc::make_mut(fields).control.extend(control);
+            }
+        }
+    }
+    pub fn record(fields: BTreeMap<String, Self>) -> Self {
+        let sources = fields
+            .values()
+            .flat_map(|f| f.sources.iter().copied())
+            .collect();
         Self {
             sources,
-            fields: Some(Arc::new(fields)),
+            fields: Some(Arc::new(FieldOrigins {
+                entries: Arc::new(fields),
+                control: Sources::new(),
+            })),
         }
     }
 }
@@ -71,7 +94,7 @@ struct Frame {
     stack: Vec<Context>,
     returned: Origin,
     pub writes: BTreeMap<String, Origin>,
-    pub committed: BTreeMap<String, Sources>,
+    pub committed: BTreeMap<String, Origin>,
     pub receiver: Origin,
 }
 
@@ -134,16 +157,24 @@ impl Graph {
         }
         origins
     }
-    pub fn construct(&mut self, params: &[Param], args: &Args) {
-        if self.frames.is_empty() || self.context().args.is_none() || params.len() != args.len() {
-            return;
+    // The evaluator expands one spread argument to zero or more named
+    // arguments. Keep the origins in the same order, omitting replaced fields.
+    pub fn spread(&mut self, args: &Args) {
+        if let Some(children) = &mut self.context().args {
+            if let Some(base) = children.pop() {
+                children.extend(
+                    args.iter()
+                        .filter_map(|(k, _)| k.as_deref().map(|k| base.field(k))),
+                );
+            }
         }
-        let fields = self
-            .args(params, args, false)
-            .into_iter()
-            .map(|(k, origin)| (k, origin.sources))
-            .collect();
-        self.replace(Origin::record(fields));
+    }
+    pub fn record_args(&mut self, params: &[Param], args: &Args, env: &mut Env) -> bool {
+        if self.frames.is_empty() || self.context().args.is_none() {
+            return false;
+        }
+        env.origins = self.args(params, args, false);
+        true
     }
     pub fn enter(&mut self, f: &Function, line: usize, args: &Args, receiver: bool, env: &mut Env) {
         self.calls += 1;
@@ -207,18 +238,8 @@ impl Graph {
         };
         let mut output = Origin::sources(Sources::from([id]));
         if matches!(value, Value::Record(..)) {
-            output.fields = source.fields.map(|fields| {
-                if f.control.is_empty() {
-                    fields
-                } else {
-                    Arc::new(
-                        fields
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v | &f.control))
-                            .collect(),
-                    )
-                }
-            });
+            output.fields = source.fields;
+            output.guard_fields(&f.control);
         }
         self.replace(output);
         node
@@ -247,7 +268,7 @@ impl Graph {
     pub fn field_source(&mut self, field: &str) -> bool {
         let f = self.frame();
         let written = f.writes.get(field);
-        let mut value = f.receiver.field(field);
+        let mut value = Origin::sources(f.receiver.field(field).sources);
         value
             .sources
             .extend(&written.unwrap_or(&f.returned).sources);
@@ -256,8 +277,8 @@ impl Graph {
         explicit
     }
     pub fn committed(&mut self, field: &str) {
-        let sources = self.current().sources;
-        self.frame().committed.insert(field.into(), sources);
+        let value = self.current();
+        self.frame().committed.insert(field.into(), value);
     }
     pub fn receiver(&mut self, origin: Origin) {
         self.frame().receiver = origin;
@@ -310,7 +331,7 @@ impl Vm<'_> {
                     } else {
                         before.field(k)
                     };
-                    (k.clone(), source.sources)
+                    (k.clone(), source)
                 })
                 .collect(),
         );

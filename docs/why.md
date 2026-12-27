@@ -194,7 +194,11 @@ qwain why examples/list-values.qw 'update(1)' vs 'update(2)' --view trace
 
 The first decision is `edit found row`. Index 1 selects the second row, so Why shows `update row` and then `update m` as Qwain saves the change. Index 2 takes the `else` path and returns the original matrix.
 
-In the graph, `edit` records whether the lookup succeeded and `update` records a new version of the collection. Why tracks a list or dictionary as one value. A path can include earlier writes to other cells. Some decisions have no counterpart when execution paths differ. Graphs show recorded dependencies. They cannot establish that a given line is the only possible cause.
+In the graph, `edit` records whether the lookup succeeded and `update` records a new version of the collection. Why tracks a list or dictionary as one value. A path can include earlier writes to other cells.
+
+For records, Why can follow a single field through a constructor, a copy and a write. In [`rescore`](../examples/records.qw), `Player(..player, score: points)` gets its new score from `points`. The player's name still comes from `player`. A decision about the new score alone doesn't explain the name.
+
+Some decisions have no counterpart when execution paths differ. Graphs show recorded dependencies. They cannot establish that a given line is the only possible cause.
 
 ### Why did recording stop?
 

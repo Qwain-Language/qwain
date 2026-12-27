@@ -163,7 +163,7 @@ impl Vm<'_> {
                 }
                 self.observe(|| WhyAction::Input(format!("before.{field}")), v, None);
                 if let Some(g) = self.graph() {
-                    origins.insert(field.clone(), g.current().sources);
+                    origins.insert(field.clone(), g.current());
                 }
             }
             let receiver = Origin::record(origins);

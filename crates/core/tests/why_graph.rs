@@ -99,18 +99,27 @@ fn record_writes_replace_just_the_changed_field_producer() {
 }
 
 #[test]
-fn multiline_record_initializers_keep_only_the_selected_field_dependencies() {
-    for init in [" = Pair(n, y)", "\n\t\tleft: n\n\t\tright: y"] {
+fn record_initializers_keep_only_the_selected_field_dependencies() {
+    for init in [
+        "let p = Pair(n, y, 0)",
+        "let p: Pair\n\t\tleft: n\n\t\tright: y\n\t\tz: 0",
+        "let p = Pair(right: y, left: n)",
+        "let p = Outer(Pair(n, y), 2).inner",
+        "let base = Pair(n, y)\n\tlet p = Pair(..base)",
+        "let base = Pair(n, y)\n\tlet p = Pair(..base, left: 3)",
+        "let base = Pair(n, y)\n\tlet p: Pair\n\t\t..base\n\t\tleft: 3",
+    ] {
         let src = format!(
-            "type Pair:\n\tleft: int\n\tright: int\n\
+            "type Pair:\n\tleft: int\n\tright: int\n\tz: int = 0\n\
+             type Outer:\n\tinner: Pair\n\tcount: int\n\
              fn choose(flag: bool, y: int) -> int:\n\tlet n = if flag: 1 else: 2\n\
-             \tlet p: Pair{init}\n\tvar q = p\n\tq.left = 7\n\treturn q.right\n"
+             \t{init}\n\tvar q = p\n\tq.left = 7\n\treturn q.right\n"
         );
         let code = Script::parse(&src).unwrap();
         let pair = code
             .why_compare_views("choose(true,4)", "choose(false,9)", None)
             .unwrap();
-        assert_eq!(pair.decision, None);
+        assert_eq!(pair.decision, None, "{init}");
         for (report, answer) in [(&pair.left, 4), (&pair.right, 9)] {
             assert_eq!(report.actual, Value::Int(answer));
             let inputs: Vec<_> = report
@@ -125,6 +134,46 @@ fn multiline_record_initializers_keep_only_the_selected_field_dependencies() {
             assert_eq!(inputs, ["y"]);
             check_edges(report, None);
         }
+    }
+}
+
+#[test]
+fn nested_field_reads_retain_the_branch_and_the_default_input() {
+    let src = r#"type Pair:
+    left: int
+    right: int = left + 1
+
+type Outer:
+    pair: Pair
+
+fn build(flag: bool, y: int) -> Outer:
+    if flag:
+        return Outer(Pair(y))
+    else:
+        return Outer(Pair(0))
+
+fn choose(flag: bool, y: int) -> int:
+    let record = build(flag, y)
+    let copy = Outer(..record)
+    return copy.pair.right"#;
+    let code = Script::parse(src).unwrap();
+    let pair = code
+        .why_compare_views("choose(true,4)", "choose(false,9)", None)
+        .unwrap();
+    let (a, b) = pair.decision.unwrap();
+    for (report, branch, expected, reads_y) in
+        [(&pair.left, a, 5, true), (&pair.right, b, 1, false)]
+    {
+        assert_eq!(report.actual, Value::Int(expected));
+        assert_eq!(report.steps[branch - 1].action, WhyAction::Branch);
+        let selected = report.slice(None).unwrap();
+        assert_eq!(
+            selected
+                .iter()
+                .any(|s| s.action == WhyAction::Input("y".into())),
+            reads_y
+        );
+        check_edges(report, None);
     }
 }
 

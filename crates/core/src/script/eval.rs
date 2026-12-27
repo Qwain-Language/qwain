@@ -683,6 +683,9 @@ impl Vm<'_> {
                             out.push((Some(field), value));
                         }
                     }
+                    if let Some(g) = self.graph() {
+                        g.spread(&out);
+                    }
                 }
             }
         }
