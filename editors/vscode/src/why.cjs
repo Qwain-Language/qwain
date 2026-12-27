@@ -114,7 +114,7 @@ function view(r, side, offset, modules, paired) {
   const expected = r.example ? `<div>Expected <b>${code(r.example.expected)}</b> · example L${id(r.example.line)}</div>` : '';
   const state = ['before', 'after', 'expected_after'].filter(k => r[k] !== undefined)
     .map(k => `<div>${k.replace('_', ' ')} <code>${code(r[k])}</code></div>`).join('');
-  const fix = !paired && r.status === 'failed' && !modules ?
+  const fix = !paired && r.status === 'failed' && Number.isSafeInteger(r.example?.line) ?
     '<button class="fix" data-index="-1">Preview fix…</button>' : '';
   const content = tab => `<div class="content" tabindex="-1">${page({ tab }).html}</div>`;
   const html = `<article data-side="${side}">

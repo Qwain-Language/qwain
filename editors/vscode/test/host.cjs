@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
 const vscode = require('vscode');
 const { workspace, commands, window, languages, Position } = vscode;
 async function until(get, name) {
@@ -41,6 +42,8 @@ exports.run = async function () {
     await until(() => failures().some(d => d.range.start.line === 3 && /Expected 0, got 5/.test(d.message)), 'failed example');
     await commands.executeCommand('qwain.test');
     assert.equal(failures().length, 1);
+    const fix = await until(async () => (await lenses()).find(b => b.command.command === 'qwain.fix'), 'failed lens');
+    assert.equal(fix.command.arguments[2], 4);
     log('Single and full runs OK');
     await commands.executeCommand('qwain.why', doc.uri, doc.version, 4);
     const tabs = () => window.tabGroups.all.flatMap(g => g.tabs);
@@ -49,7 +52,7 @@ exports.run = async function () {
     await commands.executeCommand('qwain.compare', doc.uri, doc.version, ['@4', 'shipping(51)']);
     await until(() => tabs().some(t => t.label.includes('Why? · Compare · shipping')), 'comparison');
     log('Comparison of an unsaved example and a call OK');
-    await commands.executeCommand('qwain.fix', doc.uri, doc.version);
+    await commands.executeCommand(fix.command.command, ...fix.command.arguments);
     const diff = await until(() => tabs().find(t => t.input instanceof vscode.TabInputTextDiff), 'diff');
     const proposed = await workspace.openTextDocument(diff.input.modified);
     assert.equal(proposed.getText(), doc.getText().replace('> 50', '>= 50'));
@@ -58,11 +61,11 @@ exports.run = async function () {
     await commands.executeCommand('qwain.discardFix', diff.input.modified);
     assert.equal(doc.getText(), input);
     await commands.executeCommand('qwain.fix', doc.uri, doc.version);
-    await commands.executeCommand('qwain.applyFix');
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix'), { passed: 3, total: 3 });
     await until(() => doc.getText() === input.replace('> 50', '>= 50'), 'applied edit');
     assert.ok(doc.isDirty);
-    await commands.executeCommand('qwain.test', doc.uri, doc.version);
     await until(() => !failures().length, 'passing tests');
+    await until(async () => (await lenses()).filter(l => l.command.title.includes('Passed')).length === 3, 'checked lenses');
     await commands.executeCommand('undo');
     await until(() => doc.getText() === input, 'single undo');
     log('Discard, apply, rerun and undo OK');
@@ -105,6 +108,28 @@ exports.run = async function () {
     assert.deepEqual(rename.get(sample.uri).map(e => e.newText), ['club', 'team: club']);
     assert.equal(sample.getText(), records);
     log('Definition and checked rename preserve the field label OK');
+    const review = fs.mkdtempSync(path.join(path.dirname(process.env.QWAIN_TEST_LOG), 'review-'));
+    const agent = await workspace.openTextDocument({ language: 'qwain', content:
+      '# ⏱\nfn seconds(minutes: int, extra: int) -> int:\n\texamples:\n\t\t(2, 3) => 123\n\t\t(0, 7) => 7\n\treturn minutes + extra\n' });
+    await window.showTextDocument(agent, { preview: false });
+    const agentSource = agent.getText();
+    fs.writeFileSync(path.join(review, 'clock.qw'), agentSource);
+    const verify = (...args) => execFileSync(process.env.QWAIN_BIN, ['repair', 'clock.qw', '4', ...args],
+      { cwd: review, windowsHide: true });
+    verify('--sites', '--out', 'sites');
+    verify('--replace', 'e1', 'minutes * 60 + extra', '--snapshot', 'sites', '--out', 'proposal');
+    fs.writeFileSync(path.join(review, 'proposal', 'candidate.qw'), 'untrusted text');
+    const proposal = vscode.Uri.file(path.join(review, 'proposal', 'review.json'));
+    await commands.executeCommand('qwain.reviewRepair', agent.uri, agent.version, proposal);
+    const saved = await until(() => tabs().find(t => t.input instanceof vscode.TabInputTextDiff), 'saved repair');
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix', saved.input.modified), { passed: 2, total: 2 });
+    assert.equal(agent.getText(), agentSource.replace('minutes + extra', 'minutes * 60 + extra'));
+    assert.equal(fs.readFileSync(path.join(review, 'clock.qw'), 'utf8'), agentSource);
+    await commands.executeCommand('qwain.reviewRepair', agent.uri, agent.version, proposal);
+    assert.ok(!tabs().some(t => t.input instanceof vscode.TabInputTextDiff));
+    await commands.executeCommand('undo');
+    await until(() => agent.getText() === agentSource, 'undo saved repair');
+    log('Saved expression replayed, forged candidate ignored, stale review rejected OK');
     const root = fs.mkdtempSync(path.join(path.dirname(process.env.QWAIN_TEST_LOG), 'league-'));
     fs.mkdirSync(path.join(root, 'cup'));
     const [main, round, rules] = await Promise.all(['main.qw', 'cup/round.qwain', 'cup/rules.qw']
@@ -133,6 +158,24 @@ exports.run = async function () {
     await until(() => rules.getText() === before, 'restored dependency');
     await commands.executeCommand('qwain.test', main.uri, main.version);
     assert.equal(languages.getDiagnostics(main.uri).filter(d => d.source === 'Qwain').length, 0);
+    const op = before.indexOf('>= passing');
+    assert.ok(await ruleEditor.edit(b => b.delete(new vscode.Range(rules.positionAt(op + 1), rules.positionAt(op + 2)))));
+    const wrong = rules.getText();
+    await commands.executeCommand('qwain.test', main.uri, main.version, 7);
+    const projectFix = await until(async () => (await commands.executeCommand('vscode.executeCodeLensProvider', main.uri))
+      .find(b => b.command.command === 'qwain.fix' && b.command.arguments[2] === 7), 'project repair lens');
+    await commands.executeCommand(projectFix.command.command, ...projectFix.command.arguments);
+    const projectDiff = await until(() => tabs().find(t => t.input instanceof vscode.TabInputTextDiff), 'project repair');
+    assert.equal((await workspace.openTextDocument(projectDiff.input.original)).getText(), wrong);
+    assert.equal((await workspace.openTextDocument(projectDiff.input.modified)).getText(), before);
+    assert.deepEqual(await commands.executeCommand('qwain.applyFix', projectDiff.input.modified), { passed: 7, total: 7 });
+    assert.equal(rules.getText(), before);
+    assert.equal(fs.readFileSync(rules.fileName, 'utf8'), before);
+    await commands.executeCommand('undo');
+    await until(() => rules.getText() === wrong, 'undo project fix');
+    await commands.executeCommand('undo');
+    await until(() => rules.getText() === before, 'restore project');
+    log('Unsaved module repaired from its caller, 7 examples rechecked and one undo OK');
     await commands.executeCommand('qwain.closeProject');
     log('Cross-file navigation, unsaved dependency, examples and undo OK');
     // The launcher optionally supplies a disposable copy of examples/league.
@@ -169,6 +212,23 @@ exports.run = async function () {
       await commands.executeCommand('qwain.test', app.uri, app.version);
       assert.equal(languages.getDiagnostics(app.uri).filter(d => d.source === 'Qwain').length, 0);
       log('Automatic folder, unopened import, disk watcher and unsaved module OK');
+      // The dependency stays closed until Apply. Only its new buffer should change.
+      const broken = original.replace('return qualifies(player)', 'return qualifies(player) == false');
+      fs.writeFileSync(modulePath, broken);
+      await until(() => definitionAt(3), 'closed file changed again');
+      await commands.executeCommand('qwain.fix', app.uri, app.version, 7);
+      const closed = await until(() => tabs().find(t => t.input instanceof vscode.TabInputTextDiff), 'closed module diff');
+      assert.equal((await workspace.openTextDocument(closed.input.original)).getText(), broken);
+      assert.ok(!workspace.textDocuments.some(d => path.relative(d.uri.fsPath, modulePath) === ''));
+      assert.deepEqual(await commands.executeCommand('qwain.applyFix', closed.input.modified), { passed: 7, total: 7 });
+      assert.equal(fs.readFileSync(modulePath, 'utf8'), broken);
+      const changed = window.activeTextEditor.document;
+      assert.equal(path.relative(changed.fileName, modulePath), '');
+      assert.equal(changed.getText(), broken.replace('== false', '!= false'));
+      assert.ok(changed.isDirty);
+      await commands.executeCommand('undo');
+      await until(() => changed.getText() === broken, 'undo closed module');
+      log('Closed import edited only in memory and rechecked with both interpreters OK');
     }
     log('PASS');
   } catch (e) {

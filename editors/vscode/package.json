@@ -47,6 +47,7 @@
       { "command": "qwain.why", "category": "Qwain", "title": "Why?" },
       { "command": "qwain.compare", "category": "Qwain", "title": "Compare Two Calls…" },
       { "command": "qwain.fix", "category": "Qwain", "title": "Preview Fix" },
+      { "command": "qwain.reviewRepair", "category": "Qwain", "title": "Review Saved Repair…" },
       { "command": "qwain.applyFix", "category": "Qwain", "title": "Apply Fix", "icon": "$(check)" },
       { "command": "qwain.discardFix", "category": "Qwain", "title": "Discard Fix", "icon": "$(close)" }
     ],
@@ -102,7 +103,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/grammar.test.cjs test/ide.test.cjs",
+    "test": "node --test test/grammar.test.cjs test/ide.test.cjs test/repair.test.cjs",
     "package": "vsce package --pre-release --no-dependencies"
   },
   "devDependencies": {

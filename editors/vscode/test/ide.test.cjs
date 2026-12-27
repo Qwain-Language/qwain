@@ -187,7 +187,12 @@ function extensionHost(t, doc, { workspace, window, commands, ...api } = {}) {
       registerCodeLensProvider: (_, provider) => { lenses = provider; }
     },
     commands: { registerCommand: (id, handler) => handlers.set(id, handler), ...commands },
-    window: { showErrorMessage: message => messages.push(message), ...window },
+    window: {
+      showErrorMessage: message => messages.push(message),
+      withProgress: (_, run) => run({}, { onCancellationRequested: () => ({ dispose: noop }) }),
+      ...window
+    },
+    ProgressLocation: { Notification: 15 },
     EventEmitter: class { fire() {} }, CodeActionKind: { QuickFix: 'quickfix' }, ...api
   };
   const filename = require.resolve('../src/extension.cjs');
@@ -219,7 +224,7 @@ test('Restricted Mode skips analysis and blocks every extension command before r
 
 // Exercise the real manifest and CLI with in-memory editor tabs. Never write
 // the unsaved scratch file or the changed module into the example directory.
-async function leagueWhy(t, { scratch = false, changedOnOpen = false } = {}) {
+async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirst = false, broken = false } = {}) {
   const { pathToFileURL, fileURLToPath } = require('node:url');
   const dir = path.resolve(__dirname, '../../../examples/league');
   const file = fsPath => ({ scheme: 'file', fsPath, toString: () => pathToFileURL(fsPath).href });
@@ -230,6 +235,10 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false } = {}) {
   });
   const doc = scratch ? document(file(path.join(dir, 'scratch.qw')), boundary) : document(file(path.join(dir, 'main.qw')));
   const docs = [doc], replies = [], visits = [], diffs = [];
+  if (broken) {
+    const rules = file(path.join(dir, 'cup/rules.qw'));
+    docs.push(document(rules, fs.readFileSync(rules.fsPath, 'utf8').replace('>= passing', '> passing')));
+  }
   let receive, closed = false, dispose, provider;
   const panel = {
     webview: { onDidReceiveMessage: fn => { receive = fn; }, postMessage: reply => replies.push(reply) },
@@ -254,6 +263,10 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false } = {}) {
       }
     },
     window: { createWebviewPanel: () => panel, showTextDocument: (doc, opts) => visits.push({ doc, opts }),
+      withProgress: (_, run) => run({}, { onCancellationRequested(stop) {
+        if (cancelFirst) { cancelFirst = false; queueMicrotask(stop); }
+        return { dispose() {} };
+      }}),
       setStatusBarMessage() {} },
     commands: { executeCommand(id, ...args) {
       if (id === 'vscode.diff') return diffs.push(provider.provideTextDocumentContent(args[1]));
@@ -268,7 +281,7 @@ async function leagueWhy(t, { scratch = false, changedOnOpen = false } = {}) {
     target.version++;
     host.changed({ document: target, contentChanges: [{}] });
   }
-  return { doc, html: panel.webview.html, receive, replies, visits, diffs, edit, closed: () => closed };
+  return { doc, html: panel.webview.html, receive, replies, visits, diffs, edit, messages: host.messages, closed: () => closed };
 }
 
 test('Why previews a single-file fix outside the manifest and rejects it after an edit', { skip: !cli }, async t => {
@@ -280,6 +293,17 @@ test('Why previews a single-file fix outside the manifest and rejects it after a
   view.edit(view.doc);
   await view.receive(-1);
   assert.equal(view.diffs.length, 1);
+});
+
+test('canceling a project repair from Why opens no diff and a fresh request can still succeed', { skip: !cli }, async t => {
+  const view = await leagueWhy(t, { broken: true, cancelFirst: true });
+  assert.match(view.html, /data-index="-1"/);
+  await view.receive(-1);
+  assert.deepEqual(view.messages, []);
+  assert.deepEqual(view.diffs, []);
+  await view.receive(-1);
+  assert.deepEqual(view.messages, []);
+  assert.deepEqual(view.diffs, [fs.readFileSync(path.resolve(__dirname, '../../../examples/league/cup/rules.qw'), 'utf8')]);
 });
 
 test('Why keeps a matching module open and retires the recording when its text changes', { skip: !cli }, async t => {
