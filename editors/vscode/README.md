@@ -104,7 +104,7 @@ Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob
 
 Highlighting, comments, indentation and snippets work in Restricted Mode. Type `fn` and select **Function with examples**. Press Tab to move between fields. As you rename `value`, the snippet updates the return line too.
 
-Use `main` for a runnable program, `examples` for a test case, `type` for a record and `agg` for an aggregate. Run aggregate examples with **Run Examples**. The typed interpreter doesn't support user aggregates yet.
+Use `main` for a runnable program, `examples` for a test case, `type` for a record and `agg` for an aggregate. With the CLI connected, choose **Run Examples**. To check a user aggregate in both interpreters, run `qwain test examples/total.qw --typed` from the kit root.
 
 Type `edit` for a list update with a missing-index example. In a new file, type `fold_lines` for a complete program that reads integer amounts from `amounts.txt` and writes their sum to a new file.
 

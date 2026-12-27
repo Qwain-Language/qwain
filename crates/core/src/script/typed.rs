@@ -684,10 +684,13 @@ impl<'a> Lower<'a> {
                 let ty = self.annotation(declared)?;
                 if let [Statement {
                     kind: Stmt::While(spec),
-                    ..
+                    line,
                 }] = body.as_slice()
                 {
-                    return Ok((self.while_loop(spec, Some((name, declared, ty)))?, false));
+                    return Ok((
+                        self.while_loop(spec, Some((name, declared, ty, *line)))?,
+                        false,
+                    ));
                 }
                 let init = match body.as_slice() {
                     [Statement {
@@ -781,14 +784,14 @@ impl<'a> Lower<'a> {
     fn while_loop(
         &mut self,
         spec: &super::While,
-        binding: Option<(&str, &str, Type)>,
+        binding: Option<(&str, &str, Type, usize)>,
     ) -> Result<Action> {
         let limit = spec
             .limit
             .as_ref()
             .map(|e| self.expr_as(e, &Type::Int))
             .transpose()?;
-        let test = self.expr(&spec.test)?;
+        let mut test = self.expr(&spec.test)?;
         self.scopes.push(BTreeMap::new());
         let pattern = spec
             .pattern
@@ -800,12 +803,15 @@ impl<'a> Lower<'a> {
         }
         let outer = std::mem::replace(
             &mut self.break_type,
-            binding.as_ref().map(|(_, _, ty)| ty.clone()),
+            binding.as_ref().map(|(_, _, ty, _)| ty.clone()),
         );
         let (body, _) = self.block(&spec.body)?;
         self.break_type = outer;
         self.scopes.pop();
-        let (destination, otherwise) = if let Some((name, declared, ty)) = binding {
+        let (destination, otherwise) = if let Some((name, declared, ty, line)) = binding {
+            // The instruction belongs to the binding. Keep the loop's own
+            // source location for its header, limit and repeated tests.
+            test.line = Some(line);
             let init = self.initializer(&spec.otherwise, ty.clone())?;
             let slot = self.bind(name, ty, Some(declared), false)?;
             (

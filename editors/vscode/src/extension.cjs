@@ -146,10 +146,18 @@ function activate(context) {
     }
     lenses.fire();
   }
-  function refresh(doc) {
+  function refresh(doc, opened = false) {
     if (core.projectPath(entry, key(doc))) return restart();
     const folder = folderFor(doc.uri);
-    if (inFolder(folder, doc.uri) && (folders.has(key(folder)) || tracked(folder))) rebuild(folder);
+    const active = folder && folders.get(key(folder));
+    // A closed manifest module is already in the snapshot. Opening the
+    // same text adds a buffer without invalidating the caller's recording.
+    const member = opened && active?.members.get(key(doc));
+    if (member && workspace.isTrusted && !active.buffers.has(member.uri) && doc.getText() === member.text) {
+      active.buffers.set(member.uri, member);
+      return schedule(doc, active);
+    }
+    if (inFolder(folder, doc.uri) && (active || tracked(folder))) rebuild(folder);
     else schedule(doc);
   }
   function changed(uri) {
@@ -165,7 +173,7 @@ function activate(context) {
   const watcher = workspace.createFileSystemWatcher('**/{qwain.toml,*.qw,*.qwain}');
   subs.push(watcher, watcher.onDidCreate(changed), watcher.onDidDelete(changed), watcher.onDidChange(changed),
     workspace.onDidChangeWorkspaceFolders(() => restart()),
-    workspace.onDidOpenTextDocument(doc => { if (eligible(doc)) refresh(doc); }),
+    workspace.onDidOpenTextDocument(doc => { if (eligible(doc)) refresh(doc, true); }),
     workspace.onDidChangeTextDocument(e => { if (eligible(e.document) && e.contentChanges.length) refresh(e.document); }),
     workspace.onDidCloseTextDocument(doc => {
       if (doc.uri.scheme === 'qwain-preview') forget(previews.get(key(doc)));
@@ -396,7 +404,7 @@ function activate(context) {
       if (panel?.view === view) panel = undefined;
     });
     view.webview.onDidReceiveMessage(async i => {
-      if (!workspace.isTrusted || !state.current() || panel?.view !== view) return;
+      if (!current(state) || panel?.view !== view) return;
       if (i?.page) {
         const reply = page(i.page);
         if (reply) await view.webview.postMessage(reply);
@@ -417,13 +425,13 @@ function activate(context) {
         } catch (e) {
           result = core.commandError(e.message);
         } finally { running = false; }
-        if (workspace.isTrusted && state.current() && panel?.view === view) {
+        if (current(state) && panel?.view === view) {
           await view.webview.postMessage({ trial, result });
         }
         return;
       }
       if (!Number.isSafeInteger(i)) return;
-      if (i === -1 && !compare && !state.group && report.status === 'failed') {
+      if (i === -1 && !compare && !state.index?.project && report.status === 'failed') {
         return commands.executeCommand('qwain.fix', state.doc.uri, state.version);
       }
       const step = steps[i];
@@ -438,12 +446,15 @@ function activate(context) {
     const member = state.group?.members.get(uri);
     if (uri !== key(state.doc) && !member) return;
     const target = states.get(uri)?.doc || await workspace.openTextDocument(Uri.parse(uri));
-    if (!workspace.isTrusted || target.getText() !== (member?.text ?? state.source) ||
+    if (!current(state) || target.isClosed || target.getText() !== (member?.text ?? state.source) ||
         line < 1 || line > target.lineCount) return;
     await window.showTextDocument(target, { viewColumn, selection: target.lineAt(line - 1).range });
   }
+  function current(state) {
+    return workspace.isTrusted && state.current() && states.get(key(state.doc)) === state;
+  }
   function assertCurrent(state) {
-    if (!workspace.isTrusted || !state.current() || states.get(key(state.doc)) !== state) throw new Error(core.stale);
+    if (!current(state)) throw new Error(core.stale);
   }
   function register(name, fn) {
     subs.push(commands.registerCommand('qwain.' + name, async (...args) => {

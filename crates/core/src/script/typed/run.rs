@@ -322,6 +322,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                             let updated = s.slots[*local].take().ok_or("edit.missing")?;
                             Ok((flow, updated))
                         })?;
+                        // Check the completed row against the collection's
+                        // declared type at the edit site, after the body.
+                        self.budget.line = instruction.line;
                         self.update(*slot, key, updated)?;
                         flow
                     } else {
@@ -389,14 +392,21 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
                 Action::Continue => return Ok(Some(Exit::Continue)),
                 Action::While(spec) => {
+                    // A value loop combines two source statements. The block
+                    // already charged the binding, now enter the while header.
+                    let line = spec.test.line.unwrap_or(instruction.line);
+                    if spec.destination.is_some() {
+                        self.budget.line = line;
+                        self.budget.tick()?;
+                    }
                     let limit = crate::script::execute::loop_limit(
                         spec.limit.as_ref().map(|e| self.eval(e)).transpose()?,
                     )?;
                     let mut exhausted = true;
                     for _ in 0..limit {
-                        self.budget.line = instruction.line;
+                        self.budget.line = line;
                         self.budget.tick()?;
-                        let value = self.eval(&spec.test)?;
+                        let value = self.eval_expression(&spec.test)?;
                         let flow = self.scoped(|s| {
                             let enter = match &spec.pattern {
                                 Some(pat) => s.matches(pat, &value)?,
@@ -420,13 +430,19 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         }
                     }
                     if exhausted {
-                        let flow = if spec.destination.is_some() {
-                            // A value loop stores its result in the parent scope.
-                            self.block(&spec.otherwise)?
-                        } else {
-                            self.scoped(|s| s.block(&spec.otherwise))?
-                        };
-                        if let Some(flow) = flow {
+                        if let Some(slot) = spec.destination {
+                            // The synthetic store has no source statement of
+                            // its own. Its initializer charges the else body.
+                            let [Instruction {
+                                kind: Action::Store(_, init),
+                                ..
+                            }] = spec.otherwise.as_slice()
+                            else {
+                                return Err("typed.initializer".into());
+                            };
+                            let value = self.eval(init)?;
+                            self.bind_local(slot, value)?;
+                        } else if let Some(flow) = self.scoped(|s| s.block(&spec.otherwise))? {
                             return Ok(Some(flow));
                         }
                     }
@@ -703,6 +719,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 _ => {}
             }
         }
+        self.eval_expression(expr)
+    }
+
+    fn eval_expression(&mut self, expr: &TypedExpr) -> Result<Value> {
         self.budget.expression_step()?;
         if let Node::Load(index) = &expr.kind {
             return self.load(*index);

@@ -14,23 +14,153 @@ impl FileHost for Meter<'_> {
 }
 
 fn run(source: &str, expected: &str) -> Usage {
+    let (result, usage) = measured(source);
+    assert_eq!(result.unwrap(), expected);
+    usage
+}
+
+fn measured(source: &str) -> (Result<String, String>, Usage) {
     let program = Script::parse(source).unwrap();
     let mut interpreted = Usage::default();
     let mut typed = Usage::default();
-    assert_eq!(
-        program.run_with_host(&[], Meter(&mut interpreted)).unwrap(),
-        expected
-    );
-    assert_eq!(
-        program.run_typed_with_host(&[], Meter(&mut typed)).unwrap(),
-        expected
-    );
+    let output = program.run_with_host(&[], Meter(&mut interpreted));
+    let typed_output = program.run_typed_with_host(&[], Meter(&mut typed));
+    assert_eq!(typed_output, output, "{source}");
     assert_eq!(typed.detach_bytes, interpreted.detach_bytes);
     assert_eq!(typed.shared_read_bytes, interpreted.shared_read_bytes);
     assert_eq!(typed.shared_return_bytes, interpreted.shared_return_bytes);
+    assert_eq!(typed.list_bindings, interpreted.list_bindings);
+    assert_eq!(typed.rows, interpreted.rows);
+    assert_eq!(typed.row_bytes, interpreted.row_bytes);
     assert_eq!(typed.main_bytes, interpreted.main_bytes);
-    assert_eq!(typed.steps, interpreted.steps);
-    typed
+    assert_eq!(typed.steps, interpreted.steps, "{source}");
+    (output, typed)
+}
+
+#[test]
+fn only_the_builtin_list_sort_materializes_a_new_list() {
+    let program = r#"type Box:
+    nums: List[int]
+
+fn Box.sort() -> List[int]:
+    return self.nums
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let xs = [9, 3, 5]
+    let bag = Box(xs)
+    let row = bag.sort()
+    let first = row[0]
+    return runtime.out.write("{first}")"#;
+    let user = run(program, "9");
+    let control = run(&program.replace("sort", "items"), "9");
+    assert_eq!(user.main_bytes, control.main_bytes);
+    assert_eq!(
+        user.shared_return_bytes,
+        std::mem::size_of::<Value>() as u64
+    );
+    let primitive = run(&program.replace("bag.sort()", "xs.sort()"), "3");
+    assert_eq!(primitive.shared_return_bytes, 0);
+}
+
+#[test]
+fn each_with_else_charges_the_first_error_and_skips_later_elements() {
+    let program = r#"fn convert(row: List[int]) -> Result[int, List[int]]:
+    if row[0] == 0:
+        return Err(row)
+    return Ok(row[1])
+
+fn guarded(rows: List[List[int]]) -> Result[List[int], List[int]]:
+    let items = each convert in rows else return
+    return Ok(items)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let nums = guarded([[0, 5], [1]]) else [7]
+    let first = nums[0]
+    return runtime.out.write("{first}")"#;
+    run(program, "7");
+    run(&program.replace("[[0, 5], [1]]", "[[1, 5], [1, 6]]"), "5");
+}
+
+#[test]
+fn dictionary_comprehensions_bind_only_the_row_and_restore_shadowed_names() {
+    let program = r#"fn wrap(dummy: Unit, n: int) -> int:
+    return n
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = [1]
+    var n = 20
+    let state = {for n in [5, 7]: last "a" => wrap(xs.push!(n), n)}
+    n = n + 1
+    let x = xs[1]
+    let y = state["a"]
+    return runtime.out.write("{x} {y} {n}")"#;
+    run(program, "5 7 21");
+}
+
+const VALUE_LOOP: &str = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let selected: int
+        while true limit 1:
+            break 7
+        else: 3
+    return runtime.out.write("{selected}")"#;
+
+#[test]
+fn value_loop_budget_counts_the_header_once_on_every_exit() {
+    for (from, to, result, steps) in [
+        ("limit 1", "limit 1", "7", 12),
+        (" limit 1", "", "7", 11),
+        ("true", "false", "3", 12),
+        ("limit 1", "limit 0", "3", 10),
+        ("break 7", "continue", "3", 13),
+        ("break 7", "return runtime.out.write(\"ok\")", "ok", 9),
+    ] {
+        let source = VALUE_LOOP.replace(from, to);
+        assert_eq!(run(&source, result).steps, steps, "{source}");
+    }
+    let fallback = VALUE_LOOP.replace("true", "false").replace(
+        "else: 3",
+        "else:\n            let initial = 1\n            initial + 2",
+    );
+    assert_eq!(run(&fallback, "3").steps, 16);
+    let statement = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    while true limit 1:
+        break
+    else: 3
+    return runtime.out.write("ok")"#;
+    assert_eq!(run(statement, "ok").steps, 9);
+    assert_eq!(run(&statement.replace("true", "false"), "ok").steps, 10);
+}
+
+#[test]
+fn value_loop_errors_keep_the_physical_test_limit_body_and_else_lines() {
+    let source = VALUE_LOOP.replace("        while", "\n        while");
+    for (from, to, error, steps) in [
+        ("true", "1 // 0 > 0", "4 runtime.division_by_zero", 9),
+        ("limit 1", "limit -1", "4 type.expected int in 0..", 4),
+        ("break 7", "break 1 // 0", "5 runtime.division_by_zero", 10),
+        ("break 7", "continue", "6 runtime.division_by_zero", 11),
+    ] {
+        let code = source.replace(from, to).replace("else: 3", "else: 1 // 0");
+        let (result, usage) = measured(&code);
+        assert_eq!(result.unwrap_err(), error, "{code}");
+        assert_eq!(usage.steps, steps, "{code}");
+    }
+}
+
+#[test]
+fn early_breaks_in_initializers_cannot_escape_the_step_limit() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    for outer in 0..4:
+        for i in 0..65000:
+            let local: int
+                while true limit 1:
+                    break i
+                else: 0
+    return runtime.out.write("ok")"#;
+    assert_eq!(run(&source.replace("65000", "5"), "ok").steps, 188);
+    let (result, usage) = measured(source);
+    assert_eq!(result.unwrap_err(), "6 limit.steps");
+    assert_eq!(usage.steps, 2_000_000);
 }
 
 const MATRIX: &str = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
@@ -264,6 +394,42 @@ fn a_slice_crossing_pages_detaches_each_affected_page_once() {
     let usage = run(source, "62 62 64");
     let two_pages_and_table = 128 * size_of::<Value>() + 3 * size_of::<usize>();
     assert_eq!(usage.detach_bytes, two_pages_and_table as u64);
+}
+
+#[test]
+fn failed_writeback_and_record_construction_point_to_the_same_source_line() {
+    let update = r#"type Score = int in 0..=9
+type Board = List[List[Score]]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var grid: Board = [[1, 2]]
+    edit grid[0] as row:
+        row[1] = 10
+    else:
+        return Err("missing")
+    return runtime.out.write("unexpected")"#;
+    let record = r#"type Bag:
+    values: List[int]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs: List[int] = []
+    for k in 0..1024:
+        xs.push!(k)
+    for i in 0..1300:
+        let bag: Bag
+            values: xs
+    return runtime.out.write("unexpected")"#;
+    for (source, expected) in [
+        (update, "5 type.expected Board"),
+        (record, "9 limit.memory"),
+    ] {
+        let program = Script::parse(source).unwrap();
+        let mut usage = Usage::default();
+        for result in [
+            program.run_with_host(&[], Meter(&mut usage)),
+            program.run_typed_with_host(&[], Meter(&mut usage)),
+        ] {
+            assert_eq!(result.unwrap_err(), expected);
+        }
+    }
 }
 
 #[test]

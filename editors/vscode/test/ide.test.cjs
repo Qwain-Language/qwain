@@ -166,46 +166,142 @@ test('only an absolute user setting can select the CLI', async () => {
   await assert.rejects(core.request(process.execPath, 'é'.repeat(32769), 'inspect'), /limit.source/);
 });
 
-test('Restricted Mode skips analysis and blocks every extension command before reading the CLI setting', async () => {
-  const manifest = require('../package.json');
-  const trust = manifest.capabilities.untrustedWorkspaces;
-  assert.equal(trust.supported, 'limited');
-  assert.deepEqual(trust.restrictedConfigurations, ['qwain.cliPath']);
+function extensionHost(t, doc, { workspace, window, commands, ...api } = {}) {
   const handlers = new Map(), messages = [];
   const noop = () => {};
-  const doc = { uri: 'untitled:stream.qw', languageId: 'qwain', getText: assert.fail };
-  let lenses, changed;
+  let lenses, opened, changed;
   const vscode = {
     workspace: {
       isTrusted: false, textDocuments: [doc], getConfiguration: assert.fail,
       createFileSystemWatcher: () => ({ onDidCreate: noop, onDidChange: noop, onDidDelete: noop }),
-      onDidChangeWorkspaceFolders: noop, onDidOpenTextDocument: noop, onDidCloseTextDocument: noop,
+      onDidChangeWorkspaceFolders: noop, onDidCloseTextDocument: noop,
+      onDidOpenTextDocument: callback => { opened = callback; },
       onDidChangeTextDocument: callback => { changed = callback; },
-      onDidGrantWorkspaceTrust: noop, onDidChangeConfiguration: noop, registerTextDocumentContentProvider: noop
+      onDidGrantWorkspaceTrust: noop, onDidChangeConfiguration: noop, registerTextDocumentContentProvider: noop,
+      ...workspace
     },
     languages: {
-      match: () => 1, createDiagnosticCollection: () => ({ delete: noop }),
+      match: () => 1, createDiagnosticCollection: () => ({ delete: noop, set: noop }),
       registerDefinitionProvider: noop, registerReferenceProvider: noop, registerDocumentSymbolProvider: noop,
       registerRenameProvider: noop, registerHoverProvider: noop, registerCodeActionsProvider: noop,
       registerCodeLensProvider: (_, provider) => { lenses = provider; }
     },
-    commands: { registerCommand: (id, handler) => handlers.set(id, handler) },
-    window: { showErrorMessage: message => messages.push(message) },
-    EventEmitter: class { fire() {} }, CodeActionKind: { QuickFix: 'quickfix' }
+    commands: { registerCommand: (id, handler) => handlers.set(id, handler), ...commands },
+    window: { showErrorMessage: message => messages.push(message), ...window },
+    EventEmitter: class { fire() {} }, CodeActionKind: { QuickFix: 'quickfix' }, ...api
   };
   const filename = require.resolve('../src/extension.cjs');
   const localRequire = require('node:module').createRequire(filename);
   const extension = {};
   require('node:vm').runInNewContext(fs.readFileSync(filename, 'utf8'), {
-    module: extension, require: name => name === 'vscode' ? vscode : localRequire(name), clearTimeout
+    module: extension, require: name => name === 'vscode' ? vscode : localRequire(name), AbortController, setTimeout, clearTimeout
   }, { filename });
-  extension.exports.activate({ subscriptions: [] });
+  const subscriptions = [];
+  t.after(() => { for (const sub of subscriptions) sub?.dispose?.(); });
+  extension.exports.activate({ subscriptions });
+  return { handlers, messages, lenses, opened, changed };
+}
+
+test('Restricted Mode skips analysis and blocks every extension command before reading the CLI setting', async t => {
+  const manifest = require('../package.json');
+  const trust = manifest.capabilities.untrustedWorkspaces;
+  assert.equal(trust.supported, 'limited');
+  assert.deepEqual(trust.restrictedConfigurations, ['qwain.cliPath']);
+  const doc = { uri: 'untitled:stream.qw', languageId: 'qwain', getText: assert.fail };
+  const { handlers, messages, lenses, changed } = extensionHost(t, doc);
   changed({ document: doc, contentChanges: [{}] });
   assert.equal(lenses.provideCodeLenses(doc).length, 0);
   for (const { command } of manifest.contributes.commands) assert.ok(handlers.has(command));
   for (const run of handlers.values()) await run();
   assert.equal(messages.length, handlers.size);
   for (const message of messages) assert.match(message, /require a trusted workspace/);
+});
+
+// Exercise the real manifest and CLI with in-memory editor tabs. Never write
+// the unsaved scratch file or the changed module into the example directory.
+async function leagueWhy(t, { scratch = false, changedOnOpen = false } = {}) {
+  const { pathToFileURL, fileURLToPath } = require('node:url');
+  const dir = path.resolve(__dirname, '../../../examples/league');
+  const file = fsPath => ({ scheme: 'file', fsPath, toString: () => pathToFileURL(fsPath).href });
+  const folder = { uri: file(dir) };
+  const document = (uri, text = fs.readFileSync(uri.fsPath, 'utf8')) => ({
+    uri, languageId: 'qwain', version: 1, getText: () => text, lineCount: text.split('\n').length,
+    lineAt: n => ({ range: { start: { line: n } } })
+  });
+  const doc = scratch ? document(file(path.join(dir, 'scratch.qw')), boundary) : document(file(path.join(dir, 'main.qw')));
+  const docs = [doc], replies = [], visits = [], diffs = [];
+  let receive, closed = false, dispose, provider;
+  const panel = {
+    webview: { onDidReceiveMessage: fn => { receive = fn; }, postMessage: reply => replies.push(reply) },
+    onDidDispose: fn => { dispose = fn; }, dispose() { closed = true; dispose(); }
+  };
+  const host = extensionHost(t, doc, {
+    Uri: {
+      joinPath: (uri, name) => file(path.join(uri.fsPath, name)),
+      parse: uri => uri.startsWith('file:') ? file(fileURLToPath(uri)) : new URL(uri)
+    },
+    ViewColumn: { One: 1, Beside: 2 },
+    workspace: {
+      isTrusted: true, workspaceFolders: [folder], textDocuments: docs, getWorkspaceFolder: () => folder,
+      getConfiguration: () => ({ inspect: () => ({ globalValue: cli }) }),
+      registerTextDocumentContentProvider: (_, p) => { provider = p; },
+      async openTextDocument(uri) {
+        const text = fs.readFileSync(uri.fsPath, 'utf8');
+        const target = document(uri, changedOnOpen ? '# new version\n' + text : text);
+        docs.push(target);
+        host.opened(target);
+        return target;
+      }
+    },
+    window: { createWebviewPanel: () => panel, showTextDocument: (doc, opts) => visits.push({ doc, opts }),
+      setStatusBarMessage() {} },
+    commands: { executeCommand(id, ...args) {
+      if (id === 'vscode.diff') return diffs.push(provider.provideTextDocumentContent(args[1]));
+      return host.handlers.get(id)(...args);
+    } }
+  });
+  await host.handlers.get('qwain.why')(doc.uri, doc.version, scratch ? 4 : 7);
+  assert.deepEqual(host.messages, []);
+  function edit(target) {
+    const text = target.getText();
+    target.getText = () => text + '\n# changed';
+    target.version++;
+    host.changed({ document: target, contentChanges: [{}] });
+  }
+  return { doc, html: panel.webview.html, receive, replies, visits, diffs, edit, closed: () => closed };
+}
+
+test('Why previews a single-file fix outside the manifest and rejects it after an edit', { skip: !cli }, async t => {
+  const view = await leagueWhy(t, { scratch: true });
+  assert.match(view.html, /data-index="-1"/);
+  await view.receive(-1);
+  assert.deepEqual(view.diffs, [boundary.replace('> 50', '>= 50')]);
+  assert.equal(view.doc.getText(), boundary);
+  view.edit(view.doc);
+  await view.receive(-1);
+  assert.equal(view.diffs.length, 1);
+});
+
+test('Why keeps a matching module open and retires the recording when its text changes', { skip: !cli }, async t => {
+  for (const changedOnOpen of [false, true]) {
+    const view = await leagueWhy(t, { changedOnOpen });
+    const target = /data-index="(\d+)" title="Go to source">cup\.rules L9/.exec(view.html);
+    const page = { page: { side: 0, tab: 'Trace', focus: 2 } };
+    await view.receive(Number(target[1]));
+    assert.equal(view.closed(), changedOnOpen);
+    if (changedOnOpen) assert.equal(view.visits.length, 0);
+    else {
+      const [{ doc, opts }] = view.visits;
+      assert.equal(path.basename(doc.uri.fsPath), 'rules.qw');
+      assert.equal(opts.selection.start.line, 8);
+      await view.receive(page);
+      assert.equal(view.replies.length, 1);
+      view.edit(doc);
+    }
+    assert.equal(view.closed(), true);
+    await view.receive(page);
+    assert.equal(view.replies.length, changedOnOpen ? 0 : 1);
+  }
 });
 
 test('UTF-8 offsets round trip through UTF-16, tabs, emoji and CRLF', () => {

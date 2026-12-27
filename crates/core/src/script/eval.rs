@@ -433,24 +433,19 @@ impl Vm<'_> {
                 return Ok(value.clone());
             }
         }
-        self.eval_depth += 1;
-        if let Some(g) = self.graph() {
-            g.begin(matches!(e, Expr::Call(..)));
-        }
-        let result = self.evaluate(e, env);
-        if let Some(g) = self.graph() {
-            if let Expr::Field(_, field) = e {
+        let value = self.expression_frame(matches!(e, Expr::Call(..)), |vm| {
+            let result = vm.evaluate(e, env)?;
+            if let (Expr::Field(_, field), Some(g)) = (e, vm.graph()) {
                 let source = g.current().field(field);
                 g.replace(source);
             }
-            g.end(true);
+            Ok(result)
+        })?;
+        // Only dispatch knows if .sort() is a list primitive or a user method.
+        if matches!(e, Expr::Call(..)) {
+            return Ok(value);
         }
-        self.eval_depth -= 1;
-        let value = result?;
-        if matches!(e, Expr::Call(callee, _) if !matches!(&**callee, Expr::Field(_, method) if method == "sort"))
-        {
-            self.charge_return(&value)?;
-        } else if matches!(e, Expr::Index(..) | Expr::If(..))
+        if matches!(e, Expr::Index(..) | Expr::If(..))
             || matches!(e, Expr::Field(base, _) if !matches!(&**base, Expr::Name(n) if n == "runtime"))
         {
             self.charge_read(&value)?;
@@ -458,6 +453,23 @@ impl Vm<'_> {
             self.charge(&value)?;
         }
         Ok(value)
+    }
+
+    pub(super) fn expression_frame(
+        &mut self,
+        call: bool,
+        evaluate: impl FnOnce(&mut Self) -> Result<Value>,
+    ) -> Result<Value> {
+        self.eval_depth += 1;
+        if let Some(g) = self.graph() {
+            g.begin(call);
+        }
+        let result = evaluate(self);
+        if let Some(g) = self.graph() {
+            g.end(true);
+        }
+        self.eval_depth -= 1;
+        result
     }
 
     fn evaluate(&mut self, e: &Expr, env: &mut Env) -> Result<Value> {
@@ -680,10 +692,13 @@ impl Vm<'_> {
     fn invoke(&mut self, callee: &Expr, args: &[Arg], env: &mut Env) -> Result<Value> {
         if let Expr::Name(name) = callee {
             let args = self.arguments(args, Some(name), env)?;
-            if name == "split" {
-                return split_text(args);
-            }
-            return self.call(name, args, None);
+            let result = if name == "split" {
+                split_text(args)?
+            } else {
+                self.call(name, args, None)?
+            };
+            self.charge_return(&result)?;
+            return Ok(result);
         }
 
         let Expr::Field(base, method) = callee else {
@@ -691,18 +706,21 @@ impl Vm<'_> {
         };
         if let Expr::Field(root, service) = &**base {
             if matches!(&**root, Expr::Name(name) if name == "runtime") && service != "args" {
-                if service == "files" && method == "fold_lines" {
+                let result = if service == "files" && method == "fold_lines" {
                     let [Arg::Pos(path), Arg::Pos(seed), Arg::Pos(Expr::Name(step))] = args else {
                         return Err("stream.reducer".into());
                     };
                     let path = self.eval(path, env)?;
                     let seed = self.eval(seed, env)?;
-                    return self.fold_lines(path, seed, step, |vm, state, line| {
+                    self.fold_lines(path, seed, step, |vm, state, line| {
                         vm.call(step, vec![(None, state), (None, line)], None)
-                    });
-                }
-                let args = self.arguments(args, None, env)?;
-                return self.runtime(&format!("runtime.{service}.{method}"), args);
+                    })?
+                } else {
+                    let args = self.arguments(args, None, env)?;
+                    self.runtime(&format!("runtime.{service}.{method}"), args)?
+                };
+                self.charge(&result)?;
+                return Ok(result);
             }
         }
 
@@ -722,6 +740,7 @@ impl Vm<'_> {
                 let list = env.vars.get_mut(name).ok_or("name.unknown_variable")?;
                 let result = self.push_item(list, item, env.types.get(name).map(String::as_str))?;
                 self.trace_update(env, name);
+                self.charge(&result)?;
                 return Ok(result);
             }
         }
@@ -753,8 +772,8 @@ impl Vm<'_> {
             }
             _ => return Err(format!("name.unknown_method {method}")),
         };
+        let record = matches!(value, Value::Record(..));
         if let Some(name) = owner {
-            let record = matches!(value, Value::Record(..));
             self.set(name, value, env)?;
             if record {
                 if let Some(g) = self.graph() {
@@ -763,6 +782,11 @@ impl Vm<'_> {
             } else {
                 self.trace_update(env, name);
             }
+        }
+        if record {
+            self.charge_return(&result)?;
+        } else {
+            self.charge(&result)?;
         }
         Ok(result)
     }
@@ -800,12 +824,7 @@ impl Vm<'_> {
             }
         }
         let list = Value::List(out.into());
-        let value = if propagate { success(list) } else { list };
-        // A binding with else invokes each directly, bypassing eval.
-        if unwrap {
-            self.charge(&value)?;
-        }
-        Ok(value)
+        Ok(if propagate { success(list) } else { list })
     }
 
     fn collect_dict(
@@ -820,30 +839,17 @@ impl Vm<'_> {
         if rows.len() > MAX_ITEMS {
             return Err("limit.collection".into());
         }
-        for value in env.vars.values() {
-            self.charge(value)?;
-        }
-        let mut scope = Env {
-            origins: env.origins.clone(),
-            vars: env.vars.clone(),
-            ..Env::default()
-        };
+        let origin = self.graph().map(|g| g.current());
         let mut indices = BTreeMap::<String, usize>::new();
         let mut entries = Fields::new();
         for row in rows {
             self.tick()?;
-            if row.len() != names.len() {
-                return Err("pattern.arity".into());
-            }
-            for (name, value) in names.iter().zip(row) {
-                if name != "_" {
-                    scope.vars.insert(name.clone(), value);
-                }
-            }
-            let Value::Str(k) = self.eval(key, &mut scope)? else {
-                return Err("type.expected_str".into());
-            };
-            let v = self.eval(value, &mut scope)?;
+            let (k, v) = env.with_row(names, row, origin.as_ref(), |scope| {
+                let Value::Str(k) = self.eval(key, scope)? else {
+                    return Err("type.expected_str".into());
+                };
+                Ok((k, self.eval(value, scope)?))
+            })?;
             // last keeps the first insertion position of a key.
             if let Some(&i) = indices.get(&k) {
                 entries[i].1 = v;

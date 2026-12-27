@@ -1,9 +1,11 @@
 """Check the execution budgets of a built CLI with generated, deterministic data."""
 import argparse
+import errno
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 
@@ -276,6 +278,38 @@ def checkpoints(binary, folder):
     print("Streaming and checkpoint resume passed in both interpreters.")
 
 
+def short_writes(binary, folder):
+    if not sys.platform.startswith("linux"):
+        return
+    # Cap only the child process. The filesystem itself has ample free space.
+    # A 16-byte partial write must never appear under the requested name.
+    launcher = """import os, resource, signal, sys
+signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+resource.setrlimit(resource.RLIMIT_FSIZE, (16, 16))
+os.execv(sys.argv[1], sys.argv[1:])
+"""
+    header = "fn main() -> Result[Unit, IoError] uses [files.create]:\n"
+    first = '\tlet saved = runtime.files.create("first.txt", "42") else return\n'
+    last = '\treturn runtime.files.create("last.txt", "abcdefghijklmnopqrstuvwxyz")\n'
+    for mode in ([], ["--typed"]):
+        for earlier in ("", first):
+            (folder / "short.qw").write_bytes((header + earlier + last).encode())
+            dest = folder / f"short-{len(mode)}-{int(bool(earlier))}"
+            p = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", launcher, binary, "run", "short.qw",
+                 *mode, "--out", dest], cwd=folder, stdin=subprocess.DEVNULL,
+                capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+            )
+            if p.returncode != 1 or p.stdout or f"os error {errno.EFBIG}".encode() not in p.stderr:
+                raise SystemExit(f"Expected a file size error, got {p.returncode} {p.stderr[:250]!r}")
+            if earlier:
+                if list(dest.iterdir()) != [dest / "first.txt"] or (dest / "first.txt").read_bytes() != b"42":
+                    raise SystemExit("A short write changed a completed checkpoint or left a partial file")
+            elif dest.exists():
+                raise SystemExit("A short first write left an output directory")
+    print("Short writes preserved complete checkpoints in both interpreters.")
+
+
 def why(binary, folder):
     # Exercise the editor's complete trace on a long but bounded example.
     request = b"""@3
@@ -311,6 +345,7 @@ def verify_workloads(binary):
         matrices(binary, Path(tmp))
         matrix_writes(binary, Path(tmp))
         checkpoints(binary, Path(tmp))
+        short_writes(binary, Path(tmp))
         why(binary, Path(tmp))
 
 

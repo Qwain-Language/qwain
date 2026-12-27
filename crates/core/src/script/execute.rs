@@ -55,6 +55,33 @@ pub(super) fn truth(v: &Value) -> Result<bool> {
 }
 
 impl Env {
+    // Both forms of for introduce lexical bindings. In particular a dictionary
+    // comprehension can shadow a name without copying every other local.
+    pub(super) fn with_row<T>(
+        &mut self,
+        names: &[String],
+        row: Row,
+        origin: Option<&why::graph::Origin>,
+        body: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        if names.len() != row.len() {
+            return Err("pattern.arity".into());
+        }
+        self.push();
+        let bindings = names.iter().zip(row).try_for_each(|(key, value)| {
+            self.define(key, value, false, None)?;
+            if let Some(source) = origin {
+                if key != "_" {
+                    self.origins.insert(key.clone(), source.clone());
+                }
+            }
+            Ok(())
+        });
+        let result = bindings.and_then(|()| body(self));
+        self.pop();
+        result
+    }
+
     fn push(&mut self) {
         self.scopes.push(BTreeMap::new());
     }
@@ -499,7 +526,14 @@ impl Vm<'_> {
                 fallback,
             } => {
                 let mut raw = match (value, fallback) {
-                    (Expr::Each(name, source), Some(_)) => self.each(name, source, env, true)?,
+                    (Expr::Each(name, source), Some(_)) => {
+                        self.expression_step()?;
+                        let value =
+                            self.expression_frame(false, |vm| vm.each(name, source, env, true))?;
+                        // Charge the returned value on both success and early Err.
+                        self.charge(&value)?;
+                        value
+                    }
                     _ => self.eval(value, env)?,
                 };
                 if let ([Pattern::Bind(k)], None) = (names.as_slice(), fallback) {
@@ -563,16 +597,19 @@ impl Vm<'_> {
                 let line = self.line;
                 let v = if let [Statement {
                     kind: Stmt::Fields(fields),
-                    ..
+                    line: fields_line,
                 }] = block.as_slice()
                 {
                     // This form bypasses the usual expression evaluator.
                     // Account for the field statement and the constructed record.
+                    self.line = *fields_line;
                     self.tick()?;
                     self.expression_step()?;
-                    let target = self.program.resolve_alias(ty);
-                    let args = self.arguments(fields, Some(target), env)?;
-                    let record = self.call(target, args, None)?;
+                    let record = self.expression_frame(true, |vm| {
+                        let target = vm.program.resolve_alias(ty);
+                        let args = vm.arguments(fields, Some(target), env)?;
+                        vm.call(target, args, None)
+                    })?;
                     self.charge(&record)?;
                     record
                 } else {
@@ -656,18 +693,9 @@ impl Vm<'_> {
                 let origin = self.graph().map(|g| g.current());
                 let control = self.graph().map(|g| g.push_control());
                 for row in rows {
-                    if names.len() != row.len() {
-                        return Err("pattern.arity".into());
-                    }
-                    env.push();
-                    for (key, v) in names.iter().zip(row) {
-                        env.define(key, v, false, None)?;
-                        if let Some(source) = &origin {
-                            env.origins.insert(key.clone(), source.clone());
-                        }
-                    }
-                    let flow = self.run_block(body, env, needs_value)?;
-                    env.pop();
+                    let flow = env.with_row(names, row, origin.as_ref(), |scope| {
+                        self.run_block(body, scope, needs_value)
+                    })?;
                     match flow {
                         Flow::Break(None) => break,
                         Flow::Continue | Flow::Next(Value::Unit) => (),

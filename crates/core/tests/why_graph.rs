@@ -99,6 +99,36 @@ fn record_writes_replace_just_the_changed_field_producer() {
 }
 
 #[test]
+fn multiline_record_initializers_keep_only_the_selected_field_dependencies() {
+    for init in [" = Pair(n, y)", "\n\t\tleft: n\n\t\tright: y"] {
+        let src = format!(
+            "type Pair:\n\tleft: int\n\tright: int\n\
+             fn choose(flag: bool, y: int) -> int:\n\tlet n = if flag: 1 else: 2\n\
+             \tlet p: Pair{init}\n\tvar q = p\n\tq.left = 7\n\treturn q.right\n"
+        );
+        let code = Script::parse(&src).unwrap();
+        let pair = code
+            .why_compare_views("choose(true,4)", "choose(false,9)", None)
+            .unwrap();
+        assert_eq!(pair.decision, None);
+        for (report, answer) in [(&pair.left, 4), (&pair.right, 9)] {
+            assert_eq!(report.actual, Value::Int(answer));
+            let inputs: Vec<_> = report
+                .slice(None)
+                .unwrap()
+                .into_iter()
+                .filter_map(|s| match &s.action {
+                    WhyAction::Input(name) => Some(name.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(inputs, ["y"]);
+            check_edges(report, None);
+        }
+    }
+}
+
+#[test]
 fn folded_assignments_pay_the_same_name_budget_as_plain_ones() {
     let f = "f".repeat(100);
     let x = "x".repeat(100);

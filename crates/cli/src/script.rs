@@ -231,7 +231,7 @@ struct Files<'a> {
     report: bool,
     permits: Vec<&'a String>,
     out: Option<&'a Path>,
-    created: bool,
+    output_dir: Option<File>,
 }
 
 impl FileHost for Files<'_> {
@@ -272,28 +272,73 @@ impl FileHost for Files<'_> {
         if !output_name(name) {
             return Err("output.name".into());
         }
-        let fresh = !self.created;
-        if fresh {
-            fs::create_dir(dir).map_err(|e| e.to_string())?;
-            self.created = true;
+        if let Some(held) = &self.output_dir {
+            return publish(dir, held, name, text);
         }
-        let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
-        if !meta.is_dir() || meta.is_symlink() {
-            return Err("output.directory".into());
-        }
-        let result = publish(dir, name, text);
-        // A failed first write may be retried. Never recurse into a directory
-        // or remove a completed checkpoint or a file we didn't create.
-        if fresh && result.is_err() && fs::remove_dir(dir).is_ok() {
-            self.created = false;
+        fs::create_dir(dir).map_err(|e| e.to_string())?;
+        let result = open_output_dir(dir)
+            .map_err(|e| e.to_string())
+            .and_then(|held| {
+                publish(dir, &held, name, text)?;
+                self.output_dir = Some(held);
+                Ok(())
+            });
+        // On failure the handle has closed, so even Windows can remove the
+        // empty directory for a retry. Never recurse or remove a checkpoint.
+        if result.is_err() {
+            let _ = fs::remove_dir(dir);
         }
         result
     }
 }
 
-// The parent must remain trusted. Link only after a successful sync, so a
-// stopped process can leave a staging file but never a partial checkpoint.
-fn publish(dir: &Path, name: &str, text: &str) -> std::result::Result<(), String> {
+fn open_output_dir(dir: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        const FILE_SHARE_READ: u32 = 1;
+        const FILE_SHARE_WRITE: u32 = 2;
+        // Open the directory itself and deny renames while the host holds it.
+        options
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    options.read(true).open(dir)
+}
+
+// The parent must remain trusted. This check and publication are separate
+// path operations. On Unix the open handle also prevents inode reuse.
+fn is_original_output_dir(dir: &Path, held: &File) -> std::io::Result<bool> {
+    let current = fs::symlink_metadata(dir)?;
+    let original = held.metadata()?;
+    if !current.is_dir() || !original.is_dir() || current.is_symlink() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(current.dev() == original.dev() && current.ino() == original.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let attributes = current.file_attributes() | original.file_attributes();
+        Ok(attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    }
+    #[cfg(not(any(windows, unix)))]
+    Ok(true)
+}
+
+// Link only after a successful sync. A stopped process can leave a staging
+// file but never a partial checkpoint.
+fn publish(dir: &Path, held: &File, name: &str, text: &str) -> std::result::Result<(), String> {
+    if !is_original_output_dir(dir, held).map_err(|e| e.to_string())? {
+        return Err("output.directory".into());
+    }
     let temp = dir.join(".qwain-partial");
     let mut f = File::create_new(&temp).map_err(|e| e.to_string())?;
     let result = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
@@ -327,4 +372,38 @@ fn output_name(name: &str) -> bool {
             stem.as_bytes(),
             [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
         )
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn checkpoints_stay_in_the_original_output_directory() {
+    let root = std::env::temp_dir().join(format!("qwain-output-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let dir = root.join("out");
+    let moved = root.join("moved");
+    let mut host = Files {
+        out: Some(&dir),
+        ..Files::default()
+    };
+    host.create("first", "saved").unwrap();
+    match fs::rename(&dir, &moved) {
+        Ok(()) => {
+            fs::create_dir(&dir).unwrap();
+            assert_eq!(
+                host.create("second", "new").unwrap_err(),
+                "output.directory"
+            );
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        }
+        Err(_) if cfg!(windows) => {
+            // The open directory handle denies renames until the host is dropped.
+            host.create("second", "new").unwrap();
+            drop(host);
+            fs::rename(&dir, &moved).unwrap();
+            assert_eq!(fs::read(moved.join("second")).unwrap(), b"new");
+        }
+        Err(e) => panic!("rename: {e}"),
+    }
+    assert_eq!(fs::read(moved.join("first")).unwrap(), b"saved");
+    fs::remove_dir_all(root).unwrap();
 }
