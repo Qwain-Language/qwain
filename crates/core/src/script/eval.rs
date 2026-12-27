@@ -266,6 +266,55 @@ pub(super) fn split_text(args: Args) -> Result<Value> {
     Ok(success(Value::List(fields)))
 }
 
+// A method in the argument can change the receiver before the outer call
+// commits. Keep snapshot semantics for those expressions. Ordinary function
+// calls have their own locals and receive arguments by value.
+pub(super) fn stable_argument(expr: &Expr) -> bool {
+    use Expr::*;
+    match expr {
+        Int(_) | Bool(_) | Str(_) | Name(_) | Dict => true,
+        Group(x) | Unary(_, x) | Cast(x, _) | Field(x, _) => stable_argument(x),
+        Binary(a, _, b) | Index(a, b) => stable_argument(a) && stable_argument(b),
+        List(xs) | Tuple(xs) => xs.iter().all(stable_argument),
+        Call(callee, args) if matches!(**callee, Name(_)) => {
+            args.iter().all(|arg| stable_argument(arg.value()))
+        }
+        _ => false,
+    }
+}
+
+fn local_name(mut expr: &Expr) -> Option<&str> {
+    while let Expr::Group(inner) = expr {
+        expr = inner;
+    }
+    if let Expr::Name(name) = expr {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+// Only the new element needs checking. The old prefix was checked on store.
+// The element's evaluation has already paid for its value, which is moved.
+pub(super) fn push_item(
+    script: &Script,
+    declared: Option<&str>,
+    list: &mut Value,
+    item: Value,
+) -> Result<Value> {
+    let Value::List(items) = list else {
+        return Err("type.expected_list".into());
+    };
+    if items.len() >= MAX_ITEMS {
+        return Err("limit.collection".into());
+    }
+    if let Some(ty) = declared {
+        script.ensure_list_item(ty, &item)?;
+    }
+    items.push(item);
+    Ok(Value::Unit)
+}
+
 pub(super) fn list_method(items: &mut Vec<Value>, method: &str, args: Args) -> Result<Value> {
     let mut args = positional(args)?;
     match (method, args.as_slice()) {
@@ -354,26 +403,35 @@ impl Vm<'_> {
         Ok(())
     }
 
+    pub(super) fn expression_step(&mut self) -> Result<()> {
+        self.tick()?;
+        if self.eval_depth >= 128 {
+            return Err("limit.expression_depth".into());
+        }
+        Ok(())
+    }
+
+    fn trace_local(&mut self, env: &Env, name: &str) {
+        if let Some(g) = self.graph() {
+            g.begin(false);
+            if let Some(source) = env.origins.get(name) {
+                g.replace(source.clone());
+            }
+            g.end(true);
+        }
+    }
+
     pub(super) fn eval(&mut self, mut e: &Expr, env: &mut Env) -> Result<Value> {
         // Grouping fixes precedence (and stops a conversion chain) but doesn't
         // create a second runtime value. The typed plan erases it here too.
         while let Expr::Group(inner) = e {
             e = inner;
         }
-        self.tick()?;
-        if self.eval_depth >= 128 {
-            return Err("limit.expression_depth".into());
-        }
+        self.expression_step()?;
         if let Expr::Name(name) = e {
             if let Some(value) = env.vars.get(name) {
                 self.charge(value)?;
-                if let Some(g) = self.graph() {
-                    g.begin(false);
-                    if let Some(source) = env.origins.get(name) {
-                        g.replace(source.clone());
-                    }
-                    g.end(true);
-                }
+                self.trace_local(env, name);
                 return Ok(value.clone());
             }
         }
@@ -426,6 +484,17 @@ impl Vm<'_> {
                 if matches!(&**base, Name(root) if root == "runtime") && field == "args" {
                     return self.runtime("runtime.args", vec![]);
                 }
+                if let Some(name) = local_name(base) {
+                    if let Some(Value::Record(_, fields)) = env.vars.get(name) {
+                        self.expression_step()?;
+                        self.trace_local(env, name);
+                        return fields
+                            .iter()
+                            .find(|(k, _)| k == field)
+                            .map(|(_, v)| v.clone())
+                            .ok_or_else(|| format!("name.unknown_field {field}"));
+                    }
+                }
                 let Value::Record(_, fields) = self.eval(base, env)? else {
                     return Err("type.expected_record".into());
                 };
@@ -436,6 +505,18 @@ impl Vm<'_> {
                     .ok_or_else(|| format!("name.unknown_field {field}"))
             }
             Index(base, key) => {
+                // A simple key cannot modify the list. Only materialize the
+                // selected value. A call in the key still needs a snapshot.
+                if let Some(name) = local_name(base) {
+                    if matches!(env.vars.get(name), Some(Value::List(_)))
+                        && (matches!(**key, Int(_)) || local_name(key).is_some())
+                    {
+                        self.expression_step()?;
+                        self.trace_local(env, name);
+                        let key = self.eval(key, env)?;
+                        return lookup(&env.vars[name], &key)?.ok_or_else(|| "bounds.index".into());
+                    }
+                }
                 let collection = self.eval(base, env)?;
                 let key = self.eval(key, env)?;
                 lookup(&collection, &key)?.ok_or_else(|| "bounds.index".into())
@@ -618,6 +699,24 @@ impl Vm<'_> {
         } else {
             None
         };
+        if let (Some(name), "push!", [Arg::Pos(arg)]) = (owner, method.as_str(), args) {
+            if matches!(env.vars.get(name), Some(Value::List(_))) && stable_argument(arg) {
+                self.expression_step()?;
+                self.trace_local(env, name);
+                let item = self.eval(arg, env)?;
+                let list = env.vars.get_mut(name).ok_or("name.unknown_variable")?;
+                let result = push_item(
+                    self.program,
+                    env.types.get(name).map(String::as_str),
+                    list,
+                    item,
+                )?;
+                if let Some(g) = self.graph() {
+                    env.origins.insert(name.into(), g.current());
+                }
+                return Ok(result);
+            }
+        }
         let mut value = self.eval(base, env)?;
         let args = self.arguments(args, None, env)?;
         let result = match &mut value {
@@ -910,6 +1009,23 @@ mod tests {
             evaluate(r#"split("a", "")"#, &mut env).unwrap(),
             failure("EmptySeparator")
         );
+    }
+
+    #[test]
+    fn pushing_checks_the_limit_and_the_item_before_changing_a_list() {
+        let mut env = Env::default();
+        env.mutable.insert("xs".into());
+        env.vars.insert("xs".into(), List(vec![Int(0)]));
+        env.types.insert("xs".into(), "List[int in 0..2]".into());
+        assert!(evaluate("xs.push!(2)", &mut env).is_err());
+        assert!(evaluate("xs.push!(1 // 0)", &mut env).is_err());
+        assert_eq!(env.vars["xs"], List(vec![Int(0)]));
+        let mut full = List(vec![Int(0); MAX_ITEMS]);
+        assert_eq!(
+            push_item(&Script::default(), None, &mut full, Int(1)).unwrap_err(),
+            "limit.collection"
+        );
+        assert!(matches!(full, List(xs) if xs.len() == MAX_ITEMS));
     }
 
     #[test]

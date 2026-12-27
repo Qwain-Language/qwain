@@ -269,6 +269,23 @@ impl Script {
         }
     }
 
+    pub(super) fn ensure_list_item(&self, declared: &str, item: &Value) -> Result<()> {
+        let mut ty = declared;
+        let mut depth = 0;
+        while let Some(alias) = self.aliases.get(ty) {
+            ty = alias;
+            depth += 1;
+        }
+        if ty == "T"
+            || components(ty).is_some_and(|(kind, parts)| {
+                kind == "List" && parts.len() == 1 && self.accepts(parts[0], item, depth + 1)
+            })
+        {
+            return Ok(());
+        }
+        Err(format!("type.expected {declared}"))
+    }
+
     fn accepts(&self, ty: &str, value: &Value, depth: usize) -> bool {
         if depth > 48 {
             return false;

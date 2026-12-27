@@ -80,7 +80,9 @@ The extension keeps separate local CLI processes for project analysis and explic
 
 The extension ignores workspace overrides for the executable. It sends the current text to that local process over standard input, including unsaved edits. Typing triggers analysis after a short pause. Core can check a missing `+` during that analysis. Running examples, tracing calls and searching for changes that pass examples each require a command. The extension never invokes the program entry point. Keep untrusted projects in Restricted Mode to disable the CLI. It creates no temporary copies of the source on disk.
 
-The preview accepts up to 32 UTF-8 documents of 64 KiB each in project mode. Single-file mode supports built-in standard modules. Type hints cover function signatures and unambiguous local names where Core can lower the function. Graphs are limited to 128 events. Fix search considers at most 64 examples and 24 trials. A failed search leaves the document alone.
+The preview accepts up to 32 UTF-8 documents of 64 KiB each in project mode. Single-file mode supports built-in standard modules. Type hints cover function signatures and unambiguous local names where Core can lower the function. Fix search considers at most 64 examples and 24 trials. A failed search leaves the document alone.
+
+The published preview.6 CLI records up to 128 events. The development CLI supports [longer recordings](../../docs/why.md#why-did-recording-stop) with this same extension. If Why reaches its recording limit, run the example separately and try inspecting a helper function.
 
 ## Write code without a CLI
 

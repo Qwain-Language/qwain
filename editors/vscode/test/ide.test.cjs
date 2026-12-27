@@ -23,6 +23,18 @@ test('one recording serves all Why views and keeps the selected path distinct', 
   assert.ok(html.includes('id="s0-' + report.decisions[0] + '"'));
 });
 
+test('long traces link late decisions and reject incomplete recordings', { skip: !cli }, async () => {
+  const source = 'fn last(n: int) -> int:\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\tif x >= 160:\n\t\treturn 1\n\treturn 0';
+  const pair = await core.request(cli, source, 'compare', ['last(150)', 'last(180)']);
+  const html = why.render(pair);
+  for (const [side, event] of [pair.decision.left, pair.decision.right].entries()) {
+    assert.ok(event.id > 128);
+    assert.ok(html.includes('data-jump="' + side + '-' + event.id + '"'));
+    assert.ok(html.includes('id="s' + side + '-' + event.id + '"'));
+  }
+  await assert.rejects(core.request(cli, source, 'views', 'last(9000)'), /why\.incomplete_trace/);
+});
+
 test('comparison keeps separate event and source addresses and exact examples', { skip: !cli }, async () => {
   const report = await core.request(cli, boundary, 'compare', ['@4', 'shipping(51)']);
   assert.equal(report.left.status, 'failed');

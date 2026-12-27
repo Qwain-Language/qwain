@@ -579,10 +579,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         if let Some(line) = expr.line {
             self.budget.line = line;
         }
-        self.budget.tick()?;
-        if self.budget.eval_depth >= 128 {
-            return Err("limit.expression_depth".into());
-        }
+        self.budget.expression_step()?;
         if let Node::Load(index) = &expr.kind {
             return self.load(*index);
         }
@@ -629,6 +626,17 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     eval::append(&mut out, &eval::scalar_text(self.eval(part)?)?)?;
                 }
                 Ok(Value::Str(out))
+            }
+            Node::Push(slot, arg) => {
+                self.budget.expression_step()?;
+                let item = self.eval(arg)?;
+                let list = self.slots[*slot].as_mut().ok_or("typed.uninitialized")?;
+                eval::push_item(
+                    self.plan.script,
+                    self.layout[*slot].declared.as_deref(),
+                    list,
+                    item,
+                )
             }
             Node::ListMethod(slot, method, args) => {
                 let Value::List(mut list) = self.load(*slot)? else {
@@ -791,6 +799,16 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     .ok_or_else(|| format!("name.unknown_field {name}"))
             }
             Node::Field(base, index) => {
+                if let Node::Load(slot) = base.kind {
+                    self.budget.expression_step()?;
+                    let Some(Value::Record(_, fields)) = &self.slots[slot] else {
+                        return Err("type.expected_record".into());
+                    };
+                    return fields
+                        .get(*index)
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| "name.unknown_field".into());
+                }
                 let Value::Record(_, fields) = self.eval(base)? else {
                     return Err("type.expected_record".into());
                 };
@@ -807,6 +825,16 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 eval::list_method(&mut items, "sort", vec![])
             }
             Node::Index(source, index) => {
+                if let Node::Load(slot) = source.kind {
+                    if matches!(self.slots[slot], Some(Value::List(_)))
+                        && matches!(index.kind, Node::Load(_) | Node::Constant(Value::Int(_)))
+                    {
+                        self.budget.expression_step()?;
+                        let key = self.eval(index)?;
+                        let list = self.slots[slot].as_ref().ok_or("typed.uninitialized")?;
+                        return eval::lookup(list, &key)?.ok_or_else(|| "bounds.index".into());
+                    }
+                }
                 let list = self.eval(source)?;
                 let key = self.eval(index)?;
                 eval::lookup(&list, &key)?.ok_or_else(|| "bounds.index".into())
@@ -868,6 +896,60 @@ mod tests {
         let actual = script.call_typed(name, args);
         assert_eq!(actual, expected, "{name}");
         actual
+    }
+
+    #[test]
+    fn building_lists_and_reading_local_values_share_a_linear_budget() {
+        let script = Script::parse(
+            "type Data:\n\tvalues: List[int]\n\tseed: int\n\
+             fn sample(n: int) -> int:\n\
+             \tvar xs: List[int] = []\n\
+             \tfor i in 0..n:\n\
+             \t\txs.push!(i + 1)\n\
+             \tlet data = Data(values: xs, seed: 1)\n\
+             \tvar total = 0\n\
+             \tfor i in 0..n:\n\
+             \t\ttotal = total + xs[i] + data.seed\n\
+             \treturn total",
+        )
+        .unwrap();
+        let plan = script.typed("sample").unwrap();
+        let mut tree = Vm::new(&script, &[], None);
+        let mut typed = Vm::new(&script, &[], None);
+        tree.bytes_left = 2 * 1024 * 1024;
+        typed.bytes_left = tree.bytes_left;
+        let expected = Int(501500);
+        assert_eq!(
+            tree.call("sample", vec![(None, Int(1000))], None).unwrap(),
+            expected
+        );
+        assert_eq!(
+            plan.execute(vec![Some(Int(1000))], &mut typed, None)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            (typed.steps, typed.bytes_left),
+            (tree.steps, tree.bytes_left)
+        );
+    }
+
+    #[test]
+    fn pushing_checks_narrow_elements_and_preserves_copies() {
+        let script = Script::parse(
+            "type Bit = int in 0..=1\n\
+             type Bits = List[Bit]\n\
+             fn extend(x: int) -> List[int]:\n\
+             \tvar xs: Bits = [1]\n\
+             \tlet before = xs\n\
+             \txs.push!(x)\n\
+             \treturn before",
+        )
+        .unwrap();
+        assert_eq!(same(&script, "extend", vec![Int(0)]).unwrap(), ints(&[1]));
+        assert!(same(&script, "extend", vec![Int(2)])
+            .unwrap_err()
+            .contains("type.expected Bits"));
     }
 
     #[test]

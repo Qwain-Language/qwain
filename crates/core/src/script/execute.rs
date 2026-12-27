@@ -560,7 +560,7 @@ impl Vm<'_> {
             Stmt::Each(body) => {
                 let (name, items) = env.aggregate.take().ok_or("agg.outside")?;
                 let source = env.origins.get(&name).cloned().unwrap_or_default();
-                let control = self.graph().map(|g| g.add_control(source.bits));
+                let control = self.graph().map(|g| g.add_control(source.sources.clone()));
                 for v in items {
                     self.tick()?;
                     env.push();

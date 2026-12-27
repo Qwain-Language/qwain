@@ -54,6 +54,23 @@ fn ide(args: &[&str], source: &str, code: i32) -> String {
 }
 
 #[test]
+fn long_examples_keep_the_same_answer_in_both_editor_protocols() {
+    let src = "fn pixels(pattern: str) -> int:\n\texamples:\n\t\t\"00000\" => 0\n\tvar count = 0\n\tfor row in 0..7:\n\t\tfor i in 0..32:\n\t\t\tif pattern == \"11111\":\n\t\t\t\tcount = count + 1\n\treturn count\n";
+    for result in [
+        ide(&["why", "3"], src, 0),
+        ide(&["views"], &format!("@3\n{src}"), 0),
+        ide(&["call"], &format!("pixels('00000')\n{src}"), 0),
+    ] {
+        assert!(result.contains(r#""actual":0,"status":"passed""#));
+        assert!(result.contains(r#""truncated":false"#));
+    }
+    let pair = ide(&["compare"], &format!("@3\npixels('11111')\n{src}"), 0);
+    assert!(pair.contains(r#""changed":true"#) && pair.contains(r#""actual":224"#));
+    let too_long = src.replace("0..32", "0..1500");
+    assert!(ide(&["views"], &format!("@3\n{too_long}"), 2).contains("why.incomplete_trace"));
+}
+
+#[test]
 fn field_origins_follow_the_typed_constructor_and_the_original_bytes() {
     let src = include_str!("../../../examples/records.qw")
         .replace("\r\n", "\n")

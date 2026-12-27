@@ -65,7 +65,7 @@ impl ExpressionTargets<'_> {
                 .filter(|f| !f.examples.is_empty())
             {
                 for case in &f.examples {
-                    let (row, trace) = self.script.trace_case(f, case)?;
+                    let (row, trace) = self.script.trace_case(f, case, super::Recording::Graph)?;
                     let passed = row.passed();
                     let steps = graph::backwards(&trace.steps, |step| {
                         if step.depth != 0 {

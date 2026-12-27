@@ -136,6 +136,9 @@ impl Lower<'_> {
     ) -> Result<(Type, Node)> {
         let item = self.slots[slot].ty.element()?;
         let parts = match (method, args) {
+            ("push!", [Arg::Pos(v)]) if eval::stable_argument(v) => {
+                return Ok((Type::Unit, Node::Push(slot, self.checked(v, item)?)));
+            }
             ("push!", [Arg::Pos(v)]) => vec![self.expr_as(v, &item)?],
             ("insert!", [Arg::Pos(index), Arg::Pos(v)]) => {
                 vec![self.expr_as(index, &Type::Int)?, self.expr_as(v, &item)?]

@@ -448,7 +448,11 @@ function activate(context) {
         if (!workspace.isTrusted) throw new Error('Qwain commands require a trusted workspace.');
         return await fn(...args);
       } catch (e) {
-        if (e.name !== 'AbortError') void window.showErrorMessage('Qwain · ' + e.message);
+        if (e.name === 'AbortError') return;
+        const message = e.message === 'why.incomplete_trace'
+          ? 'Why reached its recording limit. Try a smaller input or explain one helper function. Run the example separately to check its result. (why.incomplete_trace)'
+          : e.message;
+        void window.showErrorMessage('Qwain · ' + message);
       }
     }));
   }

@@ -135,7 +135,7 @@ Read stdout even on exit 1. The `qwain.why.v1` report includes `function`, `inpu
 
 - Each step records an event in execution order. Lines and `match` arm numbers start at 1. The outer call has depth 0. `skip_right` means the right operand was never evaluated.
 - For supported statement roots, `target` refers to the same expression as `qwain targets` on **this exact source**. Regenerate the map after any change. An ID alone cannot authorize an edit.
-- The report keeps at most 128 events. A missing intermediate `value` means its preview was omitted. A present `null` means `Unit`. Full arguments, results, short strings and source expressions can contain private information. Review a trace before sharing it.
+- The plain report keeps at most 128 events. A missing intermediate `value` means its preview was omitted. A present `null` means `Unit`. Full arguments, results, short strings and source expressions can contain private information. Review a trace before sharing it.
 - A failed call with a complete trace can trigger up to eight trials. Each trial toggles equality in an executed integer comparison whose operands were equal. An edit must type-check and pass every local example in both engines, preserving each example's inputs, expected answer and expected state. No suggestions means this search found no verified candidate.
 - A request takes a pure local function and positional literals, including lists and tuples. Qwain compares inputs as supplied, before applying defaults. The function runs without file or console access. A runtime error ends the report. Use trusted code locally.
 
@@ -184,7 +184,15 @@ Append `--json` to any of these commands. Calls with `--graph`, `--focus` or a m
 
 Graph queries skip edit search. A `block_value` step points to the value selected by a block, including a one-line match arm. It can have a source line without an editable target. Postconditions still run, but their internal calculations do not consume graph events. A failed contract ends the request before any state is committed.
 
-If the run exceeds 128 events, graph queries return `why.incomplete_trace`. Collections can share one source, and some decisions have no counterpart when execution paths differ. Graphs show recorded dependencies. They cannot establish that a given line is the only possible cause.
+Collections can share one source, and some decisions have no counterpart when execution paths differ. Graphs show recorded dependencies. They cannot establish that a given line is the only possible cause.
+
+### Why did recording stop?
+
+`why.incomplete_trace` means Why ran out of room for evidence. Run `qwain test` to check the example itself. Even a small input can produce hundreds of steps when a loop examines every possible match.
+
+The published preview.6 CLI records up to 128 events. In the development build, `--view` and editor requests can record up to 8,192 events and 65,536 dependency edges per call. Event names and source labels each have a separate 1 MiB budget. A comparison records each side independently. Plain reports, `--graph` and fix searches retain the 128-event limit.
+
+Summary and Layers display less of the same recording. Selecting a focus also happens after recording. If a call exceeds any limit, try a smaller input or inspect one helper function. Why rejects incomplete graphs instead of drawing conclusions from missing steps.
 
 **Check the full report before sharing.** Focusing filters the steps. JSON still contains arguments, the full result and, for methods, the receiver before and after the call.
 

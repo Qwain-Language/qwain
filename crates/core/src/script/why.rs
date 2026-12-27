@@ -9,6 +9,19 @@ pub use rank::{RankedSite, WhyRanking};
 
 const STEP_LIMIT: usize = 128;
 const EDIT_LIMIT: usize = 8;
+// Views can follow many iterations. Limit the number of edges and the
+// variable-length metadata independently of the instruction budget.
+const VIEW_STEP_LIMIT: usize = 8192;
+const VIEW_EDGE_LIMIT: usize = 65536;
+const VIEW_TEXT_LIMIT: usize = 1024 * 1024;
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Recording {
+    #[default]
+    Plain,
+    Graph,
+    Views,
+}
 
 #[derive(Debug)]
 pub struct Explanation {
@@ -83,6 +96,9 @@ pub struct WhyStep {
 // independently of its execution budget and do not copy the environment.
 #[derive(Default)]
 pub(super) struct Recorder {
+    mode: Recording,
+    edges: usize,
+    text_bytes: usize,
     graph: Option<graph::Graph>,
     frames: Vec<(String, bool)>,
     steps: Vec<WhyStep>,
@@ -127,7 +143,7 @@ impl Vm<'_> {
                 }
                 self.observe(|| WhyAction::Input(format!("before.{field}")), v, None);
                 if let Some(g) = self.graph() {
-                    origins.insert(field.clone(), g.current().bits);
+                    origins.insert(field.clone(), g.current().sources);
                 }
             }
             let receiver = Origin::record(origins);
@@ -180,7 +196,9 @@ impl Vm<'_> {
         let Some((function, standard)) = trace.frames.last() else {
             return;
         };
-        if trace.steps.len() >= STEP_LIMIT {
+        let views = trace.mode == Recording::Views;
+        let limit = if views { VIEW_STEP_LIMIT } else { STEP_LIMIT };
+        if trace.truncated || trace.steps.len() >= limit {
             trace.truncated = true;
             return;
         }
@@ -189,16 +207,37 @@ impl Vm<'_> {
         } else {
             self.program.module_name()
         };
+        let action = action();
+        let node = trace
+            .graph
+            .as_mut()
+            .map(|g| g.node(trace.steps.len() + 1, value));
+        if views {
+            if let Some(n) = &node {
+                trace.edges += n.control.len() + n.data.len();
+            }
+            let name_len = match &action {
+                WhyAction::Input(k)
+                | WhyAction::Bind(k)
+                | WhyAction::Assign(k)
+                | WhyAction::Write(k)
+                | WhyAction::SkipRight(k) => k.len(),
+                WhyAction::After(field) => field.name.len(),
+                _ => 0,
+            };
+            trace.text_bytes += module.len() + function.len() + name_len;
+            if trace.edges > VIEW_EDGE_LIMIT || trace.text_bytes > VIEW_TEXT_LIMIT {
+                trace.truncated = true;
+                return;
+            }
+        }
         trace.steps.push(WhyStep {
-            node: trace
-                .graph
-                .as_mut()
-                .map(|g| g.node(trace.steps.len() + 1, value)),
+            node,
             function: function.clone(),
             module: module.to_owned(),
             line: self.line,
             depth: self.depth - 1,
-            action: action(),
+            action,
             value: preview(value),
             site: None,
             operation: operation.map(|(left, op, right)| WhyOperation {
@@ -250,13 +289,19 @@ fn literal(e: &Expr) -> bool {
 }
 
 impl Script {
-    fn trace_case(&self, f: &Function, case: &Example) -> Result<(ExampleResult, Box<Recorder>)> {
+    fn trace_case(
+        &self,
+        f: &Function,
+        case: &Example,
+        mode: Recording,
+    ) -> Result<(ExampleResult, Box<Recorder>)> {
         if f.aggregate || !f.effects.is_empty() || f.name == "main" {
             return Err(format!("why.pure_function {}", f.name));
         }
         let mut vm = Vm::new(self, &[], None);
         vm.line = case.line;
         vm.trace = Some(Box::new(Recorder {
+            mode,
             graph: Some(graph::Graph::default()),
             ..Recorder::default()
         }));
@@ -272,11 +317,12 @@ impl Script {
 
     /// Observe the selected oracle directly. Two examples may share inputs.
     pub fn why_example(&self, line: usize) -> Result<Explanation> {
+        let mode = Recording::Views;
         let (f, case) = self
             .local_functions()
             .find_map(|f| f.examples.iter().find(|e| e.line == line).map(|e| (f, e)))
             .ok_or_else(|| format!("{line} example.unknown"))?;
-        let (row, trace) = with_stack(|| self.trace_case(f, case))?;
+        let (row, trace) = with_stack(|| self.trace_case(f, case, mode))?;
         let mut report = Explanation {
             function: row.function,
             inputs: row.inputs,
@@ -291,7 +337,7 @@ impl Script {
         };
         if self.module_name().is_empty() {
             if let Ok(targets) = self.expression_targets() {
-                report.locate(&targets);
+                report.locate(&targets, mode)?;
             }
         }
         Ok(report)
@@ -299,23 +345,29 @@ impl Script {
 
     /// Explain one pure local call. No host capabilities and no source writes.
     pub fn why(&self, query: &str) -> Result<Explanation> {
-        self.explain(query, false)
+        self.explain(query, Recording::Plain)
     }
 
     /// Record dynamic dependencies without searching for fixes.
     pub fn why_graph(&self, query: &str) -> Result<Explanation> {
-        self.explain(query, true)
+        self.explain(query, Recording::Graph)
     }
 
-    fn explain(&self, query: &str, graph: bool) -> Result<Explanation> {
+    /// An extended recording for Summary, Layers and Trace. Legacy graph and
+    /// repair queries keep their original, smaller budget.
+    pub fn why_view(&self, query: &str) -> Result<Explanation> {
+        self.explain(query, Recording::Views)
+    }
+
+    fn explain(&self, query: &str, mode: Recording) -> Result<Explanation> {
         if query.len() > 4096 || query.contains(['\n', '\r', '\0']) {
             return Err("why.query".into());
         }
-        let mut report = with_stack(|| self.observe_call(query, graph))?;
+        let mut report = with_stack(|| self.observe_call(query, mode))?;
         if self.module_name().is_empty() {
             if let Ok(targets) = self.expression_targets() {
-                report.locate(&targets);
-                if !graph && report.receiver.is_none() {
+                report.locate(&targets, mode)?;
+                if mode == Recording::Plain && report.receiver.is_none() {
                     report.check_edits(self, &targets);
                 }
             }
@@ -323,7 +375,7 @@ impl Script {
         Ok(report)
     }
 
-    fn observe_call(&self, query: &str, graph: bool) -> Result<Explanation> {
+    fn observe_call(&self, query: &str, mode: Recording) -> Result<Explanation> {
         let Expr::Call(callee, args) = expr(query, 1)? else {
             return Err("why.call".into());
         };
@@ -404,7 +456,8 @@ impl Script {
         }
         let mut vm = Vm::new(self, &[], None);
         vm.trace = Some(Box::new(Recorder {
-            graph: (graph || receiver.is_some()).then(graph::Graph::default),
+            mode,
+            graph: (mode != Recording::Plain || receiver.is_some()).then(graph::Graph::default),
             ..Recorder::default()
         }));
         let mut after = receiver.clone();
@@ -435,12 +488,18 @@ impl Explanation {
             .is_some_and(|(_, v)| v != &self.actual || self.expected_receiver != self.after)
     }
 
-    fn locate(&mut self, targets: &ExpressionTargets<'_>) {
+    fn locate(&mut self, targets: &ExpressionTargets<'_>, mode: Recording) -> Result<()> {
+        let mut bytes = 0;
         for step in &mut self.steps {
             if let Some(t) = step.target(targets) {
+                bytes += t.id.len() + t.expression.len();
+                if mode == Recording::Views && bytes > VIEW_TEXT_LIMIT {
+                    return Err("why.incomplete_trace".into());
+                }
                 step.site = Some((t.id.clone(), t.expression.clone()));
             }
         }
+        Ok(())
     }
 
     fn check_edits(&mut self, script: &Script, targets: &ExpressionTargets<'_>) {

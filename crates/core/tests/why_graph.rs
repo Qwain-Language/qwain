@@ -7,6 +7,61 @@ const HOLD: &str = "Stock(free: 10, held: 2).reserve!(3)";
 const REFUSED: &str = "Stock(free: 10, held: 2).reserve!(11)";
 
 #[test]
+fn views_retain_long_loops_and_fail_closed_on_overflow() {
+    let code = Script::parse(
+        "fn total(n: int) -> int:\n\texamples:\n\t\t4200 => 4200\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\treturn x\n",
+    ).unwrap();
+    for r in [
+        code.why_selection("@3").unwrap(),
+        code.why_view("total(4200)").unwrap(),
+    ] {
+        assert_eq!(r.actual, Value::Int(4200));
+        assert!(!r.truncated && !r.failed());
+        let view = r.views(None).unwrap();
+        assert_eq!(view.roots, [r.steps.len()]);
+        assert!(view.selected.len() > 4200);
+        assert_eq!(r.views(Some("#4000")).unwrap().roots, [4000]);
+        check_edges(&r, None);
+    }
+    let r = code.why_view("total(9000)").unwrap();
+    assert_eq!(r.actual, Value::Int(9000));
+    assert!(r.truncated);
+    assert_eq!(r.views(None).unwrap_err(), "why.incomplete_trace");
+    assert_eq!(
+        code.why_compare_views("total(1)", "total(9000)", None)
+            .unwrap_err(),
+        "why.incomplete_trace"
+    );
+}
+
+#[test]
+fn comparisons_align_late_iterations_by_occurrence() {
+    let code = Script::parse(
+        "fn find(key: int) -> int:\n\tfor i in 0..400:\n\t\tif i == key:\n\t\t\treturn i\n\treturn -1\n",
+    ).unwrap();
+    let pair = code
+        .why_compare_views("find(330)", "find(350)", None)
+        .unwrap();
+    let (a, b) = pair.decision.unwrap();
+    assert!(a > 128 && b > 128);
+    assert_eq!(pair.left.steps[a - 1].value, Some(Value::Bool(true)));
+    assert_eq!(pair.right.steps[b - 1].value, Some(Value::Bool(false)));
+    assert_eq!(
+        pair.left.steps[a - 1].operation.as_ref().unwrap().left,
+        Some(Value::Int(330))
+    );
+    assert_eq!(
+        pair.right.steps[b - 1].operation.as_ref().unwrap().left,
+        Some(Value::Int(330))
+    );
+    // Each prior failed early return guards the remaining iterations.
+    // This dense path hits the edge budget well before the event budget.
+    let dense = code.why_view("find(390)").unwrap();
+    assert!(dense.steps.len() < 400 && dense.truncated);
+    assert_eq!(dense.views(None).unwrap_err(), "why.incomplete_trace");
+}
+
+#[test]
 fn views_keep_independent_decisions_and_original_ids_even_with_a_focus() {
     let report = Script::parse(CHECKOUT)
         .unwrap()

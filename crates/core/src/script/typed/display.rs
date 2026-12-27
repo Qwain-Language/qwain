@@ -71,6 +71,7 @@ impl Display for TypedExpr {
                 }
                 out.write_str(")")
             }
+            Push(slot, arg) => write!(out, "%{slot}.push!({arg})"),
             Tuple(xs) | Text(xs) | Runtime(_, xs) | ListMethod(_, _, xs) => {
                 match &self.kind {
                     Text(_) => out.write_str("text(")?,

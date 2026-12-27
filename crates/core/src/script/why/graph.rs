@@ -1,17 +1,9 @@
-//! Dynamic provenance, only allocated for graph queries. A bit is an event
-//! within one bounded execution. IDs are one-based, edges always point back.
+//! Dynamic provenance, only allocated for graph queries. Dependencies are
+//! sparse sets of one-based event IDs. Edges always point back.
 use super::*;
+use std::collections::{BTreeSet, VecDeque};
 
-const _: () = assert!(STEP_LIMIT <= u128::BITS as usize);
-
-fn ids(mut mask: u128) -> Vec<usize> {
-    let mut out = vec![];
-    while mask != 0 {
-        out.push(mask.trailing_zeros() as usize + 1);
-        mask &= mask - 1;
-    }
-    out
-}
+type Sources = BTreeSet<usize>;
 
 #[derive(Debug)]
 pub struct WhyNode {
@@ -24,37 +16,40 @@ pub struct WhyNode {
 
 #[derive(Default, Clone, Debug)]
 pub(crate) struct Origin {
-    pub bits: u128,
+    pub sources: Sources,
     // Preserve independent producers of individual record fields across a
     // constructor, return and binding. A collection is one value.
-    fields: Option<Arc<BTreeMap<String, u128>>>,
+    fields: Option<Arc<BTreeMap<String, Sources>>>,
 }
 
 impl Origin {
-    fn bits(bits: u128) -> Self {
-        Self { bits, fields: None }
+    fn sources(sources: Sources) -> Self {
+        Self {
+            sources,
+            fields: None,
+        }
     }
     fn merge(&mut self, other: Self) {
-        if self.bits == 0 && self.fields.is_none() {
+        if self.sources.is_empty() && self.fields.is_none() {
             *self = other;
-        } else if other.bits != 0 || other.fields.is_some() {
-            self.bits |= other.bits;
+        } else if !other.sources.is_empty() || other.fields.is_some() {
+            self.sources.extend(other.sources);
             self.fields = None;
         }
     }
     pub fn field(&self, name: &str) -> Self {
-        Self::bits(
+        Self::sources(
             self.fields
                 .as_ref()
                 .and_then(|v| v.get(name))
-                .copied()
-                .unwrap_or(self.bits),
+                .unwrap_or(&self.sources)
+                .clone(),
         )
     }
-    pub fn record(fields: BTreeMap<String, u128>) -> Self {
-        let bits = fields.values().fold(0, |all, v| all | v);
+    pub fn record(fields: BTreeMap<String, Sources>) -> Self {
+        let sources = fields.values().flatten().copied().collect();
         Self {
-            bits,
+            sources,
             fields: Some(Arc::new(fields)),
         }
     }
@@ -72,11 +67,11 @@ struct Frame {
     call: usize,
     path: Vec<(usize, usize)>,
     visits: BTreeMap<usize, usize>,
-    control: u128,
+    control: Sources,
     stack: Vec<Context>,
     returned: Origin,
     pub writes: BTreeMap<String, Origin>,
-    pub committed: BTreeMap<String, u128>,
+    pub committed: BTreeMap<String, Sources>,
     pub receiver: Origin,
 }
 
@@ -123,7 +118,7 @@ impl Graph {
 
     fn args(&mut self, params: &[Param], args: &Args, receiver: bool) -> BTreeMap<String, Origin> {
         let context = self.context();
-        let fallback = Origin::bits(context.result.bits);
+        let fallback = Origin::sources(context.result.sources.clone());
         let children = context
             .args
             .as_ref()
@@ -146,7 +141,7 @@ impl Graph {
         let fields = self
             .args(params, args, false)
             .into_iter()
-            .map(|(k, origin)| (k, origin.bits))
+            .map(|(k, origin)| (k, origin.sources))
             .collect();
         self.replace(Origin::record(fields));
     }
@@ -163,7 +158,7 @@ impl Graph {
             *visit += 1;
             frame.path = parent.path.clone();
             frame.path.push((line, *visit));
-            frame.control = parent.control;
+            frame.control = parent.control.clone();
             env.origins = self.args(&f.params, args, receiver);
             if receiver {
                 frame.receiver = self
@@ -206,20 +201,20 @@ impl Graph {
         let node = WhyNode {
             id,
             call: f.call,
-            data: ids(source.bits),
-            control: ids(f.control),
+            data: source.sources.into_iter().collect(),
+            control: f.control.iter().copied().collect(),
             path: f.path.clone(),
         };
-        let mut output = Origin::bits(1_u128 << (id - 1));
+        let mut output = Origin::sources(Sources::from([id]));
         if matches!(value, Value::Record(..)) {
             output.fields = source.fields.map(|fields| {
-                if f.control == 0 {
+                if f.control.is_empty() {
                     fields
                 } else {
                     Arc::new(
                         fields
                             .iter()
-                            .map(|(k, v)| (k.clone(), v | f.control))
+                            .map(|(k, v)| (k.clone(), v | &f.control))
                             .collect(),
                     )
                 }
@@ -232,17 +227,17 @@ impl Graph {
         let value = self.current();
         self.frame().returned = value;
     }
-    pub fn push_control(&mut self) -> u128 {
-        let guard = self.current().bits;
+    pub fn push_control(&mut self) -> Sources {
+        let guard = self.current().sources;
         self.add_control(guard)
     }
-    pub fn add_control(&mut self, guard: u128) -> u128 {
+    pub fn add_control(&mut self, guard: Sources) -> Sources {
         let f = self.frame();
-        let prev = f.control;
-        f.control |= guard;
+        let prev = f.control.clone();
+        f.control.extend(guard);
         prev
     }
-    pub fn restore_control(&mut self, control: u128) {
+    pub fn restore_control(&mut self, control: Sources) {
         self.frame().control = control
     }
     pub fn remember_write(&mut self, field: &str) {
@@ -253,14 +248,16 @@ impl Graph {
         let f = self.frame();
         let written = f.writes.get(field);
         let mut value = f.receiver.field(field);
-        value.bits |= written.unwrap_or(&f.returned).bits;
+        value
+            .sources
+            .extend(&written.unwrap_or(&f.returned).sources);
         let explicit = written.is_some();
         self.replace(value);
         explicit
     }
     pub fn committed(&mut self, field: &str) {
-        let bits = self.current().bits;
-        self.frame().committed.insert(field.into(), bits);
+        let sources = self.current().sources;
+        self.frame().committed.insert(field.into(), sources);
     }
     pub fn receiver(&mut self, origin: Origin) {
         self.frame().receiver = origin;
@@ -485,15 +482,27 @@ fn decision(step: &WhyStep) -> Option<(&'static str, usize)> {
     }
 }
 
-fn same_site(a: &WhyStep, b: &WhyStep) -> bool {
-    a.module == b.module
-        && a.function == b.function
-        && a.line == b.line
-        && a.node
-            .as_ref()
-            .zip(b.node.as_ref())
-            .is_some_and(|(x, y)| x.path == y.path)
-        && decision(a).map(|d| d.0) == decision(b).map(|d| d.0)
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct DecisionSite<'a> {
+    module: &'a str,
+    function: &'a str,
+    line: usize,
+    path: &'a [(usize, usize)],
+    kind: &'static str,
+}
+
+fn decision_site(step: &WhyStep) -> Option<(DecisionSite<'_>, usize)> {
+    let (kind, outcome) = decision(step)?;
+    Some((
+        DecisionSite {
+            module: &step.module,
+            function: &step.function,
+            line: step.line,
+            path: &step.node.as_ref()?.path,
+            kind,
+        },
+        outcome,
+    ))
 }
 
 impl Script {
@@ -506,13 +515,22 @@ impl Script {
         Self::compare_traces(self.why_graph(left)?, self.why_graph(right)?, focus)
     }
 
+    pub fn why_compare_views(
+        &self,
+        left: &str,
+        right: &str,
+        focus: Option<&str>,
+    ) -> Result<WhyComparison> {
+        Self::compare_traces(self.why_view(left)?, self.why_view(right)?, focus)
+    }
+
     /// Editor selectors can identify an exact example, even when two examples
     /// have equal inputs and different expectations.
     pub fn why_selection(&self, query: &str) -> Result<Explanation> {
         if let Some(line) = query.strip_prefix('@') {
             self.why_example(line.parse().map_err(|_| "example.unknown")?)
         } else {
-            self.why_graph(query)
+            self.why_view(query)
         }
     }
 
@@ -542,23 +560,33 @@ impl Script {
         if changed {
             // Align occurrences at a dynamic call site before discarding
             // unrelated decisions. Raw offsets drift when a loop runs longer.
-            for (i, s) in left.steps.iter().enumerate() {
-                let Some((_, outcome)) = decision(s) else {
+            let selected = |steps: &[&WhyStep]| {
+                steps
+                    .iter()
+                    .filter_map(|s| s.node.as_ref().map(|n| n.id))
+                    .collect::<BTreeSet<_>>()
+            };
+            let (a, b) = (selected(&a), selected(&b));
+            let mut sites = BTreeMap::<_, VecDeque<_>>::new();
+            for step in &right.steps {
+                if let Some((site, outcome)) = decision_site(step) {
+                    sites
+                        .entry(site)
+                        .or_default()
+                        .push_back((step.node.as_ref().unwrap().id, outcome));
+                }
+            }
+            for step in &left.steps {
+                let Some((site, outcome)) = decision_site(step) else {
                     continue;
                 };
-                let occurrence = left.steps[..i].iter().filter(|t| same_site(s, t)).count();
-                let Some(t) = right
-                    .steps
-                    .iter()
-                    .filter(|t| same_site(s, t))
-                    .nth(occurrence)
+                let Some((other_id, other)) = sites.get_mut(&site).and_then(VecDeque::pop_front)
                 else {
                     continue;
                 };
-                let relevant =
-                    a.iter().any(|v| std::ptr::eq(*v, s)) || b.iter().any(|v| std::ptr::eq(*v, t));
-                if relevant && decision(t).is_some_and(|(_, other)| other != outcome) {
-                    first = Some((s.node.as_ref().unwrap().id, t.node.as_ref().unwrap().id));
+                let id = step.node.as_ref().unwrap().id;
+                if outcome != other && (a.contains(&id) || b.contains(&other_id)) {
+                    first = Some((id, other_id));
                     break;
                 }
             }

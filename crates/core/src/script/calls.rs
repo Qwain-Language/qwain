@@ -210,7 +210,7 @@ impl<'a> Vm<'a> {
             if let Some(graph) = self.graph() {
                 let input = env.origins.get(&p.name).cloned().unwrap_or_default();
                 if f.empty_none {
-                    graph.add_control(input.bits);
+                    graph.add_control(input.sources.clone());
                 }
                 env.origins.insert("first".into(), input);
             }

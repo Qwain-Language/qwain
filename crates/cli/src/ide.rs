@@ -292,7 +292,7 @@ pub(super) fn execute(
             let pair = script.why_compare_selections(left.trim_end_matches('\r'), right)?;
             return comparison_json(&pair, None, Some("trace"));
         }
-        "call" => return graph_json(&script.why_graph(query.trim_end_matches('\r'))?, None),
+        "call" => return graph_json(&script.why_view(query.trim_end_matches('\r'))?, None),
         "fixes" => fixes(script)?,
         _ => unreachable!(),
     };

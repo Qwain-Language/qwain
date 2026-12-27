@@ -127,6 +127,7 @@ pub enum Node {
     Sequence(Vec<Instruction>, Box<TypedExpr>),
     Collect(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>),
     ListMethod(usize, String, Vec<TypedExpr>),
+    Push(usize, Box<TypedExpr>),
     Spread(String, Box<TypedExpr>, Vec<(usize, TypedExpr)>),
     Runtime(&'static str, Vec<TypedExpr>),
     Constant(Value),
