@@ -264,10 +264,7 @@ impl<'a> Vm<'a> {
                 return Err("call.arity".into());
             }
             let p = &f.params[0];
-            for v in items.iter() {
-                self.program.ensure(&p.ty, v)?;
-            }
-            self.program.check_items(f, items.iter())?;
+            self.program.check_aggregate(f, &items)?;
             if let Some(item) = items.first() {
                 self.charge(item)?;
             }

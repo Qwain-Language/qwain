@@ -1,9 +1,13 @@
-use qwain_core::script::{FileHost, MemoryFailure, Script, Usage, Value};
+use qwain_core::script::{FileHost, MemoryFailure, MemoryProfile, Script, Usage, Value};
 use std::io::BufRead;
 
-struct Meter<'a>(&'a mut Usage);
+struct Meter<'a>(&'a mut Usage, &'a mut MemoryProfile);
 
 impl FileHost for Meter<'_> {
+    fn memory_profile(&mut self) -> Option<&mut MemoryProfile> {
+        Some(self.1)
+    }
+
     fn report_usage(&mut self, usage: Usage) {
         *self.0 = usage;
     }
@@ -23,18 +27,68 @@ fn measured(source: &str) -> (Result<String, String>, Usage) {
     let program = Script::parse(source).unwrap();
     let mut interpreted = Usage::default();
     let mut typed = Usage::default();
-    let output = program.run_with_host(&[], Meter(&mut interpreted));
-    let typed_output = program.run_typed_with_host(&[], Meter(&mut typed));
+    let mut lines = MemoryProfile::default();
+    let mut typed_lines = MemoryProfile::default();
+    let output = program.run_with_host(&[], Meter(&mut interpreted, &mut lines));
+    let typed_output = program.run_typed_with_host(&[], Meter(&mut typed, &mut typed_lines));
     assert_eq!(typed_output, output, "{source}");
-    assert_eq!(typed.detach_bytes, interpreted.detach_bytes);
-    assert_eq!(typed.shared_read_bytes, interpreted.shared_read_bytes);
-    assert_eq!(typed.shared_return_bytes, interpreted.shared_return_bytes);
-    assert_eq!(typed.list_bindings, interpreted.list_bindings);
-    assert_eq!(typed.rows, interpreted.rows);
-    assert_eq!(typed.row_bytes, interpreted.row_bytes);
-    assert_eq!(typed.main_bytes, interpreted.main_bytes);
-    assert_eq!(typed.steps, interpreted.steps, "{source}");
+    assert_eq!(typed, interpreted, "{source}");
+    assert_eq!(typed_lines, lines, "{source}");
     (output, typed)
+}
+
+#[test]
+fn collecting_unit_preserves_each_evaluated_expression_including_generic_items() {
+    let src = r#"import std.stats.count
+agg copies[T](item: T) -> List[T]:
+    let value = first else return []
+    let xs: List[T]
+        for i in 0..2:
+            value
+    return xs
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var seen: List[int] = []
+    let xs: List[Unit]
+        for i in 0..2:
+            seen.push!(i)
+    let n = 100 * count(copies([()])) + 10 * count(xs) + count(seen)
+    return runtime.out.write(n -> str)"#;
+    run(src, "222");
+    run(&src.replace("seen.push!(i)", "()"), "220");
+    run(
+        &src.replace("seen.push!(i)", "seen.push!(i)\n            ()"),
+        "222",
+    );
+    run(&src.replace("0..2", "0..0"), "0");
+    run(
+        &src.replace(
+            "seen.push!(i)",
+            "if i == 1:\n                ()\n            else:\n                ()",
+        ),
+        "220",
+    );
+}
+
+#[test]
+fn a_skipped_or_unfinished_iteration_has_no_value_to_collect() {
+    let source = r#"import std.stats.count
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var n = 0
+    let xs: List[Unit]
+        for i in 0..4:
+            if i == 0:
+                continue
+            if i == 3:
+                break
+            n = n + 1
+    let total = 10 * n + count(xs)
+    return runtime.out.write(total -> str)"#;
+    // The source interpreter accepts assignment tails and loop exits.
+    for (suffix, expected) in [("", "20"), ("\n            ()", "22")] {
+        let program = Script::parse(&source.replace("n + 1", &format!("n + 1{suffix}"))).unwrap();
+        assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), expected);
+    }
 }
 
 #[test]
@@ -536,6 +590,33 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn rejected_aggregate_items_name_the_declared_type_before_charging_first() {
+    let src = r#"type Score = int in 0..=9
+type Row = List[Score]
+agg total(item: Score) -> int:
+    var n = 0
+    each:
+        n = n + item
+    return n
+fn main() -> Unit:
+    let _ = total([1, 10])
+    return ()"#;
+    for (ty, source) in [
+        ("Score", src.to_owned()),
+        (
+            "Row",
+            src.replace("item: Score", "item: Row")
+                .replace("n + item", "n + item[0]")
+                .replace("[1, 10]", "[[1], [10]]"),
+        ),
+    ] {
+        let (output, usage) = measured(&source);
+        assert_eq!(output.unwrap_err(), format!("3 type.expected {ty}"));
+        assert_eq!(usage.list_bindings, 0);
+    }
+}
+
+#[test]
 fn a_rejected_list_is_not_a_binding() {
     let (result, usage) = measured(
         r#"type Score = int in 0..=9
@@ -574,14 +655,7 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         (update, "5 type.expected Board"),
         (record, "9 limit.memory"),
     ] {
-        let program = Script::parse(source).unwrap();
-        let mut usage = Usage::default();
-        for result in [
-            program.run_with_host(&[], Meter(&mut usage)),
-            program.run_typed_with_host(&[], Meter(&mut usage)),
-        ] {
-            assert_eq!(result.unwrap_err(), expected);
-        }
+        assert_eq!(measured(source).0.unwrap_err(), expected);
     }
 }
 

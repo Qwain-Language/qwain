@@ -888,9 +888,6 @@ impl<'a> Lower<'a> {
             Stmt::For(names, sources, body) => {
                 let (slots, sources) = self.iteration(names, sources)?;
                 let item = ty.element()?;
-                if item == Type::Unit {
-                    return Err("typed.collect_unit".into());
-                }
                 let value = self.initializer(body, item)?;
                 self.scopes.pop();
                 Ok(TypedExpr {

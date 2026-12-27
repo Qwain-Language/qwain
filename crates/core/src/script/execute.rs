@@ -3,7 +3,9 @@
 use super::*;
 
 pub(super) enum Flow {
-    Next(Value),
+    // An assignment produces no element. An expression returning () produces
+    // one Unit, even when its declared type is a generic parameter.
+    Next(Option<Value>),
     Return(Value, Fields),
     Continue,
     Break(Option<Value>),
@@ -438,7 +440,8 @@ impl Vm<'_> {
             let last = index + 1 == block.len();
             let flow = self.statement(&statement.kind, env, needs_value && last)?;
             if let Some(g) = self.graph() {
-                let result = matches!(&flow,Flow::Next(v) if *v!=Value::Unit) && last;
+                let result = last
+                    && matches!(&flow, Flow::Next(Some(v)) if needs_value || *v != Value::Unit);
                 // A break can cross several nested blocks before the loop binds its value.
                 g.end(result || matches!(flow, Flow::Break(Some(_))));
             }
@@ -448,7 +451,7 @@ impl Vm<'_> {
                 return Ok(flow);
             }
         }
-        Ok(Flow::Next(Value::Unit))
+        Ok(Flow::Next(None))
     }
 
     fn nested(&mut self, block: &Block, env: &mut Env, needs_value: bool) -> Result<Flow> {
@@ -480,10 +483,10 @@ impl Vm<'_> {
         match stmt {
             Stmt::Expr(e) => {
                 let value = self.eval(e, env)?;
-                if self.graph().is_some() && value != Value::Unit {
+                if self.graph().is_some() && (needs_value || value != Value::Unit) {
                     self.observe_root(|| WhyAction::BlockValue, e, &value);
                 }
-                return Ok(Flow::Next(value));
+                return Ok(Flow::Next(Some(value)));
             }
             Stmt::Return(e, changes) => {
                 let value = self.eval(e, env)?;
@@ -622,7 +625,7 @@ impl Vm<'_> {
                     record
                 } else {
                     match self.nested(block, env, true)? {
-                        Flow::Next(v) => v,
+                        Flow::Next(v) => v.unwrap_or(Value::Unit),
                         flow => return Ok(flow),
                     }
                 };
@@ -691,9 +694,7 @@ impl Vm<'_> {
                         let flow = self.block(&spec.body, env)?;
                         env.pop();
                         match flow {
-                            Flow::Break(value) => {
-                                break 'search Flow::Next(value.unwrap_or(Value::Unit))
-                            }
+                            Flow::Break(value) => break 'search Flow::Next(value),
                             Flow::Return(..) => break 'search flow,
                             Flow::Next(_) | Flow::Continue => (),
                         }
@@ -716,8 +717,8 @@ impl Vm<'_> {
                     })?;
                     match flow {
                         Flow::Break(None) => break,
-                        Flow::Continue | Flow::Next(Value::Unit) => (),
-                        Flow::Next(v) => out.push(v),
+                        Flow::Continue | Flow::Next(None) => (),
+                        Flow::Next(Some(v)) => out.push(v),
                         _ => return Ok(flow),
                     }
                 }
@@ -727,7 +728,7 @@ impl Vm<'_> {
                 if needs_value {
                     let list = Value::List(out.into());
                     self.charge(&list)?;
-                    return Ok(Flow::Next(list));
+                    return Ok(Flow::Next(Some(list)));
                 }
             }
             Stmt::Each(body) => {
@@ -838,6 +839,6 @@ impl Vm<'_> {
                 return Ok(flow);
             }
         }
-        Ok(Flow::Next(Value::Unit))
+        Ok(Flow::Next(None))
     }
 }

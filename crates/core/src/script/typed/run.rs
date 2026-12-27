@@ -176,9 +176,15 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 Some(input) => input,
                 None => self.eval(default.as_ref().ok_or("call.arity")?)?,
             };
-            let list_binding = plan.first_slot.is_none() && matches!(value, Value::List(_));
-            self.store(index, value)?;
-            self.budget.usage.list_bindings += u64::from(list_binding);
+            if plan.first_slot.is_some() {
+                // $items is internal. Check the user-declared element below
+                // so errors cite its actual type, including any range alias.
+                self.slots[index] = Some(value);
+            } else {
+                let list_binding = matches!(value, Value::List(_));
+                self.store(index, value)?;
+                self.budget.usage.list_bindings += u64::from(list_binding);
+            }
         }
 
         match (plan.receiver, receiver.as_deref()) {
@@ -192,7 +198,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             let Some(Value::List(items)) = &self.slots[0] else {
                 return Err("type.aggregate_input".into());
             };
-            plan.script.check_items(f, items.iter())?;
+            plan.script.check_aggregate(f, items)?;
             if let Some(item) = items.first() {
                 self.budget.charge(item)?;
             }
