@@ -8,6 +8,7 @@ pub(super) fn io_error(reason: &str) -> Value {
 }
 
 pub trait FileHost {
+    fn report_usage(&mut self, _usage: Usage) {}
     fn open(&mut self, path: &str) -> Result<Box<dyn BufRead>>;
     fn create(&mut self, _name: &str, _text: &str) -> Result<()> {
         Err("effect.create_denied".into())
@@ -21,12 +22,27 @@ impl<F: FnMut(&str) -> Result<String>> FileHost for F {
     }
 }
 
+pub(super) const VM_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const VM_STEPS: usize = 2_000_000;
 const LINE_BYTES: usize = 65_536;
 const STATE_BYTES: usize = 4 * 1024 * 1024;
 const STREAM_BYTES: usize = 64 * 1024 * 1024;
 const STREAM_ROWS: usize = 65_536;
 const STREAM_STEPS: u64 = 1_000_000_000;
 const STREAM_WORK: u64 = 64 << 30;
+
+/// Cumulative interpreter charges. No program data or allocator statistics.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Usage {
+    pub main_bytes: u64,
+    pub row_bytes: u64,
+    pub rows: usize,
+    pub steps: u64,
+    pub shared_read_bytes: u64,
+    pub shared_return_bytes: u64,
+    pub list_bindings: u64,
+    pub detach_bytes: u64,
+}
 
 #[derive(Default)]
 pub(super) struct Budget {
@@ -84,6 +100,16 @@ impl Script {
 }
 
 impl<'a> Vm<'a> {
+    pub(super) fn report_usage(&mut self) {
+        self.usage.main_bytes = (VM_BYTES - self.bytes_left) as u64;
+        self.usage.row_bytes = self.streams.work;
+        self.usage.rows = self.streams.rows;
+        self.usage.steps = (VM_STEPS - self.steps) as u64 + self.streams.steps;
+        if let Some(host) = &mut self.host {
+            host.report_usage(self.usage);
+        }
+    }
+
     pub(super) fn fold_lines(
         &mut self,
         path: Value,
@@ -149,16 +175,23 @@ impl<'a> Vm<'a> {
             row.steps = (row.steps as u64).min(STREAM_STEPS - self.streams.steps) as usize;
             row.bytes_left = (row.bytes_left as u64).min(STREAM_WORK - self.streams.work) as usize;
             let (steps, bytes) = (row.steps, row.bytes_left);
-            row.charge(&state)?;
-            if bytes - row.bytes_left > STATE_BYTES {
-                return Err("limit.stream_state".into());
-            }
-            row.charge(&line)?;
-            let result = advance(&mut row, state, line).map_err(|e| {
-                format!("line {number} {} {reducer} {e}", row.location(self.program))
-            })?;
+            let result = (|| {
+                row.charge(&state)?;
+                if bytes - row.bytes_left > STATE_BYTES {
+                    return Err("limit.stream_state".into());
+                }
+                row.charge(&line)?;
+                advance(&mut row, state, line)
+            })();
             self.streams.steps += (steps - row.steps) as u64;
             self.streams.work += (bytes - row.bytes_left) as u64;
+            self.usage.shared_read_bytes += row.usage.shared_read_bytes;
+            self.usage.shared_return_bytes += row.usage.shared_return_bytes;
+            self.usage.list_bindings += row.usage.list_bindings;
+            self.usage.detach_bytes += row.usage.detach_bytes;
+            let result = result.map_err(|e| {
+                format!("line {number} {} {reducer} {e}", row.location(self.program))
+            })?;
             match result {
                 Value::Variant(tag, mut items) if tag == "Ok" && items.len() == 1 => {
                     state = items.pop().unwrap();

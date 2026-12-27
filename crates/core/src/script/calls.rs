@@ -14,12 +14,13 @@ impl<'a> Vm<'a> {
             args,
             host,
             streams: stream::Budget::default(),
+            usage: Usage::default(),
             output: String::new(),
             in_main: false,
             trace: None,
             dependencies: None,
-            steps: 2_000_000,
-            bytes_left: 64 * 1024 * 1024,
+            steps: stream::VM_STEPS,
+            bytes_left: stream::VM_BYTES,
             depth: 0,
             eval_depth: 0,
             line: 1,
@@ -137,8 +138,13 @@ impl<'a> Vm<'a> {
                 }
             };
             self.program.ensure(&p.ty, &v)?;
-            env.vars.insert(p.name.clone(), v.clone());
-            fields.push((p.name.clone(), v));
+            if function.is_some() {
+                self.usage.list_bindings += u64::from(matches!(v, Value::List(_)));
+                env.vars.insert(p.name.clone(), v);
+            } else {
+                env.vars.insert(p.name.clone(), v.clone());
+                fields.push((p.name.clone(), v));
+            }
         }
         Ok(fields)
     }
@@ -217,7 +223,7 @@ impl<'a> Vm<'a> {
                 return Err("call.arity".into());
             }
             let p = &f.params[0];
-            for v in &items {
+            for v in items.iter() {
                 self.program.ensure(&p.ty, v)?;
             }
             self.program.check_items(f, items.iter())?;

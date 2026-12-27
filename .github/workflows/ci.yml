@@ -16,9 +16,9 @@ jobs:
       - run: rustc --version
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --frozen
-      - run: cargo build --frozen --bin qwain
-      - name: Check indexing, checkpoint resume and long Why traces
-        run: python -B tools/check_workloads.py target/debug/qwain
+      - run: cargo build --release --frozen --bin qwain
+      - name: Check list isolation, memory budgets, checkpoints and Why
+        run: python -B tools/check_workloads.py target/release/qwain
       - run: cargo test --frozen -p qwain-core --example score_repairs
       - run: cargo test --frozen -p qwain-core --example export_calls
       - run: cargo run --quiet --frozen -- test examples/impact/main.qw --typed --module examples/impact/graph.qw

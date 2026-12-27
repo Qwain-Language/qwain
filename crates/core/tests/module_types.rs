@@ -177,7 +177,7 @@ fn concrete_standard_aggregates_run_their_original_each_blocks() {
         ("sum", vec![Value::Int(i64::MAX), Value::Int(1)]),
         ("product", vec![Value::Int(i64::MAX), Value::Int(2)]),
     ] {
-        let args = vec![Value::List(input)];
+        let args = vec![Value::List(input.into())];
         let error = app.call(name, args.clone()).unwrap_err();
         assert!(error.contains("overflow"), "{error}");
         assert_eq!(app.call_typed(name, args).unwrap_err(), error);
@@ -209,12 +209,14 @@ fn user_aggregates_run_as_typed_functions_in_main_and_across_imports() {
     let changed = session.check(&next).unwrap();
     assert!(changed.iter().all(|r| r.reused.is_empty()));
     assert_eq!(changed.iter().map(|r| r.failures.len()).sum::<usize>(), 3);
-    let args = vec![Value::List(vec![Value::Int(i64::MAX), Value::Int(1)])];
+    let args = vec![Value::List(
+        vec![Value::Int(i64::MAX), Value::Int(1)].into(),
+    )];
     let overflow = app.call("total", args.clone()).unwrap_err();
     assert!(overflow.contains("overflow"));
     assert_eq!(app.call_typed("total", args).unwrap_err(), overflow);
     assert!(app
-        .call_typed("total", vec![Value::List(vec![Value::Bool(true)])])
+        .call_typed("total", vec![Value::List(vec![Value::Bool(true)].into())])
         .is_err());
 }
 
@@ -262,7 +264,7 @@ fn nested() -> List[List[str]]:
     let plan = project.file("lib.qw").unwrap().typed("copy").unwrap();
     assert!(plan.to_string().contains("List[T]"));
     for items in [vec![], vec![Value::Int(7)], vec![Value::Str("a".into())]] {
-        let list = Value::List(items);
+        let list = Value::List(items.into());
         assert_eq!(plan.call(vec![list.clone()]).unwrap(), list);
     }
     let bad = main.replace("return copy([])", "return copy([1])");
@@ -304,7 +306,7 @@ fn each_consumes_its_input_once_and_can_return_early() {
         "\teach:\n\t\tif item < 0:\n\t\t\treturn true\n\treturn false\n",
     ))
     .unwrap();
-    let args = vec![Value::List(vec![Value::Int(2)])];
+    let args = vec![Value::List(vec![Value::Int(2)].into())];
     let err = twice.call("any_negative", args.clone()).unwrap_err();
     assert!(err.contains("agg.outside"));
     assert_eq!(twice.call_typed("any_negative", args).unwrap_err(), err);
@@ -314,10 +316,13 @@ fn each_consumes_its_input_once_and_can_return_early() {
 fn record_and_boolean_aggregates_accept_lists_and_check_contracts() {
     let script=Script::parse("type Row:\n\tvalue: int\nagg score(row: Row) -> int where result >= 0:\n\texamples:\n\t\t[] => 0\n\t\t[Row(value: 40), Row(value: 5)] => 45\n\tvar n = 0\n\teach:\n\t\tn = n + row.value\n\treturn n\nagg yes(flag: bool) -> int:\n\texamples:\n\t\t[true, false, true] => 2\n\tvar n = 0\n\teach:\n\t\tif flag:\n\t\t\tn = n + 1\n\treturn n\n").unwrap();
     assert!(script.test_typed_all().unwrap().iter().all(|r| r.passed()));
-    let input = vec![Value::List(vec![Value::Record(
-        "Row".into(),
-        vec![("value".into(), Value::Int(-1))],
-    )])];
+    let input = vec![Value::List(
+        vec![Value::Record(
+            "Row".into(),
+            vec![("value".into(), Value::Int(-1))],
+        )]
+        .into(),
+    )];
     let err = script.call("score", input.clone()).unwrap_err();
     assert_eq!(script.call_typed("score", input).unwrap_err(), err);
 }

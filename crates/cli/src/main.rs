@@ -208,6 +208,9 @@ fn main() -> ExitCode {
         Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("{error}");
+            if error.to_string().ends_with("limit.memory") {
+                eprintln!("Qwain exhausted its cumulative value budget. This counter measures work across the run. Use `qwain run FILE --budget` to inspect charges. Measure peak RAM separately.");
+            }
             ExitCode::from(2)
         }
     }

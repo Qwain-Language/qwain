@@ -57,6 +57,7 @@ pub enum Action {
     Switch(TypedExpr, Vec<Arm<Vec<Instruction>>>),
     Store(usize, TypedExpr),
     Write(usize, TypedExpr, TypedExpr),
+    WriteCell(usize, TypedExpr, TypedExpr, TypedExpr),
     Edit(usize, TypedExpr, usize, Vec<Instruction>, Vec<Instruction>),
     Guard(Vec<usize>, Option<usize>, TypedExpr, Recovery),
     Unpack(Vec<usize>, TypedExpr),
@@ -726,12 +727,13 @@ impl<'a> Lower<'a> {
             Stmt::Assign(Expr::Index(base, key), value) => self.write(base, key, value)?,
             Stmt::Edit(Expr::Index(base, key), name, body, missing) => {
                 let slot = self.variable(base, true)?;
-                let Type::Dict(item) = self.slots[slot].ty.clone() else {
-                    return Err("type.expected_dict".into());
+                let (index, item) = match &self.slots[slot].ty {
+                    Type::Dict(item) => (Type::Str, *item.clone()),
+                    list => (Type::Int, list.element()?),
                 };
-                let key = self.expr_as(key, &Type::Str)?;
+                let key = self.expr_as(key, &index)?;
                 self.scopes.push(BTreeMap::new());
-                let local = self.bind(name, *item, None, true)?;
+                let local = self.bind(name, item, None, true)?;
                 let (body, a) = self.block(body)?;
                 self.scopes.pop();
                 let (missing, b) = self.nested(missing)?;
@@ -1269,14 +1271,14 @@ mod tests {
         let plan = script.typed("f").unwrap();
         assert_eq!(plan.callees().next().unwrap().name(), "count");
         assert_eq!(
-            plan.call(vec![Value::List(vec![])]).unwrap(),
+            plan.call(vec![Value::List(vec![].into())]).unwrap(),
             Value::Int(999)
         );
         let s = Script::parse("import std.stats.count\nfn main() -> Unit:\n\treturn ()").unwrap();
         assert_eq!(
             s.typed("count")
                 .unwrap()
-                .call(vec![Value::List(vec![])])
+                .call(vec![Value::List(vec![].into())])
                 .unwrap(),
             Value::Int(0)
         );

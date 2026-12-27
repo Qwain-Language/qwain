@@ -92,7 +92,8 @@ pub(super) fn separate(size: usize, rest: Option<usize>, v: Value) -> Option<Vec
         return Some(vec![v]);
     }
     let mut parts = match v {
-        Value::Tuple(v) | Value::List(v) => v,
+        Value::Tuple(v) => v,
+        Value::List(v) => v.into_iter().collect(),
         _ => return None,
     };
     if let Some(i) = rest {
@@ -227,6 +228,20 @@ impl Vm<'_> {
             return self.set(k, value, env);
         }
         let (base, key) = match lhs {
+            Expr::Index(row, column) if matches!(row.as_ref(), Expr::Index(..)) => {
+                let Expr::Index(matrix, y) = row.as_ref() else {
+                    unreachable!()
+                };
+                let Expr::Name(name) = matrix.as_ref() else {
+                    return Err("edit.target".into());
+                };
+                let y = self.eval(y, env)?;
+                let x = self.eval(column, env)?;
+                let mut target = self.eval(matrix, env)?;
+                self.write_cell(&mut target, y, x, value)?;
+                self.remember(env, name);
+                return self.set(name, target, env);
+            }
             Expr::Index(base, key) => (base, self.eval(key, env)?),
             Expr::Field(base, key) => (base, Value::Str(key.clone())),
             _ => return Err("edit.target".into()),
@@ -238,7 +253,23 @@ impl Vm<'_> {
         let Expr::Name(name) = base else {
             return Err("edit.target".into());
         };
+        if matches!(key, Value::Int(_)) && matches!(env.vars.get(name), Some(Value::List(_))) {
+            if !env.mutable.contains(name) {
+                return Err(format!("edit.immutable {name}"));
+            }
+            self.expression_step()?;
+            self.trace_local(env, name);
+            self.write_item(
+                env.vars.get_mut(name).unwrap(),
+                key,
+                value,
+                env.types.get(name).map(String::as_str),
+            )?;
+            self.remember(env, name);
+            return Ok(());
+        }
         let mut target = self.eval(base, env)?;
+        self.charge_update(&target, &key, &value)?;
         Self::update_item(&mut target, key, value)?;
         self.remember(env, name);
         self.set(name, target, env)
@@ -264,7 +295,7 @@ impl Vm<'_> {
             }
             (Value::List(xs), Value::Int(i)) => {
                 let index = usize::try_from(i).map_err(|_| "bounds.index")?;
-                *xs.get_mut(index).ok_or("bounds.index")? = value;
+                xs.replace(index, value)?;
             }
             (Value::List(xs), Value::Range(lo, hi, incl)) => {
                 let Value::List(replacement) = value else {
@@ -285,7 +316,9 @@ impl Vm<'_> {
                 if end - start != replacement.len() {
                     return Err("slice.length".into());
                 }
-                xs.splice(start..end, replacement);
+                for (i, v) in (start..end).zip(replacement) {
+                    xs.replace(i, v)?;
+                }
             }
             _ => return Err("type.assignment".into()),
         }
@@ -555,7 +588,7 @@ impl Vm<'_> {
                 if let (Some(g), Some(old)) = (self.graph(), control) {
                     g.restore_control(old);
                 }
-                return Ok(Flow::Next(Value::List(out)));
+                return Ok(Flow::Next(Value::List(out.into())));
             }
             Stmt::Each(body) => {
                 let (name, items) = env.aggregate.take().ok_or("agg.outside")?;
@@ -609,13 +642,15 @@ impl Vm<'_> {
                 let Expr::Index(base, key) = target else {
                     return Err("edit.target".into());
                 };
-                let Value::Dict(entries) = self.eval(base, env)? else {
-                    return Err("type.expected_dict".into());
-                };
-                let Value::Str(k) = self.eval(key, env)? else {
-                    return Err("type.expected_str".into());
-                };
-                let Some((_, item)) = entries.into_iter().find(|(x, _)| *x == k) else {
+                let collection = self.eval(base, env)?;
+                let key = self.eval(key, env)?;
+                if !matches!(
+                    (&collection, &key),
+                    (Value::List(_), Value::Int(_)) | (Value::Dict(_), Value::Str(_))
+                ) {
+                    return Err("type.index".into());
+                }
+                let Some(item) = eval::lookup(&collection, &key)? else {
                     return self.nested(otherwise, env);
                 };
                 env.push();
@@ -630,7 +665,7 @@ impl Vm<'_> {
                 }
                 env.pop();
                 // The key may contain braces from external input. Never parse data as code.
-                self.assign_at(base, Value::Str(k), updated, env)?;
+                self.assign_at(base, key, updated, env)?;
                 return Ok(flow);
             }
         }

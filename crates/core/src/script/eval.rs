@@ -175,7 +175,7 @@ pub(super) fn compare(a: &Value, op: &str, b: &Value) -> Result<bool> {
                     x >= start && end.is_none_or(|stop| *x < stop || (*inclusive && *x == stop))
                 }
                 (Str(key), Dict(entries)) => entries.iter().any(|(k, _)| k == key),
-                (_, List(items)) => items.contains(a),
+                (_, List(items)) => items.iter().any(|item| item == a),
                 _ => return Err("type.membership".into()),
             };
             return Ok(found == (op == "in"));
@@ -204,7 +204,10 @@ pub(super) fn compare(a: &Value, op: &str, b: &Value) -> Result<bool> {
 
 pub(super) fn lookup(collection: &Value, key: &Value) -> Result<Option<Value>> {
     match (collection, key) {
-        (Value::List(items) | Value::Tuple(items), Value::Int(i)) => {
+        (Value::List(items), Value::Int(i)) => {
+            Ok(usize::try_from(*i).ok().and_then(|i| items.get(i)).cloned())
+        }
+        (Value::Tuple(items), Value::Int(i)) => {
             Ok(usize::try_from(*i).ok().and_then(|i| items.get(i)).cloned())
         }
         (Value::List(items), Value::Range(from, to, inclusive)) => {
@@ -226,7 +229,9 @@ pub(super) fn lookup(collection: &Value, key: &Value) -> Result<Option<Value>> {
             if start > items.len() || end > items.len() {
                 return Ok(None);
             }
-            Ok(Some(Value::List(items[start..end.max(start)].to_vec())))
+            Ok(Some(Value::List(
+                (start..end.max(start)).map(|i| items[i].clone()).collect(),
+            )))
         }
         (Value::Dict(entries), Value::Str(key)) => Ok(entries
             .iter()
@@ -263,7 +268,7 @@ pub(super) fn split_text(args: Args) -> Result<Value> {
         }
         fields.push(Value::Str(field.into()));
     }
-    Ok(success(Value::List(fields)))
+    Ok(success(Value::List(fields.into())))
 }
 
 // A method in an argument or index can change the receiver. Keep a snapshot
@@ -328,7 +333,7 @@ pub(super) fn list_method(items: &mut Vec<Value>, method: &str, args: Args) -> R
                 _ => Ordering::Equal,
             });
             if method == "sort" {
-                return Ok(Value::List(std::mem::take(items)));
+                return Ok(Value::List(std::mem::take(items).into()));
             }
         }
         ("push!", [_]) | ("insert!", [_, _]) => {
@@ -374,7 +379,15 @@ impl Vm<'_> {
             .checked_sub(size_of_val(value) + text)
             .ok_or("limit.memory")?;
         match value {
-            Value::List(items) | Value::Tuple(items) | Value::Variant(_, items) => {
+            Value::List(items) => {
+                if items.len() > MAX_ITEMS {
+                    return Err("limit.collection".into());
+                }
+                for item in items.iter() {
+                    self.charge_at(item, depth + 1)?;
+                }
+            }
+            Value::Tuple(items) | Value::Variant(_, items) => {
                 if items.len() > MAX_ITEMS {
                     return Err("limit.collection".into());
                 }
@@ -410,7 +423,7 @@ impl Vm<'_> {
         Ok(())
     }
 
-    fn trace_local(&mut self, env: &Env, name: &str) {
+    pub(super) fn trace_local(&mut self, env: &Env, name: &str) {
         if let Some(g) = self.graph() {
             g.begin(false);
             if let Some(source) = env.origins.get(name) {
@@ -429,7 +442,7 @@ impl Vm<'_> {
         self.expression_step()?;
         if let Expr::Name(name) = e {
             if let Some(value) = env.vars.get(name) {
-                self.charge(value)?;
+                self.charge_read(value)?;
                 self.trace_local(env, name);
                 return Ok(value.clone());
             }
@@ -448,7 +461,13 @@ impl Vm<'_> {
         }
         self.eval_depth -= 1;
         let value = result?;
-        self.charge(&value)?;
+        if matches!(e, Expr::Call(callee, _) if matches!(**callee, Expr::Name(_))) {
+            self.charge_return(&value)?;
+        } else if matches!(e, Expr::Index(..)) {
+            self.charge_read(&value)?;
+        } else {
+            self.charge(&value)?;
+        }
         Ok(value)
     }
 
@@ -473,7 +492,7 @@ impl Vm<'_> {
                     .map(|item| self.eval(item, env))
                     .collect::<Result<Vec<_>>>()?;
                 Ok(if matches!(e, List(_)) {
-                    Value::List(values)
+                    Value::List(values.into())
                 } else {
                     Value::Tuple(values)
                 })
@@ -511,12 +530,12 @@ impl Vm<'_> {
                         self.expression_step()?;
                         self.trace_local(env, name);
                         let key = self.eval(key, env)?;
-                        return lookup(&env.vars[name], &key)?.ok_or_else(|| "bounds.index".into());
+                        return self.index_value(&env.vars[name], &key);
                     }
                 }
                 let collection = self.eval(base, env)?;
                 let key = self.eval(key, env)?;
-                lookup(&collection, &key)?.ok_or_else(|| "bounds.index".into())
+                self.index_value(&collection, &key)
             }
             Call(callee, args) => self.invoke(callee, args, env),
             Unary(op, value) => {
@@ -712,6 +731,7 @@ impl Vm<'_> {
                 self.trace_local(env, name);
                 let item = self.eval(arg, env)?;
                 let list = env.vars.get_mut(name).ok_or("name.unknown_variable")?;
+                self.charge_push(list, &item)?;
                 let result = push_item(
                     self.program,
                     env.types.get(name).map(String::as_str),
@@ -725,6 +745,9 @@ impl Vm<'_> {
             }
         }
         let mut value = self.eval(base, env)?;
+        if method != "get" {
+            self.charge_materialized(&value)?;
+        }
         let args = self.arguments(args, None, env)?;
         let result = match &mut value {
             Value::List(_) | Value::Dict(_) if method == "get" => {
@@ -737,7 +760,12 @@ impl Vm<'_> {
                     None => Value::Variant("None".into(), vec![]),
                 }
             }
-            Value::List(items) => list_method(items, method, args)?,
+            Value::List(items) => {
+                let mut values: Vec<_> = std::mem::take(items).into_iter().collect();
+                let result = list_method(&mut values, method, args)?;
+                *items = values.into();
+                result
+            }
             Value::Record(name, _) => {
                 let qualified = format!("{name}.{method}");
                 self.call(&qualified, args, Some(&mut value))?
@@ -790,7 +818,7 @@ impl Vm<'_> {
                 out.push(value);
             }
         }
-        let list = Value::List(out);
+        let list = Value::List(out.into());
         let value = if propagate { success(list) } else { list };
         // A binding with else invokes each directly, bypassing eval.
         if unwrap {
@@ -924,10 +952,10 @@ mod tests {
         let mut env = Env::default();
         let fail = Variant("Err".into(), vec![Int(0)]);
         for (src, propagate, expected) in [
-            ("[]", true, success(List(vec![]))),
+            ("[]", true, success(List(vec![].into()))),
             ("[3, 0, 1]", true, fail.clone()),
-            ("[3, 0]", false, List(vec![success(Int(5)), fail])),
-            ("[3, 6]", true, success(List(vec![Int(5), Int(2)]))),
+            ("[3, 0]", false, List(vec![success(Int(5)), fail].into())),
+            ("[3, 6]", true, success(List(vec![Int(5), Int(2)].into()))),
         ] {
             assert_eq!(
                 vm.each("parse", &expr(src, 1).unwrap(), &mut env, propagate)
@@ -981,9 +1009,12 @@ mod tests {
         );
         assert_eq!(
             evaluate("[3, 5][1..=1]", &mut env).unwrap(),
-            List(vec![Int(5)])
+            List(vec![Int(5)].into())
         );
-        assert_eq!(evaluate("[3, 5][2..1]", &mut env).unwrap(), List(vec![]));
+        assert_eq!(
+            evaluate("[3, 5][2..1]", &mut env).unwrap(),
+            List(vec![].into())
+        );
         assert!(evaluate("[3, 5][3..1]", &mut env).is_err());
         assert!(evaluate("[3, 5][1..=9223372036854775807]", &mut env).is_err());
     }
@@ -997,20 +1028,23 @@ mod tests {
             Str("π{{unknown}}".into())
         );
         env.mutable.insert("xs".into());
-        env.vars.insert("xs".into(), List(vec![]));
+        env.vars.insert("xs".into(), List(vec![].into()));
         assert_eq!(
             evaluate(r#""{xs.push!(1)}""#, &mut env).unwrap_err(),
             "syntax.interpolation"
         );
-        assert_eq!(env.vars["xs"], List(vec![]));
+        assert_eq!(env.vars["xs"], List(vec![].into()));
         assert_eq!(
             evaluate(r#"split(",a,,", ",")"#, &mut env).unwrap(),
-            success(List(vec![
-                Str("".into()),
-                Str("a".into()),
-                Str("".into()),
-                Str("".into())
-            ]))
+            success(List(
+                vec![
+                    Str("".into()),
+                    Str("a".into()),
+                    Str("".into()),
+                    Str("".into())
+                ]
+                .into()
+            ))
         );
         assert_eq!(
             evaluate(r#"split("a", "")"#, &mut env).unwrap(),
@@ -1022,12 +1056,12 @@ mod tests {
     fn pushing_checks_the_limit_and_the_item_before_changing_a_list() {
         let mut env = Env::default();
         env.mutable.insert("xs".into());
-        env.vars.insert("xs".into(), List(vec![Int(0)]));
+        env.vars.insert("xs".into(), List(vec![Int(0)].into()));
         env.types.insert("xs".into(), "List[int in 0..2]".into());
         assert!(evaluate("xs.push!(2)", &mut env).is_err());
         assert!(evaluate("xs.push!(1 // 0)", &mut env).is_err());
-        assert_eq!(env.vars["xs"], List(vec![Int(0)]));
-        let mut full = List(vec![Int(0); MAX_ITEMS]);
+        assert_eq!(env.vars["xs"], List(vec![Int(0)].into()));
+        let mut full = List(vec![Int(0); MAX_ITEMS].into());
         assert_eq!(
             push_item(&Script::default(), None, &mut full, Int(1)).unwrap_err(),
             "limit.collection"
@@ -1038,11 +1072,11 @@ mod tests {
     #[test]
     fn list_methods_validate_before_committing_the_update() {
         let mut env = Env::default();
-        let initial = List(vec![Int(3), Int(1)]);
+        let initial = List(vec![Int(3), Int(1)].into());
         env.vars.insert("xs".into(), initial.clone());
         assert_eq!(
             evaluate("xs.sort()", &mut env).unwrap(),
-            List(vec![Int(1), Int(3)])
+            List(vec![Int(1), Int(3)].into())
         );
         assert!(evaluate("xs.push!(2)", &mut env).is_err());
         env.mutable.insert("xs".into());
@@ -1050,7 +1084,10 @@ mod tests {
         assert_eq!(env.vars["xs"], initial);
         assert_eq!(evaluate("xs.insert!(1, 2)", &mut env).unwrap(), Unit);
         assert_eq!(evaluate("xs.push!(0)", &mut env).unwrap(), Unit);
-        assert_eq!(env.vars["xs"], List(vec![Int(3), Int(2), Int(1), Int(0)]));
+        assert_eq!(
+            env.vars["xs"],
+            List(vec![Int(3), Int(2), Int(1), Int(0)].into())
+        );
     }
 
     #[test]
@@ -1075,7 +1112,7 @@ mod tests {
         let mut env = Env::default();
         let text = Str("x".repeat(128));
         vm.bytes_left = size_of_val(&text) + 128;
-        env.vars.insert("xs".into(), List(vec![text]));
+        env.vars.insert("xs".into(), List(vec![text].into()));
         assert_eq!(
             vm.eval(&Expr::Name("xs".into()), &mut env).unwrap_err(),
             "limit.memory"
@@ -1089,7 +1126,7 @@ mod tests {
         assert_eq!(vm.eval(&literal, &mut env).unwrap_err(), "limit.memory");
 
         vm.bytes_left = 1 << 20;
-        let nested = (0..64).fold(Int(1), |v, _| List(vec![v]));
+        let nested = (0..64).fold(Int(1), |v, _| List(vec![v].into()));
         assert_eq!(vm.charge(&nested).unwrap_err(), "limit.value_depth");
     }
 }

@@ -708,7 +708,13 @@ impl Scope<'_> {
                 self.bind(n, false, Some(ty))?;
             }
             Stmt::Assign(place, value) => {
-                self.place(place)?;
+                match place {
+                    Expr::Index(row, column) if matches!(row.as_ref(), Expr::Index(..)) => {
+                        self.place(row)?;
+                        self.value(column)?;
+                    }
+                    _ => self.place(place)?,
+                }
                 self.value(value)?;
             }
             Stmt::Edit(place, key, yes, no) => {

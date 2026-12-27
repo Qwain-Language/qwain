@@ -32,9 +32,9 @@ impl Script {
             let plan = super::link::compile(self, "main")?;
             let mut vm = Vm::new(self, args, Some(&mut host));
             vm.in_main = true;
-            let value = plan
-                .execute(vec![], &mut vm, None)
-                .map_err(|e| format!("{} {e}", vm.location(self)))?;
+            let value = plan.execute(vec![], &mut vm, None);
+            vm.report_usage();
+            let value = value.map_err(|e| format!("{} {e}", vm.location(self)))?;
             super::super::finish_main(value, vm.output)
         })
     }
@@ -167,6 +167,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 Some(input) => input,
                 None => self.eval(default.as_ref().ok_or("call.arity")?)?,
             };
+            if plan.first_slot.is_none() {
+                self.budget.usage.list_bindings += u64::from(matches!(value, Value::List(_)));
+            }
             self.store(index, value)?;
         }
 
@@ -265,6 +268,14 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     let key = self.eval(key)?;
                     self.update(*slot, key, value)?;
                 }
+                Action::WriteCell(slot, y, x, value) => {
+                    let value = self.eval(value)?;
+                    let y = self.eval(y)?;
+                    let x = self.eval(x)?;
+                    let mut target = self.load(*slot)?;
+                    self.budget.write_cell(&mut target, y, x, value)?;
+                    self.store(*slot, target)?;
+                }
                 Action::Edit(slot, key, local, body, missing) => {
                     let map = self.load(*slot)?;
                     let key = self.eval(key)?;
@@ -322,8 +333,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     return Ok(Some(Exit::Return(value)));
                 }
                 Action::Unpack(slots, source) => {
-                    let (Value::List(items) | Value::Tuple(items)) = self.eval(source)? else {
-                        return Err("pattern.arity".into());
+                    let items = match self.eval(source)? {
+                        Value::List(items) => items.into_iter().collect(),
+                        Value::Tuple(items) => items,
+                        _ => return Err("pattern.arity".into()),
                     };
                     self.bind(slots, items)?;
                 }
@@ -450,12 +463,23 @@ impl<'frame, 'script> Frame<'frame, 'script> {
 
     fn load(&mut self, index: usize) -> Result<Value> {
         let value = self.slots[index].as_ref().ok_or("typed.uninitialized")?;
-        self.budget.charge(value)?;
+        self.budget.charge_read(value)?;
         Ok(value.clone())
     }
 
     fn update(&mut self, index: usize, key: Value, value: Value) -> Result<()> {
+        if matches!(key, Value::Int(_)) {
+            if let Some(target @ Value::List(_)) = self.slots[index].as_mut() {
+                return self.budget.write_item(
+                    target,
+                    key,
+                    value,
+                    self.layout[index].declared.as_deref(),
+                );
+            }
+        }
         let mut target = self.load(index)?;
+        self.budget.charge_update(&target, &key, &value)?;
         Vm::update_item(&mut target, key, value)?;
         self.store(index, target)
     }
@@ -602,7 +626,13 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         let value = self.node(&expr.kind);
         self.budget.eval_depth -= 1;
         let value = value?;
-        self.budget.charge(&value)?;
+        if matches!(expr.kind, Node::Call(..)) {
+            self.budget.charge_return(&value)?;
+        } else if matches!(expr.kind, Node::Index(..) | Node::LocalIndex(..)) {
+            self.budget.charge_read(&value)?;
+        } else {
+            self.budget.charge(&value)?;
+        }
         Ok(value)
     }
 
@@ -648,6 +678,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 self.budget.expression_step()?;
                 let item = self.eval(arg)?;
                 let list = self.slots[*slot].as_mut().ok_or("typed.uninitialized")?;
+                self.budget.charge_push(list, &item)?;
                 eval::push_item(
                     self.plan.script,
                     self.layout[*slot].declared.as_deref(),
@@ -656,15 +687,18 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 )
             }
             Node::ListMethod(slot, method, args) => {
-                let Value::List(mut list) = self.load(*slot)? else {
+                let source = self.load(*slot)?;
+                self.budget.charge_materialized(&source)?;
+                let Value::List(list) = source else {
                     return Err("type.expected_list".into());
                 };
                 let args = args
                     .iter()
                     .map(|arg| Ok((None, self.eval(arg)?)))
                     .collect::<Result<_>>()?;
+                let mut list: Vec<_> = list.into_iter().collect();
                 let result = eval::list_method(&mut list, method, args)?;
-                self.store(*slot, Value::List(list))?;
+                self.store(*slot, Value::List(list.into()))?;
                 Ok(result)
             }
             Node::Sequence(prefix, last) => {
@@ -683,7 +717,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     self.bind(slots, row)?;
                     out.push(self.eval(item)?);
                 }
-                Ok(Value::List(out))
+                Ok(Value::List(out.into()))
             }
             Node::Select(subject, arms) => {
                 let branch = self.select(subject, arms)?;
@@ -788,7 +822,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         out.push(result);
                     }
                 }
-                let values = Value::List(out);
+                let values = Value::List(out.into());
                 Ok(if attempt {
                     eval::success(values)
                 } else {
@@ -836,21 +870,23 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     .ok_or_else(|| "name.unknown_field".into())
             }
             Node::Sort(source) => {
-                let Value::List(mut items) = self.eval(source)? else {
+                let value = self.eval(source)?;
+                self.budget.charge_materialized(&value)?;
+                let Value::List(items) = value else {
                     return Err("type.sort".into());
                 };
-                eval::list_method(&mut items, "sort", vec![])
+                eval::list_method(&mut items.into_iter().collect(), "sort", vec![])
             }
             Node::LocalIndex(slot, index) => {
                 self.budget.expression_step()?;
                 let key = self.eval(index)?;
                 let list = self.slots[*slot].as_ref().ok_or("typed.uninitialized")?;
-                eval::lookup(list, &key)?.ok_or_else(|| "bounds.index".into())
+                self.budget.index_value(list, &key)
             }
             Node::Index(source, index) => {
                 let list = self.eval(source)?;
                 let key = self.eval(index)?;
-                eval::lookup(&list, &key)?.ok_or_else(|| "bounds.index".into())
+                self.budget.index_value(&list, &key)
             }
             Node::Negate(v) => eval::numeric(0, "-", eval::as_int(self.eval(v)?)?),
             Node::Not(v) => Ok(Value::Bool(!self.condition(v)?)),
@@ -1094,11 +1130,14 @@ mod tests {
                 ],
             )
         };
-        let board = List(vec![
-            standing("Стриж", 187, 94),
-            standing("Маяк", 183, 94),
-            standing("Волна", 183, 92),
-        ]);
+        let board = List(
+            vec![
+                standing("Стриж", 187, 94),
+                standing("Маяк", 183, 94),
+                standing("Волна", 183, 92),
+            ]
+            .into(),
+        );
         let position =
             |board, total, peak| same(&s, "insertion_point", vec![board, Int(total), Int(peak)]);
         for (total, peak, expected) in [
@@ -1110,8 +1149,8 @@ mod tests {
         ] {
             assert_eq!(position(board.clone(), total, peak).unwrap(), Int(expected));
         }
-        assert_eq!(position(List(vec![]), 97, 88).unwrap(), Int(0));
-        let invalid = List(vec![standing("Парус", 184, 101)]);
+        assert_eq!(position(List(vec![].into()), 97, 88).unwrap(), Int(0));
+        let invalid = List(vec![standing("Парус", 184, 101)].into());
         assert!(position(invalid, 180, 90)
             .unwrap_err()
             .contains("type.expected Board"));
@@ -1123,7 +1162,7 @@ mod tests {
     #[test]
     fn tally_maps_median_then_unpacks_and_reorders_fields() {
         let s = Script::parse(CUP).unwrap();
-        let tally = |card| same(&s, "tally", vec![List(card)]);
+        let tally = |card: Vec<Value>| same(&s, "tally", vec![List(card.into())]);
         let valid = vec![ints(&[0, 1, 0]), ints(&[30, 40, 35]), ints(&[95, 90, 93])];
         let expected = Value::Record(
             "Tally".into(),
@@ -1161,9 +1200,12 @@ mod tests {
         };
         assert_eq!(
             same(&s, "pairs", vec![ints(&[2, 8])]).unwrap(),
-            List(vec![entry(2), entry(8)])
+            List(vec![entry(2), entry(8)].into())
         );
-        assert_eq!(same(&s, "pairs", vec![ints(&[])]).unwrap(), List(vec![]));
+        assert_eq!(
+            same(&s, "pairs", vec![ints(&[])]).unwrap(),
+            List(vec![].into())
+        );
         assert_eq!(
             same(&s, "pairs", vec![ints(&[1, i64::MAX])]).unwrap_err(),
             "6 runtime.overflow"
@@ -1183,14 +1225,12 @@ mod tests {
              \treturn 0",
         )
         .unwrap();
-        let grid = List(vec![
-            ints(&[]),
-            ints(&[-5, 0]),
-            ints(&[-1, 73]),
-            ints(&[82]),
-        ]);
+        let grid = List(vec![ints(&[]), ints(&[-5, 0]), ints(&[-1, 73]), ints(&[82])].into());
         assert_eq!(same(&s, "positive", vec![grid]).unwrap(), Int(73));
-        assert_eq!(same(&s, "positive", vec![List(vec![])]).unwrap(), Int(0));
+        assert_eq!(
+            same(&s, "positive", vec![List(vec![].into())]).unwrap(),
+            Int(0)
+        );
     }
 
     #[test]
@@ -1483,7 +1523,7 @@ mod tests {
             Str("АБ".into())
         );
         assert_eq!(
-            same(&script, "ordered", vec![List(vec![Int(0); 65_537])]).unwrap_err(),
+            same(&script, "ordered", vec![List(vec![Int(0); 65_537].into())]).unwrap_err(),
             "limit.collection"
         );
         let long = Str("x".repeat(1 << 20));

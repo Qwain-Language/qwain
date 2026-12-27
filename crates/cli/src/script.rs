@@ -1,7 +1,7 @@
 //! Host for the script interpreter. Paths from a program are never used
 //! directly to open files. Only an argument supplied by the user can be read.
 use super::manifest;
-use qwain_core::script::{FileHost, Script, MAX_MODULE_FILES};
+use qwain_core::script::{FileHost, Script, Usage, MAX_MODULE_FILES};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
@@ -167,6 +167,10 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
     let mut host = Files::default();
     while let [flag, rest @ ..] = options {
         match flag.as_str() {
+            "--budget" if !host.report => {
+                host.report = true;
+                options = rest;
+            }
             "--" => {
                 options = rest;
                 break;
@@ -225,12 +229,29 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
 
 #[derive(Default)]
 struct Files<'a> {
+    report: bool,
     permits: Vec<&'a String>,
     out: Option<&'a Path>,
     created: bool,
 }
 
 impl FileHost for Files<'_> {
+    fn report_usage(&mut self, u: Usage) {
+        if self.report {
+            eprintln!(
+                r#"{{"schema":"qwain.budget.v1","main_bytes":{},"row_bytes":{},"rows":{},"steps":{},"shared_read_bytes":{},"list_bindings":{},"detach_bytes":{},"shared_return_bytes":{}}}"#,
+                u.main_bytes,
+                u.row_bytes,
+                u.rows,
+                u.steps,
+                u.shared_read_bytes,
+                u.list_bindings,
+                u.detach_bytes,
+                u.shared_return_bytes
+            );
+        }
+    }
+
     fn open(&mut self, requested: &str) -> std::result::Result<Box<dyn BufRead>, String> {
         let path = self
             .permits

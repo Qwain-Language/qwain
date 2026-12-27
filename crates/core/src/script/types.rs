@@ -302,6 +302,8 @@ impl Script {
                 ("Tuple", types, Value::Tuple(v)) => {
                     types.len() == v.len() && types.iter().zip(v).all(|(t, x)| fits(t, x))
                 }
+                ("List", ["int"], Value::List(v)) if depth < 48 => v.integers(),
+                ("List", ["List[int]"], Value::List(v)) if depth < 47 => v.matrix(),
                 ("List", [t], Value::List(v)) => v.iter().all(|x| fits(t, x)),
                 ("Dict", ["str", t], Value::Dict(v)) => v.iter().all(|(_, x)| fits(t, x)),
                 ("Result", [ok, err], Value::Variant(tag, v)) => match (tag.as_str(), v.as_slice())

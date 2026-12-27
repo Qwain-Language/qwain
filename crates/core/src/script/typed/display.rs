@@ -268,6 +268,7 @@ fn block(body: &[Instruction], out: &mut Formatter<'_>, depth: usize) -> fmt::Re
             }
             Action::Store(slot, value) => writeln!(out, "%{slot} = {value}")?,
             Action::Write(i, k, v) => writeln!(out, "%{i}[{k}] = {v}")?,
+            Action::WriteCell(i, y, x, v) => writeln!(out, "%{i}[{y}][{x}] = {v}")?,
             Action::Eval(e) => writeln!(out, "{e}")?,
             Action::Edit(i, key, local, yes, no) => {
                 writeln!(out, "edit %{i}[{key}] as %{local}")?;

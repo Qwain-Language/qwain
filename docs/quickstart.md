@@ -178,6 +178,25 @@ Across all folds, one run can open 128 inputs and read up to 65,536 lines or 64 
 
 Each row gets up to two million steps and 64 MiB of cumulative value charges. All rows together share a budget of one billion steps and 64 GiB of charges. These counters add up the sizes of values as Qwain evaluates them. Peak memory use can be much lower. Writes share a limit of 128 attempts and 4 MiB in total, with at most 1 MiB per string.
 
+## Inspect a list update
+
+The [list examples](../examples/list-values.qw) exercise the development build. After `let before = m`, writes to `m` leave `before` unchanged, even if two rows started as copies of the same list. A direct assignment such as `m[y][x] = 8` checks both indices. Use `edit m[y] as row:` with an `else:` branch when the row might be missing.
+
+Run `qwain run examples/total.qw --typed --budget` to see the program's answer on stdout and a JSON report on stderr. For a streaming program, add `--budget` before the file permissions. The report contains counters only.
+
+| Counter | What it measures |
+|---|---|
+| `main_bytes` | Cumulative charges in the main interpreter, including its function calls |
+| `row_bytes`, `rows` | Cumulative charges in line reducers and the number of input rows encountered |
+| `steps` | Interpreter steps across the run |
+| `shared_read_bytes`, `shared_return_bytes` | Charges for shared numeric list and matrix references on reads and returns |
+| `list_bindings` | List parameters bound by ordinary functions, counted in bindings |
+| `detach_bytes` | Charges for copying shared numeric pages and page references on writes |
+
+The last three rows explain parts of the work already counted above. Adding their byte counts to the first two would count the same charges twice. A `limit.memory` failure can occur while the process has a small working set. Read the OS counters separately to measure peak RAM.
+
+For Rust embedders, `script::Value::List` now holds `script::Items`. Construct it with `Value::List(values.into())` from a `Vec<Value>`, or collect an iterator directly. Calling `.iter()` borrows the elements. Cloning the list shares its storage until a write.
+
 ## Pick a winner
 
 A definition in `std/stats.qw` can describe a planned operation before the CLI can import it.
@@ -236,4 +255,4 @@ python -B tools/package_cli.py --out target/cli-bundle
 
 The script builds for the host and tests the unpacked executable with an empty `PATH`. It checks the shipping example, list indexing, checkpoint resume and a long Why trace. Once the checks pass, it writes the archive and a SHA-256 checksum to a new directory. Choose a fresh directory for each build.
 
-To run the workload checks on an existing build, use `python -B tools/check_workloads.py target/debug/qwain` from the checkout. The script generates its own inputs in a temporary directory. It checks answers under the interpreter's execution limits. It does not measure process memory or require any training data.
+To run the workload checks on an existing build, use `python -B tools/check_workloads.py target/release/qwain` from the checkout. The script generates inputs in a temporary directory and compares both interpreters with known answers under their execution limits. It needs no training data.

@@ -30,7 +30,7 @@ Execution
   qwain project FILE [--module PATH]... --test [--json]
   qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH]   Read a project from stdin.
   qwain ide inspect|test [LINE]|why LINE|call|views|compare|fixes   Read one editor snapshot from stdin.
-  qwain run FILE [--typed] [--module PATH]... [--allow-read PATH]... [--out NEW_DIR] [--] [ARGS...]
+  qwain run FILE [--typed] [--module PATH]... [--budget] [--allow-read PATH]... [--out NEW_DIR] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
   qwain check FILE [--module PATH]...
   qwain test FILE [--typed] [--module PATH]... [FUNCTION]
