@@ -252,6 +252,14 @@ impl Graph {
         let guard = self.current().sources;
         self.add_control(guard)
     }
+    pub fn take_decision(&mut self) -> Sources {
+        std::mem::take(&mut self.context().result).sources
+    }
+    pub fn include_decision(&mut self, guard: Sources) {
+        let value = &mut self.context().result;
+        value.guard_fields(&guard);
+        value.sources.extend(guard);
+    }
     pub fn add_control(&mut self, guard: Sources) -> Sources {
         let f = self.frame();
         let prev = f.control.clone();

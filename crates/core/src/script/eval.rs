@@ -605,7 +605,14 @@ impl Vm<'_> {
             If(test, yes, no) => {
                 let flag = truth(&self.eval(test, env)?)?;
                 self.observe_root(|| WhyAction::Select, test, &Value::Bool(flag));
-                self.eval(if flag { yes } else { no }, env)
+                // Every selected field depends on the decision. Sibling
+                // fields of the chosen record remain independent.
+                let guard = self.graph().map(|g| g.take_decision());
+                let value = self.eval(if flag { yes } else { no }, env)?;
+                if let (Some(guard), Some(g)) = (guard, self.graph()) {
+                    g.include_decision(guard);
+                }
+                Ok(value)
             }
             DictFor(names, sources, key, value) => {
                 self.collect_dict(names, sources, key, value, env)

@@ -144,15 +144,18 @@ fn preview(value: &Value) -> Option<Value> {
 }
 
 impl Vm<'_> {
-    pub(super) fn trace_inputs(&mut self, f: &Function, env: &mut Env) -> Result<()> {
-        for param in &f.params {
-            let value = env.vars.get(&param.name).ok_or("why.parameter")?;
-            if let Some(g) = self.graph() {
-                g.replace(env.origins.get(&param.name).cloned().unwrap_or_default());
-            }
-            self.observe(|| WhyAction::Input(param.name.clone()), value, None);
-            self.remember(env, &param.name);
+    pub(super) fn trace_input(&mut self, name: &str, value: &Value, env: &mut Env) {
+        if let Some(g) = self.graph() {
+            g.replace(env.origins.get(name).cloned().unwrap_or_default());
         }
+        self.observe(|| WhyAction::Input(name.into()), value, None);
+        self.remember(env, name);
+        if let Some(g) = self.graph() {
+            g.replace(Origin::default());
+        }
+    }
+
+    pub(super) fn trace_receiver(&mut self, env: &mut Env) {
         if let Some(Value::Record(_, fields)) = env.vars.get("self") {
             let mut origins = BTreeMap::new();
             for (field, v) in fields {
@@ -175,7 +178,6 @@ impl Vm<'_> {
         if let Some(g) = self.graph() {
             g.replace(Origin::default());
         }
-        Ok(())
     }
 
     // Called only after both the tentative state and the contract passed.

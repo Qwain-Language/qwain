@@ -1,12 +1,42 @@
+mod common;
+
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const DRAFT: &[u8] = include_bytes!("../../../examples/drafts/ballot.qw");
 const PREDICATE: &[u8] = include_bytes!("../../../examples/drafts/ballot-predicate.qw");
 const ROOTS: &[u8] = include_bytes!("../../../examples/drafts/ballot-roots.qw");
+
+#[test]
+fn parallel_sessions_own_distinct_directories() {
+    let ready = std::sync::Barrier::new(16);
+    let paths = std::thread::scope(|workers| {
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                workers.spawn(|| {
+                    ready.wait();
+                    common::temp_dir("session")
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        paths
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        paths.len()
+    );
+    for path in paths {
+        fs::remove_dir(path).unwrap();
+    }
+}
 
 struct Fixture {
     source: PathBuf,
@@ -19,12 +49,7 @@ impl Fixture {
     }
 
     fn with_source(source_bytes: &[u8], expected: &str) -> Self {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("qwain-{}-{nonce}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let dir = common::temp_dir("session");
         let source = dir.join("бюллетень.qw");
         fs::write(&source, source_bytes).unwrap();
         let f = Self {

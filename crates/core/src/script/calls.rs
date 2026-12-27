@@ -156,6 +156,10 @@ impl<'a> Vm<'a> {
             };
             self.program.ensure(&p.ty, &v)?;
             if function.is_some() {
+                if self.depth == 1 && self.graph().is_some() {
+                    // A later default can read this parameter while binding.
+                    self.trace_input(&p.name, &v, env);
+                }
                 self.usage.list_bindings += u64::from(matches!(v, Value::List(_)));
                 env.vars.insert(p.name.clone(), v);
             } else {
@@ -275,7 +279,7 @@ impl<'a> Vm<'a> {
             return Err("call.receiver".into());
         }
         if self.depth == 1 && self.graph().is_some() {
-            self.trace_inputs(f, &mut env)?;
+            self.trace_receiver(&mut env);
         }
         let (value, changes) = if f.empty_none && !env.vars.contains_key("first") {
             let none = option_value(None);

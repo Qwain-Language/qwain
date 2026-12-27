@@ -1,9 +1,6 @@
-use std::{
-    fs,
-    path::PathBuf,
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+mod common;
+
+use std::{fs, path::PathBuf, process::Command};
 
 const SOURCE: &str = include_str!("../../../examples/quasimodo/repairs.qw");
 
@@ -11,12 +8,7 @@ struct Pair(PathBuf);
 
 impl Pair {
     fn new() -> Self {
-        let n = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("qwain-behavior-{}-{n}", std::process::id()));
-        fs::create_dir(&dir).unwrap();
+        let dir = common::temp_dir("behavior");
         fs::write(dir.join("a.qw"), SOURCE).unwrap();
         fs::write(
             dir.join("b.qw"),

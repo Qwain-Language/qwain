@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -33,8 +35,7 @@ fn error(out: Output, fragment: &str) {
 
 #[test]
 fn malformed_options_never_become_output_paths_or_program_arguments() {
-    let dir = std::env::temp_dir().join(format!("qwain-options-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = common::temp_dir("options");
     fs::write(
         dir.join("main.qw"),
         r#"fn main() -> Result[Unit, IoError] uses [files.create]:
@@ -65,8 +66,7 @@ fn malformed_options_never_become_output_paths_or_program_arguments() {
 
 #[test]
 fn failed_folds_report_only_encountered_rows_and_do_not_publish() {
-    let dir = std::env::temp_dir().join(format!("qwain-early-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = common::temp_dir("early");
     let src = COPY.replace(
         "let a = runtime.files.fold_lines",
         "let ready = runtime.out.write('buffered') else return\n\tlet a = runtime.files.fold_lines",
@@ -108,8 +108,7 @@ fn failed_folds_report_only_encountered_rows_and_do_not_publish() {
 
 #[test]
 fn files_need_explicit_grants_and_checkpoint_names_cannot_escape_or_overwrite() {
-    let dir = std::env::temp_dir().join(format!("qwain-stream-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = common::temp_dir("stream");
     let grants = ["--allow-read", "a", "--allow-read", "b"];
     for typed in [false, true] {
         let root = dir.join(typed.to_string());
@@ -191,8 +190,7 @@ fn files_need_explicit_grants_and_checkpoint_names_cannot_escape_or_overwrite() 
 
 #[test]
 fn a_later_read_error_preserves_the_completed_checkpoint() {
-    let dir = std::env::temp_dir().join(format!("qwain-checkpoint-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = common::temp_dir("checkpoint");
     let source = COPY.replace(
         "let b = runtime.files.fold_lines",
         "let checkpoint = runtime.files.create('first.txt', 'π {a}\\n') else return\n\tlet b = runtime.files.fold_lines",
@@ -215,8 +213,7 @@ fn a_later_read_error_preserves_the_completed_checkpoint() {
 
 #[test]
 fn budget_is_opt_in_and_counts_snapshots_and_stream_rows_separately() {
-    let dir = std::env::temp_dir().join(format!("qwain-budget-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = common::temp_dir("budget");
     fs::write(dir.join("a"), b"5\n8\n").unwrap();
     let src = r#"fn identity(xs: List[int]) -> List[int]:
 	return xs
@@ -261,8 +258,7 @@ fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
 
 #[test]
 fn a_file_larger_than_read_lines_limit_streams_without_materializing_the_list() {
-    let dir = std::env::temp_dir().join(format!("qwain-fold-{}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = common::temp_dir("fold");
     fs::write(dir.join("a"), ("x".repeat(65536) + "\n").repeat(17)).unwrap();
     let src = "fn increment(n: int, row: str) -> Result[int, IoError]:\n\treturn Ok(n+1)\n\
         fn main() -> Result[Unit, IoError] uses [files.read, console.write]:\n\

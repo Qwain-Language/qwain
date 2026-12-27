@@ -138,6 +138,115 @@ fn record_initializers_keep_only_the_selected_field_dependencies() {
 }
 
 #[test]
+fn omitted_record_parameters_trace_earlier_inputs_before_evaluating_defaults() {
+    let src = r#"type Pair:
+    left: int
+    right: int = left + 1
+
+fn choose(flag: bool, y: int, p: Pair = Pair(y)) -> int:
+    return p.right"#;
+    for (default, left, right) in [("Pair(y)", 5, 10), ("Pair(if flag: 1 else: 2, y)", 4, 9)] {
+        let code = Script::parse(&src.replace("Pair(y)", default)).unwrap();
+        let pair = code
+            .why_compare_views("choose(true,4)", "choose(false,9)", None)
+            .unwrap();
+        assert_eq!(pair.decision, None);
+        for (report, expected) in [(&pair.left, left), (&pair.right, right)] {
+            assert_eq!(report.actual, Value::Int(expected));
+            let slice = report.slice(None).unwrap();
+            assert!(slice
+                .iter()
+                .any(|s| s.action == WhyAction::Input("y".into())));
+            assert!(!slice
+                .iter()
+                .any(|s| s.action == WhyAction::Input("flag".into())));
+            check_edges(report, None);
+        }
+    }
+}
+
+#[test]
+fn selecting_a_record_keeps_the_guard_and_only_the_read_field() {
+    let src = r#"type Pair:
+    left: int
+    right: int
+fn choose(flag: bool, y: int) -> int:
+    let n = if flag: 1 else: 2
+    let p = if y > 0: Pair(n, y) else: Pair(2, 0)
+    return p.right"#;
+    let compare = |src: &str| {
+        Script::parse(src)
+            .unwrap()
+            .why_compare_views("choose(true,4)", "choose(false,9)", None)
+            .unwrap()
+    };
+    let pair = compare(src);
+    assert_eq!(pair.decision, None);
+    for report in [&pair.left, &pair.right] {
+        let slice = report.slice(None).unwrap();
+        assert!(slice
+            .iter()
+            .any(|s| s.action == WhyAction::Select && s.line == 6));
+        assert!(slice.iter().all(|s| s.line != 5));
+        assert!(!slice
+            .iter()
+            .any(|s| s.action == WhyAction::Input("flag".into())));
+    }
+    let pair = compare(&src.replace("y > 0", "flag"));
+    let (a, b) = pair.decision.unwrap();
+    assert_eq!(pair.left.steps[a - 1].line, 6);
+    assert_eq!(pair.right.steps[b - 1].line, 6);
+    for (report, answer) in [(&pair.left, 4), (&pair.right, 0)] {
+        assert_eq!(report.actual, Value::Int(answer));
+        let slice = report.slice(None).unwrap();
+        assert!(slice
+            .iter()
+            .any(|s| s.action == WhyAction::Input("flag".into())));
+        assert_eq!(
+            slice
+                .iter()
+                .any(|s| s.action == WhyAction::Input("y".into())),
+            answer == 4
+        );
+        check_edges(report, None);
+    }
+}
+
+#[test]
+fn a_record_from_an_if_block_keeps_the_branch_without_its_sibling_input() {
+    let src = r#"type Pair:
+    left: int
+    right: int
+fn choose(flag: bool, y: int) -> int:
+    let p: Pair
+        if flag:
+            Pair(0, y)
+        else:
+            Pair(y, 0)
+    return p.right"#;
+    let code = Script::parse(src).unwrap();
+    let pair = code
+        .why_compare_views("choose(true,4)", "choose(false,9)", None)
+        .unwrap();
+    let (a, b) = pair.decision.unwrap();
+    for (report, branch, expected) in [(&pair.left, a, 4), (&pair.right, b, 0)] {
+        assert_eq!(report.steps[branch - 1].line, 6);
+        assert_eq!(report.actual, Value::Int(expected));
+        let slice = report.slice(None).unwrap();
+        assert!(slice
+            .iter()
+            .any(|s| s.action == WhyAction::Input("flag".into())));
+        assert_eq!(
+            slice
+                .iter()
+                .any(|s| s.action == WhyAction::Input("y".into())),
+            expected == 4
+        );
+        check_edges(report, None);
+    }
+}
+
+#[test]
 fn nested_field_reads_retain_the_branch_and_the_default_input() {
     let src = r#"type Pair:
     left: int

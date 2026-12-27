@@ -1,19 +1,11 @@
-use std::{
-    fs,
-    path::PathBuf,
-    process::Command,
-    time::{SystemTime, UNIX_EPOCH},
-};
+mod common;
+
+use std::{fs, path::PathBuf, process::Command};
 const SRC:&str="## Выбор места\r\nfn pick(xs: List[int], place: int) -> int:\r\n\texamples:\r\n\t\t([5, 9], 1) => 5\r\n\treturn xs[place] # сохранить\r\n";
 struct Trial(PathBuf);
 impl Trial {
     fn new() -> Self {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("qwain-targets-{}-{now}", std::process::id()));
-        fs::create_dir(&path).unwrap();
+        let path = common::temp_dir("targets");
         fs::write(path.join("app.qw"), SRC).unwrap();
         Self(path)
     }

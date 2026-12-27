@@ -631,9 +631,19 @@ impl Vm<'_> {
                 let flag = truth(&self.eval(test, env)?)?;
                 self.observe_root(|| WhyAction::Branch, test, &Value::Bool(flag));
                 let control = self.graph().map(|g| g.push_control());
+                // A value block can produce a record. Retain the chosen
+                // fields separately while the branch guards all of them.
+                let guard = if needs_value {
+                    self.graph().map(|g| g.take_decision())
+                } else {
+                    None
+                };
                 let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
                 let flow = self.nested(taken, env, needs_value)?;
                 self.finish_branch(control, &flow, skipped);
+                if let (Some(guard), Some(g)) = (guard, self.graph()) {
+                    g.include_decision(guard);
+                }
                 return Ok(flow);
             }
             Stmt::Break(value) => {

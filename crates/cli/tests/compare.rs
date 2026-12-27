@@ -1,3 +1,5 @@
+mod common;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -69,14 +71,8 @@ fn invalid_options_drafts_and_limits_cannot_be_mistaken_for_agreement() {
 fn files_need_explicit_confirmation_and_preserve_sources_in_one_json_line() {
     use std::io::Write;
     use std::process::Stdio;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("qwain-pair-{}-{nonce}", std::process::id()));
-    fs::create_dir(&dir).unwrap();
+    let dir = common::temp_dir("compare");
     let a = dir.join("a.qw");
     let b = dir.join("b.qwain");
     let s = "# \"тест\" \\ \u{1}\r\nfn f(n:int)->bool:\r\n\treturn n == 7";
