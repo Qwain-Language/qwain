@@ -124,4 +124,16 @@ async function replay(state, line, chosen, run) {
   return { fix: fixes[0], report };
 }
 
-module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay };
+// Only use a fresh Core response. A smaller path by itself says nothing
+// about whether the edit generalizes to another example.
+function traceHint(fix) {
+  const trace = fix.trace;
+  if (trace === null) return 'The edited trace exceeded the recording limit. Qwain could not compare result paths.';
+  if (!trace?.removed_inputs?.length) return;
+  const shown = trace.removed_inputs.slice(0, 3).join(', ').slice(0, 100);
+  const more = trace.removed_inputs.length > 3 || shown.length === 100 ? '…' : '';
+  return `On this example the result path no longer includes ${shown}${more} ` +
+    `(${trace.before_events} → ${trace.after_events} events). Try another input before accepting.`;
+}
+
+module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay, traceHint };

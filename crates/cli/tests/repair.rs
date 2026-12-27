@@ -113,6 +113,35 @@ fn probing_and_reviewing_preserve_the_original_and_never_overwrite_an_export() {
 }
 
 #[test]
+fn a_constant_that_passes_still_reports_the_dropped_input() {
+    let dir = Trial::new("fn guess(x: int) -> int:\n\texamples:\n\t\t8 => 8\n\treturn x - 1\n");
+    let sites = dir.repair(&["app.qw", "3", "--sites", "--out", "review"], 0);
+    assert!(!sites.contains(r#""trace":"#));
+    let checked = dir.propose(&["app.qw", "3"], "e1", "8", 0);
+    assert!(
+        checked.contains(r#""removed_inputs":["x"],"added_inputs":[]"#),
+        "{checked}"
+    );
+    let human = dir.run(
+        &[
+            "repair",
+            "app.qw",
+            "3",
+            "--replace",
+            "e1",
+            "8",
+            "--snapshot",
+            "review",
+        ],
+        0,
+    );
+    assert!(
+        human.contains("result path no longer includes x"),
+        "{human}"
+    );
+}
+
+#[test]
 fn missing_option_values_never_create_a_directory_or_export_sources() {
     let dir = Trial::new(SOURCE);
     for arg in [

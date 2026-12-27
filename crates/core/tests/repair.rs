@@ -95,6 +95,68 @@ fn check<'a>(path: &'a str, target: &'a str, replacement: &'a str) -> RepairMode
 }
 
 #[test]
+fn a_passing_constant_can_remove_the_only_input_on_the_result_path() {
+    let source = "fn choose(value: int) -> int:
+    return value - 1
+
+fn predict(image: int) -> int:
+    examples:
+        8 => 8
+    return choose(image)";
+    let script = Script::parse(source).unwrap();
+    let report = script.repair(6, check("", "e1", "8")).unwrap();
+    let site = report.sites.iter().find(|s| s.target == "e1").unwrap();
+    assert_eq!(site.replacement.as_deref(), Some("8"));
+    let diff = site.trace.as_ref().unwrap();
+    assert_eq!(diff.removed_inputs, ["image"]);
+    assert!(diff.added_inputs.is_empty());
+    assert!(diff.before_events > diff.after_events);
+    let genuine = script.repair(6, check("", "e1", "value")).unwrap();
+    let diff = genuine.sites.iter().find_map(|s| s.trace.as_ref()).unwrap();
+    assert!(diff.removed_inputs.is_empty());
+    assert!(diff.added_inputs.is_empty());
+    let expanded = Script::parse(&source.replace("8 => 8", "8 => 8\n        9 => 9")).unwrap();
+    assert!(expanded
+        .repair(6, check("", "e1", "8"))
+        .unwrap_err()
+        .contains("repair.example_failed"));
+}
+
+#[test]
+fn repaired_code_can_bring_an_input_onto_the_result_path() {
+    let script = Script::parse(
+        "fn amount(n: int, offset: int) -> int:
+    examples:
+        (2, 1) => 3
+    return n",
+    )
+    .unwrap();
+    let report = script.repair(3, check("", "e1", "n + offset")).unwrap();
+    let diff = report.sites[0].trace.as_ref().unwrap();
+    assert_eq!(diff.added_inputs, ["offset"]);
+    assert!(diff.removed_inputs.is_empty());
+}
+
+#[test]
+fn an_oversized_edited_trace_never_produces_a_partial_dependency_comparison() {
+    let script = Script::parse(
+        "fn f(n: int) -> int:
+    examples:
+        3 => 9000
+    return n
+fn count_up(n: int) -> int:
+    var k = 0
+    for i in 0..9000:
+        k = k + 1
+    return k",
+    )
+    .unwrap();
+    let report = script.repair(3, check("", "e1", "count_up(n)")).unwrap();
+    assert_eq!(report.sites[0].replacement.as_deref(), Some("count_up(n)"));
+    assert!(report.sites[0].trace.is_none());
+}
+
+#[test]
 fn a_proposal_can_fix_both_live_calls_beyond_the_probe_search() {
     let source = "fn seconds(minutes: int, extra: int) -> int:
     return minutes + extra
@@ -278,6 +340,12 @@ fn Meter.tick!(delta: int) -> int:
     assert_eq!(site.action, WhyAction::Write("count".into()));
     assert_eq!(site.value, Some(Value::Int(3)));
     assert_eq!(site.replacement.as_deref(), Some("self.count"));
+    let diff = site.trace.as_ref().unwrap();
+    assert_eq!(diff.removed_inputs, ["delta"]);
+    // Both after.count events already carry the starting field value.
+    // The unrelated return and seen update stay outside both slices.
+    assert!(diff.added_inputs.is_empty());
+    assert_eq!((diff.before_events, diff.after_events), (4, 3));
     for target in ["e1", "e3"] {
         assert_eq!(
             script.repair(10, check("", target, "0")).unwrap_err(),

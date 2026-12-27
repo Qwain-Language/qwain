@@ -7,7 +7,7 @@ mod repair;
 use graph::Origin;
 pub use graph::{WhyComparison, WhyNode, WhyViews};
 pub use rank::{RankedSite, WhyRanking};
-pub use repair::{Repair, RepairMode, RepairSite};
+pub use repair::{Repair, RepairMode, RepairSite, RepairTrace};
 
 const STEP_LIMIT: usize = 128;
 const EDIT_LIMIT: usize = 8;

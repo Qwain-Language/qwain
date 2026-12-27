@@ -37,8 +37,8 @@ pub use profile::{MemoryLine, MemoryProfile, MemoryScope};
 pub use question::{ComparisonDecision, ComparisonQuestion};
 pub use targets::{ExpressionTarget, ExpressionTargets};
 pub use why::{
-    Explanation, RankedSite, Repair, RepairMode, RepairSite, WhyAction, WhyComparison, WhyEdit,
-    WhyField, WhyNode, WhyOperation, WhyRanking, WhyStep, WhyViews,
+    Explanation, RankedSite, Repair, RepairMode, RepairSite, RepairTrace, WhyAction, WhyComparison,
+    WhyEdit, WhyField, WhyNode, WhyOperation, WhyRanking, WhyStep, WhyViews,
 };
 
 type Result<T> = std::result::Result<T, String>;

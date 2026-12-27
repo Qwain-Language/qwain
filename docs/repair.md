@@ -87,8 +87,14 @@ Add `--json` last. For a named project entry put `--entry NAME` immediately afte
 
 Only `--out` writes a new directory. `snapshot.json` and `sites.txt` bind the inputs and target locations. `review.json` describes the result. Exactly one verified edit also produces `candidate.qw`. Use a fresh directory each time. The CLI refuses to overwrite an existing one.
 
+## Could a constant pass?
+
+Suppose the only example for `guess(x)` is `8 => 8`. Replacing `return x - 1` with `return 8` would pass. Why can tell you something the green check misses. On this run, the result no longer depends on `x`. Try `9 => 9` before you accept the change.
+
+For each verified edit, `sites[].trace` compares the original and revised paths to the same result or mismatched receiver fields. `before_events` and `after_events` count the events on those paths. `removed_inputs` and `added_inputs` name the arguments or initial fields that left or joined the path. The CLI and editor flag a lost input for review. A legitimate change can also skip an input, for example when it takes a different branch. The comparison describes one execution. It cannot prove that the argument is unused on every input.
+
 ## What does a pass guarantee?
 
 Core reparses the edited program and checks the expression's type and position. Both interpreters must agree on every reachable example for the selected entry. Changing an example's arguments, initial receiver, expected value or expected final receiver through a helper invalidates the proposal. A change that fixes one failure and leaves another fails the check. Other entries and untested inputs still need review.
 
-The search tries small operator and integer changes, at most six per expression and 24 in total. It can miss a good edit. It considers at most 64 contributing targets, 256 examples, [32 source files](projects.md#manifest-rules) and [8,192 trace events](why.md#why-did-recording-stop). A proposed expression fits on one line of at most 4,096 UTF-8 bytes. Exceeding a recording or suite limit stops the check. A successful search never relies on a partial test run.
+The search tries small operator and integer changes, at most six per expression and 24 in total. It can miss a good edit. It considers at most 64 contributing targets, 256 examples, [32 source files](projects.md#manifest-rules) and [8,192 trace events](why.md#why-did-recording-stop). A proposed expression fits on one line of at most 4,096 UTF-8 bytes. Exceeding the original recording or suite limit stops the check. If only the edited trace exceeds its limit, `trace` is `null` and the comparison is unavailable. A verified edit still requires the complete test run.

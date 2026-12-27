@@ -385,10 +385,12 @@ function activate(context) {
     }
     return checkedDiff(state, fix, report);
   }
-  function checkedDiff(state, fix, report) {
+  async function checkedDiff(state, fix, report) {
     const location = fix.path ? fix.path + ':' + fix.line : 'L' + fix.line;
-    const title = `Qwain · ${report.failure.function} L${report.failure.line} → ${location} · ${report.total} passed in both interpreters`;
-    return showDiff(state, fix, title, { total: report.total });
+    const hint = repair.traceHint(fix);
+    const title = `Qwain · ${hint ? 'Review inputs · ' : ''}${report.failure.function} L${report.failure.line} → ${location} · ${report.total} passed in both interpreters`;
+    await showDiff(state, fix, title, { total: report.total });
+    if (hint && current(state)) void window.showWarningMessage('Qwain · ' + hint);
   }
   async function showDiff(state, fix, title, { total, line } = {}) {
     assertCurrent(state);

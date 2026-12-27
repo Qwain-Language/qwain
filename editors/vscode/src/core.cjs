@@ -647,6 +647,7 @@ function explainError(message) {
     case 'repair.passed': return 'This example already passes. Select a failing example.';
     case 'repair.outside_slice': return 'Choose an expression that contributed to this failure.';
     case 'repair.changed_example': return 'The edit changes an example’s inputs, receiver or expectations.';
+    case 'repair.trace_mismatch': return 'The recording and the example check disagree. No edit was verified.';
     case 'repair.example_failed': return 'An example still fails with this change.';
     case 'repair.example_limit': return 'Check a smaller project. Repair accepts up to 256 examples.';
     case 'repair.site_limit': return 'More than 64 expressions contributed. Start with a failing helper example.';

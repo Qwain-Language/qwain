@@ -55,6 +55,16 @@ test('a proposed expression is one bounded stdin line, never part of a command',
   assert.equal(checked.sites[0].replacement, '"a & b"');
 });
 
+test('a passing constant can leave the result unrelated to the original input', { skip: !cli }, async () => {
+  const source = 'fn guess(x: int) -> int:\n\texamples:\n\t\t8 => 8\n\treturn x - 1\n';
+  const check = replacement => core.request(cli, source, 'repair', { line: 3, target: 'e1', replacement });
+  const fixed = (await check('8')).sites[0];
+  assert.deepEqual(fixed.trace.removed_inputs, ['x']);
+  assert.match(repair.traceHint(fixed), /no longer includes x .+Try another input/);
+  assert.equal(repair.traceHint((await check('x')).sites[0]), undefined);
+  assert.match(repair.traceHint({ trace: null }), /could not compare/);
+});
+
 test('a saved repair requires exact sources and a new trial, even with a passing claim', { skip: !cli }, async t => {
   const dir = scratch(t);
   const file = path.join(dir, 'review/review.json');

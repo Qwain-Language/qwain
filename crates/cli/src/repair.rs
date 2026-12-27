@@ -32,7 +32,16 @@ fn site_json(s: &RepairSite) -> String {
         .as_ref()
         .map_or_else(String::new, |id| format!(r#","parent":{}"#, quoted(id)));
     let replacement = s.replacement.as_ref().map_or_else(String::new, |text| {
-        format!(r#","replacement":{}"#, quoted(text))
+        let trace = s.trace.as_ref().map_or_else(|| "null".into(), |diff| {
+            format!(
+                r#"{{"before_events":{},"after_events":{},"removed_inputs":[{}],"added_inputs":[{}]}}"#,
+                diff.before_events,
+                diff.after_events,
+                join(&diff.removed_inputs, |name| quoted(name)),
+                join(&diff.added_inputs, |name| quoted(name))
+            )
+        });
+        format!(r#","replacement":{},"trace":{trace}"#, quoted(text))
     });
     format!(
         concat!(
@@ -208,6 +217,22 @@ fn show(path: &str, mode: RepairMode<'_>, report: &Repair) {
                 "    {text}  ({} examples passed in both interpreters)",
                 report.total
             );
+            if let Some(diff) = &s.trace {
+                if !diff.removed_inputs.is_empty() {
+                    println!(
+                        "    Review this example. The result path no longer includes {} ({} to {} events).",
+                        diff.removed_inputs.join(", "), diff.before_events, diff.after_events
+                    );
+                }
+                if !diff.added_inputs.is_empty() {
+                    println!(
+                        "    The result path now includes {}.",
+                        diff.added_inputs.join(", ")
+                    );
+                }
+            } else {
+                println!("    The edited trace exceeded the recording limit. Result paths could not be compared.");
+            }
         }
     }
     if report.sites.is_empty() {

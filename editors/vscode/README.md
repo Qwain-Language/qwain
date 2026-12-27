@@ -39,6 +39,8 @@ Read the **Unchecked proposal** diff. **Check Proposal** runs the edited code on
 
 If a review already contains a proposal, the editor opens the unchecked diff directly. It ignores `candidate.qw` and verifies the expression against your buffers. If the built-in search finds no match, choose **Try a proposal…** to paste JSON without creating any files.
 
+**Review inputs** means the result path changed in a way worth checking, or the edited recording exceeded its limit. For example, a function with only `8 => 8` could return 8 for every input. Both interpreters would agree. If the input disappears from the result path, try a second example before applying the edit.
+
 ## Compare two calls
 
 Open `examples/why-xor/xor.qw` from the preview.8 kit. Click **Why?** above the first example in `predict`. Choose **Compare…**, then the last example of the same function. The inputs are still 1 and 1. The weights changed, and the answer went from 1 to 0.

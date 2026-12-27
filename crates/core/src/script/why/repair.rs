@@ -51,6 +51,28 @@ pub struct RepairSite {
     pub tried: usize,
     /// Present only after every example passed with its original requirements.
     pub replacement: Option<String>,
+    /// Advisory comparison for this example. An edited trace may exceed the recording limit.
+    pub trace: Option<RepairTrace>,
+}
+
+/// Compare dependencies of the same originally wrong result or fields.
+/// Event counts describe the selected paths, not total work or correctness.
+#[derive(Debug)]
+pub struct RepairTrace {
+    pub before_events: usize,
+    pub after_events: usize,
+    pub removed_inputs: Vec<String>,
+    pub added_inputs: Vec<String>,
+}
+
+fn inputs<'a>(slice: &[&'a WhyStep]) -> BTreeSet<&'a str> {
+    slice
+        .iter()
+        .filter_map(|s| match &s.action {
+            WhyAction::Input(name) if s.depth == 0 => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 impl Script {
@@ -77,11 +99,7 @@ enum Scope<'a> {
 
 type Suite = BTreeMap<(String, usize), ExampleResult>;
 
-fn contributing_steps<'a>(
-    failure: &ExampleResult,
-    steps: &'a [WhyStep],
-) -> Result<Vec<&'a WhyStep>> {
-    let slice = rank::evidence(failure, steps)?;
+fn contributing_steps<'a>(slice: Vec<&'a WhyStep>, steps: &'a [WhyStep]) -> Vec<&'a WhyStep> {
     // Selecting one field of a returned record deliberately skips the whole
     // record in Why. A computation that supplied that field can still identify
     // its enclosing expression. Keep sibling fields out of the slice.
@@ -96,12 +114,12 @@ fn contributing_steps<'a>(
             projected.remove(&key(step));
         }
     }
-    Ok(slice
+    slice
         .into_iter()
         .filter(|s| {
             s.statement_root() || (s.action == WhyAction::Compute && projected.contains(&key(s)))
         })
-        .collect())
+        .collect()
 }
 
 impl<'a> Scope<'a> {
@@ -181,7 +199,10 @@ impl<'a> Scope<'a> {
         let mut maps = BTreeMap::new();
         let mut seen = BTreeMap::new();
         let mut sites: Vec<RepairSite> = Vec::new();
-        for step in contributing_steps(&failure, &trace.steps)? {
+        let slice = rank::evidence(&failure, &trace.steps)?;
+        let before_events = slice.len();
+        let old_inputs = inputs(&slice);
+        for step in contributing_steps(slice, &trace.steps) {
             let Some(&(owner, script)) = files.iter().find(|(_, s)| s.module_name() == step.module)
             else {
                 continue;
@@ -219,10 +240,20 @@ impl<'a> Scope<'a> {
                     hits: 1,
                     tried: 0,
                     replacement: None,
+                    trace: None,
                 });
             }
         }
         let before = self.tests(None)?;
+        let original = before
+            .get(&(path.to_owned(), line))
+            .ok_or("example.unknown")?;
+        if !same_example(original, &failure)
+            || original.actual != failure.actual
+            || original.actual_receiver != failure.actual_receiver
+        {
+            return Err("repair.trace_mismatch".into());
+        }
         let mut report = Repair {
             failure,
             files: files.len(),
@@ -232,9 +263,9 @@ impl<'a> Scope<'a> {
             limited: false,
             sites,
         };
-        let check = |site: &RepairSite, replacement: &str| -> Result<()> {
+        let check = |site: &RepairSite, replacement: &str| -> Result<Option<RepairTrace>> {
             let map = &maps[site.path.as_str()];
-            let verify = |trial: Scope<'_>| -> Result<()> {
+            let verify = |trial: Scope<'_>| -> Result<Option<RepairTrace>> {
                 // Discard a failed guess before running the rest of a large project.
                 if matches!(mode, RepairMode::Probe)
                     && before.len() > 8
@@ -242,7 +273,28 @@ impl<'a> Scope<'a> {
                 {
                     return Err("repair.example_failed".into());
                 }
-                trial.tests(Some(&before)).map(|_| ())
+                trial.tests(Some(&before))?;
+                let (checked, recording) = match trial.file(path)?.trace_line(line) {
+                    Ok(result) => result,
+                    Err(e) if e == "why.incomplete_trace" => return Ok(None),
+                    Err(e) => return Err(located(path, &e)),
+                };
+                if !checked.passed() || !same_example(original, &checked) {
+                    return Err("repair.trace_mismatch".into());
+                }
+                // Use the original mismatch as the root selector on both sides.
+                // A passing replay would otherwise include unrelated state fields.
+                let after = rank::evidence(original, &recording.steps)?;
+                let new_inputs = inputs(&after);
+                let difference = |a: &BTreeSet<&str>, b: &BTreeSet<&str>| {
+                    a.difference(b).map(|name| (*name).to_owned()).collect()
+                };
+                Ok(Some(RepairTrace {
+                    before_events,
+                    after_events: after.len(),
+                    removed_inputs: difference(&old_inputs, &new_inputs),
+                    added_inputs: difference(&new_inputs, &old_inputs),
+                }))
             };
             match self {
                 Self::Single(_) => verify(Scope::Single(
@@ -268,7 +320,7 @@ impl<'a> Scope<'a> {
                     .iter_mut()
                     .find(|s| s.path == path && s.target == target)
                     .ok_or("repair.outside_slice")?;
-                check(site, replacement)?;
+                site.trace = check(site, replacement)?;
                 site.replacement = Some(replacement.into());
                 site.tried = 1;
                 report.probes = 1;
@@ -288,7 +340,7 @@ fn located(path: &str, error: &str) -> String {
 }
 
 impl Repair {
-    fn search(&mut self, check: impl Fn(&RepairSite, &str) -> Result<()>) {
+    fn search(&mut self, check: impl Fn(&RepairSite, &str) -> Result<Option<RepairTrace>>) {
         let probes = self
             .sites
             .iter()
@@ -300,8 +352,12 @@ impl Repair {
         (self.probes, self.limited) = rank::search(probes, |i, text| {
             let site = &mut self.sites[i];
             site.tried += 1;
-            site.replacement = check(site, text).is_ok().then(|| text.to_owned());
-            site.replacement.is_some()
+            let Ok(trace) = check(site, text) else {
+                return false;
+            };
+            site.trace = trace;
+            site.replacement = Some(text.to_owned());
+            true
         });
     }
 }
