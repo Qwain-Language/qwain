@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the CLI from this source build with the matching VS Code extension (0.8.5). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the CLI from this source build with the matching VS Code extension (0.8.6). The published preview.8 predates `repair`. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -32,7 +32,7 @@ In VS Code, open the original `boundary.qw`. Click **Why?** above `50 => 0`, the
 Open the folder `examples/packing` in a trusted VS Code window. Open `order.qw` and run the examples. The order on line 9 needs two boxes. Qwain traces the undercharge to `count // capacity` in `packing.qw`.
 
 1. Click **Ask models…** above the failing example. The [manifest](../examples/packing/qwain.toml) lists only `packing.qw` under `agent.read`. The message includes the full saved module, its comments, the target `packing.qw:e1` and instructions for returning one expression. Check that you can share all of it.
-2. Choose **Send to Models…**, pick the services and models, then confirm the recipients. Choose up to eight. Each gets one copy of the message. There are no tools attached and no follow-up requests with test results. A service can store the request, use a remote model or charge for it.
+2. Choose **Send to Models…**, pick up to eight models and confirm the recipients. Each gets the same message once, without tools. A service can store the request, use a remote model or charge for it.
 3. Review the replies. **Check Proposals…** runs only the expressions you select, on local copies. Qwain has no sandbox. This step can reject a plausible formula even when it passes every example the model saw.
 4. If several edits pass, [ask the caller](#ask-the-caller) to tell them apart. If one passes, review its diff. You can still compare it with another proposal. Only **Apply Fix** edits the buffers.
 
@@ -42,7 +42,15 @@ For example, one local model returned
 {"target":"packing.qw:e1","replace":"if count == 0: 0 else: (count + capacity - 1) // capacity"}
 ```
 
-All three examples in `packing.qw` pass. An order for `9223372036854775807` items overflows during the addition. The private example in `order.qw` catches it. The model never needed the price or the order history.
+All three examples in `packing.qw` pass. An order for `9223372036854775807` items overflows during the addition. The private example in `order.qw` catches it.
+
+### Can the model try again?
+
+Choose **Retry with feedback** for the rejected formula. This runs the shared file on its own. Qwain checks its examples and tries a fixed boundary input. Here the original division works, but the proposed addition overflows on `boxes(9223372036854775807, 5)`. The new message includes that generated call, the shared source and the model's own formula. The order, price and other models' replies stay local.
+
+Read the new tab before choosing **Send to Models…** again. The recipient stays the same. You can make two more requests after the first round, one model per retry. Each new reply needs your approval to run. Choose **Review Passing Proposals** to return to the fixes that already passed, even if you decide against sending the next request. Close the tab to stop.
+
+The boundary check covers eligible functions with one or two integer parameters. It tries the largest signed integer in each position and uses `5` for the other argument. The checker skips inputs that fail on the original. If the file needs private imports or Qwain cannot reproduce a problem, it prepares no feedback from the project report. An unchanged or malformed reply can get a reminder without running code.
 
 Qwain checks the export again before sending. Save the selected module first. If you changed the manifest, reopen the request. A manual project made from open buffers has no export list. Open the manifest folder to use this command. A standalone file outside a manifest project can be sent in full, including a new untitled buffer.
 

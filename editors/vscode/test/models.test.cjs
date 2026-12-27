@@ -188,7 +188,7 @@ function editor() {
     Uri: { parse(text) { return { scheme:text.split(':')[0], toString: () => text }; } },
     workspace: {
       registerTextDocumentContentProvider(scheme, provider) { views.set(scheme,provider); },
-      onDidCloseTextDocument() {},
+      onDidCloseTextDocument(close) { controls.close = close; },
       async openTextDocument(uri) {
         const content = views.get(uri.scheme).provideTextDocumentContent(uri);
         return { uri, getText: () => content };
@@ -198,23 +198,28 @@ function editor() {
       async showTextDocument(document) { this.activeTextEditor = { document }; controls.doc = document; },
       setStatusBarMessage() {},
       async showWarningMessage(_, options, action) {
+        if (options?.modal) (controls.confirmations ??= []).push(options.detail);
         if (options?.modal && controls.consent) return action;
       },
       async showQuickPick(choices) {
+        if (choices.some(c => c.retry)) {
+          controls.retries = choices;
+          return choices[controls.retry ?? 0];
+        }
         if (choices[0].choice) return choices[0];
         if (choices[0].model) return choices;
         if (choices[0].row) return controls.execute ? choices.slice(0,3) : [];
-        return choices.filter(c => !c.address);
+        return choices.filter(c => !!c.address === !!controls.local);
       }
     },
     LanguageModelChatMessage: { User: content => ({ role:'user', content }) },
     CancellationTokenSource: class { token = {}; cancel() { this.token.canceled = true; } dispose() {} },
     lm: { async selectChatModels() {
-      return [50,49,48,47].map(n => ({
+      return (controls.models || [50,49,48,47]).map(n => ({
         vendor:'test', id:'model-' + n,
         async sendRequest(messages, options, token) {
-          seen.push({ messages, options, token });
-          const value = statement('total >= ' + n);
+          seen.push({ messages, options, token, n });
+          const value = controls.reply?.(n) ?? statement('total >= ' + n);
           return { text: [value.slice(0,6), value.slice(6)] };
         }
       }));
@@ -267,4 +272,207 @@ test('a late change to agent.read cancels the send even after consent', setup, a
   fs.writeFileSync(path.join(dir, 'qwain.toml'), read('qwain.toml').split('[agent]')[0]);
   await assert.rejects(controls.commands.sendModels(), /agent.read/);
   assert.equal(controls.seen.length,0);
+});
+
+const badBoxes = 'if count == 0: 0 else: (count + capacity - 1) // capacity';
+const goodBoxes = 'if count == 0: 0 else: (count - 1) // capacity + 1';
+const boxes = expr => statement(expr, 'packing.qw:e1');
+
+test('only an independently reproduced failure may shape the retry message', setup, async t => {
+  const { state, task, run } = await packing(t);
+  const rows = await models.collect(state, task, [
+    stub('overflow', boxes(badBoxes)),
+    stub('private', boxes('if count == 8: 1 else: ' + goodBoxes))
+  ], signal);
+  const result = await models.check(state, 9, rows, run, signal);
+  assert.equal(result.failed.length, 2);
+  const again = await models.retryTask(cli, task, rows[0], signal);
+  assert.match(again.prompt, /Generated input boxes\(9223372036854775807, 5\).*overflow/);
+  assert.doesNotMatch(again.prompt, /order\.qw|PRIVATE-CALLER|quote|rate:|4611686018427387904|runtime\.overflow/);
+  const fake = { ...task, report: { failure: { actual: 'DO-NOT-SEND' } } };
+  assert.equal((await models.retryTask(cli, fake, rows[0], signal)).prompt, again.prompt);
+  assert.equal(await models.retryTask(cli, task, rows[1], signal), undefined);
+  await models.refresh(state, cli, again, signal);
+  await assert.rejects(models.refresh(state, cli, { ...again, prompt: again.prompt + '!' }, signal), /changed/);
+  await assert.rejects(models.retryTask(cli, task, rows[0], AbortSignal.abort()), { name: 'AbortError' });
+});
+
+test('retry stays with the original recipient, keeps passing fixes and requires both approvals again', setup, async t => {
+  const { state, run, read } = await packing(t);
+  const { start, controls: ui } = editor();
+  ui.models = [1, 2];
+  ui.reply = n => boxes(n === 1 ? 'if count in 0..capacity: count else: (count - 1) // capacity + 1' : badBoxes);
+  ui.execute = ui.consent = true;
+  ui.retry = 1;
+  await start(state, 9, run, signal);
+  await ui.commands.sendModels();
+  await ui.commands.checkModels();
+  assert.equal(ui.doc.uri.scheme, 'qwain-request');
+  assert.match(ui.doc.getText(), /Attempt 2 of 3/);
+  assert.ok(!ui.doc.getText().includes('count in 0..capacity'));
+  assert.equal(ui.tested.length, 0);
+  ui.consent = false;
+  await ui.commands.sendModels();
+  assert.equal(ui.seen.length, 2);
+  ui.consent = true;
+  ui.models = [999];
+  ui.reply = () => boxes(goodBoxes);
+  const preview = ui.doc.getText();
+  await ui.commands.sendModels();
+  assert.deepEqual(ui.seen.map(m => m.n), [1, 2, 2]);
+  assert.match(ui.confirmations.at(-1), /Attempt 2 of 3\n.*model-2/);
+  assert.deepEqual(ui.seen[2].messages, [{ role: 'user', content: preview }]);
+  assert.ok(ui.doc.getText().includes('Attempt 2/3'));
+  ui.execute = false;
+  await ui.commands.checkModels();
+  assert.equal(ui.tested.length, 0);
+  ui.execute = true;
+  await ui.commands.checkModels();
+  assert.deepEqual(ui.tested.map(c => c.origin.number), [1, 2]);
+  assert.equal(ui.tested[1].report.total, 13);
+  assert.equal(read('order.qw'), state.source);
+  assert.ok(read('packing.qw').includes('return count // capacity'));
+});
+
+test('a withdrawn permission invalidates a prepared retry before send', setup, async t => {
+  const { state, run, dir, read } = await packing(t);
+  const { start, controls: ui } = editor();
+  ui.models = [1];
+  ui.reply = () => boxes(badBoxes);
+  ui.execute = ui.consent = true;
+  ui.retry = 1;
+  await start(state, 9, run, signal);
+  await ui.commands.sendModels();
+  await ui.commands.checkModels();
+  assert.match(ui.doc.getText(), /Attempt 2/);
+  fs.writeFileSync(path.join(dir, 'qwain.toml'), read('qwain.toml').split('[agent]')[0]);
+  await assert.rejects(ui.commands.sendModels(), /agent.read/);
+  assert.equal(ui.seen.length, 1);
+});
+
+test('unchanged, malformed and failing answers share one three-attempt limit', setup, async () => {
+  const { state, run } = await shipping();
+  const { start, controls: ui } = editor();
+  ui.models = [1];
+  const answers = [statement('total > 50'), 'private-provider-error', statement('total > 60')];
+  ui.reply = () => answers.shift();
+  ui.consent = true;
+  ui.retry = 1;
+  await start(state, 4, run, signal);
+  await ui.commands.sendModels();
+  await ui.commands.checkModels();
+  assert.match(ui.doc.getText(), /original expression unchanged/);
+  await ui.commands.sendModels();
+  await ui.commands.checkModels();
+  assert.match(ui.doc.getText(), /Attempt 3 of 3.*\nInvalid response/);
+  assert.doesNotMatch(ui.doc.getText(), /private-provider-error/);
+  await ui.commands.sendModels();
+  ui.execute = true;
+  await ui.commands.checkModels();
+  await assert.rejects(ui.commands.sendModels(), /changed/);
+  assert.equal(ui.seen.length, 3);
+  assert.equal(ui.tested.length, 0);
+});
+
+test('public feedback uses short checked diagnostics, never the text of a compiler error', setup, async () => {
+  const { state, task } = await shipping();
+  for (const [expr, hint] of [['total > 60', /line 4 still fails\. Expected 0, got 5/],
+    ['total === 1', /did not parse/], ['missing > 3', /types and names/],
+    ['total + (total > 0) > 50', /numeric types/], ['missing(total) > 0', /Unknown function/]]) {
+    const [row] = await models.collect(state, task, [stub('source', statement(expr))], signal);
+    const next = await models.retryTask(cli, task, row, signal);
+    assert.match(next.retry.hint, hint);
+    assert.doesNotMatch(next.retry.hint, /missing|name\.unknown/);
+  }
+});
+
+test('revoking the export while Ollama confirms the installed model prevents the chat POST', setup, async t => {
+  const { state, run, dir, read } = await packing(t);
+  const { start, controls: ui } = editor();
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    calls.push(req.url);
+    if (calls.length === 2) {
+      fs.writeFileSync(path.join(dir, 'qwain.toml'), read('qwain.toml').split('[agent]')[0]);
+    }
+    res.end(JSON.stringify({ models: [{ name: 'local:1', digest: 'c'.repeat(64) }] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const previous = process.env.OLLAMA_HOST;
+  t.after(() => {
+    server.close();
+    if (previous === undefined) delete process.env.OLLAMA_HOST;
+    else process.env.OLLAMA_HOST = previous;
+  });
+  process.env.OLLAMA_HOST = '127.0.0.1:' + server.address().port;
+  ui.local = ui.consent = true;
+  await start(state, 9, run, signal);
+  await assert.rejects(ui.commands.sendModels(), /agent.read/);
+  assert.deepEqual(calls, ['/api/tags', '/api/tags']);
+  assert.equal(ui.seen.length, 0);
+});
+
+test('return to passing fixes without sending another message or rerunning a declined reply', setup, async () => {
+  for (const stage of ['request', 'reply', 'third']) {
+    const { state, run } = await shipping();
+    const { start, controls: ui } = editor();
+    ui.models = [50, 60];
+    ui.execute = ui.consent = true;
+    ui.retry = 1;
+    await start(state, 4, run, signal);
+    await assert.rejects(ui.commands.reviewPassing(), /changed/);
+    await ui.commands.sendModels();
+    await ui.commands.checkModels();
+    assert.match(ui.doc.getText(), /Attempt 2/);
+    if (stage === 'request') {
+      ui.consent = false;
+      await ui.commands.sendModels();
+    } else {
+      await ui.commands.sendModels();
+      assert.match(ui.doc.getText(), /Passed earlier/);
+      if (stage === 'third') {
+        await ui.commands.checkModels();
+        assert.match(ui.doc.getText(), /Attempt 3/);
+      }
+    }
+    await ui.commands.reviewPassing();
+    assert.deepEqual(ui.tested.map(c => c.fix.replacement), ['total >= 50']);
+    assert.equal(ui.seen.length, stage === 'request' ? 2 : 3);
+    await assert.rejects(ui.commands.reviewPassing(), /changed/);
+  }
+});
+
+test('editing the source or closing a retry cancels the follow-up before the provider runs', setup, async () => {
+  for (const change of ['source', 'close']) {
+    const { state, run } = await shipping();
+    const { start, controls: ui } = editor();
+    ui.models = [60];
+    ui.execute = ui.consent = true;
+    ui.retry = 1;
+    await start(state, 4, run, signal);
+    await ui.commands.sendModels();
+    await ui.commands.checkModels();
+    if (change === 'source') state.controller.abort();
+    else ui.close(ui.doc);
+    await assert.rejects(ui.commands.sendModels(), /changed/);
+    assert.equal(ui.seen.length, 1);
+    assert.equal(ui.tested.length, 0);
+  }
+});
+
+test('reopening a dismissed retry picker preserves the passed result without another execution', setup, async () => {
+  const { state, run } = await shipping();
+  const { start, controls: ui } = editor();
+  ui.models = [50, 60];
+  ui.execute = ui.consent = true;
+  ui.retry = -1;
+  await start(state, 4, run, signal);
+  await ui.commands.sendModels();
+  await ui.commands.checkModels();
+  assert.equal(ui.tested.length, 0);
+  ui.execute = false;
+  ui.retry = 0;
+  await ui.commands.checkModels();
+  assert.deepEqual(ui.tested.map(c => c.fix.replacement), ['total >= 50']);
+  assert.equal(ui.seen.length, 2);
 });

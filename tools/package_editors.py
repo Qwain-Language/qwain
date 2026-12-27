@@ -27,7 +27,7 @@ def check_vsix(package):
                     "extension/snippets/qwain.json", "extension/syntaxes/qwain.tmLanguage.json",
                     "extension/src/core.cjs", "extension/src/extension.cjs", "extension/src/why.cjs",
                     "extension/src/repair.cjs", "extension/src/ask.cjs", "extension/src/models.cjs",
-                    "extension/src/providers.cjs"}
+                    "extension/src/providers.cjs", "extension/src/feedback.cjs"}
         if sorted(members) != sorted(expected):
             raise ValueError(f"Unexpected VSIX contents: {members}")
         for path in members:

@@ -5,11 +5,13 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const core = require('./core.cjs');
 const repair = require('./repair.cjs');
+const feedback = require('./feedback.cjs');
 
 const noExport = 'No editable target in agent.read. Check the saved export with qwain project --agent.';
 const needManifest = 'Open the folder containing qwain.toml as a project to use its agent.read list.';
 const invalid = 'Invalid proposal';
 const maxReply = 32 * 1024;
+const maxAttempts = 3;
 const hidden = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]|\r(?!\n)/;
 
 async function standalone(state) {
@@ -93,10 +95,38 @@ function prompt({ target, source, site, exampleLine }) {
   ].join('\n');
 }
 
+function message(choice, retry) {
+  const base = prompt(choice);
+  if (!retry) return base;
+  return [base, '', 'Attempt ' + retry.attempt + ' of ' + maxAttempts + '.',
+    ...(retry.expression ? ['Your last expression: ' + JSON.stringify(retry.expression)] : []),
+    retry.hint, 'Return a different, corrected expression using the same JSON format.'].join('\n');
+}
+
+async function retryTask(binary, task, row, signal) {
+  signal.throwIfAborted();
+  const attempt = (task.retry?.attempt || 1) + 1;
+  if (attempt > maxAttempts) return;
+  let hint;
+  if (row.fix) {
+    const { site, source } = task;
+    if (['path', 'target', 'offset', 'line', 'original'].some(k => row.fix[k] !== site[k])) throw new Error(core.stale);
+    const { offset, original, line } = site;
+    hint = await feedback.explain(binary, source, { offset, original, line, replacement: row.fix.replacement }, signal);
+  } else if (row.status === invalid) {
+    hint = row.unchanged ? 'You returned the original expression unchanged. Fix the bug.' :
+      'Invalid response. Use exactly the requested target and one line of Qwain. No extra fields.';
+  }
+  signal.throwIfAborted();
+  if (!hint) return;
+  const retry = { attempt, hint, expression: row.fix?.replacement };
+  return { ...task, retry, prompt: message(task, retry) };
+}
+
 async function refresh(state, binary, task, signal) {
   const choices = await targets(state, binary, task.report, task.line, signal);
   const fresh = choices.find(c => c.target === task.target);
-  if (!fresh || prompt(fresh) !== task.prompt) throw new Error(core.stale);
+  if (!fresh || message(fresh, task.retry) !== task.prompt) throw new Error(core.stale);
 }
 
 function parse(state, site, text) {
@@ -107,13 +137,12 @@ function parse(state, site, text) {
     throw new Error(invalid);
   }
   const fix = repair.proposal(state, [site], text);
-  if (hidden.test(fix.replacement) || fix.replacement === site.original) throw new Error(invalid);
+  if (hidden.test(fix.replacement)) throw new Error(invalid);
   return fix;
 }
 
-// Each recipient receives just the reviewed string and an abort signal. A
-// provider can ignore cancellation, so stop waiting independently as well.
-async function receive(provider, message, signal, timeout) {
+// A provider can ignore cancellation, so stop waiting independently as well.
+async function receive(provider, message, signal, timeout, beforePost) {
   const child = new AbortController();
   const cancel = () => child.abort();
   signal.addEventListener('abort', cancel, { once: true });
@@ -122,7 +151,7 @@ async function receive(provider, message, signal, timeout) {
     signal.throwIfAborted();
     const stopped = new Promise(resolve => child.signal.addEventListener('abort',
       () => resolve('Timed out'), { once: true }));
-    return await Promise.race([stopped, provider.send(message, child.signal)]);
+    return await Promise.race([stopped, provider.send(message, child.signal, beforePost)]);
   } catch {
     return child.signal.aborted ? 'Timed out' : 'Request failed';
   } finally {
@@ -132,10 +161,10 @@ async function receive(provider, message, signal, timeout) {
   }
 }
 
-async function collect(state, task, providers, signal, timeout = 90000) {
+async function collect(state, task, providers, signal, timeout = 90000, beforePost) {
   if (!providers.length || providers.length > core.maxRepairs ||
       new Set(providers.map(p => p.id)).size !== providers.length) throw new Error('Choose one to eight distinct models.');
-  const replies = await Promise.all(providers.map(p => receive(p, task.prompt, signal, timeout)));
+  const replies = await Promise.all(providers.map(p => receive(p, task.prompt, signal, timeout, beforePost)));
   signal.throwIfAborted();
   const unique = new Map();
   return replies.map((text, i) => {
@@ -144,6 +173,7 @@ async function collect(state, task, providers, signal, timeout = 90000) {
     let fix;
     try { fix = parse(state, task.site, text); }
     catch { return { label, status: invalid }; }
+    if (fix.replacement === task.site.original) return { label, status: invalid, unchanged: true };
     if (unique.has(fix.replacement)) return { label, status: 'Same as #' + unique.get(fix.replacement) };
     unique.set(fix.replacement, i + 1);
     return { label, fix, number: i + 1 };
@@ -151,8 +181,9 @@ async function collect(state, task, providers, signal, timeout = 90000) {
 }
 
 async function check(state, line, selected, run, signal) {
-  const checked = [], rejected = [];
-  for (const { number, label, fix } of selected) {
+  const checked = [], rejected = [], failed = [];
+  for (const row of selected) {
+    const { number, label, fix } = row;
     signal.throwIfAborted();
     try {
       const result = await repair.replay(state, line, fix, run);
@@ -160,11 +191,12 @@ async function check(state, line, selected, run, signal) {
     } catch (e) {
       signal.throwIfAborted();
       if (!e.core) throw e;
+      failed.push(row);
       rejected.push('#' + number + ' · ' + core.commandError(e.message));
     }
   }
   signal.throwIfAborted();
-  return { checked, rejected };
+  return { checked, rejected, failed };
 }
 
-module.exports = { targets, prompt, refresh, collect, check, maxReply };
+module.exports = { targets, prompt, refresh, collect, check, maxReply, retryTask, maxAttempts, invalid };

@@ -2,7 +2,7 @@
   "name": "qwain",
   "displayName": "Qwain",
   "description": "Test inline examples, trace a result with Why and review edits checked by Qwain Core.",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "main": "./src/extension.cjs",
   "activationEvents": ["onLanguage:qwain", "workspaceContains:qwain.toml"],
   "capabilities": {
@@ -50,6 +50,7 @@
       { "command": "qwain.askModels", "category": "Qwain", "title": "Ask Models for Fixes…" },
       { "command": "qwain.sendModels", "category": "Qwain", "title": "Send to Models…", "icon": "$(send)" },
       { "command": "qwain.checkModels", "category": "Qwain", "title": "Check Proposals…", "icon": "$(beaker)" },
+      { "command": "qwain.reviewPassing", "category": "Qwain", "title": "Review Passing Proposals", "icon": "$(checklist)" },
       { "command": "qwain.reviewRepair", "category": "Qwain", "title": "Review Saved Repair…" },
       { "command": "qwain.checkProposal", "category": "Qwain", "title": "Check Proposal", "icon": "$(beaker)" },
       { "command": "qwain.compareFixes", "category": "Qwain", "title": "Compare Fixes…", "icon": "$(diff-multiple)" },
@@ -62,6 +63,7 @@
     "menus": {
       "editor/title": [
         { "command": "qwain.sendModels", "when": "resourceScheme == qwain-request", "group": "navigation@1" },
+        { "command": "qwain.reviewPassing", "when": "(resourceScheme == qwain-request || resourceScheme == qwain-replies) && resourceFilename =~ /^retained-/", "group": "navigation@2" },
         { "command": "qwain.checkModels", "when": "resourceScheme == qwain-replies", "group": "navigation@1" },
         { "command": "qwain.checkProposal", "when": "resourceScheme == qwain-proposal", "group": "navigation@1" },
         { "command": "qwain.compareFixes", "when": "resourceScheme == qwain-preview && resourceFilename =~ /^repair-/", "group": "navigation@0" },
@@ -73,6 +75,7 @@
       ],
       "commandPalette": [
         { "command": "qwain.sendModels", "when": "resourceScheme == qwain-request" },
+        { "command": "qwain.reviewPassing", "when": "(resourceScheme == qwain-request || resourceScheme == qwain-replies) && resourceFilename =~ /^retained-/" },
         { "command": "qwain.checkModels", "when": "resourceScheme == qwain-replies" },
         { "command": "qwain.checkProposal", "when": "resourceScheme == qwain-proposal" },
         { "command": "qwain.compareFixes", "when": "resourceScheme == qwain-preview && resourceFilename =~ /^repair-/" },

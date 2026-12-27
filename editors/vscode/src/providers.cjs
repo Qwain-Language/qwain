@@ -93,11 +93,14 @@ async function ollamaModels(address, signal) {
     return tags.models.filter(installed).map(model => ({
       id: 'ollama/' + model.digest,
       label: model.name + ' @ ' + address,
-      async send(message, signal) {
+      async send(message, signal, beforePost) {
         const latest = await local(address, '/api/tags', null, signal);
         if (!latest.models.some(m => installed(m) && m.name === model.name && m.digest === model.digest)) {
           throw new Error('Model changed');
         }
+        // The export can be withdrawn while the service lists its models.
+        if (beforePost) await beforePost(signal);
+        signal.throwIfAborted();
         const reply = await local(address, '/api/chat', {
           model: model.name, messages: [{ role: 'user', content: message }],
           stream: false, think: false, keep_alive: '30s', options: { num_predict: 512 },
