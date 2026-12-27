@@ -71,7 +71,11 @@ fn copy_cli(source: &Path, target: &Path) -> Result<()> {
                 )
                 .into())
             }
-            Err(e) => Err(e.into()),
+            Err(e) => Err(format!(
+                "Could not install {} ({e}). The destination must support hard links. You can also run the unpacked CLI directly.",
+                target.display()
+            )
+            .into()),
         }
     };
     let result = publish();
@@ -133,7 +137,7 @@ fn enable_path(bin: &Path) -> Result<()> {
 
 fn editor(source: &Path) -> Result<Command> {
     // Look only beside the running CLI. Never install an arbitrary VSIX from cwd.
-    let vsix = source.with_file_name("qwain-vscode-0.6.0.vsix");
+    let vsix = source.with_file_name("qwain-vscode-0.7.0.vsix");
     if !fs::symlink_metadata(&vsix).is_ok_and(|m| m.is_file()) {
         return Err("Run install --vscode from the extracted Qwain editor kit.".into());
     }

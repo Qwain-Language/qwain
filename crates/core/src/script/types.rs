@@ -269,18 +269,32 @@ impl Script {
         }
     }
 
-    pub(super) fn ensure_list_item(&self, declared: &str, item: &Value) -> Result<()> {
+    // The existing prefix was checked on store. Preserve the alias and depth
+    // checks of accepts when validating a single changed item or matrix cell.
+    pub(super) fn ensure_list_element(
+        &self,
+        declared: &str,
+        item: &Value,
+        levels: usize,
+    ) -> Result<()> {
         let mut ty = declared;
         let mut depth = 0;
-        while let Some(alias) = self.aliases.get(ty) {
-            ty = alias;
+        for _ in 0..levels {
+            while let Some(alias) = self.aliases.get(ty) {
+                ty = alias;
+                depth += 1;
+            }
+            if ty == "T" {
+                return Ok(());
+            }
+            let Some(inner) = ty.strip_prefix("List[").and_then(|t| t.strip_suffix(']')) else {
+                return Err(format!("type.expected {declared}"));
+            };
+            // Declarations have already passed validate_type, including arity.
+            ty = inner.trim();
             depth += 1;
         }
-        if ty == "T"
-            || components(ty).is_some_and(|(kind, parts)| {
-                kind == "List" && parts.len() == 1 && self.accepts(parts[0], item, depth + 1)
-            })
-        {
+        if self.accepts(ty, item, depth) {
             return Ok(());
         }
         Err(format!("type.expected {declared}"))

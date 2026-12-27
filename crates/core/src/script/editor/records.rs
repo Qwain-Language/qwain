@@ -42,7 +42,7 @@ struct Site<'a> {
     fields: Vec<&'a [Token<'a>]>,
 }
 
-fn arguments<'a>(tokens: &'a [Token<'a>]) -> Option<Vec<&'a [Token<'a>]>> {
+pub(super) fn arguments<'a>(tokens: &'a [Token<'a>]) -> Option<Vec<&'a [Token<'a>]>> {
     let (mut depth, mut start) = (0, 0);
     let mut args = vec![];
     for (i, t) in tokens.iter().enumerate() {

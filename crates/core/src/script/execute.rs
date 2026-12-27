@@ -9,6 +9,36 @@ pub(super) enum Flow {
     Break(Option<Value>),
 }
 
+// Most loops bind one variable. Keep its value inline, with space for
+// additional columns only when zipping sources or visiting a dictionary.
+pub(super) struct Row {
+    first: Option<Value>,
+    rest: Vec<Value>,
+}
+
+impl Row {
+    fn push(&mut self, value: Value) {
+        if self.first.is_none() {
+            self.first = Some(value);
+        } else {
+            self.rest.push(value);
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+}
+
+impl IntoIterator for Row {
+    type Item = Value;
+    type IntoIter = std::iter::Chain<std::option::IntoIter<Value>, std::vec::IntoIter<Value>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.first.into_iter().chain(self.rest)
+    }
+}
+
 pub(super) fn loop_limit(value: Option<Value>) -> Result<usize> {
     match value {
         None => Ok(usize::MAX),
@@ -79,32 +109,48 @@ impl Env {
     }
 }
 
-fn unpack(patterns: &[Pattern], v: Value) -> Option<Vec<Value>> {
-    separate(
-        patterns.len(),
-        patterns.iter().position(|p| matches!(p, Pattern::Rest(_))),
-        v,
-    )
-}
-
-pub(super) fn separate(size: usize, rest: Option<usize>, v: Value) -> Option<Vec<Value>> {
-    if size == 1 && rest.is_none() {
-        return Some(vec![v]);
-    }
-    let mut parts = match v {
-        Value::Tuple(v) => v,
-        Value::List(v) => v.into_iter().collect(),
-        _ => return None,
-    };
-    if let Some(i) = rest {
-        let n = parts.len().checked_sub(size - 1)?;
-        let rest = parts.drain(i..i + n).collect();
-        parts.insert(i, Value::List(rest));
-    }
-    (size == parts.len()).then_some(parts)
-}
-
 impl Vm<'_> {
+    fn unpack(&mut self, patterns: &[Pattern], value: Value) -> Result<Option<Vec<Value>>> {
+        self.separate(
+            patterns.len(),
+            patterns.iter().position(|p| matches!(p, Pattern::Rest(_))),
+            value,
+        )
+    }
+
+    pub(super) fn separate(
+        &mut self,
+        size: usize,
+        rest: Option<usize>,
+        value: Value,
+    ) -> Result<Option<Vec<Value>>> {
+        if size == 1 && rest.is_none() {
+            return Ok(Some(vec![value]));
+        }
+        if let Value::List(items) = &value {
+            let required = size - usize::from(rest.is_some());
+            if items.len() < required || (rest.is_none() && items.len() != required) {
+                return Ok(None);
+            }
+            // Unpacking flattens the pages. A rest pattern also builds a new
+            // list from the middle, even when the source was a cheap snapshot.
+            self.charge_materialized(&value)?;
+        }
+        let mut parts = match value {
+            Value::Tuple(v) => v,
+            Value::List(v) => v.into(),
+            _ => return Ok(None),
+        };
+        if let Some(i) = rest {
+            let Some(n) = parts.len().checked_sub(size - 1) else {
+                return Ok(None);
+            };
+            let rest = parts.drain(i..i + n).collect();
+            parts.insert(i, Value::List(rest));
+        }
+        Ok((size == parts.len()).then_some(parts))
+    }
+
     pub(super) fn set(&self, name: &str, value: Value, env: &mut Env) -> Result<()> {
         if !env.mutable.contains(name) {
             return Err(format!("edit.immutable {name}"));
@@ -120,7 +166,11 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn rows(&mut self, sources: &[Expr], env: &mut Env) -> Result<Vec<Vec<Value>>> {
+    pub(super) fn rows(
+        &mut self,
+        sources: &[Expr],
+        env: &mut Env,
+    ) -> Result<impl ExactSizeIterator<Item = Row>> {
         let mut items = Vec::with_capacity(sources.len());
         for e in sources {
             let item = self.eval(e, env)?;
@@ -135,8 +185,12 @@ impl Vm<'_> {
 
     /// The script VM and the typed runner evaluate their own loop sources.
     /// This primitive only sees values, and shares range, zip and budget rules.
-    pub(super) fn zip_rows(&mut self, items: Vec<Value>) -> Result<Vec<Vec<Value>>> {
+    pub(super) fn zip_rows(
+        &mut self,
+        items: Vec<Value>,
+    ) -> Result<impl ExactSizeIterator<Item = Row>> {
         let mut count = i128::MAX;
+        let mut largest_start = 0;
         for item in &items {
             let n = match item {
                 Value::List(xs) => xs.len() as i128,
@@ -144,7 +198,10 @@ impl Vm<'_> {
                 Value::Range(start, Some(end), incl) => {
                     (i128::from(*end) - i128::from(*start) + i128::from(*incl)).max(0)
                 }
-                Value::Range(_, None, _) => i128::MAX,
+                Value::Range(start, None, _) => {
+                    largest_start = largest_start.max(*start);
+                    i128::MAX
+                }
                 _ => return Err("type.iterable".into()),
             };
             count = count.min(n);
@@ -162,10 +219,24 @@ impl Vm<'_> {
             .and_then(|n| n.checked_mul(std::mem::size_of::<Value>()))
             .ok_or("limit.memory")?;
         self.bytes_left = self.bytes_left.checked_sub(storage).ok_or("limit.memory")?;
-        let mut out = Vec::with_capacity(count);
-        for i in 0..count {
+        // Charge the same complete zip before running any user code. An
+        // unbounded range may overflow before the shortest source ends.
+        // Its first bad row still consumes a step, even with an early break.
+        let safe = i128::from(i64::MAX) - i128::from(largest_start) + 1;
+        let valid = safe.min(count as i128) as usize;
+        for _ in 0..valid {
             self.tick()?;
-            let mut row = Vec::with_capacity(width);
+        }
+        if valid < count {
+            self.tick()?;
+            return Err("range.integer".into());
+        }
+        // Own the original snapshots, but construct just the current row.
+        Ok((0..count).map(move |i| {
+            let mut row = Row {
+                first: None,
+                rest: Vec::with_capacity(width - 1),
+            };
             for source in &items {
                 match source {
                     Value::List(xs) => row.push(xs[i].clone()),
@@ -173,15 +244,12 @@ impl Vm<'_> {
                         row.push(Value::Str(fields[i].0.clone()));
                         row.push(fields[i].1.clone());
                     }
-                    Value::Range(start, _, _) => row.push(Value::Int(
-                        start.checked_add(i as i64).ok_or("range.integer")?,
-                    )),
+                    Value::Range(start, _, _) => row.push(Value::Int(start + i as i64)),
                     _ => unreachable!(),
                 }
             }
-            out.push(row);
-        }
-        Ok(out)
+            row
+        }))
     }
 
     pub(super) fn eval_fields(
@@ -237,10 +305,20 @@ impl Vm<'_> {
                 };
                 let y = self.eval(y, env)?;
                 let x = self.eval(column, env)?;
-                let mut target = self.eval(matrix, env)?;
-                self.write_cell(&mut target, y, x, value)?;
-                self.remember(env, name);
-                return self.set(name, target, env);
+                if !env.mutable.contains(name) {
+                    return Err(format!("edit.immutable {name}"));
+                }
+                self.expression_step()?;
+                self.trace_local(env, name);
+                self.write_cell(
+                    env.vars.get_mut(name).ok_or("name.unknown_variable")?,
+                    y,
+                    x,
+                    value,
+                    env.types.get(name).map(String::as_str),
+                )?;
+                self.trace_update(env, name);
+                return Ok(());
             }
             Expr::Index(base, key) => (base, self.eval(key, env)?),
             Expr::Field(base, key) => (base, Value::Str(key.clone())),
@@ -253,7 +331,7 @@ impl Vm<'_> {
         let Expr::Name(name) = base else {
             return Err("edit.target".into());
         };
-        if matches!(key, Value::Int(_)) && matches!(env.vars.get(name), Some(Value::List(_))) {
+        if matches!(env.vars.get(name), Some(Value::List(_))) {
             if !env.mutable.contains(name) {
                 return Err(format!("edit.immutable {name}"));
             }
@@ -265,22 +343,39 @@ impl Vm<'_> {
                 value,
                 env.types.get(name).map(String::as_str),
             )?;
-            self.remember(env, name);
+            self.trace_update(env, name);
             return Ok(());
         }
+        let field = match (env.vars.get(name), &key) {
+            (Some(Value::Record(..)), Value::Str(k)) => {
+                self.graph().map(|g| (k.clone(), g.current()))
+            }
+            _ => None,
+        };
         let mut target = self.eval(base, env)?;
-        self.charge_update(&target, &key, &value)?;
-        Self::update_item(&mut target, key, value)?;
-        self.remember(env, name);
-        self.set(name, target, env)
+        self.update_field(&mut target, key, value)?;
+        self.set(name, target, env)?;
+        if let Some((field, source)) = field {
+            self.trace_field(env, name, &field, source);
+        } else {
+            self.trace_update(env, name);
+        }
+        Ok(())
     }
 
-    pub(super) fn update_item(target: &mut Value, key: Value, value: Value) -> Result<()> {
+    pub(super) fn update_field(
+        &mut self,
+        target: &mut Value,
+        key: Value,
+        value: Value,
+    ) -> Result<()> {
         match (target, key) {
             (Value::Dict(xs), Value::Str(k)) => {
                 if let Some((_, v)) = xs.iter_mut().find(|(key, _)| *key == k) {
+                    self.charge_replacement(v, &value)?;
                     *v = value;
                 } else if xs.len() < 65_536 {
+                    self.charge_materialized(&value)?;
                     xs.push((k, value));
                 } else {
                     return Err("limit.collection".into());
@@ -291,34 +386,8 @@ impl Vm<'_> {
                     .iter_mut()
                     .find(|(key, _)| *key == k)
                     .ok_or("name.unknown_field")?;
+                self.charge_replacement(v, &value)?;
                 *v = value;
-            }
-            (Value::List(xs), Value::Int(i)) => {
-                let index = usize::try_from(i).map_err(|_| "bounds.index")?;
-                xs.replace(index, value)?;
-            }
-            (Value::List(xs), Value::Range(lo, hi, incl)) => {
-                let Value::List(replacement) = value else {
-                    return Err("type.expected_list".into());
-                };
-                let start = usize::try_from(lo).map_err(|_| "bounds.slice")?;
-                let end = match hi {
-                    Some(n) => usize::try_from(n)
-                        .ok()
-                        .and_then(|i| i.checked_add(usize::from(incl)))
-                        .ok_or("bounds.slice")?,
-                    None => xs.len(),
-                };
-                if start > xs.len() || end > xs.len() {
-                    return Err("bounds.slice".into());
-                }
-                let end = end.max(start);
-                if end - start != replacement.len() {
-                    return Err("slice.length".into());
-                }
-                for (i, v) in (start..end).zip(replacement) {
-                    xs.replace(i, v)?;
-                }
             }
             _ => return Err("type.assignment".into()),
         }
@@ -326,36 +395,58 @@ impl Vm<'_> {
     }
 
     pub(super) fn block(&mut self, block: &Block, env: &mut Env) -> Result<Flow> {
-        let mut last = Value::Unit;
+        self.run_block(block, env, false)
+    }
+
+    fn run_block(&mut self, block: &Block, env: &mut Env, needs_value: bool) -> Result<Flow> {
         for (index, statement) in block.iter().enumerate() {
             self.line = statement.line;
             self.tick()?;
             if let Some(g) = self.graph() {
                 g.begin(false);
             }
-            let flow = self.statement(&statement.kind, env)?;
+            let last = index + 1 == block.len();
+            let flow = self.statement(&statement.kind, env, needs_value && last)?;
             if let Some(g) = self.graph() {
-                let result =
-                    matches!(&flow,Flow::Next(v) if *v!=Value::Unit) && index + 1 == block.len();
+                let result = matches!(&flow,Flow::Next(v) if *v!=Value::Unit) && last;
                 // A break can cross several nested blocks before the loop binds its value.
                 g.end(result || matches!(flow, Flow::Break(Some(_))));
             }
-            match flow {
-                Flow::Next(v) => last = v,
-                flow => return Ok(flow),
+            // A discarded expression must not pin its list through the next
+            // statement, or through another iteration of the enclosing loop.
+            if !matches!(flow, Flow::Next(_)) || (last && needs_value) {
+                return Ok(flow);
             }
         }
-        Ok(Flow::Next(last))
+        Ok(Flow::Next(Value::Unit))
     }
 
-    fn nested(&mut self, block: &Block, env: &mut Env) -> Result<Flow> {
+    fn nested(&mut self, block: &Block, env: &mut Env, needs_value: bool) -> Result<Flow> {
         env.push();
-        let flow = self.block(block, env)?;
+        let flow = self.run_block(block, env, needs_value)?;
         env.pop();
         Ok(flow)
     }
 
-    fn statement(&mut self, stmt: &Stmt, env: &mut Env) -> Result<Flow> {
+    fn finish_branch(
+        &mut self,
+        prior: Option<std::collections::BTreeSet<usize>>,
+        flow: &Flow,
+        skipped: &Block,
+    ) {
+        if let (Some(g), Some(prior)) = (self.graph(), prior) {
+            // A conditional exit also guards the path that bypasses it.
+            if !matches!(flow, Flow::Continue)
+                && !skipped
+                    .iter()
+                    .any(|s| matches!(s.kind, Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue))
+            {
+                g.restore_control(prior);
+            }
+        }
+    }
+
+    fn statement(&mut self, stmt: &Stmt, env: &mut Env, needs_value: bool) -> Result<Flow> {
         match stmt {
             Stmt::Expr(e) => {
                 let value = self.eval(e, env)?;
@@ -407,7 +498,7 @@ impl Vm<'_> {
                 value,
                 fallback,
             } => {
-                let raw = match (value, fallback) {
+                let mut raw = match (value, fallback) {
                     (Expr::Each(name, source), Some(_)) => self.each(name, source, env, true)?,
                     _ => self.eval(value, env)?,
                 };
@@ -418,12 +509,13 @@ impl Vm<'_> {
                     (Value::Variant(tag, args), Some(_))
                         if matches!(tag.as_str(), "Ok" | "Some") && args.len() == 1 =>
                     {
-                        unpack(names, args[0].clone())
+                        self.unpack(names, args[0].clone())?
                     }
                     (Value::Variant(tag, _), Some(_)) if matches!(tag.as_str(), "Err" | "None") => {
                         None
                     }
-                    _ => unpack(names, raw.clone()),
+                    (_, Some(Fallback::Return(None))) => self.unpack(names, raw.clone())?,
+                    _ => self.unpack(names, std::mem::replace(&mut raw, Value::Unit))?,
                 };
                 let bindings = match separated {
                     Some(v) => v,
@@ -440,7 +532,8 @@ impl Vm<'_> {
                             return Ok(Flow::Return(returned, vec![]));
                         }
                         Some(Fallback::Value(e)) => {
-                            unpack(names, self.eval(e, env)?).ok_or("pattern.arity")?
+                            let alternative = self.eval(e, env)?;
+                            self.unpack(names, alternative)?.ok_or("pattern.arity")?
                         }
                         None => return Err("pattern.arity".into()),
                     },
@@ -473,11 +566,17 @@ impl Vm<'_> {
                     ..
                 }] = block.as_slice()
                 {
+                    // This form bypasses the usual expression evaluator.
+                    // Account for the field statement and the constructed record.
+                    self.tick()?;
+                    self.expression_step()?;
                     let target = self.program.resolve_alias(ty);
                     let args = self.arguments(fields, Some(target), env)?;
-                    self.call(target, args, None)?
+                    let record = self.call(target, args, None)?;
+                    self.charge(&record)?;
+                    record
                 } else {
-                    match self.nested(block, env)? {
+                    match self.nested(block, env, true)? {
                         Flow::Next(v) => v,
                         flow => return Ok(flow),
                     }
@@ -496,17 +595,8 @@ impl Vm<'_> {
                 self.observe_root(|| WhyAction::Branch, test, &Value::Bool(flag));
                 let control = self.graph().map(|g| g.push_control());
                 let (taken, skipped) = if flag { (yes, no) } else { (no, yes) };
-                let flow = self.nested(taken, env)?;
-                if let (Some(g), Some(control)) = (self.graph(), control) {
-                    // A conditional exit also guards the path that bypasses it.
-                    if !matches!(flow, Flow::Continue)
-                        && !skipped.iter().any(|s| {
-                            matches!(s.kind, Stmt::Return(..) | Stmt::Break(_) | Stmt::Continue)
-                        })
-                    {
-                        g.restore_control(control);
-                    }
-                }
+                let flow = self.nested(taken, env, needs_value)?;
+                self.finish_branch(control, &flow, skipped);
                 return Ok(flow);
             }
             Stmt::Break(value) => {
@@ -553,7 +643,7 @@ impl Vm<'_> {
                             Flow::Next(_) | Flow::Continue => (),
                         }
                     }
-                    self.nested(&spec.otherwise, env)?
+                    self.nested(&spec.otherwise, env, needs_value)?
                 };
                 if let (Some(g), Some(old)) = (self.graph(), outer) {
                     g.restore_control(old);
@@ -576,7 +666,7 @@ impl Vm<'_> {
                             env.origins.insert(key.clone(), source.clone());
                         }
                     }
-                    let flow = self.block(body, env)?;
+                    let flow = self.run_block(body, env, needs_value)?;
                     env.pop();
                     match flow {
                         Flow::Break(None) => break,
@@ -588,7 +678,11 @@ impl Vm<'_> {
                 if let (Some(g), Some(old)) = (self.graph(), control) {
                     g.restore_control(old);
                 }
-                return Ok(Flow::Next(Value::List(out.into())));
+                if needs_value {
+                    let list = Value::List(out.into());
+                    self.charge(&list)?;
+                    return Ok(Flow::Next(list));
+                }
             }
             Stmt::Each(body) => {
                 let (name, items) = env.aggregate.take().ok_or("agg.outside")?;
@@ -625,7 +719,7 @@ impl Vm<'_> {
                     {
                         self.observe(|| WhyAction::Match(index + 1), &v, None);
                         let control = self.graph().map(|g| g.push_control());
-                        let flow = self.block(body, env)?;
+                        let flow = self.run_block(body, env, needs_value)?;
                         if let (Some(g), Some(old)) = (self.graph(), control) {
                             if !matches!(flow, Flow::Continue) {
                                 g.restore_control(old);
@@ -639,6 +733,7 @@ impl Vm<'_> {
                 return Err("match.no_arm".into());
             }
             Stmt::Edit(target, local, body, otherwise) => {
+                let header = self.line;
                 let Expr::Index(base, key) = target else {
                     return Err("edit.target".into());
                 };
@@ -650,22 +745,50 @@ impl Vm<'_> {
                 ) {
                     return Err("type.index".into());
                 }
-                let Some(item) = eval::lookup(&collection, &key)? else {
-                    return self.nested(otherwise, env);
+                let item = eval::lookup(&collection, &key)?;
+                drop(collection);
+                let input = self.graph().map(|g| g.current());
+                if input.is_some() {
+                    self.observe(
+                        || WhyAction::Edit(local.clone()),
+                        &Value::Bool(item.is_some()),
+                        None,
+                    );
+                }
+                let control = self.graph().map(|g| g.push_control());
+                let Some(item) = item else {
+                    let flow = self.nested(otherwise, env, needs_value)?;
+                    self.finish_branch(control, &flow, body);
+                    return Ok(flow);
                 };
                 env.push();
+                if let (Some(g), Some(input)) = (self.graph(), input) {
+                    g.replace(input);
+                    self.observe(|| WhyAction::Bind(local.clone()), &item, None);
+                }
                 env.define(local, item, true, None)?;
                 self.remember(env, local);
-                let flow = self.block(body, env)?;
-                let updated = env.vars.get(local).ok_or("edit.missing")?.clone();
                 if let Some(g) = self.graph() {
+                    g.replace(Default::default());
+                }
+                let flow = self.run_block(body, env, needs_value)?;
+                let updated = env.vars.remove(local).ok_or("edit.missing")?;
+                if let Some(g) = self.graph() {
+                    // A writeback has its own origin. Keep a value yielded
+                    // by the body (including break) in the parent context.
+                    g.begin(false);
                     if let Some(source) = env.origins.get(local) {
                         g.merge(source.clone());
                     }
                 }
                 env.pop();
                 // The key may contain braces from external input. Never parse data as code.
+                self.line = header;
                 self.assign_at(base, key, updated, env)?;
+                if let Some(g) = self.graph() {
+                    g.end(false);
+                }
+                self.finish_branch(control, &flow, otherwise);
                 return Ok(flow);
             }
         }

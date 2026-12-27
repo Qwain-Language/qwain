@@ -16,7 +16,7 @@ test('one recording serves all Why views and keeps the selected path distinct', 
   assert.equal(report.decisions.length, 1);
   const dead = report.steps.find(s => s.name === 'unused');
   assert.ok(dead && !report.selected.includes(dead.id));
-  const html = why.render(report);
+  const { html } = why.render(report);
   for (const name of ['Summary', 'Layers', 'Trace']) assert.ok(html.includes('data-tab="' + name + '"'));
   assert.match(html, /outside result/);
   assert.ok(html.includes('data-jump="0-' + report.decisions[0] + '"'));
@@ -26,13 +26,72 @@ test('one recording serves all Why views and keeps the selected path distinct', 
 test('long traces link late decisions and reject incomplete recordings', { skip: !cli }, async () => {
   const source = 'fn last(n: int) -> int:\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\tif x >= 160:\n\t\treturn 1\n\treturn 0';
   const pair = await core.request(cli, source, 'compare', ['last(150)', 'last(180)']);
-  const html = why.render(pair);
+  const { html, page } = why.render(pair);
   for (const [side, event] of [pair.decision.left, pair.decision.right].entries()) {
     assert.ok(event.id > 128);
     assert.ok(html.includes('data-jump="' + side + '-' + event.id + '"'));
-    assert.ok(html.includes('id="s' + side + '-' + event.id + '"'));
+    assert.ok(!html.includes('id="s' + side + '-' + event.id + '"'));
+    const reply = page({ side, tab: 'Trace', focus: event.id });
+    assert.ok(reply.page.html.includes('id="s' + side + '-' + event.id + '"'));
   }
   await assert.rejects(core.request(cli, source, 'views', 'last(9000)'), /why\.incomplete_trace/);
+});
+
+test('a large comparison pages both recordings and retains source addresses', { skip: !cli }, async () => {
+  const source = 'fn long_test_case(n: int) -> int:\n\tvar long_total = 0\n\tfor i in 0..n:\n' +
+    '\t\tlong_total = long_total + 1\n\tif long_total >= 8000:\n\t\treturn 1\n\treturn 0';
+  const pair = await core.request(cli, source, 'compare', ['long_test_case(7999)', 'long_test_case(8000)']);
+  assert.ok(Buffer.byteLength(JSON.stringify(pair)) > 4 * 1024 * 1024);
+  const { html, page } = why.render(pair);
+  assert.ok(Buffer.byteLength(html) < 200 * 1024);
+  assert.equal(html.match(/<li /g).length, 200);
+  for (const [side, call] of [pair.left, pair.right].entries()) {
+    const focus = call.roots[0];
+    const last = page({ side, tab: 'Trace', focus }).page;
+    assert.ok(last.html.includes('id="s' + side + '-' + focus + '"'));
+    const index = (side ? pair.left.steps.length : 0) + call.steps.findIndex(s => s.id === focus);
+    assert.ok(last.html.includes('data-index="' + index + '"'));
+    assert.ok(last.html.includes('data-start="7900">Previous'));
+    const layer = page({ side, tab: 'Layers', start: 8000 }).page;
+    assert.ok(layer.html.includes('data-jump="' + side + '-' + focus + '"'));
+  }
+});
+
+test('the editor caps both single and paired replies independently of recording limits', { skip: !cli }, async () => {
+  const source = 'fn compare_labels(n: int, left: str, right: str) -> bool:\n\tvar same = false\n' +
+    '\tfor i in 0..8000:\n\t\tsame = left == right\n\treturn same';
+  const label = '\\n'.repeat(128);
+  const call = 'compare_labels(1,"' + label + '","' + label + '")';
+  await assert.rejects(core.request(cli, source, 'views', call), /4 MiB editor limit/);
+  await assert.rejects(core.request(cli, source, 'compare', [call, call]), /8 MiB editor limit/);
+});
+
+test('Why pages escape late events, preserve layers and filter before slicing', () => {
+  const steps = Array.from({ length: 305 }, (_, i) => ({
+    id: i + 1, line: 42, function: 'sum', action: 'assign', name: 'total', data: i ? [i] : [], control: [],
+    value: i === 201 ? '</b><img src=x>' : i
+  }));
+  const ids = steps.map(s => s.id);
+  const panel = why.render({ function: 'sum', status: 'observed', inputs: [], steps,
+    selected: ids.filter(n => n % 2 === 0), layers: [ids.slice(0, 150), ids.slice(150)], decisions: ids });
+  const query = { side: 0, tab: 'Trace', start: 100, filtered: true };
+  const next = panel.page(query);
+  assert.ok(panel.html.includes('nonce="' + next.channel + '"'));
+  assert.match(next.page.html, /Events 101–152 of 152/);
+  assert.match(next.page.html, /id="s0-202"[\s\S]+data-index="201"/);
+  assert.match(next.page.html, /data-jump="0-201"/);
+  assert.doesNotMatch(next.page.html, /<img|outside result/);
+  assert.match(next.page.html, /&lt;img/);
+  const outside = panel.page({ ...query, focus: 201 }).page;
+  assert.equal(outside.filtered, false);
+  assert.match(outside.html, /id="s0-201"/);
+  const layers = panel.page({ side: 0, tab: 'Layers', start: 100 }).page;
+  assert.match(layers.html, /<span>1<\/span>[\s\S]+data-jump="0-150"[\s\S]+<span>2<\/span>[\s\S]+data-jump="0-151"/);
+  assert.match(panel.page({ side: 0, tab: 'Summary', start: 300 }).page.html, /data-jump="0-305"/);
+  for (const change of [{ side: 1 }, { side: '0' }, { tab: 'Compare' }, { tab: 'constructor' },
+    { start: 99 }, { start: -100 }, { start: 200 }, { filtered: 'true' }, { focus: 999 }, { focus: '<img>' }]) {
+    assert.equal(panel.page({ ...query, ...change }), undefined);
+  }
 });
 
 test('comparison keeps separate event and source addresses and exact examples', { skip: !cli }, async () => {
@@ -43,7 +102,7 @@ test('comparison keeps separate event and source addresses and exact examples', 
   assert.equal(report.changed, true);
   assert.equal(report.decision.left.value, false);
   assert.equal(report.decision.right.value, true);
-  const html = why.render(report);
+  const { html } = why.render(report);
   assert.match(html, /First differing decision/);
   assert.match(html, /Changed input previews/);
   assert.doesNotMatch(html, /Preview fix/);
@@ -53,7 +112,7 @@ test('comparison keeps separate event and source addresses and exact examples', 
   assert.ok(html.includes('data-index="' + report.left.steps.length + '"'));
   const same = await core.request(cli, boundary, 'compare', ['@3', '@4']);
   assert.equal(same.changed, false);
-  assert.match(why.render(same), /Same outcome/);
+  assert.match(why.render(same).html, /Same outcome/);
   for (const arg of [['@3'], ['@3', ''], ['@4', 'x\nignored'], ['a\0', 'b'], ['x','я'.repeat(2049)]]) {
     await assert.rejects(core.request(cli, boundary, 'compare', arg), /why.query/);
   }
@@ -64,7 +123,7 @@ test('comparison escapes text in both calls and preserves large inputs', { skip:
   const source = 'fn f(x: int, text: str) -> str:\n\treturn text';
   const pair = await core.request(cli, source, 'compare',
     ['f(9223372036854775807,"</button><img src=x>")', 'f(1,"</script><script>alert(1)</script>")']);
-  const html = why.render(pair);
+  const { html } = why.render(pair);
   assert.match(html, /9223372036854775807/);
   assert.match(html, /&lt;img/);
   assert.doesNotMatch(html, /<img|<script>alert/);
@@ -80,7 +139,7 @@ test('one-at-a-time trials change only the requested argument in A', { skip: !cl
     { name: 'b', call: 'predict(1,1,0,-2,0)' }
   ]);
   assert.deepEqual(await Promise.all(probes.map(async p => (await core.request(cli, source, 'views', p.call)).actual)), [1, 0]);
-  assert.match(why.render(pair), /Try only b/);
+  assert.match(why.render(pair).html, /Try only b/);
   assert.deepEqual(why.trials({ ...pair, left: { ...pair.left, before: {} } }), []);
   assert.deepEqual(why.trials({ ...pair, left: { ...pair.left, inputs: pair.left.inputs.slice(0,4) } }), []);
   pair.left.inputs[0] = { $integer: '0)\nprobe()' };
@@ -107,6 +166,48 @@ test('only an absolute user setting can select the CLI', async () => {
   await assert.rejects(core.request(process.execPath, 'é'.repeat(32769), 'inspect'), /limit.source/);
 });
 
+test('Restricted Mode skips analysis and blocks every extension command before reading the CLI setting', async () => {
+  const manifest = require('../package.json');
+  const trust = manifest.capabilities.untrustedWorkspaces;
+  assert.equal(trust.supported, 'limited');
+  assert.deepEqual(trust.restrictedConfigurations, ['qwain.cliPath']);
+  const handlers = new Map(), messages = [];
+  const noop = () => {};
+  const doc = { uri: 'untitled:stream.qw', languageId: 'qwain', getText: assert.fail };
+  let lenses, changed;
+  const vscode = {
+    workspace: {
+      isTrusted: false, textDocuments: [doc], getConfiguration: assert.fail,
+      createFileSystemWatcher: () => ({ onDidCreate: noop, onDidChange: noop, onDidDelete: noop }),
+      onDidChangeWorkspaceFolders: noop, onDidOpenTextDocument: noop, onDidCloseTextDocument: noop,
+      onDidChangeTextDocument: callback => { changed = callback; },
+      onDidGrantWorkspaceTrust: noop, onDidChangeConfiguration: noop, registerTextDocumentContentProvider: noop
+    },
+    languages: {
+      match: () => 1, createDiagnosticCollection: () => ({ delete: noop }),
+      registerDefinitionProvider: noop, registerReferenceProvider: noop, registerDocumentSymbolProvider: noop,
+      registerRenameProvider: noop, registerHoverProvider: noop, registerCodeActionsProvider: noop,
+      registerCodeLensProvider: (_, provider) => { lenses = provider; }
+    },
+    commands: { registerCommand: (id, handler) => handlers.set(id, handler) },
+    window: { showErrorMessage: message => messages.push(message) },
+    EventEmitter: class { fire() {} }, CodeActionKind: { QuickFix: 'quickfix' }
+  };
+  const filename = require.resolve('../src/extension.cjs');
+  const localRequire = require('node:module').createRequire(filename);
+  const extension = {};
+  require('node:vm').runInNewContext(fs.readFileSync(filename, 'utf8'), {
+    module: extension, require: name => name === 'vscode' ? vscode : localRequire(name), clearTimeout
+  }, { filename });
+  extension.exports.activate({ subscriptions: [] });
+  changed({ document: doc, contentChanges: [{}] });
+  assert.equal(lenses.provideCodeLenses(doc).length, 0);
+  for (const { command } of manifest.contributes.commands) assert.ok(handlers.has(command));
+  for (const run of handlers.values()) await run();
+  assert.equal(messages.length, handlers.size);
+  for (const message of messages) assert.match(message, /require a trusted workspace/);
+});
+
 test('UTF-8 offsets round trip through UTF-16, tabs, emoji and CRLF', () => {
   const prefix = '# 🍒 Цена\r\n\tif ';
   const fix = { offset: Buffer.byteLength(prefix), original: 'price > 0', replacement: 'price >= 0' };
@@ -129,7 +230,7 @@ test('trace treats user data as text and preserves i64 and field-only failures',
   const data = core.parse('{"num":9223372036854775807,"text":"-9223372036854775808"}');
   assert.equal(why.value(data.num), '9223372036854775807');
   assert.equal(why.value(data.text), '"-9223372036854775808"');
-  const html = why.render({ function: 'f', status: 'failed', actual: 2, inputs: ['</h1><img src=x>'],
+  const { html } = why.render({ function: 'f', status: 'failed', actual: 2, inputs: ['</h1><img src=x>'],
     steps: [{ function: 'f', line: 2, action: 'return', expression: '</code><script>alert()</script>', id: 1, data: [], control: [] }] });
   assert.doesNotMatch(html, /<img|<script>alert/);
   assert.match(html, /default-src 'none'/);
@@ -146,6 +247,56 @@ test('type names retain the source vocabulary and skip ambiguous names', () => {
   assert.equal(core.typeAt(index, 2, '\titem.v', 6, 'v'), undefined);
   scope.slots.push(['v', 'str']);
   assert.equal(core.typeAt(index, 2, '\treturn v', 8, 'v'), undefined);
+});
+
+test('runtime hovers skip user methods, comments and strings', () => {
+  for (const prefix of ['# ', '"', 'store.', 'my_']) {
+    const text = prefix + 'runtime.files.create("sum.txt", "42")';
+    assert.equal(core.typeAt({ functions: [] }, 1, text, text.indexOf('create'), 'create'), undefined);
+  }
+});
+
+test('list edits keep earlier rows and expose the checked copy in Why', { skip: !cli }, async () => {
+  const source = fs.readFileSync(path.resolve(__dirname, '../../../examples/list-values.qw'), 'utf8');
+  const index = await core.request(cli, source, 'inspect');
+  assert.equal(index.fullyTyped, true);
+  const result = await core.request(cli, source, 'test');
+  assert.deepEqual(result.failures, []);
+  assert.equal(result.passed.length, 8);
+  const snapshot = await core.request(cli, source, 'views', 'repeated([1, 2])');
+  assert.deepEqual(snapshot.actual, [[1, 8], [1, 2], [1, 2]]);
+  const { html } = why.render(snapshot);
+  assert.match(html, /result = <b>\[\[1, 8\], \[1, 2\], \[1, 2\]\]/);
+  const edit = await core.request(cli, source, 'compare', ['update(1)', 'update(2)']);
+  assert.deepEqual(edit.left.actual, [[1, 2], [7, 4]]);
+  assert.deepEqual(edit.right.actual, [[1, 2], [3, 4]]);
+  assert.equal(edit.decision.left.action, 'edit');
+  assert.equal(edit.decision.left.name, 'row');
+  assert.equal(edit.decision.left.value, true);
+  assert.equal(edit.decision.right.value, false);
+  const updates = edit.left.steps.filter(step => step.action === 'update');
+  assert.deepEqual(updates.map(step => step.name), ['row', 'm']);
+  assert.ok(updates.every(step => step.control.includes(edit.decision.left.id)));
+  assert.match(why.render(edit).html, /edit found/);
+  await assert.rejects(core.request(cli, source.replace('var a = xs', 'let a = xs'), 'inspect'),
+    error => core.diagnostic(error.message).code === 'edit.immutable' && /Use var/.test(core.commandError(error.message)));
+});
+
+test('budget errors keep the source line, function and diagnostic code', { skip: !cli }, async () => {
+  const source = 'fn repeat(n: int) -> int:\n\texamples:\n\t\t160 => 1\n\tvar text = "x"\n' +
+    '\tfor k in 0..19:\n\t\ttext = text + text\n\tfor i in 0..n:\n\t\tlet copy = text\n\treturn 1';
+  await assert.rejects(core.request(cli, source, 'test'), error => {
+    const problem = core.diagnostic(error.message);
+    assert.equal(problem.line, 8);
+    assert.equal(problem.code, 'limit.memory');
+    assert.match(problem.message, /^repeat · .*cumulative value budget/);
+    return true;
+  });
+  await assert.rejects(core.request(cli, source, 'views', '@3'),
+    error => /^L3 · repeat · .*\(limit\.memory\)$/.test(core.commandError(error.message)));
+  assert.match(core.commandError('why.incomplete_trace'), /Run the example separately.*why\.incomplete_trace/);
+  assert.equal(core.commandError('10 syntax.unknown'), '10 syntax.unknown');
+  assert.equal(core.diagnostic('12: Store.update! limit.steps').code, 'limit.steps');
 });
 
 test('field diagnostics ignore quotes, comments, ambiguous names and arithmetic', () => {
@@ -222,7 +373,7 @@ test('the unsaved snapshot drives lenses, examples, Why and one checked edit', {
   assert.equal(why.failure(one.failures[0]), 'Expected 0, got 5');
   const graph = await run('why', 5);
   assert.deepEqual(graph, await run('call', 'shipping(50)'));
-  assert.match(why.render(graph), /50 &gt; 50/);
+  assert.match(why.render(graph).html, /50 &gt; 50/);
   const trial = await run('fixes');
   const candidate = core.change(src, trial.fixes[0]).text;
   assert.equal(candidate, src.replace('> 50', '>= 50'));
@@ -258,9 +409,9 @@ test('project navigation, examples and Why share the same unsaved input', { skip
   assert.equal(pair.changed, true);
   assert.equal(pair.left.status, 'failed');
   assert.deepEqual(pair.left, await core.projectRun(cli, app, 'views', '@7'));
-  assert.match(why.render(pair, app.project.modules), /Go to source">cup.rules L/);
+  assert.match(why.render(pair, app.project.modules).html, /Go to source">cup.rules L/);
   assert.ok(trace.steps.some(s => s.module === 'cup.rules'));
-  assert.match(why.render(trace, app.project.modules), /Go to source">cup.rules L/);
+  assert.match(why.render(trace, app.project.modules).html, /Go to source">cup.rules L/);
   const local = core.symbolAt(app, main.text, { line: 4, character: 15 });
   assert.equal(local.canRename, true);
   assert.deepEqual((await core.rename(cli, main.text, app, local, 'points')).map(e => e.newText), ['points', 'score: points']);

@@ -32,6 +32,81 @@ fn error(out: Output, fragment: &str) {
 }
 
 #[test]
+fn malformed_options_never_become_output_paths_or_program_arguments() {
+    let dir = std::env::temp_dir().join(format!("qwain-options-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("main.qw"),
+        r#"fn main() -> Result[Unit, IoError] uses [files.create]:
+    let name = runtime.args.get(0) else "sum.txt"
+    return runtime.files.create(name, "saved")
+"#,
+    )
+    .unwrap();
+    for typed in [false, true] {
+        for args in [
+            &["--out", "--budget"][..],
+            &["--out", "--"],
+            &["--out", ""],
+            &["--out", "new", "--allow-read", ""],
+            &["--out", "new", "--allow-read", "--budget"],
+            &["--out", "new", "--budget", "--budget"],
+            &["--allow-read", "in", "--out", "new", "--unknown"],
+            &["--out", "new", "--out", "other"],
+        ] {
+            let out = run(&dir, typed, args);
+            assert_eq!(out.status.code(), Some(2), "{args:?} {out:?}");
+            assert!(out.stdout.is_empty(), "{out:?}");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1, "{args:?}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn failed_folds_report_only_encountered_rows_and_do_not_publish() {
+    let dir = std::env::temp_dir().join(format!("qwain-early-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let src = COPY.replace(
+        "let a = runtime.files.fold_lines",
+        "let ready = runtime.out.write('buffered') else return\n\tlet a = runtime.files.fold_lines",
+    );
+    fs::write(dir.join("main.qw"), src).unwrap();
+    fs::write(dir.join("a"), b"1\n2\n").unwrap();
+    let args = [
+        "--budget",
+        "--allow-read",
+        "a",
+        "--allow-read",
+        "b",
+        "--out",
+        "new",
+    ];
+    for typed in [false, true] {
+        for (input, message) in [
+            (&b"3\r\nprivate-data\n\xff"[..], "line 2 invalid amount"),
+            (&b"3\r\n\xff\nprivate-data"[..], "line 2 io.invalid_utf8"),
+        ] {
+            fs::write(dir.join("b"), input).unwrap();
+            let out = run(&dir, typed, &args);
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(out.stdout.is_empty());
+            assert!(!dir.join("new").exists());
+            let err = String::from_utf8(out.stderr).unwrap();
+            let mut lines = err.lines();
+            let budget = lines.next().unwrap();
+            assert!(budget.starts_with(r#"{"schema":"qwain.budget.v1","#));
+            assert!(budget.contains(r#""rows":4,"#), "{budget}");
+            assert!(!budget.contains(r#""row_bytes":0,"#), "{budget}");
+            assert!(lines.next().unwrap().contains(message), "{err}");
+            assert!(lines.next().is_none());
+            assert!(!err.contains("private-data"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn files_need_explicit_grants_and_checkpoint_names_cannot_escape_or_overwrite() {
     let dir = std::env::temp_dir().join(format!("qwain-stream-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -104,12 +179,36 @@ fn files_need_explicit_grants_and_checkpoint_names_cannot_escape_or_overwrite() 
         fs::write(root.join("main.qw"), twice).unwrap();
         error(
             run(&root, typed, &[&grants[..], &["--out", "second"]].concat()),
-            "main.error",
+            "output.exists",
         );
         assert_eq!(fs::read(root.join("second/sum.txt")).unwrap(), b"15");
         assert_eq!(fs::read_dir(root.join("second")).unwrap().count(), 1);
         fs::write(root.join("main.qw"), COPY.replace("files.create, ", "")).unwrap();
         error(run(&root, typed, &args), "effect.denied files.create");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_later_read_error_preserves_the_completed_checkpoint() {
+    let dir = std::env::temp_dir().join(format!("qwain-checkpoint-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let source = COPY.replace(
+        "let b = runtime.files.fold_lines",
+        "let checkpoint = runtime.files.create('first.txt', 'π {a}\\n') else return\n\tlet b = runtime.files.fold_lines",
+    );
+    fs::write(dir.join("main.qw"), source).unwrap();
+    fs::write(dir.join("a"), b"12\n").unwrap();
+    fs::create_dir(dir.join("b")).unwrap();
+    for typed in [false, true] {
+        let out = format!("results {typed}");
+        let args = ["--allow-read", "a", "--allow-read", "b", "--out", &out];
+        error(run(&dir, typed, &args), "io.not_file");
+        let checkpoint = dir.join(&out).join("first.txt");
+        assert_eq!(fs::read(&checkpoint).unwrap(), "π 12\n".as_bytes());
+        assert_eq!(fs::read_dir(dir.join(&out)).unwrap().count(), 1);
+        error(run(&dir, typed, &args), "output.exists");
+        assert_eq!(fs::read(checkpoint).unwrap(), "π 12\n".as_bytes());
     }
     fs::remove_dir_all(dir).unwrap();
 }

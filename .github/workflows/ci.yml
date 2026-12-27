@@ -4,21 +4,33 @@ permissions:
   contents: read
 jobs:
   preview:
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm --prefix editors/vscode ci --ignore-scripts --no-audit --no-fund
       - run: rustc --version
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --frozen
       - run: cargo build --release --frozen --bin qwain
       - name: Check list isolation, memory budgets, checkpoints and Why
         run: python -B tools/check_workloads.py target/release/qwain
+      - name: Check benchmark answers without timing thresholds
+        run: python -B tools/benchmark.py target/release/qwain --rounds 1
+      - name: Test the editor and language server with the release CLI
+        env:
+          QWAIN_BIN: ${{ github.workspace }}/target/release/qwain${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: node --test editors/vscode/test/grammar.test.cjs editors/vscode/test/ide.test.cjs editors/lsp/server.test.cjs
       - run: cargo test --frozen -p qwain-core --example score_repairs
       - run: cargo test --frozen -p qwain-core --example export_calls
       - run: cargo run --quiet --frozen -- test examples/impact/main.qw --typed --module examples/impact/graph.qw

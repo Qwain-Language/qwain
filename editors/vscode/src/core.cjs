@@ -61,15 +61,20 @@ function request(file, source, mode, argument, signal, project) {
       if (!Number.isSafeInteger(argument) || argument < 1) throw new Error('example.unknown');
       args.push(String(argument));
     }
+    // A comparison contains two complete recordings. Keep single-file
+    // responses and persistent project sessions at their existing limits.
+    const replyMiB = disk ? 16 : mode === 'compare' ? 8 : 4;
+    const seconds = ['inspect', 'impact', 'workspace'].includes(mode) ? 6 : 30;
     const child = execFile(file, args, {
       cwd: __dirname, windowsHide: true, shell: false, signal, encoding: 'utf8',
-      timeout: ['inspect', 'impact', 'workspace'].includes(mode) ? 6000 : 30000,
-      maxBuffer: (disk ? 16 : 4) * 1024 * 1024
+      timeout: seconds * 1000, maxBuffer: replyMiB * 1024 * 1024
     }, (error, stdout) => {
       if (error?.name === 'AbortError') return reject(error);
-      if (error?.killed || error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
-        return reject(new Error('The Qwain request exceeded the time or output limit.'));
+      if (error?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+        const hint = ['views', 'compare'].includes(mode) ? ' Try a smaller input or inspect a helper function.' : '';
+        return reject(new Error('The Qwain reply exceeded the ' + replyMiB + ' MiB editor limit.' + hint));
       }
+      if (error?.killed) return reject(new Error('The Qwain request timed out after ' + seconds + ' seconds.'));
       let reply;
       try { reply = disk ? JSON.parse(stdout) : parse(stdout); } catch { /* Older builds may print usage. */ }
       const schema = disk ? (argument.list ? 'qwain.manifest.v1' : 'qwain.workspace.v1') :
@@ -313,10 +318,13 @@ function projectRun(file, index, mode, arg, signal) {
   return request(file, '', mode, arg, signal, index.project);
 }
 
-function projectHover(index, source, position) {
-  if (!index?.project) return;
-  const hit = symbolAt(index, source, position);
+function symbolHover(index, hit) {
   if (hit?.symbol.label) return { range: hit.range, label: hit.symbol.label };
+  // A line reducer is passed by name, without parentheses at the call site.
+  if (hit?.symbol.kind === 'function') {
+    const fn = index.functions.find(f => f.name === hit.symbol.name);
+    if (fn) return { range: hit.range, label: signatureOf(fn) };
+  }
 }
 
 async function recheck(file, index, text, signal) {
@@ -478,7 +486,14 @@ function originAt(index, source, offset) {
 function typeAt(index, line, text, start, word) {
   // Avoid guessing at fields, strings and comments, or resolving shadowed bindings by name.
   const before = text.slice(0, start).replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '');
-  if (/[#'"]/.test(before) || before.endsWith('.')) return;
+  if (/[#'"]/.test(before)) return;
+  if (/(?:^|[^\w.])runtime\.files\.$/.test(before) && /^\s*\(/.test(text.slice(start + word.length))) {
+    if (word === 'fold_lines') return 'runtime.files.fold_lines(path, initial, step)\n' +
+      'Calls step(state, line) for each UTF-8 line. Stops at the first Err. Requires files.read in main.';
+    if (word === 'create') return 'runtime.files.create(name: str, text: str) -> Result[Unit, IoError]\n' +
+      'Creates a new file under --out. Requires files.create in main.';
+  }
+  if (before.endsWith('.')) return;
   if (/(?:^|[(,])\s*\+\s*$/.test(before) && /^\s*:/.test(text.slice(start + word.length))) return;
   const fn = index.functions.find(f => f.line === line || f.name === word && /^\s*\(/.test(text.slice(start + word.length)));
   if (fn && (fn.name === word || fn.line === line && fn.name.split('.').pop().replace(/!$/, '') === word)) {
@@ -511,6 +526,13 @@ function explainError(message) {
   const field = details.join(' ');
   switch (key) {
     case 'type.expected': return 'Expected a value of type ' + field + '.';
+    case 'edit.immutable': return (field ? field + ' is read-only.' : 'This value is read-only.') +
+      ' Use var for a local copy you want to change.';
+    case 'stream.reducer': return 'Pass the function name as the third argument to fold_lines, for example add.';
+    case 'stream.signature': return 'Use a pure function such as ' + field +
+      '(state: int, line: str) -> Result[int, IoError]. The input and result state types must match.';
+    case 'effect.denied': return 'Declare ' + field + ' in the uses list of main.';
+    case 'effect.runtime_scope': return 'Only main can use runtime. Pass the data to other functions.';
     case 'typed.missing_field': return 'The record still needs a value for ' + field + '.';
     case 'typed.spread_field': return 'The type of ' + field + ' differs between the two records.';
     case 'name.unknown_field': return 'Unknown field ' + field + '.';
@@ -524,10 +546,33 @@ function explainError(message) {
     case 'syntax.bracket': return 'Check the opening and closing brackets.';
     case 'syntax.string': return 'Close the string on this line.';
     case 'limit.source': return 'This file exceeds the 64 KiB limit for Qwain analysis.';
+    case 'limit.memory': return 'Qwain exhausted its cumulative value budget. This counts work across the run. ' +
+      'Try a smaller input or reduce repeated copies.';
+    case 'limit.steps': return 'Qwain reached the execution step limit. Check loop bounds or try a smaller input.';
+    case 'limit.calls': return 'Qwain reached the call depth limit. Check the stopping condition for recursive calls.';
+    case 'limit.collection': return 'A collection exceeded the item limit. Try a smaller range or list.';
+    case 'limit.text': return 'A string exceeded the text limit. Check repeated concatenation.';
+    case 'why.incomplete_trace': return 'Why reached its recording limit. Try a smaller input or explain one helper function. ' +
+      'Run the example separately to check its result.';
     default: return message;
   }
 }
 
+// A runtime limit includes the function between the line and error code.
+// Keep it in the message while exposing the same code in both editors.
+function diagnostic(message) {
+  const [, line, fn, raw] = /^(?:(\d+):? )?(?:([\w.]+!?) (?=limit\.))?(.*)$/s.exec(message);
+  const code = raw.split(' ', 1)[0];
+  return { line: Number(line || 1), code, raw, message: (fn ? fn + ' · ' : '') + explainError(raw) };
+}
+
+function commandError(message) {
+  const d = diagnostic(message);
+  if (d.message === d.raw) return message;
+  const location = /^\d+:? /.test(message) ? 'L' + d.line + ' · ' : '';
+  return location + d.message + ' (' + d.code + ')';
+}
+
 module.exports = { installedPath, request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
-  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, projectHover,
+  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, commandError,
   fieldEdit, originAt, point, symbols, symbolAt, rename };

@@ -178,6 +178,42 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     print(f"Matrix checks passed for {len(shapes) * (len(reads) + len(updates))} cases in each interpreter.")
 
 
+def matrix_writes(binary, folder):
+    # All rows start by sharing the same list. Only the first write should
+    # detach a row. A copy at the end of one iteration dies before the next.
+    template = """fn main() -> Result[Unit, IoError] uses [console.write]:
+	var row: List[int] = []
+	for c in 0..128:
+		row.push!(c)
+	var grid: List[List[int]] = []
+	for r in 0..128:
+		grid.push!(row)
+	let before = grid
+	for i in 0..12000:
+		grid[64][63] = grid[64][63] + 1
+		COPY
+	let answer = grid[64][63]
+	let old = before[64][63]
+	let neighbor = grid[65][63]
+	return runtime.out.write("{answer} {old} {neighbor}")
+"""
+    for copy in ("", "let copy = grid"):
+        (folder / "writes.qw").write_bytes(template.replace("COPY", copy).encode())
+        for mode in ([], ["--typed"]):
+            result = subprocess.run(
+                [binary, "run", "writes.qw", *mode, "--budget"], cwd=folder, timeout=30,
+                env=dict(os.environ, PATH=""), capture_output=True, stdin=subprocess.DEVNULL,
+            )
+            if result.returncode or result.stdout != b"12063 63 63":
+                raise SystemExit(f"Wrong matrix update ({mode}, {copy!r}): {result!r}")
+            budget = json.loads(result.stderr)
+            # Leave room for page size changes without permitting a copy per write.
+            if (budget["schema"] != "qwain.budget.v1" or not 0 < budget["detach_bytes"] <= 65536
+                    or budget["detach_bytes"] > budget["main_bytes"] or budget["rows"] != 0):
+                raise SystemExit(f"Unexpected matrix copy charges ({mode}, {copy!r}): {budget}")
+    print("12,000 point updates preserved the snapshot and adjacent row with bounded copies.")
+
+
 def cumulative_budget(binary, folder):
     # Repeatedly reading one large string exhausts cumulative charges even
     # though only a handful of strings are live. Retaining 16 copies fits.
@@ -273,6 +309,7 @@ def verify_workloads(binary):
         cumulative_budget(binary, Path(tmp))
         snapshots(binary, Path(tmp))
         matrices(binary, Path(tmp))
+        matrix_writes(binary, Path(tmp))
         checkpoints(binary, Path(tmp))
         why(binary, Path(tmp))
 

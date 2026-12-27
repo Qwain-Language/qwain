@@ -1,0 +1,46 @@
+# What does it cost to read a list?
+
+Start with the integers from 0 to 999. Read items 1 through 999 ten times. These two lines should both give a total of **4,995,000**.
+
+```qwain
+total = total + xs[j]
+total = total + xs[i + 1]
+```
+
+Try one line at a time, with `j = i + 1`. The preview.6 CLI exhausted its cumulative memory budget on both versions. Preview.7 shares the list storage on reads. Saving a copy still gives you a value you can rely on, even if the original changes later.
+
+## Compare two releases
+
+Download the [preview.6](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6) and [preview.7](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) archives for your system. Extract them into separate directories called `v6` and `v7` in the source checkout. The [benchmark script](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.7/tools/benchmark.py) uses Python 3.11 or later and its standard library. Run it from the checkout root.
+
+```sh
+python -B tools/benchmark.py v7/qwain --baseline v6/qwain --rounds 21 --out timings.json
+```
+
+Use `python3` if needed. On Windows the script adds `.exe`. Use a new filename for each report. To check a single build, omit `--baseline v6/qwain`.
+
+Each case runs once to warm up each binary, then once per round in a fresh process. The script shuffles which binary runs first in each pair and verifies every answer against a separately computed result. It reports the median time from process launch through exit, including parsing, type checking where applicable and writing the result. The JSON file retains every timed sample in nanoseconds, plus the CLI versions and SHA-256 hashes.
+
+| Case | Work per process |
+| --- | --- |
+| `scalar` | Sum 25,000 integers without a list. This gives a comparison point for ordinary loop overhead. |
+| `named`, `computed` | Build a list of 512 integers and read it 1,200 times using `xs[j]` or `xs[i + 1]`. Both loops calculate `j`. |
+| `copy`, `lookup` | Build the same list. Read 500 elements through a fresh local binding or a function parameter. |
+| `matrix` | Build a 32 × 32 matrix and pass it to a function 256 times to read a cell. |
+| `named-9990`, `computed-9990` | Read the 1,000-item list from the opening example. A baseline that hits `limit.memory` gets a status and no time. |
+
+Use the same machine and power settings for both programs. A run that stops before producing the answer cannot establish a speedup. Short runs include a substantial share of startup time. The [release notes](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) describe the machine and results for this preview.
+
+## Check what gets copied
+
+Run `qwain test examples/list-values.qw --typed`. The [eight examples](../examples/list-values.qw) check what happens to a saved list, a slice, a dictionary entry and a record field after a write. In `repeated`, both rows start out equal. Updating one cell leaves the other row and the saved matrix alone.
+
+For a reproducible check of larger inputs, run the [workload suite](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.7/tools/check_workloads.py) from the source checkout.
+
+```sh
+python -B tools/check_workloads.py v7/qwain
+```
+
+The suite makes 12,000 writes to one cell in a 128 × 128 matrix. It checks the new value, the original and a neighbour, then verifies that copying stays bounded even when each iteration saves a local snapshot. It also checks checkpoint recovery and long Why recordings. CI checks results and resource limits on both platforms. Timing varies by machine, so it has no pass mark.
+
+To inspect your own program, use [`qwain run FILE --budget`](quickstart.md#inspect-a-list-update). `detach_bytes` counts the charge for copying shared numeric storage. The counters accumulate across the run. Use the operating system's peak working set or resident set size to measure physical memory.

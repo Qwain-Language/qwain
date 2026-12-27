@@ -77,6 +77,73 @@ test('stdio lifecycle, fragmented Cyrillic, hover, local definition and close', 
   await stop();
 });
 
+test('line reducers have definitions, checked renames and precise effect diagnostics', { timeout: 10000 }, async t => {
+  const { write, next, start, stop } = host(t);
+  const source = '# 🚀\r\nfn add(total: int, line: str) -> Result[int, IoError]:\r\n\treturn Ok(total + 1)\r\n' +
+    'fn main() -> Result[Unit, IoError] uses [files.read, files.create]:\r\n' +
+    '\tlet total = runtime.files.fold_lines("missing.txt", 0, add) else return\r\n' +
+    '\treturn runtime.files.create("sum.txt", "{total}")\r\n';
+  const pos = at(4, source.split('\r\n')[4].indexOf('add)'));
+  await start();
+  write(open(source));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  write(rpc('textDocument/definition', pos, 2));
+  assert.deepEqual((await next()).result.range.start, { line: 1, character: 3 });
+  write(rpc('textDocument/hover', pos, 3));
+  assert.match((await next()).result.contents.value, /^add\(total: int, line: str\)/);
+  for (const [line, method, effect] of [[4, 'fold_lines', 'files.read'], [5, 'create', 'files.create']]) {
+    write(rpc('textDocument/hover', at(line, source.split('\r\n')[line].indexOf(method)), line));
+    assert.ok((await next()).result.contents.value.includes(effect));
+  }
+  write(rpc('textDocument/rename', { ...pos, newName: 'count' }, 6));
+  const [changeSet] = (await next()).result.documentChanges;
+  assert.deepEqual(changeSet.edits.map(edit => [edit.range.start.line, edit.newText]), [[1, 'count'], [4, 'count']]);
+  write(change(2, source.replace(', files.create', '')));
+  const [denied] = (await next()).params.diagnostics;
+  assert.equal(denied.code, 'effect.denied');
+  assert.equal(denied.range.start.line, 5);
+  assert.match(denied.message, /files\.create.*uses/);
+  write(change(3, source.replace('line: str', 'line: int')));
+  const [signature] = (await next()).params.diagnostics;
+  assert.equal(signature.code, 'stream.signature');
+  assert.match(signature.message, /add\(state: int, line: str\)/);
+  write(change(4, source.replace('0, add)', '0, add(0, "x"))')));
+  const [reducer] = (await next()).params.diagnostics;
+  assert.equal(reducer.code, 'stream.reducer');
+  assert.match(reducer.message, /function name/);
+  await stop();
+});
+
+test('edit, loop and unpacked names point to the right declaration in a CRLF buffer', { timeout: 10000 }, async t => {
+  const { write, next, start, stop } = host(t);
+  const lines = [
+    '# 🚀', 'fn update(xs: List[int], index: int) -> List[int]:', '\tvar items = xs',
+    '\tedit items[index] as cell:', '\t\tcell = cell + 1', '\telse:', '\t\treturn xs', '\treturn items', '',
+    'fn weighted(marks: List[int]) -> int:', '\tvar total = 0', '\tfor position, mark in 1.., marks:',
+    '\t\ttotal = total + position * mark', '\treturn total', '',
+    'fn tail(xs: List[int]) -> List[int]:', '\tlet _, ..rest = xs else return []', '\treturn rest'
+  ];
+  await start();
+  write(open(lines.join('\r\n')));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  let id = 1;
+  for (const [name, definition, use, replacement, occurrences] of [
+    ['cell', 3, 4, 'item', 3], ['position', 11, 12, 'weight', 2],
+    ['mark', 11, 12, 'score', 2], ['marks', 9, 11, 'scores', 2], ['rest', 16, 17, 'remaining', 2]
+  ]) {
+    const pos = at(use, lines[use].lastIndexOf(name));
+    write(rpc('textDocument/definition', pos, ++id));
+    assert.deepEqual((await next()).result.range.start, { line: definition, character: lines[definition].indexOf(name) });
+    write(rpc('textDocument/references', { ...pos, context: { includeDeclaration: true } }, ++id));
+    const refs = (await next()).result;
+    assert.equal(refs.length, occurrences);
+    write(rpc('textDocument/rename', { ...pos, newName: replacement }, ++id));
+    const [set] = (await next()).result.documentChanges;
+    assert.deepEqual(set.edits, refs.map(r => ({ range: r.range, newText: replacement })));
+  }
+  await stop();
+});
+
 test('record origins and versioned quick fixes use physical UTF-16 ranges', { timeout: 10000 }, async t => {
   const { write, next, start, stop } = host(t);
   await start();

@@ -7,6 +7,123 @@ const HOLD: &str = "Stock(free: 10, held: 2).reserve!(3)";
 const REFUSED: &str = "Stock(free: 10, held: 2).reserve!(11)";
 
 #[test]
+fn list_and_matrix_writes_retain_the_decision_that_caused_them() {
+    for (initial, write, read) in [
+        ("[[0, 0]]", "m[0][i] = v", "m[0][i]"),
+        ("[0, 0]", "m[i] = v", "m[i]"),
+        ("[0]", "m.push!(v)", "m.get(i) else 0"),
+    ] {
+        let src = format!(
+            "fn choose(i: int, v: int, yes: bool) -> int:\n\tvar m = {initial}\n\tif yes:\n\t\t{write}\n\tlet answer = {read}\n\treturn answer\n"
+        );
+        let code = Script::parse(&src).unwrap();
+        let pair = code
+            .why_compare_views("choose(1,7,true)", "choose(1,7,false)", None)
+            .unwrap();
+        let (yes, no) = pair.decision.unwrap();
+        assert_eq!(pair.left.actual, Value::Int(7));
+        assert_eq!(pair.right.actual, Value::Int(0));
+        assert_eq!(pair.left.steps[yes - 1].value, Some(Value::Bool(true)));
+        assert_eq!(pair.right.steps[no - 1].value, Some(Value::Bool(false)));
+        let steps = pair.left.slice(Some("m")).unwrap();
+        let step = steps.last().unwrap();
+        assert_eq!(step.action, WhyAction::Update("m".into()));
+        assert!(step.node.as_ref().unwrap().control.contains(&yes));
+        assert!(steps
+            .iter()
+            .any(|s| s.action == WhyAction::Input("v".into())));
+        check_edges(&pair.left, None);
+    }
+}
+
+#[test]
+fn edit_traces_the_lookup_on_both_paths_and_preserves_a_shadowed_local() {
+    let code = Script::parse(concat!(
+        "fn change(i: int, value: int) -> int:\n",
+        "\tvar grid = [[0]]\n\tlet row = 99\n",
+        "\tedit grid[i] as row:\n\t\trow[0] = value\n",
+        "\telse:\n\t\treturn -1\n\treturn grid[0][0]\n",
+        "fn early(i: int, x: int) -> int:\n",
+        "\tvar m = [42]\n\tlet a = x\n",
+        "\tedit m[i] as a:\n\t\treturn a\n\telse:\n\t\treturn -1\n",
+    ))
+    .unwrap();
+    let pair = code
+        .why_compare_views("change(0,7)", "change(1,7)", None)
+        .unwrap();
+    let (found, missed) = pair.decision.unwrap();
+    for (r, id, answer) in [(&pair.left, found, 7), (&pair.right, missed, -1)] {
+        assert_eq!(r.actual, Value::Int(answer));
+        assert_eq!(r.steps[id - 1].action, WhyAction::Edit("row".into()));
+        assert!(r
+            .slice(None)
+            .unwrap()
+            .iter()
+            .any(|s| s.action == WhyAction::Input("i".into())));
+        check_edges(r, None);
+    }
+    let update = pair.left.slice(Some("grid")).unwrap();
+    assert_eq!(update.last().unwrap().line, 4);
+    assert!(update.iter().all(|s| s.value != Some(Value::Int(99))));
+    let early = code.why_view("early(0,17)").unwrap();
+    let alias = early.slice(Some("a")).unwrap();
+    assert_eq!(alias.last().unwrap().value, Some(Value::Int(42)));
+    assert!(alias.iter().all(|s| s.value != Some(Value::Int(17))));
+}
+
+#[test]
+fn record_writes_replace_just_the_changed_field_producer() {
+    let code = Script::parse(concat!(
+        "type Pair:\n\tleft: int\n\tright: int\n",
+        "fn assign(x: int, y: int) -> int:\n\tvar p = Pair(x, y)\n",
+        "\tp.left = 7\n\tlet other = p.right\n\treturn p.left\n",
+    ))
+    .unwrap();
+    let r = code.why_view("assign(10,20)").unwrap();
+    let changed = r.slice(None).unwrap();
+    assert_eq!(r.actual, Value::Int(7));
+    assert!(changed
+        .iter()
+        .any(|s| s.action == WhyAction::Assign("p.left".into())));
+    assert!(!changed
+        .iter()
+        .any(|s| matches!(s.action, WhyAction::Input(_))));
+    let other = r.slice(Some("other")).unwrap();
+    assert!(other
+        .iter()
+        .any(|s| s.action == WhyAction::Input("y".into())));
+    assert!(!other
+        .iter()
+        .any(|s| s.action == WhyAction::Input("x".into())));
+    check_edges(&r, None);
+}
+
+#[test]
+fn folded_assignments_pay_the_same_name_budget_as_plain_ones() {
+    let f = "f".repeat(100);
+    let x = "x".repeat(100);
+    for expression in ["i", "i + 1"] {
+        // 5,240 iterations leave room for a 75-byte name at exactly 1 MiB.
+        for length in [75, 76] {
+            let z = "z".repeat(length);
+            let src = format!(
+                "fn {f}(n: int) -> int:\n\tvar {x} = 0\n\tlet {z} = 0\n\tfor i in 0..n:\n\t\t{x} = {expression}\n\treturn {x}\n"
+            );
+            let r = Script::parse(&src)
+                .unwrap()
+                .why_view(&format!("{f}(5240)"))
+                .unwrap();
+            assert_eq!(r.truncated, length > 75);
+            if r.truncated {
+                assert_eq!(r.views(None).unwrap_err(), "why.incomplete_trace");
+            } else {
+                check_edges(&r, None);
+            }
+        }
+    }
+}
+
+#[test]
 fn views_retain_long_loops_and_fail_closed_on_overflow() {
     let code = Script::parse(
         "fn total(n: int) -> int:\n\texamples:\n\t\t4200 => 4200\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\treturn x\n",

@@ -62,11 +62,28 @@ impl<'a> Vm<'a> {
                     Ok(input) => input,
                     Err(message) => return Ok(stream::io_error(&message)),
                 };
-                let mut text = String::new();
-                if let Err(e) = input.take(1_048_577).read_to_string(&mut text) {
+                // Check the byte cap before decoding. The lookahead byte can be
+                // the first byte of a valid multibyte character.
+                const INPUT_BYTES: usize = 1 << 20;
+                let mut bytes = Vec::new();
+                if let Err(e) = input.take((INPUT_BYTES + 1) as u64).read_to_end(&mut bytes) {
                     return Ok(stream::io_error(&e.to_string()));
                 }
-                if text.len() > 1_048_576 || text.lines().count() > 65_536 {
+                if bytes.len() > INPUT_BYTES {
+                    return Err("limit.input".into());
+                }
+                let text = match std::str::from_utf8(&bytes) {
+                    Ok(text) => text,
+                    Err(e) => {
+                        let number = bytes[..e.valid_up_to()]
+                            .iter()
+                            .filter(|&&b| b == b'\n')
+                            .count()
+                            + 1;
+                        return Ok(stream::io_error(&format!("line {number} io.invalid_utf8")));
+                    }
+                };
+                if text.lines().count() > 65_536 {
                     return Err("limit.input".into());
                 }
                 let rows = text.lines().map(|s| Value::Str(s.into())).collect();

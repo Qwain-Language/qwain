@@ -3,7 +3,7 @@
 use super::manifest;
 use qwain_core::script::{FileHost, Script, Usage, MAX_MODULE_FILES};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -175,35 +175,34 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
                 options = rest;
                 break;
             }
-            "--allow-read" => {
+            "--allow-read" | "--out" => {
                 let [path, tail @ ..] = rest else {
                     return Err(super::USAGE.into());
                 };
-                host.permits.push(path);
-                options = tail;
-            }
-            "--out" => {
-                let [path, tail @ ..] = rest else {
-                    return Err(super::USAGE.into());
-                };
-                if host.out.is_some() {
+                if path.is_empty() || path.starts_with("--") {
                     return Err(super::USAGE.into());
                 }
-                let dir = Path::new(path);
-                if dir.try_exists()? {
-                    return Err("output.exists".into());
-                }
-                host.out = Some(dir);
-                options = tail;
-            }
-            _ => {
-                if host.permits.is_empty() && host.out.is_none() {
-                    if flag.starts_with("--") {
+                if flag == "--allow-read" {
+                    host.permits.push(path);
+                } else {
+                    if host.out.is_some() {
                         return Err(super::USAGE.into());
                     }
-                    if !use_manifest {
-                        host.permits.push(flag);
+                    let dir = Path::new(path);
+                    // A dangling link also occupies the requested directory name.
+                    match fs::symlink_metadata(dir) {
+                        Ok(_) => return Err("output.exists".into()),
+                        Err(e) if e.kind() == ErrorKind::NotFound => (),
+                        Err(e) => return Err(e.into()),
                     }
+                    host.out = Some(dir);
+                }
+                options = tail;
+            }
+            _ if flag.starts_with("--") => return Err(super::USAGE.into()),
+            _ => {
+                if !use_manifest && host.permits.is_empty() && host.out.is_none() {
+                    host.permits.push(flag);
                 }
                 break;
             }
@@ -273,7 +272,8 @@ impl FileHost for Files<'_> {
         if !output_name(name) {
             return Err("output.name".into());
         }
-        if !self.created {
+        let fresh = !self.created;
+        if fresh {
             fs::create_dir(dir).map_err(|e| e.to_string())?;
             self.created = true;
         }
@@ -281,16 +281,34 @@ impl FileHost for Files<'_> {
         if !meta.is_dir() || meta.is_symlink() {
             return Err("output.directory".into());
         }
-        // Only publish complete files. A second request cannot replace a
-        // checkpoint, even if a different process created it first.
-        let temp = dir.join(".qwain-partial");
-        let mut f = File::create_new(&temp).map_err(|e| e.to_string())?;
-        let result = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
-        drop(f);
-        let result = result.and_then(|_| fs::hard_link(&temp, dir.join(name)));
-        let cleaned = fs::remove_file(temp);
-        result.and(cleaned).map_err(|e| e.to_string())
+        let result = publish(dir, name, text);
+        // A failed first write may be retried. Never recurse into a directory
+        // or remove a completed checkpoint or a file we didn't create.
+        if fresh && result.is_err() && fs::remove_dir(dir).is_ok() {
+            self.created = false;
+        }
+        result
     }
+}
+
+// The parent must remain trusted. Link only after a successful sync, so a
+// stopped process can leave a staging file but never a partial checkpoint.
+fn publish(dir: &Path, name: &str, text: &str) -> std::result::Result<(), String> {
+    let temp = dir.join(".qwain-partial");
+    let mut f = File::create_new(&temp).map_err(|e| e.to_string())?;
+    let result = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+    drop(f);
+    let result = result.map_err(|e| e.to_string()).and_then(|_| {
+        fs::hard_link(&temp, dir.join(name)).map_err(|e| {
+            if e.kind() == ErrorKind::AlreadyExists {
+                "output.exists".into()
+            } else {
+                format!("output.publish {e}. Choose a new --out directory on a filesystem that supports hard links, such as NTFS.")
+            }
+        })
+    });
+    let cleaned = fs::remove_file(temp).map_err(|e| e.to_string());
+    result.and(cleaned)
 }
 
 fn output_name(name: &str) -> bool {

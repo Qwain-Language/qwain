@@ -2,6 +2,7 @@ const { before, test } = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const textmate = require('vscode-textmate');
 const onig = require('vscode-oniguruma');
@@ -81,27 +82,49 @@ function expandDefaults({ body, prefix }) {
 
 test('snippet defaults expand to Qwain declarations with tab indents', t => {
   const snippets = require(path.join(extension, manifest.contributes.snippets[0].path));
-  const declarations = Object.values(snippets).map(expandDefaults);
-  for (const source of declarations) {
+  const declarations = new Map(Object.values(snippets).map(s => [s.prefix, expandDefaults(s)]));
+  for (const source of declarations.values()) {
     assert.match(source, /^(fn|agg|type) /);
     assert.match(source, /\n\t/);
   }
   if (!process.env.QWAIN_BIN) return;
 
   const executable = path.resolve(process.env.QWAIN_BIN);
-  const target = path.join(root, 'target');
-  fs.mkdirSync(target, { recursive: true });
+  const target = fs.realpathSync(os.tmpdir());
   const dir = fs.mkdtempSync(path.join(target, 'qwain-snippets-'));
-  const file = path.join(dir, 'snippets.qw');
   t.after(() => {
-    fs.unlinkSync(file);
-    fs.rmdirSync(dir);
+    assert.equal(path.dirname(fs.realpathSync(dir)), target);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
-  fs.writeFileSync(file, declarations.join('\n\n') + '\n');
-  const run = (...args) => execFileSync(executable, args, { encoding: 'utf8' }).trim();
-  assert.match(run('test', file), /5\/5 examples passed/);
-  assert.equal(run('run', file, '--typed'), 'Hello, Qwain!');
-  t.diagnostic('Qwain ran the five examples and main from the expanded snippets.');
+  const run = (...args) => execFileSync(executable, args, {
+    cwd: dir, encoding: 'utf8', windowsHide: true, stdio: 'pipe'
+  }).trim();
+  // The streaming snippet has its own main. Its two tests need no file access.
+  fs.writeFileSync(path.join(dir, 'stream.qw'), declarations.get('fold_lines'));
+  declarations.delete('fold_lines');
+  fs.writeFileSync(path.join(dir, 'snippets.qw'), [...declarations.values()].join('\n\n') + '\n');
+  assert.match(run('test', 'snippets.qw'), /7\/7 examples passed/);
+  assert.equal(run('run', 'snippets.qw', '--typed'), 'Hello, Qwain!');
+  assert.match(run('test', 'stream.qw', '--typed'), /2\/2 examples passed/);
+  fs.writeFileSync(path.join(dir, 'amounts.txt'), '40\r\ntwo\r\n2');
+  assert.throws(() => run('run', 'stream.qw', '--typed', '--allow-read', 'amounts.txt', '--out', 'result'),
+    error => error.status === 1 && error.stderr.includes('line 2 Expected an integer'));
+  assert.equal(fs.existsSync(path.join(dir, 'result')), false);
+});
+
+test('list edits and runtime files have distinct tokens without a CLI', () => {
+  const header = 'fn main() -> Result[Unit, IoError] uses [files.read, files.create, console.write]:';
+  for (const effect of ['files.read', 'files.create', 'console.write']) {
+    expectToken(header, effect, 'support.constant.effect');
+  }
+  for (const method of ['fold_lines', 'read_lines', 'create']) {
+    expectToken('runtime.files.' + method + '(', method, 'support.function');
+    expectToken('store.files.' + method + '(', method, 'entity.name.function.call');
+  }
+  expectToken('edit matrix[i][^1] as item:', 'edit', 'keyword.control');
+  expectToken('row.push!(7)', '!', 'storage.modifier.mutating');
+  const unfinished = grammar.tokenizeLine('fn main() -> Unit uses [files.read,').ruleStack;
+  expectToken('fn next() -> int:', 'next', 'entity.name.function', unfinished);
 });
 
 test('contracts, declarations, mutation, comparison, and typed holes', () => {

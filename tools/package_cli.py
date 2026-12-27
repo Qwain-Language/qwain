@@ -14,6 +14,23 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 
+# Both archives should let readers follow the same guides offline. Keep the
+# inventory explicit, so an unrelated file in a checkout never enters a kit.
+BUNDLE_FILES = (
+    "LICENSE", "NOTICE", "TRADEMARKS.md", "docs/quickstart.md", "docs/why.md",
+    "docs/projects.md", "docs/benchmarks.md", "examples/README.md",
+    "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
+    "examples/shop/edit.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
+    "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
+    "examples/league/cup/round.qwain", "examples/league/cup/rules.qw",
+    "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
+    "examples/bracket.qw", "examples/warehouse.qw", "examples/records.qw",
+    "examples/total.qw", "examples/stream.qw", "examples/amounts.txt",
+    "examples/list-values.qw", "examples/impact/main.qw", "examples/impact/graph.qw",
+    "examples/quasimodo/tournament.qwain", "examples/quasimodo/cup.txt",
+    "examples/quasimodo/expected.txt", "std/stats.qw", "std/text.qw",
+)
+
 
 def require_checkout(commit):
     def git(*args):
@@ -53,7 +70,39 @@ def build():
     raise SystemExit("Cargo did not report a qwain executable")
 
 
+def verify_stream(binary):
+    folder = binary.parent
+    output = folder / "payments"
+
+    def run(*args, expected=0, error=b""):
+        result = subprocess.run(
+            [binary, "run", "examples/stream.qw", *args], cwd=folder, timeout=30,
+            env=dict(os.environ, PATH=""), capture_output=True, stdin=subprocess.DEVNULL,
+        )
+        if result.returncode != expected or error not in result.stderr or (expected and result.stdout):
+            raise SystemExit(f"Unexpected stream result: {result!r}")
+        return result
+
+    grants = ("--allow-read", "examples/amounts.txt", "--out", "payments")
+    run("--out", "payments", expected=1, error=b"effect.read_denied")
+    run("--allow-read", "examples/amounts.txt", expected=1, error=b"effect.create_denied")
+    if output.exists():
+        raise SystemExit("A denied run created an output directory")
+    result = run("--typed", "--budget", *grants)
+    budget = json.loads(result.stderr)
+    if (result.stdout != b"42\n" or budget["schema"] != "qwain.budget.v1"
+            or budget["rows"] != 3 or budget["row_bytes"] <= 0):
+        raise SystemExit(f"Unexpected stream result or budget: {result!r}")
+    run(*grants, expected=2, error=b"output.exists")
+    if list(output.iterdir()) != [output / "sum.txt"] or (output / "sum.txt").read_bytes() != b"42\n":
+        raise SystemExit("Unexpected output after a second run")
+
+
 def verify(binary, version):
+    for name in BUNDLE_FILES:
+        if (binary.parent / name).read_bytes() != (ROOT / name).read_bytes():
+            raise SystemExit(f"Packaged file differs from source: {name}")
+
     def run(*args, expected, cwd=binary.parent, data=b""):
         # Users should be able to run this from an empty directory without Cargo.
         output = subprocess.check_output(
@@ -94,6 +143,11 @@ def verify(binary, version):
     run("run", "examples/total.qw", expected="45")
     run("run", "examples/total.qw", "--typed", expected="45")
     run("test", "examples/total.qw", "--typed", expected="3/3 examples passed")
+    run("test", "examples/list-values.qw", "--typed", expected="8/8 examples passed")
+    run("why", "examples/list-values.qw", "update(1)", "vs", "update(2)", "--view", "trace",
+        expected="edit found row => false")
+    run("test", "examples/stream.qw", "--typed", expected="2/2 examples passed")
+    verify_stream(binary)
     run("--version", expected=f"qwain {version}")
     run("new", "hello", expected="main.qw")
     project = binary.parent / "hello"
@@ -142,16 +196,8 @@ def package(out, commit, host, version, binary):
         staging.mkdir()
         if commit:
             (staging / "SOURCE_COMMIT").write_bytes((commit + "\n").encode("ascii"))
-        for path in [binary, ROOT / "LICENSE", ROOT / "NOTICE", ROOT / "TRADEMARKS.md"]:
-            shutil.copyfile(path, staging / path.name)
-        for path in ("docs/quickstart.md", "docs/why.md", "examples/shop/boundary.qw",
-                     "examples/shop/cart.qw", "examples/countdown.qw", "examples/podium.qw", "examples/bracket.qw",
-                     "examples/why-xor/xor.qw",
-                     "examples/shop/checkout.qw", "examples/warehouse.qw", "examples/total.qw",
-                     "examples/shop/edit.qw", "examples/receipts/main.qw",
-                     "examples/receipts/receipts.qw", "docs/projects.md", "examples/league/main.qw",
-                     "examples/league/history.qw", "examples/league/qwain.toml",
-                     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw"):
+        shutil.copyfile(binary, staging / binary.name)
+        for path in BUNDLE_FILES:
             (staging / path).parent.mkdir(exist_ok=True, parents=True)
             shutil.copyfile(ROOT / path, staging / path)
         if os.name == "posix":

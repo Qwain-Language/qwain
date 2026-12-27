@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import zipfile
 
-from package_cli import ROOT, build, package, require_checkout, verify
+from package_cli import BUNDLE_FILES, ROOT, build, package, require_checkout, verify
 
 EDITOR = ROOT / "editors/vscode"
 VSCE = ROOT / "tools/vsce/node_modules/@vscode/vsce/vsce"
@@ -75,14 +75,7 @@ def main():
                        cwd=EDITOR, check=True)
         check_vsix(vsix)
         shutil.copyfile(binary, stage / binary.name)
-        for name in (LSP, BRIDGE, "editors/lsp/README.md", "editors/vscode/README.md",
-                     "LICENSE", "NOTICE", "TRADEMARKS.md", "examples/shop/boundary.qw",
-                     "examples/shop/cart.qw", "examples/countdown.qw", "examples/podium.qw", "examples/bracket.qw",
-                     "examples/why-xor/xor.qw",
-                     "examples/shop/checkout.qw", "examples/shop/edit.qw", "examples/warehouse.qw",
-                     "examples/records.qw", "examples/total.qw", "docs/projects.md", "docs/why.md", "examples/league/main.qw",
-                     "examples/league/history.qw", "examples/league/qwain.toml",
-                     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw"):
+        for name in (*BUNDLE_FILES, LSP, BRIDGE, "editors/lsp/README.md", "editors/vscode/README.md"):
             dest = stage / name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT / name, dest)

@@ -36,6 +36,38 @@
       "\t${4:y}: ${5:int}$0"
     ]
   },
+  "Edit a list item": {
+    "prefix": "edit",
+    "description": "Change one item and keep the original list if the index is missing.",
+    "body": [
+      "fn ${1:replace_at}(xs: List[int], i: int, value: int) -> List[int]:",
+      "\texamples:",
+      "\t\t([1, 2], 1, 9) => [1, 9]",
+      "\t\t([], 0, 9) => []",
+      "\tvar ${2:items} = xs",
+      "\tedit $2[i] as item:",
+      "\t\titem = value",
+      "\telse:",
+      "\t\treturn xs",
+      "\treturn $2$0"
+    ]
+  },
+  "Sum a file line by line": {
+    "prefix": "fold_lines",
+    "description": "Read integer amounts and create a file with their sum. Use --allow-read and --out when running main.",
+    "body": [
+      "fn ${1:add}(total: int, line: str) -> Result[int, IoError]:",
+      "\texamples:",
+      "\t\t(40, \"2\") => Ok(42)",
+      "\t\t(40, \"two\") => Err(\"Expected an integer\")",
+      "\tlet amount = line -> int else return Err(\"Expected an integer\")",
+      "\treturn Ok(total + amount)",
+      "",
+      "fn main() -> Result[Unit, IoError] uses [files.read, files.create]:",
+      "\tlet total = runtime.files.fold_lines(\"${2:amounts.txt}\", 0, $1) else return",
+      "\treturn runtime.files.create(\"${3:sum.txt}\", \"{total}\\n\")$0"
+    ]
+  },
   "Aggregate": {
     "prefix": "agg",
     "description": "Process each value, including a test for an empty list.",

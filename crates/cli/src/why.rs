@@ -20,6 +20,8 @@ fn label(action: &WhyAction) -> (&'static str, Option<&str>) {
         WhyAction::Write(k) => ("write", Some(k)),
         WhyAction::After(field) => ("after", Some(&field.name)),
         WhyAction::Branch => ("branch", None),
+        WhyAction::Edit(k) => ("edit", Some(k)),
+        WhyAction::Update(k) => ("update", Some(k)),
         WhyAction::Select => ("select", None),
         WhyAction::Match(_) => ("match", None),
         WhyAction::Return => ("return", None),
@@ -230,6 +232,8 @@ fn print_step(step: &WhyStep) {
             compact(&field.before)
         ),
         WhyAction::Branch => format!("if {expr}"),
+        WhyAction::Edit(k) => format!("edit found {k}"),
+        WhyAction::Update(k) => format!("update {k}"),
         WhyAction::Select => "if".into(),
         WhyAction::Match(arm) => format!("match arm {arm}, input"),
         WhyAction::Return => format!("return {expr}"),

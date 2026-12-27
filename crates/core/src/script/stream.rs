@@ -56,6 +56,26 @@ pub(super) struct Budget {
 }
 
 impl Budget {
+    // At a job limit, read just enough to distinguish EOF from another row.
+    fn read_limit(&self) -> u64 {
+        if self.rows == STREAM_ROWS {
+            return 1;
+        }
+        // Allow CRLF and one byte to detect an oversized line.
+        (LINE_BYTES + 3).min(STREAM_BYTES - self.bytes + 1) as u64
+    }
+
+    fn record_line(&mut self, bytes: usize) -> Result<()> {
+        if bytes != 0 {
+            self.rows += 1;
+            self.bytes += bytes;
+            if self.rows > STREAM_ROWS || self.bytes > STREAM_BYTES {
+                return Err("limit.stream_input".into());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn reserve_output(&mut self, bytes: usize) -> Result<()> {
         self.outputs += 1;
         self.written += bytes;
@@ -100,6 +120,15 @@ impl Script {
 }
 
 impl<'a> Vm<'a> {
+    // Validate the seed before opening a file and every result before reading
+    // another line. Charge that full size once, when a reducer receives it.
+    fn stream_state_size(&self, state: &Value) -> Result<usize> {
+        let mut check = Vm::new(self.program, &[], None);
+        check.bytes_left = STATE_BYTES;
+        check.charge(state).map_err(|_| "limit.stream_state")?;
+        Ok(STATE_BYTES - check.bytes_left)
+    }
+
     pub(super) fn report_usage(&mut self) {
         self.usage.main_bytes = (VM_BYTES - self.bytes_left) as u64;
         self.usage.row_bytes = self.streams.work;
@@ -131,6 +160,7 @@ impl<'a> Vm<'a> {
         };
         let ty = &self.program.reducer(reducer)?.params[0].ty;
         self.program.ensure(ty, &state)?;
+        let mut state_bytes = self.stream_state_size(&state)?;
         self.streams.opens += 1;
         if self.streams.opens > 128 {
             return Err("limit.stream_opens".into());
@@ -142,21 +172,16 @@ impl<'a> Vm<'a> {
         let mut number = 0;
         loop {
             let mut line = Vec::new();
-            // The extra bytes cover CRLF and one byte to detect overflow.
-            let n = match reader
+            let read = reader
                 .by_ref()
-                .take((LINE_BYTES + 3) as u64)
-                .read_until(b'\n', &mut line)
-            {
+                .take(self.streams.read_limit())
+                .read_until(b'\n', &mut line);
+            // A recoverable I/O error may still have consumed part of a row.
+            self.streams.record_line(line.len())?;
+            match read {
                 Ok(0) => break,
-                Ok(n) => n,
+                Ok(_) => number += 1,
                 Err(e) => return Ok(io_error(&format!("line {} {e}", number + 1))),
-            };
-            number += 1;
-            self.streams.rows += 1;
-            self.streams.bytes += n;
-            if self.streams.rows > STREAM_ROWS || self.streams.bytes > STREAM_BYTES {
-                return Err("limit.stream_input".into());
             }
             if line.last() == Some(&b'\n') {
                 line.pop();
@@ -176,10 +201,7 @@ impl<'a> Vm<'a> {
             row.bytes_left = (row.bytes_left as u64).min(STREAM_WORK - self.streams.work) as usize;
             let (steps, bytes) = (row.steps, row.bytes_left);
             let result = (|| {
-                row.charge(&state)?;
-                if bytes - row.bytes_left > STATE_BYTES {
-                    return Err("limit.stream_state".into());
-                }
+                row.bytes_left = bytes.checked_sub(state_bytes).ok_or("limit.memory")?;
                 row.charge(&line)?;
                 advance(&mut row, state, line)
             })();
@@ -195,6 +217,9 @@ impl<'a> Vm<'a> {
             match result {
                 Value::Variant(tag, mut items) if tag == "Ok" && items.len() == 1 => {
                     state = items.pop().unwrap();
+                    state_bytes = self
+                        .stream_state_size(&state)
+                        .map_err(|e| format!("line {number} {e}"))?;
                 }
                 Value::Variant(tag, items) if tag == "Err" => {
                     let [Value::Str(message)] = items.as_slice() else {
@@ -205,10 +230,6 @@ impl<'a> Vm<'a> {
                 _ => return Err("stream.result".into()),
             }
         }
-        // Check the last result as well as an empty file's initial state.
-        let mut check = Vm::new(self.program, &[], None);
-        check.bytes_left = STATE_BYTES;
-        check.charge(&state).map_err(|_| "limit.stream_state")?;
         Ok(eval::success(state))
     }
 }

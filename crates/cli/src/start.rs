@@ -68,6 +68,15 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
         if !found {
             return Err(format!("Unknown command {name:?}. Try qwain --help.").into());
         }
+        if name == "run" {
+            println!(
+                "\nUse -- before program arguments to pass them without granting file access.\n\
+                 --allow-read PATH grants one input. Repeat for each file.\n\
+                 --out NEW_DIR lets files.create write new files. The filesystem must support hard links.\n\
+                 --budget writes JSON counters to stderr. Byte charges accumulate during execution.\n\
+                 --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
+            );
+        }
     } else {
         println!("Qwain {}\n\n{USAGE}", env!("CARGO_PKG_VERSION"));
     }

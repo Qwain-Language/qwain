@@ -62,12 +62,32 @@ pub enum WhyAction {
     After(WhyField),
     Compute,
     Branch,
+    /// An edit enters its body only when the requested item exists.
+    Edit(String),
     Select,
     Match(usize),
     Return,
     Bind(String),
     Assign(String),
+    /// The named value after a collection or record update.
+    Update(String),
     SkipRight(String),
+}
+
+impl WhyAction {
+    fn name_bytes(&self) -> usize {
+        match self {
+            Self::Input(k)
+            | Self::Bind(k)
+            | Self::Assign(k)
+            | Self::Update(k)
+            | Self::Edit(k)
+            | Self::Write(k)
+            | Self::SkipRight(k) => k.len(),
+            Self::After(field) => field.name.len(),
+            _ => 0,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -216,16 +236,7 @@ impl Vm<'_> {
             if let Some(n) = &node {
                 trace.edges += n.control.len() + n.data.len();
             }
-            let name_len = match &action {
-                WhyAction::Input(k)
-                | WhyAction::Bind(k)
-                | WhyAction::Assign(k)
-                | WhyAction::Write(k)
-                | WhyAction::SkipRight(k) => k.len(),
-                WhyAction::After(field) => field.name.len(),
-                _ => 0,
-            };
-            trace.text_bytes += module.len() + function.len() + name_len;
+            trace.text_bytes += module.len() + function.len() + action.name_bytes();
             if trace.edges > VIEW_EDGE_LIMIT || trace.text_bytes > VIEW_TEXT_LIMIT {
                 trace.truncated = true;
                 return;
@@ -268,7 +279,17 @@ impl Vm<'_> {
                     && step.action == WhyAction::Compute
                     && step.value.as_ref() == Some(value)
                 {
-                    step.action = action();
+                    // The original Compute event paid for its function and
+                    // module only. Folding it into a binding adds the name.
+                    let replacement = action();
+                    if trace.mode == Recording::Views {
+                        trace.text_bytes += replacement.name_bytes();
+                        if trace.text_bytes > VIEW_TEXT_LIMIT {
+                            trace.truncated = true;
+                            return;
+                        }
+                    }
+                    step.action = replacement;
                     return;
                 }
             }

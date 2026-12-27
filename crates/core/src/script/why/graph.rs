@@ -279,6 +279,50 @@ impl Vm<'_> {
             }
         }
     }
+    pub(crate) fn trace_update(&mut self, env: &mut Env, name: &str) {
+        if self.graph().is_some() {
+            self.observe(|| WhyAction::Update(name.into()), &env.vars[name], None);
+            self.remember(env, name);
+        }
+    }
+
+    // A field write replaces only that field's producer. In particular a
+    // literal has no input edges and must not inherit the previous value.
+    pub(crate) fn trace_field(&mut self, env: &mut Env, name: &str, field: &str, rhs: Origin) {
+        let Some(g) = self.graph() else { return };
+        let Value::Record(_, fields) = &env.vars[name] else {
+            return;
+        };
+        let Some((_, value)) = fields.iter().find(|(k, _)| k == field) else {
+            return;
+        };
+        g.replace(rhs);
+        self.observe(|| WhyAction::Assign(format!("{name}.{field}")), value, None);
+        let Some(g) = self.graph() else { return };
+        let changed = g.current();
+        let before = env.origins.get(name).cloned().unwrap_or_default();
+        let record = Origin::record(
+            fields
+                .iter()
+                .map(|(k, _)| {
+                    let source = if k == field {
+                        changed.clone()
+                    } else {
+                        before.field(k)
+                    };
+                    (k.clone(), source.sources)
+                })
+                .collect(),
+        );
+        g.replace(record.clone());
+        self.observe(|| WhyAction::Update(name.into()), &env.vars[name], None);
+        if let Some(g) = self.graph() {
+            // The write's control dependencies belong to the changed field.
+            let mut updated = g.current();
+            updated.fields = record.fields;
+            env.origins.insert(name.into(), updated);
+        }
+    }
     pub(crate) fn returned(&mut self) {
         if let Some(g) = self.graph() {
             g.returned();
@@ -324,7 +368,10 @@ impl Explanation {
                 WhyAction::After(field) => {
                     return focus.strip_prefix("after.") == Some(&field.name) && step.depth == 0
                 }
-                WhyAction::Input(k) | WhyAction::Bind(k) | WhyAction::Assign(k) => k,
+                WhyAction::Input(k)
+                | WhyAction::Bind(k)
+                | WhyAction::Assign(k)
+                | WhyAction::Update(k) => k,
                 _ => return false,
             };
             (step.depth == 0 && name == focus)
@@ -396,6 +443,7 @@ impl Explanation {
                     WhyAction::Input(_)
                         | WhyAction::Bind(_)
                         | WhyAction::Assign(_)
+                        | WhyAction::Update(_)
                         | WhyAction::Write(_)
                 )
             {
@@ -464,15 +512,15 @@ pub(super) fn backwards(
 
 fn decision(step: &WhyStep) -> Option<(&'static str, usize)> {
     match step.action {
-        WhyAction::Branch | WhyAction::Select => {
+        WhyAction::Branch | WhyAction::Select | WhyAction::Edit(_) => {
             let Some(Value::Bool(v)) = step.value else {
                 return None;
             };
             Some((
-                if step.action == WhyAction::Branch {
-                    "branch"
-                } else {
-                    "select"
+                match step.action {
+                    WhyAction::Branch => "branch",
+                    WhyAction::Edit(_) => "edit",
+                    _ => "select",
                 },
                 usize::from(v),
             ))

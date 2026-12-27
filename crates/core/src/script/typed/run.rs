@@ -1,9 +1,8 @@
 //! Execution of a checked function over lexical slots.
 use super::{Action, CastTerm, Instruction, Node, Plan, Recovery, Type, TypedExpr, TypedFunction};
 use crate::script::{
-    aggregate_first, eval,
-    execute::{separate, truth},
-    option_value, with_stack, Fields, Result, Script, Value, Vm, MAX_CALL_DEPTH,
+    aggregate_first, eval, execute::truth, option_value, with_stack, Fields, Result, Script, Value,
+    Vm, MAX_CALL_DEPTH,
 };
 use crate::Logic;
 
@@ -118,6 +117,8 @@ impl<'script> Plan<'script> {
             graph,
             layout: &self.slots,
             slots: vec![None; self.slots.len()],
+            locals: vec![],
+            scoped: false,
             budget,
             changes: vec![],
         }
@@ -144,6 +145,10 @@ struct Frame<'frame, 'script> {
     graph: &'frame [Plan<'script>],
     layout: &'frame [super::Slot],
     slots: Vec<Option<Value>>,
+    // Keep only live lexical bindings. In particular, a previous iteration's
+    // snapshot must not turn a later write into a copy-on-write operation.
+    locals: Vec<usize>,
+    scoped: bool,
     // Share resource accounting and primitive operations with the script VM.
     // Control flow and expressions execute exclusively from the typed IR.
     budget: &'frame mut Vm<'script>,
@@ -241,8 +246,32 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         if let Some(declared) = &self.layout[index].declared {
             self.plan.script.ensure(declared, &value)?;
         }
+        if self.scoped && self.slots[index].is_none() {
+            self.locals.push(index);
+        }
         self.slots[index] = Some(value);
         Ok(())
+    }
+
+    fn bind_local(&mut self, index: usize, value: Value) -> Result<()> {
+        if self.layout[index].name == "_" {
+            if let Some(declared) = &self.layout[index].declared {
+                self.plan.script.ensure(declared, &value)?;
+            }
+            return Ok(());
+        }
+        self.store(index, value)
+    }
+
+    fn scoped<T>(&mut self, work: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let mark = self.locals.len();
+        let outer = std::mem::replace(&mut self.scoped, true);
+        let result = work(self);
+        self.scoped = outer;
+        for index in self.locals.drain(mark..) {
+            self.slots[index] = None;
+        }
+        result
     }
 
     fn block(&mut self, block: &[Instruction]) -> Result<Option<Exit>> {
@@ -251,14 +280,13 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             self.budget.tick()?;
             match &instruction.kind {
                 Action::Switch(subject, arms) => {
-                    let branch = self.select(subject, arms)?;
-                    if let Some(value) = self.block(branch)? {
+                    if let Some(value) = self.select(subject, arms, |s, body| s.block(body))? {
                         return Ok(Some(value));
                     }
                 }
                 Action::Store(index, expr) => {
                     let value = self.eval(expr)?;
-                    self.store(*index, value)?;
+                    self.bind_local(*index, value)?;
                 }
                 Action::Eval(expr) => {
                     self.eval(expr)?;
@@ -272,21 +300,32 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     let value = self.eval(value)?;
                     let y = self.eval(y)?;
                     let x = self.eval(x)?;
-                    let mut target = self.load(*slot)?;
-                    self.budget.write_cell(&mut target, y, x, value)?;
-                    self.store(*slot, target)?;
+                    self.budget.expression_step()?;
+                    self.budget.write_cell(
+                        self.slots[*slot].as_mut().ok_or("typed.uninitialized")?,
+                        y,
+                        x,
+                        value,
+                        self.layout[*slot].declared.as_deref(),
+                    )?;
                 }
                 Action::Edit(slot, key, local, body, missing) => {
+                    self.budget.expression_step()?;
                     let map = self.load(*slot)?;
                     let key = self.eval(key)?;
-                    let flow = if let Some(item) = eval::lookup(&map, &key)? {
-                        self.store(*local, item)?;
-                        let flow = self.block(body)?;
-                        let updated = self.slots[*local].take().ok_or("edit.missing")?;
+                    let item = eval::lookup(&map, &key)?;
+                    drop(map);
+                    let flow = if let Some(item) = item {
+                        let (flow, updated) = self.scoped(|s| {
+                            s.store(*local, item)?;
+                            let flow = s.block(body)?;
+                            let updated = s.slots[*local].take().ok_or("edit.missing")?;
+                            Ok((flow, updated))
+                        })?;
                         self.update(*slot, key, updated)?;
                         flow
                     } else {
-                        self.block(missing)?
+                        self.scoped(|s| s.block(missing))?
                     };
                     if flow.is_some() {
                         return Ok(flow);
@@ -298,11 +337,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         Value::Variant(tag, mut fields)
                             if matches!(tag.as_str(), "Ok" | "Some") =>
                         {
-                            separate(
+                            self.budget.separate(
                                 slots.len(),
                                 *rest,
                                 fields.pop().ok_or("type.expected_result")?,
-                            )
+                            )?
                         }
                         failure @ Value::Variant(_, _) => {
                             if matches!(recovery, Recovery::Propagate) {
@@ -310,7 +349,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                             }
                             None
                         }
-                        value => separate(slots.len(), *rest, value),
+                        value => self.budget.separate(slots.len(), *rest, value)?,
                     };
                     let values = match (values, recovery) {
                         (Some(v), _) => v,
@@ -318,7 +357,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                             return self.eval(e).map(Exit::Return).map(Some)
                         }
                         (None, Recovery::Value(e)) => {
-                            separate(slots.len(), *rest, self.eval(e)?).ok_or("pattern.arity")?
+                            let alternative = self.eval(e)?;
+                            self.budget
+                                .separate(slots.len(), *rest, alternative)?
+                                .ok_or("pattern.arity")?
                         }
                         _ => return Err("typed.propagation".into()),
                     };
@@ -333,11 +375,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     return Ok(Some(Exit::Return(value)));
                 }
                 Action::Unpack(slots, source) => {
-                    let items = match self.eval(source)? {
-                        Value::List(items) => items.into_iter().collect(),
-                        Value::Tuple(items) => items,
-                        _ => return Err("pattern.arity".into()),
-                    };
+                    let value = self.eval(source)?;
+                    let items = self
+                        .budget
+                        .separate(slots.len(), None, value)?
+                        .ok_or("pattern.arity")?;
                     self.bind(slots, items)?;
                 }
                 Action::Break(expr) => {
@@ -355,14 +397,17 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         self.budget.line = instruction.line;
                         self.budget.tick()?;
                         let value = self.eval(&spec.test)?;
-                        let enter = match &spec.pattern {
-                            Some(pat) => self.matches(pat, &value)?,
-                            None => truth(&value)?,
-                        };
-                        if !enter {
+                        let flow = self.scoped(|s| {
+                            let enter = match &spec.pattern {
+                                Some(pat) => s.matches(pat, &value)?,
+                                None => truth(&value)?,
+                            };
+                            enter.then(|| s.block(&spec.body)).transpose()
+                        })?;
+                        let Some(flow) = flow else {
                             break;
-                        }
-                        match self.block(&spec.body)? {
+                        };
+                        match flow {
                             Some(Exit::Break(value)) => {
                                 if let (Some(slot), Some(v)) = (spec.destination, value) {
                                     self.store(slot, v)?;
@@ -375,7 +420,13 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         }
                     }
                     if exhausted {
-                        if let Some(flow) = self.block(&spec.otherwise)? {
+                        let flow = if spec.destination.is_some() {
+                            // A value loop stores its result in the parent scope.
+                            self.block(&spec.otherwise)?
+                        } else {
+                            self.scoped(|s| s.block(&spec.otherwise))?
+                        };
+                        if let Some(flow) = flow {
                             return Ok(Some(flow));
                         }
                     }
@@ -386,8 +437,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     };
                     for value in items {
                         self.budget.tick()?;
-                        self.store(*item, value)?;
-                        match self.block(body)? {
+                        let flow = self.scoped(|s| {
+                            s.store(*item, value)?;
+                            s.block(body)
+                        })?;
+                        match flow {
                             Some(Exit::Break(None)) => break,
                             None | Some(Exit::Continue) => (),
                             flow => return Ok(flow),
@@ -400,8 +454,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         .map(|s| self.eval(s))
                         .collect::<Result<_>>()?;
                     for row in self.budget.zip_rows(inputs)? {
-                        self.bind(slots, row)?;
-                        match self.block(body)? {
+                        let flow = self.scoped(|s| {
+                            s.bind(slots, row)?;
+                            s.block(body)
+                        })?;
+                        match flow {
                             Some(Exit::Break(None)) => break,
                             None | Some(Exit::Continue) => (),
                             flow => return Ok(flow),
@@ -411,7 +468,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 Action::Return(expr) => return self.eval(expr).map(Exit::Return).map(Some),
                 Action::If(test, yes, no) => {
                     let branch = if self.condition(test)? { yes } else { no };
-                    if let Some(value) = self.block(branch)? {
+                    if let Some(value) = self.scoped(|s| s.block(branch))? {
                         return Ok(Some(value));
                     }
                 }
@@ -420,16 +477,27 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         Ok(None)
     }
 
-    fn select<'a, T>(&mut self, subject: &TypedExpr, arms: &'a [super::Arm<T>]) -> Result<&'a T> {
+    fn select<T, U>(
+        &mut self,
+        subject: &TypedExpr,
+        arms: &[super::Arm<T>],
+        run: impl Fn(&mut Self, &T) -> Result<U>,
+    ) -> Result<U> {
         let value = self.eval(subject)?;
         for arm in arms {
-            if self.matches(&arm.pattern, &value)?
-                && match &arm.guard {
-                    Some(g) => self.condition(g)?,
-                    None => true,
+            let result = self.scoped(|s| {
+                if s.matches(&arm.pattern, &value)?
+                    && match &arm.guard {
+                        Some(g) => s.condition(g)?,
+                        None => true,
+                    }
+                {
+                    return run(s, &arm.body).map(Some);
                 }
-            {
-                return Ok(&arm.body);
+                Ok(None)
+            })?;
+            if let Some(result) = result {
+                return Ok(result);
             }
         }
         Err("match.no_arm".into())
@@ -468,28 +536,27 @@ impl<'frame, 'script> Frame<'frame, 'script> {
     }
 
     fn update(&mut self, index: usize, key: Value, value: Value) -> Result<()> {
-        if matches!(key, Value::Int(_)) {
-            if let Some(target @ Value::List(_)) = self.slots[index].as_mut() {
-                return self.budget.write_item(
-                    target,
-                    key,
-                    value,
-                    self.layout[index].declared.as_deref(),
-                );
-            }
+        self.budget.expression_step()?;
+        if let Some(target @ Value::List(_)) = self.slots[index].as_mut() {
+            return self.budget.write_item(
+                target,
+                key,
+                value,
+                self.layout[index].declared.as_deref(),
+            );
         }
         let mut target = self.load(index)?;
-        self.budget.charge_update(&target, &key, &value)?;
-        Vm::update_item(&mut target, key, value)?;
+        self.budget.update_field(&mut target, key, value)?;
         self.store(index, target)
     }
 
-    fn bind(&mut self, slots: &[usize], values: Vec<Value>) -> Result<()> {
-        if slots.len() != values.len() {
-            return Err("pattern.arity".into());
+    fn bind(&mut self, slots: &[usize], values: impl IntoIterator<Item = Value>) -> Result<()> {
+        let mut values = values.into_iter();
+        for &index in slots {
+            self.bind_local(index, values.next().ok_or("pattern.arity")?)?;
         }
-        for (index, value) in slots.iter().zip(values) {
-            self.store(*index, value)?;
+        if values.next().is_some() {
+            return Err("pattern.arity".into());
         }
         Ok(())
     }
@@ -552,6 +619,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 graph: self.graph,
                 layout: &defaults.slots,
                 slots: values,
+                locals: vec![],
+                scoped: false,
                 budget: self.budget,
                 changes: vec![],
             };
@@ -608,8 +677,31 @@ impl<'frame, 'script> Frame<'frame, 'script> {
     }
 
     fn eval(&mut self, expr: &TypedExpr) -> Result<Value> {
+        // A multi-line initializer lowers statements into expression nodes.
+        // Its prefix and chosen branch already pay for their result. Only a
+        // collecting loop creates a new list at the block boundary.
+        if matches!(expr.kind, Node::Sequence(..)) {
+            return self.node(&expr.kind);
+        }
         if let Some(line) = expr.line {
             self.budget.line = line;
+            self.budget.tick()?;
+            match &expr.kind {
+                Node::Select(..) | Node::Match(..) => return self.node(&expr.kind),
+                // A statement if has initializer branches. An inline if
+                // instead has expression operands on the same line.
+                Node::If(_, yes, _)
+                    if yes.line.is_some() || matches!(yes.kind, Node::Sequence(..)) =>
+                {
+                    return self.node(&expr.kind);
+                }
+                Node::Collect(..) => {
+                    let value = self.node(&expr.kind)?;
+                    self.budget.charge(&value)?;
+                    return Ok(value);
+                }
+                _ => {}
+            }
         }
         self.budget.expression_step()?;
         if let Node::Load(index) = &expr.kind {
@@ -626,9 +718,16 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         let value = self.node(&expr.kind);
         self.budget.eval_depth -= 1;
         let value = value?;
-        if matches!(expr.kind, Node::Call(..)) {
+        if matches!(expr.kind, Node::Call(..) | Node::Method(..)) {
             self.budget.charge_return(&value)?;
-        } else if matches!(expr.kind, Node::Index(..) | Node::LocalIndex(..)) {
+        } else if matches!(
+            expr.kind,
+            Node::Index(..)
+                | Node::LocalIndex(..)
+                | Node::If(..)
+                | Node::Field(..)
+                | Node::ContractField(..)
+        ) {
             self.budget.charge_read(&value)?;
         } else {
             self.budget.charge(&value)?;
@@ -678,15 +777,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 self.budget.expression_step()?;
                 let item = self.eval(arg)?;
                 let list = self.slots[*slot].as_mut().ok_or("typed.uninitialized")?;
-                self.budget.charge_push(list, &item)?;
-                eval::push_item(
-                    self.plan.script,
-                    self.layout[*slot].declared.as_deref(),
-                    list,
-                    item,
-                )
+                self.budget
+                    .push_item(list, item, self.layout[*slot].declared.as_deref())
             }
             Node::ListMethod(slot, method, args) => {
+                self.budget.expression_step()?;
                 let source = self.load(*slot)?;
                 self.budget.charge_materialized(&source)?;
                 let Value::List(list) = source else {
@@ -696,17 +791,17 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     .iter()
                     .map(|arg| Ok((None, self.eval(arg)?)))
                     .collect::<Result<_>>()?;
-                let mut list: Vec<_> = list.into_iter().collect();
-                let result = eval::list_method(&mut list, method, args)?;
+                let mut list: Vec<_> = list.into();
+                let result = self.budget.list_method(&mut list, method, args)?;
                 self.store(*slot, Value::List(list.into()))?;
                 Ok(result)
             }
-            Node::Sequence(prefix, last) => {
-                if self.block(prefix)?.is_some() {
+            Node::Sequence(prefix, last) => self.scoped(|s| {
+                if s.block(prefix)?.is_some() {
                     return Err("typed.initializer_prefix".into());
                 }
-                self.eval(last)
-            }
+                s.eval(last)
+            }),
             Node::Collect(slots, sources, item) => {
                 let inputs = sources
                     .iter()
@@ -714,15 +809,14 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     .collect::<Result<_>>()?;
                 let mut out = vec![];
                 for row in self.budget.zip_rows(inputs)? {
-                    self.bind(slots, row)?;
-                    out.push(self.eval(item)?);
+                    out.push(self.scoped(|s| {
+                        s.bind(slots, row)?;
+                        s.eval(item)
+                    })?);
                 }
                 Ok(Value::List(out.into()))
             }
-            Node::Select(subject, arms) => {
-                let branch = self.select(subject, arms)?;
-                self.eval(branch)
-            }
+            Node::Select(subject, arms) => self.select(subject, arms, |s, branch| s.eval(branch)),
             Node::Constant(value) => Ok(value.clone()),
             Node::Load(_) => unreachable!("loads are budgeted before cloning"),
             Node::List(items) => items
@@ -745,6 +839,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
             Node::Method(slot, name, args) => {
                 let target = self.target(name)?;
+                self.budget.expression_step()?;
                 let mut owner = self.load(*slot)?;
                 let values = self.arguments(target.result_slot, args)?;
                 let result = target.execute(self.graph, values, self.budget, Some(&mut owner))?;
@@ -783,11 +878,13 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 let mut indices = std::collections::BTreeMap::<String, usize>::new();
                 for row in self.budget.zip_rows(inputs)? {
                     self.budget.tick()?;
-                    self.bind(slots, row)?;
-                    let Value::Str(k) = self.eval(key)? else {
-                        return Err("type.expected_str".into());
-                    };
-                    let value = self.eval(value)?;
+                    let (k, value) = self.scoped(|s| {
+                        s.bind(slots, row)?;
+                        let Value::Str(k) = s.eval(key)? else {
+                            return Err("type.expected_str".into());
+                        };
+                        Ok((k, s.eval(value)?))
+                    })?;
                     if let Some(&i) = indices.get(&k) {
                         entries[i].1 = value;
                     } else {
@@ -840,6 +937,17 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 Ok(option_value(None))
             }
             Node::ContractField(base, name) => {
+                if let Node::Load(slot) = base.kind {
+                    self.budget.expression_step()?;
+                    let Some(Value::Record(_, fields)) = &self.slots[slot] else {
+                        return Err("type.expected_record".into());
+                    };
+                    return fields
+                        .iter()
+                        .find(|(k, _)| k == name)
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| format!("name.unknown_field {name}"));
+                }
                 let Value::Record(_, fields) = self.eval(base)? else {
                     return Err("type.expected_record".into());
                 };
@@ -875,7 +983,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 let Value::List(items) = value else {
                     return Err("type.sort".into());
                 };
-                eval::list_method(&mut items.into_iter().collect(), "sort", vec![])
+                self.budget.list_method(&mut items.into(), "sort", vec![])
             }
             Node::LocalIndex(slot, index) => {
                 self.budget.expression_step()?;
@@ -919,6 +1027,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             Node::Match(input, arms, fallback) => {
                 let key = self.eval(input)?;
                 for (pattern, branch) in arms {
+                    self.budget.expression_step()?;
+                    self.budget.charge(pattern)?;
                     if *pattern == key {
                         return self.eval(branch);
                     }

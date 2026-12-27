@@ -1,5 +1,5 @@
-use qwain_core::script::{FileHost, Script};
-use std::io::{BufRead, Cursor};
+use qwain_core::script::{FileHost, Script, Usage};
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 
 const SOURCE: &str = r#"fn append(text: str, line: str) -> Result[str, IoError]:
 	if line == "stop":
@@ -43,17 +43,19 @@ impl FileHost for Memory {
     }
 }
 
+fn run_bytes(program: &Script, typed: bool, input: Vec<u8>) -> Result<String, String> {
+    if typed {
+        program.run_typed_with_host(&[], Memory(input))
+    } else {
+        program.run_with_host(&[], Memory(input))
+    }
+}
+
 #[test]
 fn first_error_stops_before_later_invalid_utf8_and_no_output_escapes() {
     let p = Script::parse(SOURCE).unwrap();
     for typed in [false, true] {
-        let run = |data: Vec<u8>| {
-            if typed {
-                p.run_typed_with_host(&[], Memory(data))
-            } else {
-                p.run_with_host(&[], Memory(data))
-            }
-        };
+        let run = |data| run_bytes(&p, typed, data);
         let error = run(b"first\nstop\n\xff".to_vec()).unwrap_err();
         assert!(error.contains("line 2 bad row"), "{error}");
         assert!(run(b"first\n\xff".to_vec())
@@ -65,6 +67,110 @@ fn first_error_stops_before_later_invalid_utf8_and_no_output_escapes() {
         assert!(run(vec![b'a'; 65537])
             .unwrap_err()
             .contains("limit.stream_line"));
+    }
+}
+
+#[test]
+fn read_lines_and_fold_lines_agree_on_newlines_and_invalid_utf8() {
+    let read = Script::parse(
+        r#"fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+    let lines = runtime.files.read_lines("in") else return
+    var text = "seed"
+    for line in lines:
+        text = text + "[" + line + "]"
+    return runtime.out.write(text)
+"#,
+    )
+    .unwrap();
+    let fold = Script::parse(SOURCE).unwrap();
+    for typed in [false, true] {
+        for data in [
+            &b""[..],
+            b"\r\n\nabc\r",
+            "α\nβ\r\n".as_bytes(),
+            b"x\n\r\n\xff",
+        ] {
+            assert_eq!(
+                run_bytes(&read, typed, data.to_vec()),
+                run_bytes(&fold, typed, data.to_vec())
+            );
+        }
+        // A byte cap can fall inside a valid UTF-8 character.
+        let mut data = vec![b'x'; 1 << 20];
+        data.extend_from_slice("π".as_bytes());
+        let error = run_bytes(&read, typed, data).unwrap_err();
+        assert!(error.ends_with("limit.input"), "{error}");
+    }
+}
+
+#[test]
+fn a_partial_row_on_io_failure_counts_as_input_but_never_reaches_the_reducer() {
+    struct Failure;
+    impl Read for Failure {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("read failed"))
+        }
+    }
+
+    struct Host<'a>(&'static [u8], &'a mut Vec<Usage>);
+    impl FileHost for Host<'_> {
+        fn open(&mut self, _: &str) -> Result<Box<dyn BufRead>, String> {
+            Ok(Box::new(BufReader::new(self.0.chain(Failure))))
+        }
+        fn report_usage(&mut self, usage: Usage) {
+            self.1.push(usage);
+        }
+    }
+
+    let program = Script::parse(SOURCE).unwrap();
+    for typed in [false, true] {
+        let mut reports = Vec::new();
+        for data in [&b"first\n"[..], b"first\nstop"] {
+            let host = Host(data, &mut reports);
+            let result = if typed {
+                program.run_typed_with_host(&[], host)
+            } else {
+                program.run_with_host(&[], host)
+            };
+            assert!(result.unwrap_err().contains("line 2 read failed"));
+        }
+        assert_eq!(reports.len(), 2);
+        assert_eq!((reports[0].rows, reports[1].rows), (1, 2));
+        assert!(reports[0].row_bytes > 0);
+        assert_eq!(reports[0].row_bytes, reports[1].row_bytes);
+        assert_eq!(reports[0].steps, reports[1].steps);
+    }
+}
+
+#[test]
+fn oversized_state_fails_before_open_or_the_next_line() {
+    let source = r#"fn grow(xs: List[str], line: str) -> Result[List[str], IoError]:
+    var s = "x"
+    for i in 0..20:
+        s = s + s
+    return Ok([s, s, s, s])
+
+fn main() -> Result[Unit, IoError] uses [files.read]:
+    let seed = ["x"]
+    let value = runtime.files.fold_lines("in", seed, grow) else return
+    return Ok(())
+"#;
+    let big_seed = source.replace(
+        r#"let seed = ["x"]"#,
+        r#"let seed = grow(["x"], "") else return"#,
+    );
+    let initial = Script::parse(&big_seed).unwrap();
+    let closed = |_: &str| -> Result<String, String> { panic!("opened before state check") };
+    for result in [initial.run(&[], closed), initial.run_typed(&[], closed)] {
+        let error = result.unwrap_err();
+        assert!(error.ends_with("limit.stream_state"), "{error}");
+    }
+    let growing = Script::parse(source).unwrap();
+    for typed in [false, true] {
+        for data in [&b"first\n"[..], b"first\n\xff"] {
+            let error = run_bytes(&growing, typed, data.to_vec()).unwrap_err();
+            assert!(error.ends_with("line 1 limit.stream_state"), "{error}");
+        }
     }
 }
 
@@ -141,5 +247,40 @@ fn empty_files_and_failed_creates_also_count_toward_the_job_limits() {
             let error = result.unwrap_err();
             assert!(error.contains(expected), "{error}");
         }
+    }
+}
+
+#[test]
+fn output_byte_limit_is_checked_before_the_host_receives_the_extra_write() {
+    struct Writer<'a>(&'a mut usize);
+    impl FileHost for Writer<'_> {
+        fn open(&mut self, _: &str) -> Result<Box<dyn BufRead>, String> {
+            panic!("unexpected read")
+        }
+        fn create(&mut self, _: &str, text: &str) -> Result<(), String> {
+            *self.0 += text.len();
+            Ok(())
+        }
+    }
+    let program = Script::parse(
+        r#"fn main() -> Result[Unit, IoError] uses [files.create]:
+    var s = "x"
+    for i in 0..20:
+        s = s + s
+    for i in 0..4:
+        let saved = runtime.files.create("part-{i}", s) else return
+    return runtime.files.create("extra", "x")
+"#,
+    )
+    .unwrap();
+    for typed in [false, true] {
+        let mut written = 0;
+        let result = if typed {
+            program.run_typed_with_host(&[], Writer(&mut written))
+        } else {
+            program.run_with_host(&[], Writer(&mut written))
+        };
+        assert!(result.unwrap_err().ends_with("limit.file_output"));
+        assert_eq!(written, 4 << 20);
     }
 }

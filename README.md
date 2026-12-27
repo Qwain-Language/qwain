@@ -44,7 +44,7 @@ Qwain keeps `>=` and adds **`50 => 0`** to the examples in `review/candidate.qw`
 
 ## Try it
 
-[Download the preview.6 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
+[Download the preview.7 CLI or editor kit](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) and unpack it. Both include `examples/shop`. To try the whole review offline, run `.\qwain.exe demo` on Windows or `./qwain demo` on Linux. Enter `0` at the prompt.
 
 To install the CLI and VS Code extension together, run one command from the unpacked **editor kit**.
 
@@ -104,14 +104,14 @@ qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 
 Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 
-[Browse the example programs](examples/README.md)
+New in preview.7, you can [add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. Curious what it costs to keep a copy of a matrix? [Run the benchmarks](docs/benchmarks.md) or [browse the examples](examples/README.md).
 
 ## Preview limits
 
 - Start with `qwain run` and `qwain test`. Use `test --typed` to compare results and receiver state across both interpreters. `run --typed` runs only the typed interpreter, which [supports a subset](docs/quickstart.md#which-command-should-i-use).
 - `distinguish` tries up to 256 probes. [A search can miss a real difference](docs/quickstart.md#what-can-the-search-miss). Agents can replace selected single-line expressions. The syntax and JSON formats can change.
 
-**Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants read access to that file. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. In development builds, [`--out NEW_DIR`](docs/quickstart.md#read-one-line-at-a-time) lets a program create files in a new directory. Check JSON reports for private inputs and object state before sharing them.
+**Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants read access to that file. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. [`--out NEW_DIR`](docs/quickstart.md#read-one-line-at-a-time) lets a program create files in a new directory. Check JSON reports for private inputs and object state before sharing them.
 
 ## License and credits
 

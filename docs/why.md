@@ -21,7 +21,7 @@ Line 7 excludes the exact amount the example promises to include. Execution skip
 
 ## How much of the run do I need?
 
-With the preview.6 build, start with the answer and follow a numbered event when you need more detail. These views use the same event numbers for the same execution. Each CLI command starts a new run. Switching views in VS Code uses the recording already open.
+Start with the answer and follow a numbered event when you need more detail. All three views use the same event numbers for a given execution. Each CLI command starts a new run. Switching views in VS Code uses the recording already open.
 
 | View | What you see |
 | --- | --- |
@@ -57,7 +57,7 @@ The same grouping works at checkout. Run `qwain why examples/shop/checkout.qw 'c
 
 ## Which line should I check first?
 
-With the preview.3 development build, you can start from the whole file. No call to type, no model to configure.
+If you don't know which call to inspect, start with the whole file.
 
 ```sh
 qwain why examples/shop/boundary.qw --rank
@@ -184,13 +184,25 @@ Append `--json` to any of these commands. Calls with `--graph`, `--focus` or a m
 
 Graph queries skip edit search. A `block_value` step points to the value selected by a block, including a one-line match arm. It can have a source line without an editable target. Postconditions still run, but their internal calculations do not consume graph events. A failed contract ends the request before any state is committed.
 
-Collections can share one source, and some decisions have no counterpart when execution paths differ. Graphs show recorded dependencies. They cannot establish that a given line is the only possible cause.
+### Which row changed?
+
+The [list example](../examples/list-values.qw) has a two-row matrix. What happens when you ask for row 2?
+
+```sh
+qwain why examples/list-values.qw 'update(1)' vs 'update(2)' --view trace
+```
+
+The first decision is `edit found row`. Index 1 selects the second row, so Why shows `update row` and then `update m` as Qwain saves the change. Index 2 takes the `else` path and returns the original matrix.
+
+In the graph, `edit` records whether the lookup succeeded and `update` records a new version of the collection. Why tracks a list or dictionary as one value. A path can include earlier writes to other cells. Some decisions have no counterpart when execution paths differ. Graphs show recorded dependencies. They cannot establish that a given line is the only possible cause.
 
 ### Why did recording stop?
 
 `why.incomplete_trace` means Why ran out of room for evidence. Run `qwain test` to check the example itself. Even a small input can produce hundreds of steps when a loop examines every possible match.
 
-The published preview.6 CLI records up to 128 events. In the development build, `--view` and editor requests can record up to 8,192 events and 65,536 dependency edges per call. Event names and source labels each have a separate 1 MiB budget. A comparison records each side independently. Plain reports, `--graph` and fix searches retain the 128-event limit.
+Try `--view summary` for a long loop. In preview.7, `--view` and the editor's Why panel can record up to 8,192 events and 65,536 dependency edges per call. Event names and source labels each have a separate 1 MiB budget. A comparison records each side independently. Plain reports, `--graph` and fix searches retain the 128-event limit.
+
+The VS Code extension pages long recordings. A single-file reply can be up to 4 MiB for one call or 8 MiB for a comparison. If a reply is too large for the editor, rerun the call with the CLI.
 
 Summary and Layers display less of the same recording. Selecting a focus also happens after recording. If a call exceeds any limit, try a smaller input or inspect one helper function. Why rejects incomplete graphs instead of drawing conclusions from missing steps.
 
@@ -198,7 +210,7 @@ Summary and Layers display less of the same recording. Selecting a focus also ha
 
 ## Editor requests
 
-The [VS Code extension](../editors/vscode/README.md) uses a fresh local CLI process for each single-file request. [Project sessions](projects.md#keep-a-local-session-open) can reuse previous checks. For one document, send the UTF-8 buffer on stdin and close the stream. These commands accept no filename or permission flags. For imported functions, send [a complete project snapshot](projects.md#send-unsaved-files). Lines start at 1. Byte offsets start at 0 and refer to the exact input, including CRLF. Replies use one JSON object on stdout.
+The [VS Code extension](https://github.com/Qwain-Language/qwain/blob/main/editors/vscode/README.md) uses a fresh local CLI process for each single-file request. [Project sessions](projects.md#keep-a-local-session-open) can reuse previous checks. For one document, send the UTF-8 buffer on stdin and close the stream. These commands accept no filename or permission flags. For imported functions, send [a complete project snapshot](projects.md#send-unsaved-files). Lines start at 1. Byte offsets start at 0 and refer to the exact input, including CRLF. Replies use one JSON object on stdout.
 
 | Request | Reply |
 | --- | --- |
@@ -218,6 +230,6 @@ For `Player(..person, +team, +score: 0)`, find the `origins` entry whose half-op
 
 An inspection can include `fieldFix` alongside a `call.add_required` diagnostic, including in an error reply. Core checks that a single replacement makes the entire document type check. Verify the byte `offset` and `original` against the unchanged buffer before offering `replacement`. No examples ran during this check. A field with two possible sources gets no automatic choice.
 
-In `symbols`, `definition` is the byte offset of the name, `owner` is the one-based declaration line and each entry in `refs` is a pair of byte offset and spelling (`name`, `dot`, `add` or `colon`). Check `fullyTyped` and the symbol's `rename` flag before preparing a rename. The [editor bridge](../editors/vscode/src/core.cjs) expands shorthand, rechecks the candidate and compares the number of resolved uses before offering edits.
+In `symbols`, `definition` is the byte offset of the name, `owner` is the one-based declaration line and each entry in `refs` is a pair of byte offset and spelling (`name`, `dot`, `add` or `colon`). Check `fullyTyped` and the symbol's `rename` flag before preparing a rename. The [editor bridge](https://github.com/Qwain-Language/qwain/blob/main/editors/vscode/src/core.cjs) expands shorthand, rechecks the candidate and compares the number of resolved uses before offering edits.
 
 See [Your first Qwain program](quickstart.md) for setup and project creation.

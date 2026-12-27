@@ -167,6 +167,7 @@ fn show_view(report: &Explanation, focus: Option<&str>, view: &str) -> Result<()
                             WhyAction::Input(k)
                             | WhyAction::Bind(k)
                             | WhyAction::Assign(k)
+                            | WhyAction::Update(k)
                             | WhyAction::Write(k) => k.clone(),
                             WhyAction::After(field) => format!("after.{}", field.name),
                             WhyAction::Return => "result".into(),
