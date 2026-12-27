@@ -19,6 +19,10 @@ shipping(50) => 5
 
 Line 7 excludes the exact amount the example promises to include. Execution skips line 8. Qwain tried changing the condition on a copy. Both interpreters agreed on all three examples. You still decide if the change fits the store's policy.
 
+In a source build, use `qwain why examples/shop/boundary.qw '@4' --view summary` to select the exact row. This matters when two examples supply the same arguments. Inside a project, use `qwain why examples/packing '@order.qw:9' --view trace`. Select a different entry with `--entry NAME`. You can compare two rows of the same function in one module, for example `qwain why examples/packing '@packing.qw:6' vs '@packing.qw:7' --view summary`.
+
+[Review a repair](repair.md) to check one expression against every reachable example for that entry. A skipped assignment can explain a retained value. For a direct assignment to a local name in the other arm of an `if`, the graph keeps the previous value as a data edge and the condition as a control edge. A fresh assignment discards that link. The graph does not explore nested skipped branches, field writes or calls that never ran.
+
 ## How much of the run do I need?
 
 Start with the answer and follow a numbered event when you need more detail. All three views use the same event numbers for a given execution. Each CLI command starts a new run. Switching views in VS Code uses the recording already open.

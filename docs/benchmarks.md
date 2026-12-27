@@ -55,3 +55,11 @@ python -B tools/check_workloads.py target/release/qwain
 The suite makes 12,000 writes to one cell in a 128 × 128 matrix. It checks the new value, the original and a neighbour, then verifies that copying stays bounded even when each iteration saves a local snapshot. It also checks checkpoint recovery and long Why recordings. CI checks results and resource limits on both platforms. Timing varies by machine, so it has no pass mark.
 
 To inspect your own program, use [`qwain run FILE --budget`](quickstart.md#inspect-a-list-update). `detach_bytes` counts the charge for copying shared numeric storage. The counters accumulate across the run. On `limit.memory`, [`memory_failure`](quickstart.md#find-the-operation-that-ran-out-of-budget) describes the first charge that did not fit. Use the operating system's peak working set or resident set size to measure physical memory.
+
+## How long does a repair take?
+
+Build the CLI from this checkout. From the repository root, run `python -B tools/benchmark_repair.py target/release/qwain --rounds 6`. Add `.exe` on Windows. The script first checks that the [packing example](repair.md) rejects an overflow. It then measures the shipping example, a broken league rule and a generated project with 32 files, 256 examples and 48,000 additions.
+
+Each timed cycle starts four fresh CLI processes. It runs the failing examples in the active file, reads the Why recording, looks for a repair and checks the edited buffers in both interpreters. `cycle_median_ms` is the median of those four-step totals, including process startup and pipe traffic. `samples` gives each step's wall time in nanoseconds and its input and output sizes in bytes. `proposal` times a supplied expression separately. The benchmark excludes VS Code rendering and the time a person spends reading the diff.
+
+The `index` section measures the full and incremental analysis replies on opening the project, submitting it unchanged and fixing the broken rule. It checks every reconstructed module against the full reply. For a paired timing run, add `--baseline PATH` pointing to another trusted CLI with the same repair protocol. The script alternates their order. CI checks the answers without a speed threshold.

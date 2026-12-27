@@ -93,6 +93,8 @@ In VS Code, open `examples/league` as a trusted folder and [select the matching 
 
 Choose **Qwain: Run Project Examples** twice to see how many examples ran again. After a failure, pick a file and line to open the example. Choose **Qwain: Select Project Entry…** to switch to `history`. For [other editors](https://github.com/Qwain-Language/qwain/blob/main/editors/lsp/README.md#follow-project-imports), start the LSP server with `--project` and an absolute directory. Both integrations overlay unsaved Qwain buffers on the sources listed in the saved manifest. Close a buffer to use the file on disk again. Without a manifest you can still group open buffers manually.
 
+With a source build, try [the packing example](repair.md#give-an-agent-one-module). Follow a wrong quote in `order.qw` to the expression in `packing.qw`. The editor can check a change to that module against the caller's examples before applying it.
+
 ## Decide what an agent sees
 
 Run `qwain project --agent`. In this example you get the path and full text of `cup/rules.qw`, including its comments. The invitation, history and callers stay out of the result. The command writes JSON to stdout and sends nothing over the network. Review the saved manifest and the output before handing it to a model.
@@ -103,7 +105,7 @@ Run `qwain project --agent`. In this example you get the path and full text of `
 | `qwain project --list --json` | `qwain.manifest.v1` | All entries, module paths and the export list |
 | `qwain project --sources --json` | `qwain.workspace.v1` | Private editor input with all entry names and paths, plus the full text of the selected entry and every listed module |
 
-The export reads only the listed files and never follows imports. It cannot be combined with testing or indexing. Give a model the reviewed export if it needs only that view. An agent with shell or filesystem access can read other files independently. The manifest provides no sandbox.
+The export reads only the listed files and never follows imports. It cannot be combined with testing or indexing. Give a model the reviewed export if it needs only that view. Keep `repair --out` directories local. Their snapshots contain all the sources for the selected entry, including every declared module. An agent with shell or filesystem access can read other files independently. The manifest provides no sandbox.
 
 Program input has a separate permission. In a project, `qwain run --allow-read scores.txt -- scores.txt` grants access to the named input and passes its path as the first argument. Supplying the argument alone grants no access. Neither `modules` nor `agent.read` grants the program permission to read data.
 
@@ -163,5 +165,7 @@ Use `qwain ide project test PATH [LINE]` or `qwain ide project why PATH LINE` wi
 Launch `qwain ide project session` for analysis, or a separate `qwain ide project session --test` for explicit test requests. For each request, send `str(len(snapshot)).encode() + b"\n" + snapshot` with the complete byte string from the Python example. Flush stdin and read one line of JSON before sending the next request. Close stdin to exit. There is no filesystem lookup in this protocol.
 
 Analysis returns `qwain.project.v1` with a `reused` array of module paths. Testing returns `qwain.project.tests.v1` with the counts and lines described above. An invalid snapshot clears the session cache and returns a project error. A broken outer length or truncated frame ends the process. The editor discards cancelled replies and closes idle sessions after two minutes. Session replies are limited to 4 MiB. Keep each session private to a single project.
+
+In a source build, `qwain ide project session --delta` accepts the same complete inputs. The first `qwain.project.delta.v1` reply covers every reachable file. On each later reply, take `files` as the new or changed modules and copy only the paths in `reused` from the previous successful reply on that pipe. Drop all other entries. Rebuild links between callers and definitions. The limit still covers the expanded index. After an error, cancellation or restart discard the whole cache. Test results are separate.
 
 A snapshot accepts up to 32 files including the entry, each up to 64 KiB. Use `.qw` or `.qwain` and module identifiers for path segments. Supplying both extensions for one module is an error. For a manual CLI invocation such as `qwain project main.qw --module cup/round.qwain --module cup/rules.qw`, the entry directory is the root. Core reads only supplied text. Unused sources stay out of the graph.

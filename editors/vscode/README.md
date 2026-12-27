@@ -19,9 +19,25 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 1. Click **Run all examples**. The middle example fails. Hover over `total` to see its type.
 2. Click **Why?** above `50 => 0`. The panel shows that `50 > 50` evaluated to `false`. Click the event number to open **Trace**, then the line number to visit the condition. Follow a data or control link to see which earlier value or branch shaped a step.
 3. Click **Preview fix…**. The diff changes `>` to `>=`. Core tried this edit on a copy and checked all three examples in both interpreters. Other inputs can still reveal a mistake.
-4. Use **Apply Fix** (the check mark) in the diff toolbar or close the diff to discard it. Applying changes the buffer. You can undo it, run the examples again and save when ready. Editing the original invalidates the preview.
+4. Choose **Apply Fix** (the check mark) in the diff toolbar or close the diff to discard it. The editor changes the buffer and checks all three examples again. Undo restores the previous condition. The extension never calls Save. Your Auto Save setting still applies.
 
 **Qwain: Why?** in the Command Palette follows the example under the cursor. Elsewhere you can choose an example or type a call such as `shipping(51)`. A call without an example shows what happened without declaring the result correct.
+
+## Check an agent's proposal
+
+Use the extension and CLI from the same source build. Version 0.8.1 adds saved reviews, cross-file repairs and a fresh check after Apply. These steps require a newer build than the published preview.8.
+
+Open `examples/packing` as a trusted folder and open `order.qw`. Eight items need two boxes, but the quote charges for one. Click **Why?** above `(8, 7) => 8`, then **Trace**. In the terminal, run `qwain repair . order.qw:9 --sites --out ask`. Keep `ask` private. It contains every source in this project, including the caller outside `agent.read`.
+
+Choose **Qwain: Review Saved Repair…**, open `ask/review.json` and paste this proposal.
+
+```json
+{"target":"packing.qw:e1","replace":"if count == 0: 0 else: (count - 1) // capacity + 1"}
+```
+
+Read the **Unchecked proposal** diff. **Check Proposal** runs the edited code on a copy. Inspect it first. Qwain has no sandbox. The checked diff shows that all 13 examples passed, including the orders the agent never saw. **Apply Fix** edits `packing.qw` and checks both files again. A change to either module can invalidate the preview. If you cancel the recheck after Apply, the edit stays in the buffer until you undo it.
+
+If a review already contains a proposal, the editor opens the unchecked diff directly. It ignores `candidate.qw` and verifies the expression against your buffers. If the built-in search finds no match, choose **Try a proposal…** to paste JSON without creating any files.
 
 ## Compare two calls
 
@@ -78,23 +94,25 @@ Choose **Qwain: Select Project Entry…** to switch between `default` and `histo
 
 Choose **Qwain: Return to Single Files** to leave project mode. To work without a manifest, open the relevant files and choose **Qwain: Use Active File as Project Entry** on the entry file. This manual mode uses only open buffers under its directory. Closing an imported file removes it from the next analysis.
 
-Rename stays local and rechecks the project. Public declarations, cross-file rename and automatic fix previews are unavailable in project mode. **Run all examples** runs the current file. For the whole project choose **Qwain: Run Project Examples**. Run it once before changing the threshold, then again with your unsaved edit. Four examples run again and three keep their previous passing results. Pick a failure from the list to visit its source. Use `qwain project --test` for a fresh check of the saved project.
+Rename stays local and rechecks the project. Public declarations and cross-file rename are unavailable in project mode. **Run all examples** runs the current file. For the whole project choose **Qwain: Run Project Examples**. Run it once before changing the threshold, then again with your unsaved edit. Four examples run again and three keep their previous passing results. Pick a failure from the list to visit its source. Use `qwain project --test` for a fresh check of the saved project.
+
+For a cross-file repair, restore the default to 70 and change `>= passing` to `> passing` in `cup/rules.qw`. Run the first example in `invitation` and choose **Preview fix…**. The diff opens on the imported comparison. Applying the change checks all seven examples again, including earlier passes.
 
 The extension keeps separate local CLI processes for project analysis and explicit test runs. A session closes after two minutes of inactivity. Cancelling an active request discards its process. The next request starts from the complete current set of sources.
 
 ## Connect the CLI
 
-**Preview.7 editor kits** include a matching CLI. From the unpacked folder run `.\qwain.exe install --vscode` in PowerShell or `./qwain install --vscode` on Linux. Open a `.qw` file in a trusted folder, click **Use installed Qwain…** above the first line and check the path before you accept. The extension stores your choice in your user settings.
+Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe install --vscode` in PowerShell or `./qwain install --vscode` on Linux. Open a `.qw` file in a trusted folder, click **Use installed Qwain…** above the first line and check the path before you accept. The extension stores your choice in your user settings.
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.8.0.vsix` through **Extensions: Install from VSIX…**.
-2. Use the Qwain executable from the same preview.8 editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
+1. Install the local `qwain-vscode-0.8.1.vsix` through **Extensions: Install from VSIX…**.
+2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
 The extension ignores workspace overrides for the executable. It sends the current text to that local process over standard input, including unsaved edits. Typing triggers analysis after a short pause. Core can check a missing `+` during that analysis. Running examples, tracing calls and searching for changes that pass examples each require a command. The extension never invokes the program entry point. Keep untrusted projects in Restricted Mode to disable the CLI. It creates no temporary copies of the source on disk.
 
-The preview accepts up to 32 UTF-8 documents of 64 KiB each in project mode. Single-file mode supports built-in standard modules. Type hints cover function signatures and unambiguous local names where Core can lower the function. Fix search considers at most 64 examples and 24 trials. A failed search leaves the document alone.
+The preview accepts up to 32 UTF-8 documents of 64 KiB each in project mode. Single-file mode supports built-in standard modules. Type hints cover function signatures and unambiguous local names where Core can lower the function. Repair accepts up to 256 examples and 64 contributing targets. Search tries up to 24 edits. A failed search leaves the document alone.
 
 Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.8/docs/why.md#why-did-recording-stop) per call. The editor accepts up to 4 MiB for one recording or 8 MiB for a comparison. If a call exceeds a limit, run its example separately and try inspecting a helper function.
 
@@ -117,7 +135,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.8.0.vsix
+npm run package -- --out qwain-vscode-0.8.1.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.
