@@ -60,6 +60,29 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def check_editor_pair(kit, executable, vsix, home, env):
+    # The installer must look for this exact extension beside its own CLI.
+    # PATH is empty, so neither probe can start VS Code or install anything.
+    def expect(message):
+        response = subprocess.run([executable, "install", "--vscode", "--no-path"],
+                                  cwd=home, env=env, capture_output=True, timeout=30)
+        if response.returncode != 2 or message not in response.stderr:
+            raise ValueError(f"Unexpected extension selection: {response!r}")
+
+    correct = kit / vsix.name
+    older = kit / "qwain-vscode-0.0.1.vsix"
+    if older.exists():
+        raise ValueError("Unexpected older extension in the kit")
+    correct.rename(older)
+    try:
+        # A correctly named file in the working directory is no substitute.
+        shutil.copyfile(vsix, home / vsix.name)
+        expect(b"Run install --vscode from the extracted Qwain editor kit")
+    finally:
+        older.rename(correct)
+    expect(b"Add the VS Code command")
+
+
 def unpack(archive, dest):
     # These are build artifacts from this workflow. Refuse paths or links
     # that could put files outside the temporary install directory.
@@ -87,6 +110,11 @@ def install(root, commit):
         sums = item.with_name(item.name + ".sha256" if item == cli else "SHA256SUMS")
         if f"{digest(item)}  {item.name}" not in sums.read_text(encoding="ascii").splitlines():
             raise ValueError(f"Checksum mismatch for {item.name}")
+    with zipfile.ZipFile(vsix) as package:
+        extension = json.loads(package.read("extension/package.json"))["version"]
+    if (vsix.name != f"qwain-vscode-{extension}.vsix"
+            or editors.name != f"qwain-editors-{extension}-{host}.{suffix}"):
+        raise ValueError("Extension and archive versions differ")
     node = shutil.which("node")
     if not node:
         raise SystemExit("Node is required to exercise the editor bridge")
@@ -100,15 +128,21 @@ def install(root, commit):
         for archive, folder in [(cli, "cli"), (editors, "editor")]:
             kit = work / folder
             unpack(archive, kit)
+            executable = kit / installed.name
+            version = subprocess.check_output([executable, "--version"], cwd=home, env=env,
+                                              timeout=30, text=True).strip().removeprefix("qwain ")
+            if cli.name != f"qwain-{version}-{host}.{suffix}":
+                raise ValueError("CLI and archive versions differ")
             if archive == cli:
                 if (kit / "SOURCE_COMMIT").read_text(encoding="ascii").strip() != commit:
                     raise ValueError("Unexpected CLI revision")
             else:
                 build = json.loads((kit / "build.json").read_bytes())
-                if (build["commit"] != commit or build["host"] != host
+                if (build["commit"] != commit or build["host"] != host or build["cli"] != version
+                        or build["extension"] != extension
                         or digest(kit / vsix.name) != digest(vsix)):
                     raise ValueError("Unexpected editor revision")
-            executable = kit / installed.name
+                check_editor_pair(kit, executable, vsix, home, env)
             for _ in range(2):
                 subprocess.run([executable, "install", "--no-path"], cwd=home, env=env, check=True, timeout=30)
                 if digest(installed) != digest(executable):
