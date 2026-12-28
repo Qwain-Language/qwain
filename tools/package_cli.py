@@ -29,6 +29,7 @@ BUNDLE_FILES = (
     "examples/postage/packages/original/price.qwain", "examples/postage/packages/original/rates.qw",
     "examples/postage/packages/higher/price.qwain", "examples/postage/packages/higher/rates.qw",
     "examples/postage/packages/strict/price.qwain", "examples/postage/packages/strict/rates.qw",
+    "examples/postage/packages/capped/price.qwain", "examples/postage/packages/capped/rates.qw",
     "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
     "examples/bracket.qw", "examples/warehouse.qw", "examples/records.qw",
     "examples/total.qw", "examples/stream.qw", "examples/amounts.txt",

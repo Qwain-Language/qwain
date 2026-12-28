@@ -900,10 +900,24 @@ function activate(context) {
     entry = undefined;
     restart();
   });
-  register('selectEntry', async () => {
+  async function pickFolder() {
     const local = workspace.workspaceFolders?.filter(f => f.uri.scheme === 'file') || [];
-    const folder = (window.activeTextEditor && folderFor(window.activeTextEditor.document.uri)) ||
+    return (window.activeTextEditor && folderFor(window.activeTextEditor.document.uri)) ||
       (local.length === 1 ? local[0] : await window.showWorkspaceFolderPick());
+  }
+  register('reviewDependency', async () => {
+    const folder = await pickFolder();
+    if (!folder || folder.uri.scheme !== 'file' || !workspace.isTrusted) return;
+    if (!core.validPath(cli())) throw new Error(core.setup);
+    if (!tracked(folder)) throw new Error('Open a folder with a saved qwain.toml and select a project entry.');
+    // Arguments from command URIs never select a version, approve execution
+    // or supply an answer or output path.
+    return require('./dependency.cjs').review(vscode, folder, {
+      cli, progress, entry: () => tracked(folder) ? (selections.get(key(folder)) ?? 'default') : undefined
+    });
+  });
+  register('selectEntry', async () => {
+    const folder = await pickFolder();
     if (!folder || folder.uri.scheme !== 'file') return;
     const active = folders.get(key(folder));
     const entries = active?.entries || (await core.request(cli(), '', 'workspace', { dir: folder.uri.fsPath, list: true })).entries;

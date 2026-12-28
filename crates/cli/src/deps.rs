@@ -15,6 +15,7 @@ mod digest;
 mod lock;
 mod output;
 mod preview;
+mod probe;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

@@ -1,0 +1,2 @@
+pub fn free(total: int, threshold: int = 50) -> bool:
+	return total >= threshold and total < 100

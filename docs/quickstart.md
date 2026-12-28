@@ -108,6 +108,8 @@ Look for `50 >= 50 => true` in the trace. That comparison takes the branch that 
 
 Try `qwain demo` without `--out` to explore other answers in memory. Enter `5` and the proposed rule wins. Enter `3` and both rules fail. In that case the command exits with status 1. If you requested an output directory, it contains `requirements.qw` with the failing example. Enter `q` to cancel without writing anything.
 
+What if the shipping rule lives in a library? In the [shop project](dependencies.md#what-if-both-versions-pass), both versions pass four examples. Ask Qwain to compare orders up to $120 and decide which library to keep in a separate copy.
+
 ## What can the search miss?
 
 With `shipping`, Qwain can try the literal `50` in the condition. Now imagine the only example is `0 => 0` and the two versions differ inside `if n * n == 49:`. The search tries nearby integers and the literal `49`. It can miss both `7` and `-7`.

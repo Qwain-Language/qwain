@@ -158,7 +158,16 @@ Open the editor kit’s `examples/league` directory as a trusted workspace folde
 
 Choose **Qwain: Select Project Entry…** to switch between `default` and `history`. The local CLI reads the selected entry and all declared modules. Unsaved application buffers take precedence until you close them. Save changes to the manifest to reload the file list. Changes to closed modules also refresh the index. The extension uses the full local project, including files outside `agent.read`.
 
-For a project with `[dependencies]`, run `qwain deps restore` in the project folder. The CLI verifies the installed modules against `qwain.lock`. A changed file or an unsaved edit in a pinned module blocks project analysis. To try an update, use `qwain deps preview` in a terminal. The extension never restores packages on its own.
+For a project with `[dependencies]`, run `qwain deps restore` in the project folder. The CLI verifies the installed modules against `qwain.lock`. A changed file or an unsaved edit in a pinned module blocks project analysis. The extension never restores packages on its own.
+
+To compare two versions, open `examples/postage` as a trusted folder with the matching CLI and extension. Run `qwain deps restore` in that folder first. Save the project files and the proposed library before you begin.
+
+1. Choose **Qwain: Review Dependency Update…**. Select `packages/capped`, enter `0.3.0` and try `checkout(0..121)`.
+2. Read the list of changed files and possible callers. **Run Comparison** runs the examples and then calls the shop in both versions. Continue only if you trust both.
+3. At `checkout(100) => ?` enter the text you want on a $100 receipt, without quotes. The editor shows the new example and both test counts.
+4. Choose **Save Review Copy…** and name a new private folder. **Open Example** opens the matching copy. If neither version passes, use **Copy Example** to keep the requirement instead.
+
+The original files stay in place. If a saved input changes while you decide, start the comparison again. An unanswered question, a partial search or agreement throughout the range leaves the project untouched.
 
 Choose **Qwain: Return to Single Files** to leave project mode. To work without a manifest, open the relevant files and choose **Qwain: Use Active File as Project Entry** on the entry file. This manual mode uses only open buffers under its directory. Closing an imported file removes it from the next analysis.
 

@@ -39,7 +39,7 @@ From another directory, pass the project folder or its `qwain.toml`, for example
 
 ## Which calls rely on the default?
 
-If the rule lives in a library, you can [review a local update before installing it](dependencies.md).
+If the rule lives in a library, you can [review a local update](dependencies.md) and [compare the same call across both versions](dependencies.md#what-if-both-versions-pass).
 
 Return to `examples/league` and use the default entry.
 

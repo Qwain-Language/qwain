@@ -222,6 +222,34 @@ test('Restricted Mode skips analysis and blocks every extension command before r
   for (const message of messages) assert.match(message, /require a trusted workspace/);
 });
 
+test('a command link cannot approve a package, supply an answer or choose where to write', { skip: !cli }, async t => {
+  const { pathToFileURL } = require('node:url');
+  const { root } = require('./postage.cjs')(t);
+  const local = fsPath => ({ fsPath, scheme: 'file', toString: () => pathToFileURL(fsPath).href });
+  const folder = { uri: local(root) };
+  const dialogs = [];
+  const { handlers, messages } = extensionHost(t, undefined, {
+    workspace: { isTrusted: true, textDocuments: [], workspaceFolders: [folder],
+      getConfiguration: () => ({ inspect: () => ({ globalValue: cli }) }) },
+    Uri: { joinPath: (u, n) => local(path.join(u.fsPath, n)) },
+    window: {
+      showOpenDialog: () => { dialogs.push('folder'); return [local(path.join(root, 'packages/capped'))]; },
+      showInputBox: () => { dialogs.push('input'); return dialogs.length === 2 ? '0.3.0' : 'checkout(0..121)'; },
+      showWarningMessage: (title, opts) => {
+        assert.ok(opts.modal && title.includes('checkout(0..121)'));
+        dialogs.push('decline');
+      },
+      withProgress: assert.fail,
+      showSaveDialog: assert.fail
+    }
+  });
+  const out = path.join(root, 'unapproved');
+  await handlers.get('qwain.reviewDependency')({ version: '0.2.0', source: 'packages/higher', answer: 'Fee 5', out }, true);
+  assert.deepEqual(messages, []);
+  assert.deepEqual(dialogs, ['folder', 'input', 'input', 'decline']);
+  assert.ok(!fs.existsSync(out));
+});
+
 // Exercise the real manifest and CLI with in-memory editor tabs. Never write
 // the unsaved scratch file or the changed module into the example directory.
 async function leagueWhy(t, { scratch = false, changedOnOpen = false, cancelFirst = false, broken = false, nested = false } = {}) {

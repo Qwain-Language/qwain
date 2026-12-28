@@ -747,6 +747,14 @@ function explainError(message) {
     case 'repair.example_limit': return 'Check a smaller project. Repair accepts up to 256 examples.';
     case 'repair.site_limit': return 'More than 64 expressions contributed. Start with a failing helper example.';
     case 'repair.value_limit': case 'repair.reply_limit': return 'The review is too large. Try a smaller example.';
+    case 'probe.query': case 'probe.range': return 'Use a function name and a finite integer range, such as checkout(0..121).';
+    case 'probe.empty': return 'The range has no inputs. Use 100..=100 to check just 100.';
+    case 'probe.module': case 'probe.function': return 'Choose a function in the selected entry or one of its imported modules.';
+    case 'probe.caller': return 'Choose an unchanged application function. The new example belongs in your project.';
+    case 'probe.pure_function': case 'probe.signature': return 'Choose a pure function taking one int and returning int, bool or str.';
+    case 'probe.examples_changed': return 'The two versions have different requirements. Check the examples and any helpers they call.';
+    case 'probe.single_line': case 'limit.probe_answer': return 'The answer must fit on one UTF-8 line of up to 4096 bytes. Try a smaller result.';
+    case 'limit.probe': return 'Only the first 256 pairs were checked. Continue with a smaller range.';
     case 'behavior.no_witness': return 'No difference found within the search limit. The fixes may still disagree. Try another function or add an example.';
     case 'behavior.ambiguous': return 'Several results differ at once. Add an explicit example for the expected result and fields.';
     case 'behavior.unsupported': case 'behavior.unsupported_type': case 'behavior.width':

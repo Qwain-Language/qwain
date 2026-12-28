@@ -108,7 +108,7 @@ What if the agent only sees one module? [Let the shop choose between two packing
 
 ## Explore Qwain
 
-The shop raises its free shipping threshold. [Will the update change last week's orders too?](docs/dependencies.md) Try both versions of the library against the same checkout examples.
+A shipping library changes. Both versions pass all four examples. [Which order gets a different price?](docs/dependencies.md#what-if-both-versions-pass)
 
 Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 

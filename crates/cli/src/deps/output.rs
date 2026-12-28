@@ -45,21 +45,26 @@ pub(super) fn create(root: &Path, relative: &str, text: &str) -> Result<()> {
     script::publish_new(&path, text).map_err(|e| format!("{relative}: {e}").into())
 }
 
+pub(super) fn other_entries(project: &Project, entry: &str) -> Result<script::Sources> {
+    let mut files = Vec::new();
+    for (_, path) in project.manifest.entries() {
+        if path != entry {
+            files.push((path.to_owned(), manifest::read(&project.root, path)?));
+        }
+    }
+    Ok(files)
+}
+
 pub(super) fn export(
     project: &Project,
     original: &Lock,
     candidate: &Lock,
     sources: &script::Sources,
+    mut files: script::Sources,
     dir: &Path,
 ) -> Result<()> {
     // All entries stay available. No adjacent files or extra package contents
     // are copied. Include a verified offline source for every restored module.
-    let mut files = Vec::new();
-    for (_, path) in project.manifest.entries() {
-        if path != sources[0].0 {
-            files.push((path.to_owned(), manifest::read(&project.root, path)?));
-        }
-    }
     for (path, text) in sources {
         if let Some((name, file)) = path.strip_prefix("vendor/").and_then(|p| p.split_once('/')) {
             files.push((format!("{}/{file}", candidate.0[name].source), text.clone()));

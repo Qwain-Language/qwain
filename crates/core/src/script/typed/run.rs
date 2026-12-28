@@ -128,14 +128,24 @@ impl<'script> TypedFunction<'script> {
         args: Vec<Value>,
         receiver: Option<&mut Value>,
     ) -> Result<Value> {
-        let mut budget = Vm::new(self.plan().script, &[], None);
+        self.invoke_in(args, receiver, &mut Vm::new(self.plan().script, &[], None))
+    }
+
+    // A bounded search shares one allowance across all successful calls.
+    // Stop at the first failure. A failed VM may still have an active frame.
+    pub(in crate::script) fn invoke_in(
+        &self,
+        args: Vec<Value>,
+        receiver: Option<&mut Value>,
+        budget: &mut Vm<'script>,
+    ) -> Result<Value> {
         for value in &args {
             budget.charge(value)?;
         }
         if let Some(obj) = receiver.as_deref() {
             budget.charge(obj)?;
         }
-        self.execute(args.into_iter().map(Some).collect(), &mut budget, receiver)
+        self.execute(args.into_iter().map(Some).collect(), budget, receiver)
             .map_err(|e| format!("{} {e}", budget.location(self.plan().script)))
     }
 

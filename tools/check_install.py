@@ -35,9 +35,23 @@ const project = () => core.diskProject(dir, 'default', uri, [main]);
     assert.equal(index.project.pinned.size, 2);
     assert.deepEqual((await group.agentFiles(binary)).map(f => f.path), ['offer.qw']);
     assert.deepEqual((await core.projectRun(binary, index, 'test')).failures, []);
+    const deps = require(path.join(path.dirname(file), 'dependency.cjs'));
+    const spec = { name: 'postage', version: '0.3.0', source: 'packages/capped',
+                   query: 'checkout(0..121)', entry: 'default' };
+    const plan = await deps.request(binary, dir, spec);
+    assert.equal(plan.tests, null);
+    const review = await deps.request(binary, dir, spec, { revision: plan.probe.revision });
+    const question = review.probe.question;
+    assert.equal(question.call, 'checkout(100)');
+    assert.ok(!JSON.stringify(review).includes('Fee '));
+    const answer = await deps.request(binary, dir, spec, { question, answer: 'Fee 5' });
+    assert.equal(answer.probe.decision.selected, 'candidate');
+    assert.equal(answer.probe.decision.example, '100 => "Fee 5"');
+    assert.equal(answer.exported, false);
+    await group.confirmDisk(binary);
     fs.appendFileSync(path.join(dir, 'vendor/postage/rates.qw'), '\n# local edit\n');
     await assert.rejects(group.confirmDisk(binary), /deps\.modified/);
-    console.log('The VSIX loaded the installed CLI and rejected a changed dependency.');
+    console.log('The VSIX confirmed a new example with the installed CLI and rejected a changed dependency.');
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
 

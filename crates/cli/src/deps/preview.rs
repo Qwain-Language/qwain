@@ -1,8 +1,8 @@
 //! Review one package against a verified project snapshot. A preview never
 //! writes over the lock or the installed tree, even if every example passes.
-use super::{join, manifest, output, quoted, Lock, Package, Project, Result, USAGE};
+use super::{join, manifest, output, probe, quoted, Lock, Package, Project, Result, USAGE};
 use crate::{examples, project, why};
-use qwain_core::script::project::{FileTests, Snapshot, TestSession};
+use qwain_core::script::project::{CheckedPair, FileTests, Snapshot};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::Path;
@@ -103,12 +103,17 @@ fn examples_label(report: &[FileTests], entry: &str, json: bool) -> (bool, Strin
     (ok, text)
 }
 
-fn tests(before: &Snapshot, after: &Snapshot, json: bool, result: &mut Impact) -> (bool, String) {
-    let mut session = TestSession::default();
+fn tests(
+    pair: &CheckedPair<'_>,
+    entry: &str,
+    json: bool,
+    probing: bool,
+    result: &mut Impact,
+) -> (bool, String) {
     let mut passed = true;
     let mut sides = Vec::new();
-    for (label, snapshot) in [("before", before), ("after", after)] {
-        let report = match session.check(snapshot) {
+    for (label, report) in ["before", "after"].into_iter().zip(pair.reports()) {
+        let report = match report {
             Ok(report) => report,
             Err(error) => {
                 result.incomplete.push(format!("{label}: {error}"));
@@ -121,14 +126,14 @@ fn tests(before: &Snapshot, after: &Snapshot, json: bool, result: &mut Impact) -
                 continue;
             }
         };
-        if report
+        let empty = report
             .iter()
-            .all(|r| r.executed.is_empty() && r.reused.is_empty())
-        {
+            .all(|r| r.executed.is_empty() && r.reused.is_empty());
+        if empty && !probing {
             result.incomplete.push(format!("{label}: example.none"));
         }
-        let (ok, summary) = examples_label(&report, snapshot.entry(), json);
-        passed &= ok;
+        let (ok, summary) = examples_label(report, entry, json);
+        passed &= ok || (probing && empty);
         sides.push(if json {
             format!(r#""{label}":{summary}"#)
         } else {
@@ -158,6 +163,7 @@ pub(super) fn run(
         [flag, rest @ ..] if flag == "--test" => (true, rest),
         _ => (false, options),
     };
+    let (request, options) = probe::parse(options, json)?;
     let out = match options {
         [] => None,
         [flag, dest] if flag == "--out" && !dest.starts_with('-') && !dest.is_empty() => {
@@ -166,6 +172,10 @@ pub(super) fn run(
         _ => return Err(USAGE.into()),
     };
 
+    let plan = request.as_ref().is_some_and(probe::Request::plan);
+    if plan && (test || out.is_some()) {
+        return Err(USAGE.into());
+    }
     let original = Lock::read(project)?;
     let old = original.0.get(name).ok_or("deps.unknown_package")?;
     let mut sources = project.locked_sources(entry, &original)?;
@@ -177,6 +187,9 @@ pub(super) fn run(
     let mut candidate = original.clone();
     candidate.0.insert(name.into(), package);
     candidate.validate(project)?;
+    let review = request
+        .map(|r| r.bind(project, name, &original, &candidate, &sources))
+        .transpose()?;
     for (path, text) in replacements {
         let (_, slot) = sources
             .iter_mut()
@@ -218,28 +231,53 @@ pub(super) fn run(
         .filter_map(|(name, path)| (path != before.entry()).then_some(name))
         .collect();
     let cases = after.changed_examples(&before);
-    let (passed, summary) = if test {
-        tests(&before, &after, json, &mut result)
+    if let Some(review) = &review {
+        if let Err(reason) = review.validate(&before, &after) {
+            result.incomplete.push(reason);
+        }
+    }
+    // A malformed or incomplete review cannot justify running either library.
+    let run_examples = if review.is_some() {
+        !plan && result.incomplete.is_empty()
+    } else {
+        test
+    };
+    let pair = run_examples.then(|| CheckedPair::new(&before, &after));
+    let (passed, summary) = if let Some(pair) = &pair {
+        tests(pair, before.entry(), json, review.is_some(), &mut result)
     } else {
         (
             true,
             if json {
                 "null"
+            } else if plan {
+                "Static plan. No examples or calls ran."
+            } else if review.is_some() {
+                "This request stopped before executing any code."
             } else {
                 "Examples not run. Use --test with trusted sources."
             }
             .into(),
         )
     };
+    let probe = if let Some(review) = &review {
+        let mut outcome = review.run(pair.as_ref(), result.incomplete.is_empty(), json)?;
+        if let Some(reason) = outcome.incomplete.take() {
+            result.incomplete.push(reason);
+        }
+        Some(outcome)
+    } else {
+        None
+    };
     let complete = result.incomplete.is_empty();
-    let ok = complete && passed;
-    let exported = out.is_some() && ok;
+    let ok = complete && passed && probe.as_ref().is_none_or(|p| p.ok);
+    let exported = out.is_some() && ok && probe.as_ref().is_none_or(|p| p.choice.is_some());
     let report = if json {
         format!(
             concat!(
                 r#"{{"schema":"qwain.deps.preview.v1","ok":{ok},"entry":{entry},"name":{name},"from":{old},"from_source":{prev},"to":{new},"source":{dir},"#,
                 r#""changed":[{changed}],"complete":{complete},"incomplete":[{issues}],"unreachable":[{unreachable}],"other_entries":[{others}],"#,
-                r#""impact":[{impact}],"changed_examples":[{cases}],"tests":{tests},"exported":{exported}}}"#
+                r#""impact":[{impact}],"changed_examples":[{cases}],"tests":{tests}{probe},"exported":{exported}}}"#
             ),
             ok = ok,
             entry = quoted(before.entry()),
@@ -256,6 +294,7 @@ pub(super) fn run(
             impact = result.lines.join(","),
             cases = join(&cases, |s| quoted(s)),
             tests = summary,
+            probe = probe.as_ref().map_or("", |p| p.message.as_str()),
             exported = exported
         )
     } else {
@@ -287,6 +326,9 @@ pub(super) fn run(
             lines.push(format!("Incomplete  {reason}"));
         }
         lines.push(summary);
+        if let Some(outcome) = &probe {
+            lines.push(outcome.message.clone());
+        }
         if let Some(dir) = out {
             lines.push(if exported {
                 format!("Review project  {}", dir.display())
@@ -299,8 +341,14 @@ pub(super) fn run(
     if report.len() > MAX_REPORT {
         return Err("limit.project_output".into());
     }
-    if let Some(dir) = out.filter(|_| ok) {
-        output::export(project, &original, &candidate, &sources, dir)?;
+    if let Some(dir) = out.filter(|_| exported) {
+        if let Some(review) = review {
+            let choice = probe.and_then(|p| p.choice).ok_or("probe.answer_missing")?;
+            review.export(sources, choice, dir)?;
+        } else {
+            let others = output::other_entries(project, before.entry())?;
+            output::export(project, &original, &candidate, &sources, others, dir)?;
+        }
     }
     println!("{report}");
     Ok(ok)

@@ -1,8 +1,11 @@
 mod common;
+#[path = "deps/probe.rs"]
+mod probe;
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const DEMO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/postage");
 const RATES: &str = "vendor/postage/rates.qw";
@@ -18,7 +21,7 @@ impl Demo {
         for name in ["main.qw", "offer.qw", "qwain.toml", "qwain.lock"] {
             fs::copy(Path::new(DEMO).join(name), demo.0.join(name)).unwrap();
         }
-        for dir in ["original", "higher", "strict"] {
+        for dir in ["original", "higher", "strict", "capped"] {
             for file in ["price.qwain", "rates.qw"] {
                 let name = format!("packages/{dir}/{file}");
                 demo.write(
@@ -41,12 +44,21 @@ impl Demo {
     }
 
     fn run(&self, args: &[&str], code: i32) -> String {
-        let out = Command::new(env!("CARGO_BIN_EXE_qwain"))
+        self.input(args, code, b"")
+    }
+
+    fn input(&self, args: &[&str], code: i32, input: &[u8]) -> String {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_qwain"))
             .args(args)
             .current_dir(&self.0)
             .env("PATH", "")
-            .output()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
             .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(input);
+        let out = child.wait_with_output().unwrap();
         assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
         let stdout = String::from_utf8(out.stdout).unwrap();
         if args.last() == Some(&"--json") || args.last() == Some(&"--agent") {

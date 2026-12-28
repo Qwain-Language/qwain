@@ -5,7 +5,8 @@ use super::{
     Script, Stmt, Value, Vm,
 };
 
-const PROBE_LIMIT: usize = 256;
+use super::question::{scalar_literal as literal, MAX_PROBE_PAIRS as PROBE_LIMIT};
+
 const WIDTH_LIMIT: usize = 32;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -481,14 +482,6 @@ fn single_difference(a: &Observation, b: &Observation) -> Option<(Option<String>
         }
     }
     diff
-}
-
-fn literal(v: &Value) -> String {
-    match v {
-        Value::Int(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        _ => unreachable!("checked scalar signature"),
-    }
 }
 
 // Read the parsed condition, not numbers from comments, test answers or the

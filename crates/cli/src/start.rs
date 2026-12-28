@@ -26,6 +26,8 @@ Execution
   qwain deps [DIR] pin NAME VERSION SOURCE [NAME VERSION SOURCE]... [--json]
   qwain deps [DIR] restore [--json]    Restore missing files from local sources.
   qwain deps [DIR] preview NAME VERSION SOURCE [--entry NAME] [--test] [--out NEW_DIR] [--json]
+  qwain deps [DIR] preview NAME VERSION SOURCE [--entry NAME] --probe 'CALLER(LO..HI)' [--ask | --expect REV | --answer TICKET] [--out NEW_DIR] [--json]
+  qwain deps [DIR] preview NAME VERSION SOURCE [--entry NAME] --probe 'CALLER(LO..HI)' --plan [--json]
   qwain project [DIR] [--entry NAME] [--impact MODULE.FUNCTION [--default PARAM]] [--json]
   qwain project [DIR] [--entry NAME] --test [--session] [--json]
   qwain ide project session [--test|--delta]    Read length-prefixed snapshots from stdin.
@@ -99,8 +101,14 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
             println!(
                 "\nDeclare the files under [dependencies] in qwain.toml. SOURCE is a directory inside the project.\n\
                  Pin all packages once to create qwain.lock, then restore. Existing files are never replaced.\n\
-                 Preview traces callers without running code. Add --test for examples in both interpreters.\n\
-                 --out creates a separate project for review. Trust the sources before running examples."
+                 Preview traces callers without running code. Trust both versions before using --test or --probe.\n\
+                 --test runs examples in both interpreters. --probe also compares up to 256 integer inputs.\n\
+                 Example: qwain deps preview postage 0.3.0 packages/capped --probe 'checkout(0..121)'\n\
+                 Use a pure caller in the entry or qualify it by module, e.g. offer.quote(0..=120).\n\
+                 A terminal asks for a value. --ask also prompts on a pipe. --json never prompts.\n\
+                 --plan reads the files without running code. --expect REV checks that plan before running.\n\
+                 Replay with --answer TICKET and one UTF-8 line on stdin. Type strings without quotes.\n\
+                 --out creates a separate project. With --probe only a matching answer can export a copy."
             );
         }
         if name == "repair" {
