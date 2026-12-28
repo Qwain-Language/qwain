@@ -135,7 +135,7 @@
     },
     "keywords": {
       "patterns": [
-        { "match": "\\bexamples(?=\\s*:)", "name": "keyword.control.examples.qwain" },
+        { "match": "\\bexamples(?=\\s*:|\\s+where\\b)", "name": "keyword.control.examples.qwain" },
         { "match": "\\b(?:if|elif|else|match|return|for|while|break|continue|each|edit|where|uses|as|seq)\\b", "name": "keyword.control.qwain" },
         { "match": "\\b(?:first|last|group)\\b(?=\\s+[^#]*=>)", "name": "keyword.control.aggregate.qwain" },
         { "match": "\\b(?:step|limit)\\b(?=\\s+[A-Za-z_0-9(?-])|\\breverse\\b(?!\\s*\\()", "name": "keyword.control.range.qwain" },

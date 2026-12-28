@@ -44,8 +44,8 @@ function host(t, extra = [], setup) {
       buffer = Buffer.concat([buffer, part.value]);
     }
   }
-  async function start() {
-    write(rpc('initialize', { capabilities: {} }, 1), rpc('initialized', {}));
+  async function start(capabilities = {}) {
+    write(rpc('initialize', { capabilities }, 1), rpc('initialized', {}));
     const msg = await next();
     assert.equal(msg.result.capabilities.textDocumentSync.change, 1);
     assert.equal(msg.result.capabilities.positionEncoding, 'utf-16');
@@ -58,6 +58,22 @@ function host(t, extra = [], setup) {
   }
   return { child, write, next, start, stop, exit };
 }
+
+test('example conflicts link the earlier row and property and clear on edit', { timeout: 10000 }, async t => {
+  const { write, next, start, stop } = host(t);
+  const source = 'fn fee(total: int) -> int:\n\texamples where nonincreasing(total):\n' +
+    '\t\t35 => 0\n\t\t50 => 5\n\treturn 1 // 0';
+  await start({ textDocument: { publishDiagnostics: { relatedInformation: true } } });
+  write(open(source));
+  const [d] = (await next()).params.diagnostics;
+  assert.equal(d.code, 'example.conflict');
+  assert.equal(d.range.start.line, 3);
+  assert.deepEqual(d.relatedInformation.map(i => i.location.range.start.line), [2, 1]);
+  assert.ok(d.relatedInformation.every(i => i.location.uri === uri));
+  write(change(2, source.replace('50 => 5', '50 => 0')));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  await stop();
+});
 
 test('stdio lifecycle, fragmented Cyrillic, hover, local definition and close', { timeout: 10000 }, async t => {
   const { child, write, next, start, stop } = host(t);

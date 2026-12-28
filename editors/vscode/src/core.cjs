@@ -171,7 +171,7 @@ function request(file, source, mode, argument, signal, project) {
         if (['repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
           return reject(new Error('This CLI does not support example repairs. Use Qwain: Select CLI… to choose the executable from the same build as the extension.'));
         }
-        return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix }));
+        return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix, conflict: reply.conflict }));
       }
       if (agent && (error || reply?.error || reply?.schema !== schema)) {
         return reject(new Error('Cannot read agent.read. Check the saved manifest and the selected CLI.'));
@@ -703,6 +703,15 @@ function explainError(message) {
   const [key, ...details] = message.split(' ');
   const field = details.join(' ');
   switch (key) {
+    case 'example.conflict': return field;
+    case 'example.property_syntax': return 'Use symmetric(x, y), nondecreasing(x) or nonincreasing(x).';
+    case 'example.property_pair': return 'Choose two different parameters with the same type.';
+    case 'example.property_parameter': return 'Use a parameter name from this function.';
+    case 'example.property_order': return 'An ordering rule needs an integer parameter and an integer result.';
+    case 'example.property_literal': return 'Write literal int or bool values here. Checking an example property cannot run code.';
+    case 'example.property_signature': return 'Use a pure function with 1–32 required int or bool parameters and an int or bool result.';
+    case 'example.property_limit': return 'Use up to eight properties and 64 examples in this block.';
+    case 'example.property_duplicate': return 'This property already appears in the same header.';
     case 'type.expected': return 'Expected a value of type ' + field + '.';
     case 'type.dict_conflict': {
       const conflict = /^(\w+) got (.+) \(line (\d+) wrote (.+)\)$/.exec(field);
@@ -789,6 +798,14 @@ function diagnostic(message) {
   return { line: Number(line || 1), code, raw, message: location + (fn ? fn + ' · ' : '') + explainError(raw) };
 }
 
+function relatedExamples(problem, conflict, count) {
+  if (problem.code !== 'example.conflict' || !conflict || conflict.lines?.[1] !== problem.line) return [];
+  return [
+    { line: conflict.lines[0] - 1, message: 'Other example · ' + conflict.examples?.[0] },
+    { line: conflict.propertyLine - 1, message: 'Example rule · ' + conflict.property }
+  ].filter(item => Number.isSafeInteger(item.line) && item.line >= 0 && item.line < count);
+}
+
 function commandError(message) {
   const project = /^((?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?(?::[\w.]+)?):(\d+ .+)$/s.exec(message);
   const local = project?.[2] || message;
@@ -799,5 +816,5 @@ function commandError(message) {
 }
 
 module.exports = { installedPath, request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
-  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, commandError,
+  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, relatedExamples, commandError,
   fieldEdit, originAt, point, symbols, symbolAt, rename, maxRepairs };

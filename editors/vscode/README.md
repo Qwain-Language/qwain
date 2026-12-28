@@ -29,6 +29,12 @@ With matching builds from `next`, remove the `50 => 0` row from the example abov
 
 Select `50 => ?` to copy the row, replace `?` with your answer and add it to `examples:`. Escape dismisses the list. This command runs the selected function's examples and tries up to 256 additional inputs against the current buffer. Run it only on trusted code. It makes no edits and sends nothing to a model.
 
+## When two examples disagree
+
+Try `examples where nonincreasing(total):` in the shipping example. Change the fee on the $80 order to 5. The $50 order already ships free. That price increase breaks the rule even before you run the function.
+
+With matching builds from `next`, the diagnostic names both rows. In a single file you can follow the links to the earlier example and the rule. Decide whether the price or the rule needs to change. **Find Missing Examples…** can also try nearby order totals once all the written examples pass.
+
 ## Which other orders change?
 
 With the CLI and extension built from the same commit on `next`, choose **Explain fixes…** above the failed example. Each row describes an independent edit. Changing the final fee from 5 to 4 would charge the $35 customer less and still overcharge the $50 customer. Select that row to see both orders.

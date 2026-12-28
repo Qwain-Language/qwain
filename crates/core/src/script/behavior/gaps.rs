@@ -1,9 +1,9 @@
 //! Ask for a missing requirement using one implementation. Only differences
 //! are evidence. The function's own answer is never a proposed requirement.
 use super::*;
+use crate::script::properties::{self, Rule as Property};
 use crate::script::typed::TypedFunction;
 
-const MAX_SEEDS: usize = 64;
 const MAX_RULES: usize = 32;
 // Count cache hits too. Many overlapping rules can revisit the same four inputs.
 const MAX_LOOKUPS: usize = 4096;
@@ -30,25 +30,12 @@ pub struct GapReport {
 impl Script {
     fn gap_function(&self, name: &str) -> Result<&Function> {
         let f = self.local_function(name)?;
-        let scalar = |ty: &str| {
-            let ty = self.resolve_alias(ty);
-            matches!(ty, "int" | "bool") || ty.starts_with("int in ")
-        };
-        if name == "main"
-            || name.contains('.')
-            || f.aggregate
-            || !f.effects.is_empty()
-            || !scalar(&f.result)
-            || !(1..=WIDTH_LIMIT).contains(&f.params.len())
-            || f.params
-                .iter()
-                .any(|p| p.default.is_some() || !scalar(&p.ty))
-        {
+        if !properties::supported(self, f) {
             return Err("gaps.unsupported".into());
         }
         match f.examples.len() {
             0 => Err("example.none".into()),
-            n if n > MAX_SEEDS => Err("gaps.example_limit".into()),
+            n if n > properties::MAX_ROWS => Err("gaps.example_limit".into()),
             _ => Ok(f),
         }
     }
@@ -81,6 +68,11 @@ impl Script {
                     ..GapReport::default()
                 },
             };
+            if let Some(header) = &f.example_where {
+                for property in properties::rules(self, f)? {
+                    search.property(header.line, property)?;
+                }
+            }
             for rule in &rules.items {
                 search.reversals(rule)?;
             }
@@ -360,6 +352,42 @@ impl Search<'_> {
             example,
             reason,
         });
+    }
+
+    // A missing second row is a question, never a conflicting requirement.
+    fn property(&mut self, line: usize, rule: Property) -> Result<()> {
+        for row in self.seeds {
+            let mut candidates = Vec::new();
+            match rule {
+                Property::Symmetric(i, j) => {
+                    let mut args = row.inputs.clone();
+                    args.swap(i, j);
+                    candidates.push(args);
+                }
+                Property::Nondecreasing(i) | Property::Nonincreasing(i) => {
+                    let Value::Int(n) = row.inputs[i] else {
+                        return Err("example.property_order".into());
+                    };
+                    for x in [n.checked_sub(1), n.checked_add(1)].into_iter().flatten() {
+                        let mut args = row.inputs.clone();
+                        args[i] = Value::Int(x);
+                        candidates.push(args);
+                    }
+                }
+            }
+            for args in candidates {
+                let Some(v) = self.probe(&args)? else {
+                    continue;
+                };
+                if let Some(reason) = rule.violation(&row.inputs, &row.expected, &args, &v) {
+                    let label = rule.label(self.f);
+                    let prior = row.line;
+                    let message = format!("Against L{prior}, this call breaks {label}. {reason}");
+                    self.ask("property", line, args, message);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn reversals(&mut self, rule: &Rule) -> Result<()> {

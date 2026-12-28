@@ -10,7 +10,7 @@ use super::{
 use qwain_core::{
     script::{
         editor::{field_fix, FieldFix},
-        Script,
+        ExampleConflict, Script,
     },
     MAX_SOURCE,
 };
@@ -241,7 +241,11 @@ fn selector_limit_counts_bytes_without_the_line_ending() {
     }
 }
 
-fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String> {
+fn respond(
+    args: &[String],
+    correction: &mut Option<FieldFix>,
+    conflict: &mut Option<ExampleConflict>,
+) -> Result<String> {
     if let [cmd, line] = args {
         if cmd == "narrow" {
             return super::behavior::narrow(None, line.parse()?);
@@ -280,7 +284,7 @@ fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String>
         return Err("limit.source".into());
     }
     let (query, source) = split_query(&input, mode)?;
-    let script = Script::parse(source).inspect_err(|error| {
+    let script = Script::parse_with_conflict(source, conflict).inspect_err(|error| {
         if mode == "inspect" {
             *correction = field_fix(source, error);
         }
@@ -332,15 +336,17 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
         }
     }
     let mut correction = None;
-    match respond(args, &mut correction) {
+    let mut conflict = None;
+    match respond(args, &mut correction, &mut conflict) {
         Ok(reply) => {
             println!("{reply}");
             Ok(true)
         }
         Err(e) => {
             println!(
-                r#"{{"schema":"qwain.ide.v1","error":{}{}}}"#,
+                r#"{{"schema":"qwain.ide.v1","error":{}{}{}}}"#,
                 quoted(&e.to_string()),
+                super::examples::conflict(conflict.as_ref()),
                 correction.as_ref().map_or_else(String::new, fix_json)
             );
             Err(e)

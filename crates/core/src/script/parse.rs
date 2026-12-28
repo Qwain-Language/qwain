@@ -287,7 +287,16 @@ fn function(
         None => (ret.trim().to_owned(), false),
     };
     let mut cases = vec![];
-    if body[0].text == "examples:" {
+    let mut example_where = None;
+    let header = &body[0];
+    if let Some(text) = header.text.strip_prefix("examples where ") {
+        let condition = text.strip_suffix(':').ok_or("syntax.colon")?;
+        example_where = Some(Box::new(LocatedExpr {
+            line: header.no,
+            expr: expr(condition, header.no)?,
+        }));
+    }
+    if header.text == "examples:" || example_where.is_some() {
         let example_lines = take_nested(&mut body);
         cases = examples(&example_lines[1..], None)?;
         if cases.is_empty() {
@@ -307,6 +316,7 @@ fn function(
         result: ret,
         effects,
         contracts,
+        example_where,
         examples: cases,
         body: block::block(body)?,
         aggregate,
@@ -458,6 +468,15 @@ pub(super) fn module(
     module: &str,
     project: &mut modules::Project<'_>,
 ) -> Result<Script> {
+    module_with_conflict(source, module, project, &mut None)
+}
+
+pub(super) fn module_with_conflict(
+    source: &str,
+    module: &str,
+    project: &mut modules::Project<'_>,
+    conflict: &mut Option<ExampleConflict>,
+) -> Result<Script> {
     let mut script = Script {
         source: source.to_owned(),
         module: module.to_owned(),
@@ -586,6 +605,7 @@ pub(super) fn module(
     }
     check_function_names(&script)?;
     check::check(&mut script)?;
+    properties::check(&script, conflict)?;
     Ok(script)
 }
 

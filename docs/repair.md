@@ -144,9 +144,47 @@ The discount examples change the order total and the membership card together. C
 
 Run this only on trusted code. Choose a local, pure function with 1–64 passing examples, 1–32 required parameters and no defaults. The parameters and result must be `int` (including ranges) or `bool`. Both interpreters must support the function. An existing failure stops the search. Other functions' examples do not run.
 
-The JSON report `qwain.gaps.v1` counts `examples`, new inputs tried (`probes`) and invalid calls among them (`skipped`). Each question gives the input, a row with `?`, the line that suggested the probe and a reason. The four kinds are `boundary`, `combination`, `equality` and `argument_order`. The two interpreters must agree on every result used as evidence. Only you supply the expected value.
+The JSON report `qwain.gaps.v1` counts `examples`, new inputs tried (`probes`) and invalid calls among them (`skipped`). Each question gives the input, a row with `?`, the line that suggested the probe and a reason. The kinds are `boundary`, `combination`, `equality`, `argument_order` and `property`. The two interpreters must agree on every result used as evidence. Only you supply the expected value.
 
 The search examines direct comparisons and flags, including pairs in the same condition. It can miss a threshold computed in a helper or a rule missing from the code entirely. It considers up to 32 pairs of points, 4,096 lookups including repeats and 256 distinct new inputs. It returns up to six questions. `limited` tells you if a bound cut the search short. Even an empty list with `limited: false` leaves coverage open.
+
+## Can two passing examples contradict each other?
+
+Either player can supply the higher score. Should swapping players change the decision?
+
+```qwain
+fn vote(x: int, y: int) -> int:
+	examples where symmetric(x, y):
+		(7, 3) => 1
+		(3, 7) => 0
+	return if x >= 7 and y >= 3: 1 else: 0
+```
+
+With a plain `examples:` block, both rows pass. With `symmetric(x, y)`, the two expected answers contradict each other. Save this as `vote.qw` and run `qwain check vote.qw --json` with a build from `next`. Core reports `example.conflict` on line 4 and points back to the row on line 3 and the property on line 2. It reaches that conclusion without executing the program.
+
+If the rule is right, change the second answer to 1. Now `check` succeeds and `qwain test vote.qw --typed` exposes the bug in the code. If the players have different roles, reconsider the symmetry requirement instead. Qwain never chooses which requirement to drop.
+
+With just one of the two rows, there is no contradiction in the examples. Try [properties.qw](../examples/shop/properties.qw) on a trusted machine.
+
+```sh
+qwain check examples/shop/properties.qw --json
+qwain test examples/shop/properties.qw --typed
+qwain gaps examples/shop/properties.qw vote
+```
+
+All five rows pass. The first question is `(3, 7) => ?`. A `property` question means the implementation disagreed with a written row under the declared rule. For symmetry, `gaps` swaps the two named arguments. For ordering, it tries adjacent integers. These probes count against the same search budget.
+
+| Property | What the examples must agree on |
+| --- | --- |
+| `symmetric(x, y)` | Exchanging two distinct parameters of the same type preserves the result. |
+| `nondecreasing(score)` | A higher score cannot lower the result. |
+| `nonincreasing(total)` | A larger order cannot raise the fee. |
+
+All other arguments must match. In `fee`, an express order can cost more than a smaller standard order. Equal results are fine. To require more than one rule, write `examples where (nondecreasing(quantity), nonincreasing(coupons)):`. A repeated input with different answers conflicts under any of these headers.
+
+The static check compares every written pair against each property independently and reports the first conflict. It makes no claim about unseen inputs or combinations of properties. Use up to eight properties, 64 rows and 32 required parameters on a pure function. Write literal `int` or `bool` inputs and results. Ordering requires integers for the named input and result. Ranges and aliases work. Ordinary `examples:` still allows expressions. Function-level `where` continues to check individual calls.
+
+Single-file `check --json` (`qwain.check.v1`), `test --json`, `gaps --json` and `ide inspect` include a `conflict` object on this error (exit 2). It gives the function, property, one-based `propertyLine`, both `lines`, the corresponding `examples` and a reason. A changed property counts as a requirement change when comparing implementations.
 
 ## What if the inputs trade places?
 

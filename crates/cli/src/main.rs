@@ -111,6 +111,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
             return project::check(root, cmd, options);
         }
     }
+    if cmd == "check" && options == ["--json"] {
+        return examples::check(file);
+    }
     if json_test(options) {
         return examples::run(file, options[0] == "--typed");
     }

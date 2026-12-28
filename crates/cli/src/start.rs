@@ -12,6 +12,7 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain new DIR [--project]            Add --project to create qwain.toml.
   qwain run [FILE|DIR] [--entry NAME] [--typed] [--profile] [--budget]
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
+  qwain check FILE --json              Include conflicting example rows and their property.
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain gaps FILE FUNCTION [--json]    Find missing examples with one implementation.
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]

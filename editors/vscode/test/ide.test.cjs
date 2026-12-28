@@ -7,6 +7,45 @@ const why = require('../src/why.cjs');
 const cli = process.env.QWAIN_BIN;
 const boundary = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/boundary.qw'), 'utf8');
 
+test('check, test, gaps and inspection agree on both conflicting rows without running code', { skip: !cli }, async t => {
+  const { spawnSync } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'qwain-properties-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'vote.qwain');
+  const source = 'fn vote(x: int, y: int) -> int:\r\n\texamples where symmetric(x, y):\r\n' +
+    '\t\t(7, 3) => 1\r\n\t\t(3, 7) => 0\r\n\treturn 1 // 0\r\n';
+  fs.writeFileSync(file, source);
+  const run = (...args) => spawnSync(cli, args, { encoding: 'utf8' });
+  assert.match(run('check', file).stderr, /4 example\.conflict vote .*L3 .*L4 /);
+  const expected = {
+    function: 'vote', property: 'symmetric(x, y)', propertyLine: 2, lines: [3, 4],
+    examples: ['(7, 3) => 1', '(3, 7) => 0'], reason: 'Swapping these arguments must preserve the result.'
+  };
+  for (const args of [['check', file], ['test', file, '--typed'], ['gaps', file, 'vote']]) {
+    const result = run(...args, '--json');
+    assert.equal(result.status, 2, result.stderr);
+    const reply = JSON.parse(result.stdout);
+    assert.deepEqual(reply.conflict, expected);
+    assert.match(reply.error, /example\.conflict/);
+    assert.ok(!reply.error.includes('runtime.'));
+  }
+  await assert.rejects(core.request(cli, source, 'inspect'), e => {
+    assert.deepEqual(e.conflict, expected);
+    const problem = core.diagnostic(e.message);
+    assert.equal(problem.code, 'example.conflict');
+    assert.deepEqual(core.relatedExamples(problem, e.conflict, 5).map(x => x.line), [2, 1]);
+    return true;
+  });
+  assert.equal(fs.readFileSync(file, 'utf8'), source);
+  const corrected = source.replace('=> 0', '=> 1');
+  fs.writeFileSync(file, corrected);
+  assert.deepEqual(JSON.parse(run('check', file, '--json').stdout), { schema: 'qwain.check.v1', functions: 1 });
+  const index = await core.request(cli, corrected, 'inspect');
+  assert.deepEqual(index.diagnostics, []);
+  const hit = core.symbolAt(index, corrected, { line: 1, character: corrected.split('\r\n')[1].indexOf('(x') + 1 });
+  assert.equal(hit.symbol.name, 'x');
+});
+
 test('gaps asks the same unanswered question in the CLI and both editor modes', { skip: !cli }, async () => {
   const { spawnSync } = require('node:child_process');
   const cart = path.resolve(__dirname, '../../../examples/shop/cart.qw');

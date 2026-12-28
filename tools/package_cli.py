@@ -21,7 +21,8 @@ BUNDLE_FILES = (
     "docs/projects.md", "docs/benchmarks.md", "docs/repair.md", "examples/README.md",
     "examples/packing/order.qw", "examples/packing/packing.qw", "examples/packing/qwain.toml",
     "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
-    "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/gaps.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
+    "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/gaps.qw",
+    "examples/shop/properties.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
     "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw",
     "docs/dependencies.md", "examples/postage/main.qw", "examples/postage/offer.qw",
@@ -237,6 +238,9 @@ def verify(binary, version):
     run("test", "examples/podium.qw", "--typed", expected="11/11 examples passed")
     run("test", "examples/countdown.qw", "--typed", expected="12/12 examples passed")
     shop = binary.parent / "examples/shop"
+    run("check", "properties.qw", "--json", cwd=shop, expected="qwain.check.v1")
+    run("test", "properties.qw", "--typed", cwd=shop, expected="5/5 examples passed")
+    run("gaps", "properties.qw", "vote", cwd=shop, expected="(3, 7) => ?")
     run("gaps", "cart.qw", "shipping", cwd=shop, expected="50 => ?")
     run("gaps", "gaps.qw", "discount", cwd=shop, expected="(69, true) => ?")
     run("gaps", "gaps.qw", "vote", cwd=shop, expected="(3, 7) => ?")

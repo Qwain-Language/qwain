@@ -19,7 +19,7 @@ if (flag !== '--cli' || !core.validPath(cli) || (extra.length &&
 const docs = new Map(), pending = new Map();
 const session = core.projectSession();
 const uriFor = name => pathToFileURL(path.join(dir, name)).href;
-let phase = 'start', entry, project;
+let phase = 'start', entry, project, supportsRelated = false;
 function send(message) {
   const body = JSON.stringify({ jsonrpc: '2.0', ...message });
   stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\r\n\r\n' + body);
@@ -35,7 +35,11 @@ function publish(doc, messages) {
     const line = Math.max(0, Math.min(problem.line - 1, doc.lines.length - 1));
     const text = doc.lines[line];
     const field = problem.code === 'call.add_required' && doc.addition;
-    return { source: 'Qwain', severity: 1, code: problem.code,
+    const related = supportsRelated ? core.relatedExamples(problem, doc.conflict, doc.lines.length) : [];
+    const relatedInformation = related.length ? related.map(({ line, message }) => ({
+      location: { uri: doc.uri, range: range(line, 0, doc.lines[line].length) }, message
+    })) : undefined;
+    return { source: 'Qwain', severity: 1, code: problem.code, relatedInformation,
       range: field ? field.range : range(line, ...(core.fieldRange(problem.raw, text) || [text.length - text.trimStart().length, text.length])),
       message: problem.message };
   });
@@ -71,6 +75,7 @@ function inspect(doc) {
     return index;
   }).catch(e => {
     if (docs.get(doc.uri) !== doc) return;
+    doc.conflict = e.conflict;
     if (e.core && e.fieldFix) {
       try { doc.addition = core.fieldEdit(doc.text, e.fieldFix); } catch { /* diagnostic only */ }
     }
@@ -198,6 +203,7 @@ function handle(packet) {
     return;
   }
   if (phase === 'start' && method === 'initialize' && request) {
+    supportsRelated = params?.capabilities?.textDocument?.publishDiagnostics?.relatedInformation === true;
     const root = params?.initializationOptions?.qwainEntry;
     if (root !== undefined && (typeof root !== 'string' || !core.projectPath(root, root))) {
       return error(id, -32602, 'qwainEntry must be a Qwain file URI');

@@ -1,6 +1,6 @@
 //! Questions about one trusted implementation. Never answer from the implementation.
 use super::{answer::quoted, diagnose::join, examples::json, read_source, USAGE};
-use qwain_core::script::{GapReport, Script};
+use qwain_core::script::{ExampleConflict, GapReport, Script};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -25,8 +25,8 @@ pub(super) fn json_report(name: &str, report: &GapReport) -> String {
     )
 }
 
-fn search(file: &str, name: &str) -> Result<GapReport> {
-    Ok(Script::parse(&read_source(file)?)?.gaps(name)?)
+fn search(file: &str, name: &str, problem: &mut Option<ExampleConflict>) -> Result<GapReport> {
+    Ok(Script::parse_with_conflict(&read_source(file)?, problem)?.gaps(name)?)
 }
 
 pub(super) fn run(args: &[String]) -> Result<bool> {
@@ -34,10 +34,13 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
         return Err(USAGE.into());
     };
     if flags == ["--json"] {
-        let report = search(file, name).inspect_err(|error| {
+        let mut problem = None;
+        let result = search(file, name, &mut problem);
+        let report = result.inspect_err(|error| {
             println!(
-                r#"{{"schema":"qwain.gaps.v1","error":{}}}"#,
-                quoted(&error.to_string())
+                r#"{{"schema":"qwain.gaps.v1","error":{}{}}}"#,
+                quoted(&error.to_string()),
+                super::examples::conflict(problem.as_ref())
             );
         })?;
         println!("{}", json_report(name, &report));
@@ -46,7 +49,7 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
     if !flags.is_empty() {
         return Err(USAGE.into());
     }
-    let report = search(file, name)?;
+    let report = search(file, name, &mut None)?;
     println!(
         "{name} · {} examples · {} new inputs · {} skipped",
         report.examples, report.probes, report.skipped

@@ -58,6 +58,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | Goal | Command | What it does |
 | --- | --- | --- |
 | Check a file without running its examples or entry point | `qwain check FILE` | Parses declarations and checks names and supported rules. |
+| Find conflicting requirements in one script | `qwain check FILE --json` | On `next`, checks [example properties](repair.md#can-two-passing-examples-contradict-each-other) without running code. |
 | Run a program | `qwain run FILE` | Runs `main` in the source interpreter. |
 | Check examples | `qwain test FILE` | Runs the examples against their expected results in the source interpreter. |
 | Cross-check examples | `qwain test FILE --typed` | Compares both interpreters, including the receiver after a method call. |

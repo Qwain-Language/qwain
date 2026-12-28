@@ -205,6 +205,11 @@ impl Script {
         self.distinguish_with(other, name, Vec::new())
     }
 
+    fn example_properties(&self) -> impl Iterator<Item = (&str, &Expr)> {
+        self.local_functions()
+            .filter_map(|f| Some((f.name.as_str(), &f.example_where.as_ref()?.expr)))
+    }
+
     fn distinguish_with(
         &self,
         other: &Self,
@@ -234,6 +239,9 @@ impl Script {
         };
         if signature(self, f) != signature(other, g) {
             return Err("behavior.signature".into());
+        }
+        if self.example_properties().ne(other.example_properties()) {
+            return Err("behavior.examples_changed".into());
         }
         let rows = self.test()?;
         let right = other.test()?;

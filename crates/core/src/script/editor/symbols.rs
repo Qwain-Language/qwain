@@ -190,6 +190,10 @@ impl Script {
             let ts = &groups[&row.no];
             let at = |i| ts.get(i).map_or("", |t: &Token| t.text);
             let reducers = reducers(ts);
+            let properties = headers
+                .get(&owner)
+                .and_then(|f| f.example_where.as_ref())
+                .is_some_and(|header| header.line == row.no);
             for (i, &t) in ts.iter().enumerate() {
                 if declarations.contains(&t.offset) {
                     continue;
@@ -230,6 +234,10 @@ impl Script {
                             }
                         }
                     }
+                }
+                // Property operators are not references to user functions.
+                if properties && next == "(" {
+                    continue;
                 }
                 if next == "(" || prev == "each" || reducers.contains(&t.offset) {
                     if let Some(&j) = globals.get(t.text) {
