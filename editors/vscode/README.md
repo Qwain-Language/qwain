@@ -158,7 +158,7 @@ Open the editor kit’s `examples/league` directory as a trusted workspace folde
 
 Choose **Qwain: Select Project Entry…** to switch between `default` and `history`. The local CLI reads the selected entry and all declared modules. Unsaved application buffers take precedence until you close them. Save changes to the manifest to reload the file list. Changes to closed modules also refresh the index. The extension uses the full local project, including files outside `agent.read`.
 
-For a project with `[dependencies]`, run `qwain deps restore` in the project folder. The CLI verifies the installed modules against `qwain.lock`. A changed file or an unsaved edit in a pinned module blocks project analysis. The extension never restores packages on its own.
+For a project with `[dependencies]`, run `qwain deps restore` in the project folder. The CLI verifies the installed modules against `qwain.lock`. If you move a package out of `vendor`, the editor reports the missing dependency. Put it back or run `qwain deps restore` to resume analysis. A changed file or an unsaved edit in a pinned module blocks analysis until it matches the locked version. The extension never restores packages on its own.
 
 To compare two versions, open `examples/postage` as a trusted folder with the matching CLI and extension. Run `qwain deps restore` in that folder first. Save the project files and the proposed library before you begin.
 

@@ -79,6 +79,7 @@ function activate(context) {
       if (state.controller.signal.aborted) return;
       if (e.core || e.message === 'limit.source') {
         state.problems = [e.message];
+        if (e.core && e.message.startsWith('deps.missing ')) state.group?.checkRestore?.(e.message);
         if (e.core && e.fieldFix) {
           try { state.addition = core.fieldEdit(state.source, e.fieldFix); } catch { /* diagnostic only */ }
         }
@@ -128,6 +129,23 @@ function activate(context) {
       next = core.diskProject(folder.uri.fsPath, selections.get(id),
         path => Uri.joinPath(folder.uri, path).toString(), buffers(overlays));
       next.session = previous?.session || core.projectSession();
+      // The first restore can finish before the editor starts delivering
+      // file events. Recheck a missing package once per snapshot, shared by
+      // all open documents. Only the CLI gets to read the project.
+      next.checkRestore = problem => {
+        delete next.checkRestore;
+        const signal = next.controller.signal;
+        const timer = setTimeout(async () => {
+          if (signal.aborted || !tracked(folder)) return;
+          try {
+            await core.request(cli(), '', 'workspace', { dir: folder.uri.fsPath, name: selections.get(id) }, signal);
+          } catch (e) {
+            if (!e.core || e.message === problem) return;
+          }
+          if (!signal.aborted && folders.get(id) === next) rebuild(folder);
+        }, 1200);
+        signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+      };
       folders.set(id, next);
     } else previous?.session.dispose();
     for (const doc of docs) schedule(doc, next);
@@ -189,6 +207,25 @@ function activate(context) {
         active && (active.members.has(uri.toString()) || !active.entries && inFolder(folder, uri))) {
       rebuild(folder);
     }
+  }
+  // A directory move or deletion may report just the directory. A missing
+  // project has no member list yet, so watch for its restoration as well.
+  function packageTree(uri) {
+    if (!workspace.isTrusted || !core.validPath(cli())) return;
+    for (const folder of workspace.workspaceFolders || []) {
+      const active = folders.get(key(folder));
+      if (!active) continue;
+      const root = Uri.joinPath(folder.uri, 'vendor').toString();
+      const target = uri.toString();
+      if (target !== root && !target.startsWith(root + '/')) continue;
+      const suffix = target.slice(root.length);
+      if (!/^(?:\/[A-Za-z_]\w*)*$/.test(suffix)) continue;
+      if (!active.entries || [...active.pinned].some(p => p.startsWith('vendor' + suffix + '/'))) rebuild(folder);
+    }
+  }
+  for (const pattern of ['**/vendor', '**/vendor/**']) {
+    const tree = workspace.createFileSystemWatcher(pattern, false, true, false);
+    subs.push(tree, tree.onDidCreate(packageTree), tree.onDidDelete(packageTree));
   }
   const watcher = workspace.createFileSystemWatcher('**/{qwain.toml,qwain.lock,*.qw,*.qwain}');
   subs.push(watcher, watcher.onDidCreate(changed), watcher.onDidDelete(changed), watcher.onDidChange(changed),

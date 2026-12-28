@@ -166,7 +166,7 @@ test('only an absolute user setting can select the CLI', async () => {
   await assert.rejects(core.request(process.execPath, 'é'.repeat(32769), 'inspect'), /limit.source/);
 });
 
-function extensionHost(t, doc, { workspace, window, commands, ...api } = {}) {
+function extensionHost(t, doc, { workspace, window, commands, diagnostics, ...api } = {}) {
   const handlers = new Map(), messages = [];
   const noop = () => {};
   let lenses, opened, changed;
@@ -181,7 +181,7 @@ function extensionHost(t, doc, { workspace, window, commands, ...api } = {}) {
       ...workspace
     },
     languages: {
-      match: () => 1, createDiagnosticCollection: () => ({ delete: noop, set: noop }),
+      match: () => 1, createDiagnosticCollection: () => diagnostics || ({ delete: noop, set: noop }),
       registerDefinitionProvider: noop, registerReferenceProvider: noop, registerDocumentSymbolProvider: noop,
       registerRenameProvider: noop, registerHoverProvider: noop, registerCodeActionsProvider: noop,
       registerCodeLensProvider: (_, provider) => { lenses = provider; }
@@ -705,6 +705,64 @@ test('aggregate hover distinguishes an item from the list accepted at a call', {
   assert.equal(index.functions[0].aggregate, true);
   assert.equal(core.typeAt(index, 1, 'agg total(value: int) -> int:', 4, 'total'),
     'agg total(value: int) -> int\ntotal(List[int]) -> int');
+});
+
+test('a missed restore and a directory-only move both refresh dependency diagnostics', { skip: !cli }, async t => {
+  const { root, run, read } = require('./postage.cjs')(t, false);
+  const { pathToFileURL } = require('node:url');
+  const file = fsPath => ({ scheme: 'file', fsPath, toString: () => pathToFileURL(fsPath).href });
+  const folder = { uri: file(root) };
+  const text = read('main.qw');
+  const doc = { uri: file(path.join(root, 'main.qw')), languageId: 'qwain', version: 1, getText: () => text,
+    lineCount: text.split('\n').length, lineAt: n => ({ text: text.split('\n')[n], firstNonWhitespaceCharacterIndex: 0 }) };
+  const watchers = new Map(), reports = [];
+  let latest;
+  extensionHost(t, doc, {
+    Uri: { joinPath: (uri, name) => file(path.join(uri.fsPath, name)) },
+    Range: class {}, DiagnosticSeverity: { Error: 0 },
+    Diagnostic: class { constructor(_, message) { this.message = message; } },
+    diagnostics: {
+      delete() { latest = undefined; },
+      set(_, rows) { latest = rows.map(r => r.message).join('\n'); reports.push(latest); }
+    },
+    workspace: {
+      isTrusted: true, workspaceFolders: [folder], getWorkspaceFolder: () => folder,
+      getConfiguration: () => ({ inspect: () => ({ globalValue: cli }) }),
+      createFileSystemWatcher(pattern) {
+        const events = {};
+        watchers.set(pattern, events);
+        return { onDidCreate(fn) { events.add = fn; }, onDidDelete(fn) { events.remove = fn; }, onDidChange() {} };
+      }
+    }
+  });
+  async function waitFor(match) {
+    for (let i = 0; i < 250; i++) {
+      if (latest !== undefined && match.test(latest)) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    assert.fail('Expected ' + match + ' after ' + JSON.stringify(reports));
+  }
+  await waitFor(/^deps\.missing /);
+  assert.ok(!fs.existsSync(path.join(root, 'vendor')));
+  run('deps', 'restore'); // No event at all during watcher startup.
+  await waitFor(/^$/);
+  const lock = read('qwain.lock');
+  const tree = watchers.get('**/vendor/**');
+  tree.remove(file(path.join(root, 'vendor/other')));
+  tree.remove(file(path.join(root, 'examples/vendor/postage')));
+  assert.equal(latest, '');
+  for (const [dir, events] of [['vendor/postage', tree], ['vendor', watchers.get('**/vendor')]]) {
+    const source = path.join(root, dir), held = path.join(root, 'held');
+    fs.renameSync(source, held);
+    events.remove(file(source));
+    await waitFor(/^deps\.missing /);
+    assert.equal(fs.existsSync(source), false);
+    fs.renameSync(held, source);
+    events.add(file(source));
+    await waitFor(/^$/);
+  }
+  assert.equal(read('qwain.lock'), lock);
+  assert.equal(read('main.qw'), text);
 });
 
 test('pinned modules use verified bytes even with unsaved overlays and late watcher events', { skip: !cli }, async t => {
