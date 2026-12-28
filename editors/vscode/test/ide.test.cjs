@@ -947,6 +947,10 @@ test('only the answered row reaches the editor, including i64, CRLF and unsaved 
 test('core diagnostics point to the same invalid operation in a file and an unsaved buffer', { skip: !cli }, async () => {
   for (const [body, code, advice] of [
     ['return n / 2', 'operator.unsupported', '//'],
+    ["return n + 'x'", 'type.arithmetic', 'int + str'],
+    ['return true -> int', 'type.cast', 'bool -> int'],
+    ['let bad = n < true\n\treturn n', 'type.comparison', 'int < bool'],
+    ['let bad = n in 2\n\treturn n', 'type.membership', 'collection'],
     ['let x, _ = (n, None)\n\treturn x', 'type.option_annotation', 'Option[int]'],
     ['let x, ..xs = Some([n]) else return\n\treturn x', 'type.pattern_fallback', 'explicit fallback']
   ]) {

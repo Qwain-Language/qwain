@@ -705,6 +705,10 @@ function explainError(message) {
   const [key, ...details] = message.split(' ');
   const field = details.join(' ');
   switch (key) {
+    case 'type.arithmetic':
+    case 'type.comparison': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
+    case 'type.membership': return field || 'Expected a collection for membership testing.';
+    case 'type.cast': return field ? 'Cannot convert ' + field : 'Invalid conversion.';
     case 'type.option_annotation':
     case 'type.pattern_fallback':
     case 'example.conflict': return field;

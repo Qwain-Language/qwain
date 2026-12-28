@@ -48,6 +48,30 @@ impl Items {
     pub(super) fn matrix(&self) -> bool {
         self.rows == self.len
     }
+    fn record_argument_bytes(&self) -> Option<usize> {
+        use super::eval::{MAX_ITEMS, MAX_TEXT};
+        if self.len > MAX_ITEMS || !matches!(self.first(), Some(Value::Record(..))) {
+            return None;
+        }
+        let mut bytes = size_of::<Value>();
+        for row in self {
+            let Value::Record(name, fields) = row else {
+                return None;
+            };
+            if name.len() > MAX_TEXT || fields.len() > MAX_ITEMS {
+                return None;
+            }
+            bytes = bytes.checked_add(size_of::<&Value>() + name.len())?;
+            for (key, field) in fields {
+                if key.len() > MAX_TEXT || !matches!(field, Value::Int(_) | Value::Bool(_)) {
+                    return None;
+                }
+                bytes = bytes.checked_add(size_of::<&Value>() + key.len())?;
+            }
+        }
+        Some(bytes)
+    }
+
     fn row(value: &Value) -> bool {
         matches!(value, Value::List(items) if items.integers())
     }
@@ -383,8 +407,23 @@ impl Vm<'_> {
         }
         self.charge_materialized(value)
     }
-    // Only numeric snapshots qualify. Composite construction, data crossing
-    // the host boundary and the stream state limit always use the full size.
+    // A direct list parameter shares pages. Validation visits record and
+    // field names and borrows each scalar, but never clones the fields.
+    // Charge for those visits too, so checking a large argument repeatedly
+    // is still bounded. Iteration, writes, composites and returns keep their
+    // normal charges. In particular Row::next clones the record it yields.
+    pub(super) fn charge_argument(&mut self, value: &Value) -> Result<()> {
+        if let Value::List(items) = value {
+            if let Some(bytes) = items.record_argument_bytes() {
+                self.take_bytes(bytes, Charge::Read, || "list")?;
+                self.usage.shared_read_bytes += bytes as u64;
+                return Ok(());
+            }
+        }
+        self.charge_read(value)
+    }
+
+    // Only numeric snapshots qualify for general reads and returns.
     pub(super) fn charge_read(&mut self, value: &Value) -> Result<()> {
         self.charge_snapshot(value, false)
     }

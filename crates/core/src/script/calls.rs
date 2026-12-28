@@ -45,6 +45,19 @@ impl<'a> Vm<'a> {
         }
     }
 
+    pub(super) fn invoke_pure(
+        &mut self,
+        root: &Script,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value> {
+        for value in &args {
+            self.charge(value)?;
+        }
+        self.call(name, args.into_iter().map(|v| (None, v)).collect(), None)
+            .map_err(|e| format!("{} {e}", self.location(root)))
+    }
+
     #[inline]
     pub(super) fn tick(&mut self) -> Result<()> {
         self.steps = self.steps.checked_sub(1).ok_or("limit.steps")?;

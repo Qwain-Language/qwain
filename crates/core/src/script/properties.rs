@@ -173,14 +173,14 @@ pub(super) fn rules(s: &Script, f: &Function) -> Result<Vec<Rule>> {
     Ok(rules)
 }
 
-struct Row {
-    line: usize,
-    args: Vec<Value>,
-    expected: Value,
+pub(super) struct Row {
+    pub line: usize,
+    pub args: Vec<Value>,
+    pub expected: Value,
 }
 
 impl Row {
-    fn read(s: &Script, f: &Function, case: &Example) -> Result<Self> {
+    pub(super) fn read(s: &Script, f: &Function, case: &Example) -> Result<Self> {
         let literal = |e: &Expr, ty: &str| -> Result<Value> {
             let v = match e.ungrouped() {
                 Expr::Int(n) => Value::Int(*n),

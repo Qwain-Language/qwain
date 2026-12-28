@@ -467,6 +467,70 @@ def orders(binary, folder, examples):
     print("Both interpreters identified the repeated sum and agreed at 512 and 640 orders.")
 
 
+def record_loops(binary, folder):
+    """Keep immutable parameter snapshots cheap, including the failing run."""
+    source = r"""type Miner:
+	work: int
+	cost: int
+
+fn total(group: List[Miner]) -> int:
+	examples:
+		[Miner(7,1),Miner(6,1)] => 13
+	var amount = 0
+	for m in group:
+		amount = amount + m.work
+	return amount
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let raw = runtime.args.get(0) else "8000"
+	let rounds = raw -> int else return Err("Expected rounds")
+	var group: List[Miner] = []
+	for i in 0..16:
+		group.push!(Miner(6,1))
+	var result = 0
+	for j in 0..rounds:
+		result = result + total(group)
+	return runtime.out.write("{result}\n")
+"""
+    once = source.replace("var result", "let one = total(group)\n\tvar result").replace(
+        "result + total(group)", "result + one")
+    costs = []
+    for label, text, count in [("repeat", source, 1000), ("repeat", source, 8000),
+                               ("once", once, 8000), ("exhaust", source, 12000)]:
+        path = folder / (label + ".qw")
+        path.write_bytes(text.encode())
+        previous = None
+        for mode in ([], ["--typed"]):
+            result = subprocess.run([binary, "run", path.name, *mode, "--budget", "--profile", "--", str(count)],
+                                    cwd=folder, capture_output=True, timeout=30, env=dict(os.environ, PATH=""))
+            head, _, detail = result.stderr.partition(b"\n")
+            budget = json.loads(head)
+            check_profile(budget)
+            if previous is not None and previous != budget:
+                raise SystemExit(f"Record snapshot charges differ: {previous} vs {budget}")
+            previous = budget
+            if label == "exhaust":
+                failure = budget.get("memory_failure", {})
+                if (result.returncode != 2 or b"limit.memory" not in detail or result.stdout
+                        or budget["main_bytes"] + failure["remaining_bytes"] != 64 * 2**20):
+                    raise SystemExit(f"Expected a cumulative refusal: {result!r}")
+                continue
+            calls = 1 if label == "once" else count
+            if (result.returncode or detail or result.stdout != f"{96 * count}\n".encode()
+                    or budget["list_bindings"] != calls or budget["detach_bytes"] != 0
+                    or not 0 < budget["shared_read_bytes"] < budget["main_bytes"]):
+                raise SystemExit(f"Wrong result or snapshot cost: {result!r}")
+            if label == "repeat":
+                by_line = {r["line"]: r["operations"] for r in budget["profile"]["main"]["lines"]}
+                if not (by_line[9]["iterate"] and by_line[9]["read"] > by_line[21]["read"]
+                        and by_line[10]["read"] > 0):
+                    raise SystemExit(f"Expected the loop to remain visible: {by_line}")
+        costs.append(previous["main_bytes"])
+    if costs[2] * 10 >= costs[1]:
+        raise SystemExit(f"Hoisting should save most of the work: {costs}")
+    print("Record loop bytes (1000, 8000, hoisted 8000, refused 12000):", costs)
+
+
 def cumulative_budget(binary, folder):
     # Repeatedly reading one large string exhausts cumulative charges even
     # though only a handful of strings are live. Retaining 16 copies fits.
@@ -601,16 +665,57 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     print("Both interpreters preserved list and dictionary constraints through copies and unpacking.")
 
 
+def audit_rules(binary, folder):
+    """Compare two calls the user did not write. Keep failures distinct from missing evidence."""
+    file = folder / "properties.qw"
+    body = """fn rate(n: int, fast: bool) -> int:
+    examples where nondecreasing(n):
+        (0, false) => 0
+    if fast and n == 37:
+        return 0
+    return n
+"""
+    for source, code, status in [
+        (body, 1, "counterexample"),
+        (body.replace("return 0", "return n"), 0, "no_counterexample"),
+        ("fn f(n: int) -> int where result >= 0:\n    return 1 // n", 2, "incomplete"),
+        ("fn f(n: int) -> int:\n    return n", 2, "no_rules"),
+    ]:
+        file.write_bytes(source.encode())
+        r = subprocess.run([binary, "audit", file.name, "--json"], cwd=folder, capture_output=True,
+                           timeout=30, env=dict(os.environ, PATH=""))
+        data = json.loads(r.stdout)
+        if (r.returncode != code or data["schema"] != "qwain.audit.v1" or data["status"] != status
+                or file.read_bytes() != source.encode() or len(r.stdout.splitlines()) != 1):
+            raise SystemExit(f"Misleading audit: {r!r}")
+        if code == 1:
+            finding = data["functions"][0]["finding"]
+            rows = sorted(finding["observations"], key=lambda row: row["inputs"][0])
+            a, b = rows
+            if (finding["rule"] != "nondecreasing(n)" or a["inputs"][1] is not True
+                    or b["inputs"] != [37, True] or not 0 < a["inputs"][0] < 37
+                    or a["actual"] != a["inputs"][0] or b["actual"] != 0):
+                raise SystemExit(f"Invalid witnesses: {rows}")
+        if status == "no_counterexample" and data["functions"][0]["exhaustive"]:
+            raise SystemExit("A sample of integers cannot cover this domain")
+    print("Both engines confirmed the broken rule. Incomplete searches and missing rules failed closed.")
+
+
 def semantic_diagnostics(binary, folder):
     """The same invalid line must stop every front end before code can run."""
     file = folder / "diagnostics.qw"
     commands = [
         ["check"], ["check", "--json"], ["test"], ["test", "--typed"],
         ["test", "--json"], ["test", "--typed", "--json"],
-        ["run"], ["run", "--typed"], ["why", "f(4)"], ["why", "f(4)", "--json"], ["ide", "inspect"]
+        ["run"], ["run", "--typed"], ["why", "f(4)"], ["why", "f(4)", "--json"], ["ide", "inspect"],
+        ["audit"], ["audit", "--json"]
     ]
     for body, expected in [
         ("return n / 2", "operator.unsupported / (use // for integer division)"),
+        ("return n + 'abc'", "type.arithmetic int + str"),
+        ("return true -> int", "type.cast bool -> int"),
+        ("let bad = 1 < n < true\n    return n", "type.comparison int < bool"),
+        ("let bad = n in 2\n    return n", "type.membership "),
         ("let x, _ = (n, None)\n    return x", "type.option_annotation "),
         ("let x, ..rest = Some([n]) else return\n    return x", "type.pattern_fallback "),
     ]:
@@ -789,8 +894,10 @@ def verify_workloads(binary, orders_dir=None):
         json_round_trip(binary, Path(tmp))
         shipments(binary, Path(tmp), examples)
         cumulative_budget(binary, Path(tmp))
+        record_loops(binary, Path(tmp))
         list_constraints(binary, Path(tmp))
         semantic_diagnostics(binary, Path(tmp))
+        audit_rules(binary, Path(tmp))
         text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))
         matrices(binary, Path(tmp))

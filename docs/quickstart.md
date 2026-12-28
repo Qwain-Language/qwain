@@ -59,6 +59,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | --- | --- | --- |
 | Check a file without running its examples or entry point | `qwain check FILE` | Parses declarations and checks names and supported rules. |
 | Find conflicting requirements in one script | `qwain check FILE --json` | Checks [example properties](repair.md#can-two-passing-examples-contradict-each-other) without running code. |
+| Find counterexamples | `qwain audit .` | [Probe contracts and example properties](repair.md#find-a-counterexample-to-a-rule) in both interpreters. |
 | Run a program | `qwain run FILE` | Runs `main` in the source interpreter. |
 | Check examples | `qwain test FILE` | Runs the examples against their expected results in the source interpreter. |
 | Cross-check examples | `qwain test FILE --typed` | Compares both interpreters, including the receiver after a method call. |
@@ -224,9 +225,11 @@ Run `qwain run examples/total.qw --typed --budget` to see the program's answer o
 | `main_bytes` | Cumulative charges in the main interpreter, including its function calls |
 | `row_bytes`, `rows` | Cumulative charges in line reducers and the number of input rows encountered |
 | `steps` | Interpreter steps across the run |
-| `shared_read_bytes`, `shared_return_bytes` | Charges for shared numeric list and matrix references on reads and returns |
+| `shared_read_bytes`, `shared_return_bytes` | Shared numeric list and matrix reads and returns, plus direct reads of eligible record list arguments |
 | `list_bindings` | List parameters bound by ordinary functions, counted in bindings |
 | `detach_bytes` | Charges for copying shared numeric pages and page references on writes |
+
+When you pass a local list of records directly to a function, Qwain can share its pages if every field is an integer or boolean. The read pays for the snapshot and for checking the record names, field names and scalar references. Iteration still charges for the rows. If neither the data nor the calculation changes, computing the sum once before the loop saves that work too.
 
 The last three rows explain parts of the work already counted above. Adding their byte counts to the first two would count the same charges twice. A `limit.memory` failure can occur while the process has a small working set. Read the OS counters separately to measure peak RAM.
 

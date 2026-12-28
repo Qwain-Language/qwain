@@ -1395,3 +1395,36 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     return runtime.out.write(n -> str)"#;
     run(explicit, "short");
 }
+
+#[test]
+fn direct_record_arguments_observe_each_update_and_keep_old_snapshots() {
+    let source = r#"type Entry:
+    score: int
+    enabled: bool
+
+fn first(rows: List[Entry]) -> int:
+    return rows[0].score
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var rows = [Entry(2, true)]
+    let old = rows
+    let a = first((rows))
+    rows[0] = Entry(7, false)
+    let b = first(rows: rows)
+    let c = first(old)
+    return runtime.out.write("{a} {b} {c}")"#;
+    let usage = run(source, "2 7 2");
+    assert_eq!(usage.list_bindings, 3);
+    assert!(usage.shared_read_bytes > 0);
+    // Text fields still require a full read.
+    let mixed = r#"type Entry:
+    score: int
+    name: str
+fn first(rows: List[Entry]) -> int:
+    return rows[0].score
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let rows = [Entry(2, "Ada")]
+    let a = first(rows)
+    return runtime.out.write("{a}")"#;
+    assert_eq!(run(mixed, "2").shared_read_bytes, 0);
+}

@@ -660,6 +660,46 @@ impl Scope<'_> {
         Ok(inner)
     }
 
+    // Only check operators when their operand types are known independently
+    // of execution. A constrained int is still an integer for this decision.
+    fn scalar(&self, e: &Expr) -> Option<&'static str> {
+        match self.canonical(&self.evidence(e)?) {
+            "int" => Some("int"),
+            "bool" => Some("bool"),
+            "str" => Some("str"),
+            _ => None,
+        }
+    }
+
+    fn arithmetic(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
+        let (Some(left), Some(right)) = (self.scalar(a), self.scalar(b)) else {
+            return Ok(());
+        };
+        match (left, op, right) {
+            ("int", "/", "int") => Err(INTEGER_DIVISION.into()),
+            ("int", "+" | "-" | "*" | "//" | "%", "int") | ("str", "+", "str") => Ok(()),
+            _ => Err(format!("type.arithmetic {left} {op} {right}")),
+        }
+    }
+
+    fn comparison(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
+        let Some(right) = self.scalar(b) else {
+            return Ok(());
+        };
+        if matches!(op, "in" | "not in") {
+            return Err(format!(
+                "type.membership expected a collection after {op}, got {right}"
+            ));
+        }
+        let Some(left) = self.scalar(a) else {
+            return Ok(());
+        };
+        if left != right || (left == "bool" && !matches!(op, "==" | "!=")) {
+            return Err(format!("type.comparison {left} {op} {right}"));
+        }
+        Ok(())
+    }
+
     fn value(&self, value: &Expr) -> Result<()> {
         use Expr::*;
         match value {
@@ -681,6 +721,24 @@ impl Scope<'_> {
                 self.value(e)?;
                 self.expected(e, if op == "not" { "bool" } else { "int" })?;
             }
+            Cast(e, target) if matches!(target.as_str(), "int" | "str") => {
+                // In x + y -> str the cast applies to each term. In
+                // (x + y) -> str the addition must type-check on its own.
+                for (head, subtract) in eval::cast_terms(e) {
+                    self.value(head)?;
+                    if subtract.is_empty() {
+                        if target == "int" && self.scalar(head) == Some("bool") {
+                            return Err("type.cast bool -> int".into());
+                        }
+                    } else {
+                        self.expected(head, "int")?;
+                        for right in subtract {
+                            self.value(right)?;
+                            self.expected(right, "int")?;
+                        }
+                    }
+                }
+            }
             Cast(e, _) | Group(e) => self.value(e)?,
             Binary(a, op, b) if matches!(op.as_str(), "and" | "or") => {
                 for operand in [a, b] {
@@ -688,25 +746,22 @@ impl Scope<'_> {
                     self.expected(operand, "bool")?;
                 }
             }
-            Binary(a, op, b) if op == "/" => {
+            Binary(a, op, b) => {
                 self.value(a)?;
                 self.value(b)?;
-                let integer = |v: &Expr| {
-                    self.evidence(v)
-                        .is_some_and(|t| self.canonical(&t) == "int")
-                };
-                if integer(a) && integer(b) {
-                    return Err(INTEGER_DIVISION.into());
-                }
+                self.arithmetic(a, op, b)?;
             }
-            Index(a, b) | Binary(a, _, b) => {
+            Index(a, b) => {
                 self.value(a)?;
                 self.value(b)?;
             }
             Compare(first, tail) => {
                 self.value(first)?;
-                for (_, e) in tail {
+                let mut left = first.as_ref();
+                for (op, e) in tail {
                     self.value(e)?;
+                    self.comparison(left, op, e)?;
+                    left = e;
                 }
             }
             Range(start, end, _) => {
@@ -1191,6 +1246,38 @@ mod tests {
                 ),
                 code,
             );
+        }
+    }
+
+    #[test]
+    fn known_scalar_errors_do_not_depend_on_execution_or_lowering() {
+        for (src, code) in [
+            (
+                "fn f() -> bool:\n\treturn true or 0 < 'x'",
+                "type.comparison int < str",
+            ),
+            (
+                "fn f() -> int:\n\tlet a = true + true\n\treturn 0",
+                "type.arithmetic bool + bool",
+            ),
+            (
+                "fn f(x: int) -> int where result == false:\n\treturn x",
+                "type.comparison int == bool",
+            ),
+            (
+                "fn f(x: int) -> bool:\n\treturn 0 < x < true",
+                "type.comparison int < bool",
+            ),
+            (
+                "fn f() -> str:\n\treturn (42 + 'abc') -> str",
+                "type.arithmetic int + str",
+            ),
+            (
+                "fn f() -> int:\n\treturn false -> int",
+                "type.cast bool -> int",
+            ),
+        ] {
+            rejected(src, code);
         }
     }
 

@@ -197,6 +197,40 @@ Repeat the exact input text. The revision covers the CLI version, source bytes, 
 
 If a model also predicted a value, you can pass `--prediction VALUE` on the first JSON call. A disagreement returns `question`. A match returns `agrees` with the same unanswered example and revision. The model and the code may share a mistake. Keep the input available for review. A conflicting prediction raises `example.conflict`. Omit the prediction to ask about that input independently. Predictions cannot be exported or combined with an answer.
 
+## Find a counterexample to a rule
+
+The five examples in [properties.qw](../examples/shop/properties.qw) pass. The author also says that swapping the two players cannot change the vote. What happens when the second player has the higher score?
+
+```sh
+qwain test examples/shop/properties.qw --typed
+qwain audit examples/shop/properties.qw
+```
+
+The audit exits with code 1. Both interpreters observed this pair of results.
+
+```text
+examples/shop/properties.qw:4 vote  symmetric(x, y)
+    vote(7, 3) => 1
+    vote(3, 7) => 0
+```
+
+If the two players have the same role, keep the rule and fix the implementation. Otherwise, describe the difference in the requirements. The audit never edits a file or chooses a winner.
+
+Use `qwain audit . --json` in a project with a `qwain.toml` manifest. To select a different entry, use `qwain audit . --entry history --json`. Each reachable module is checked once. A single file works too. Run only trusted code. The auditor calls functions, without running `main` or granting file access.
+
+- A function contract such as `where result >= 0` applies to every call, even without examples.
+- An `examples where` block checks the literal rows first. The search also compares observed answers on new inputs. For an ordering rule, all arguments except the named coordinate must match. Run `qwain test` separately to check ordinary examples.
+- The search covers pure functions with 1 to 32 required parameters. Inputs and outputs can be integers, bounded integers or booleans. It tries every combination when there are at most 256. Larger domains get a deterministic sample including nearby inputs, swapped pairs and boundaries from the code. It can miss a violation.
+- Each function stops at its first finding. A project can have up to 64 annotated functions and 4,096 probes. Both interpreters share their respective execution limits across the project. Every probe uses fresh local state.
+
+The JSON report uses `qwain.audit.v1`. Look at each function's `probes`, `exhaustive` and `finding`. The top-level `unannotated` count shows how many functions had no rules to check.
+
+| Exit | Status | Meaning |
+| --- | --- | --- |
+| 0 | `no_counterexample` | All probes passed. Only `exhaustive: true` covers the entire input domain. |
+| 1 | `counterexample` | The report includes an observed violation of a property, a literal row or a contract. |
+| 2 | `incomplete`, `no_rules` or `error` | A signature was unsupported, evaluation stopped, the interpreters disagreed, no rules were declared or the request failed. Check for findings even when another function was incomplete. |
+
 ## Can two passing examples contradict each other?
 
 Either player can supply the higher score. Should swapping players change the decision?

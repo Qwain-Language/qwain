@@ -400,7 +400,7 @@ fn every_embedded_example_uses_both_engines() {
 
     // The example skips a bad conversion. Lowering still checks both branches.
     let unsupported = Script::parse(
-        "fn bad(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tif x == 1:\n\t\treturn 2\n\treturn true -> int",
+        "fn bad(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tif x == 1:\n\t\treturn 2\n\treturn [true] -> int",
     )
     .unwrap();
     assert!(unsupported.test().unwrap()[0].passed());

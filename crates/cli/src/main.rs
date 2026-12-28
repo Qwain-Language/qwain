@@ -1,5 +1,6 @@
 //! Command-line driver.
 mod answer;
+mod audit;
 mod behavior;
 mod budget;
 mod compare;
@@ -63,6 +64,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "ide" => return ide::run(rest),
         "project" => return project::run(rest),
         "deps" => return deps::run(rest),
+        "audit" => return audit::run(rest),
         "gaps" => return gaps::run(rest),
         "compare" => return compare::files(rest),
         "session" => return session::run(rest),

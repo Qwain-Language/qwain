@@ -183,7 +183,7 @@ struct Axis {
 }
 
 impl Axis {
-    fn points(self, seed: &[Value], search: &Search<'_>) -> Option<[Value; 2]> {
+    fn points(self, seed: &[Value], inputs: &Inputs<'_>) -> Option<[Value; 2]> {
         let n = match self.pivot {
             Pivot::Flag => {
                 return matches!(self.slot.get(seed), Value::Bool(_))
@@ -208,11 +208,7 @@ impl Axis {
                 if upper - y < y - lower {
                     edges.reverse();
                 }
-                let script = search.source.script;
-                let inputs = Inputs {
-                    f: search.f,
-                    script,
-                };
+                let script = inputs.script;
                 let ty = inputs.ty(self.slot);
                 return edges.into_iter().find_map(|edge| {
                     let point = |v: i128| {
@@ -422,6 +418,33 @@ impl Rule {
     }
 }
 
+// Audit and gaps inspect the same parsed conditions and division steps.
+// The auditor compares complete observed calls against explicit properties.
+pub(super) fn boundary_inputs<'a>(
+    script: &'a Script,
+    f: &'a Function,
+) -> impl Fn(&[Value]) -> Vec<Vec<Value>> + 'a {
+    let inputs = Inputs { f, script };
+    let mut rules = Rules::default();
+    rules.block(&inputs, &f.body);
+    for contract in &f.contracts {
+        rules.guard(&inputs, f.line, contract);
+    }
+    move |seed| {
+        let mut out = vec![];
+        for axis in rules.items.iter().flat_map(|r| &r.axes) {
+            if let Some(points) = axis.points(seed, &inputs) {
+                for point in points {
+                    let mut args = seed.to_vec();
+                    axis.slot.set(&mut args, &point);
+                    out.push(args);
+                }
+            }
+        }
+        out
+    }
+}
+
 struct Search<'a> {
     f: &'a Function,
     seeds: &'a [ExampleResult],
@@ -564,8 +587,12 @@ impl Search<'_> {
     }
 
     fn around(&mut self, rule: &Rule, seed: &[Value]) -> Result<()> {
+        let inputs = Inputs {
+            f: self.f,
+            script: self.source.script,
+        };
         for (i, &axis) in rule.axes.iter().enumerate() {
-            let Some(points) = axis.points(seed, self) else {
+            let Some(points) = axis.points(seed, &inputs) else {
                 continue;
             };
             for &other in &rule.axes[..i] {
@@ -575,7 +602,7 @@ impl Search<'_> {
                 {
                     continue;
                 }
-                if let Some(second) = other.points(seed, self) {
+                if let Some(second) = other.points(seed, &inputs) {
                     self.combination(rule.line, seed, (axis, &points), (other, &second))?;
                 }
             }

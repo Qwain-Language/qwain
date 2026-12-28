@@ -1414,10 +1414,6 @@ mod tests {
     fn rejects_inconsistent_types_even_on_unvisited_paths() {
         for (src, reason) in [
             (
-                "fn f() -> bool:\n\treturn true or 0 < 'x'",
-                "2 typed.expected Int",
-            ),
-            (
                 "fn f() -> bool:\n\treturn false and [0] < [1]",
                 "2 typed.comparison",
             ),
@@ -1442,14 +1438,6 @@ mod tests {
             (
                 "fn f(a: List[int]) -> int:\n\treturn a.sort()",
                 "2 typed.expected Int",
-            ),
-            (
-                "fn f() -> int:\n\tlet a = true + true\n\treturn 0",
-                "2 typed.operator",
-            ),
-            (
-                "fn f(x: int) -> int where result == false:\n\treturn x",
-                "1 typed.expected Int",
             ),
         ] {
             reject(src, reason);
@@ -1525,7 +1513,7 @@ mod tests {
             "type.expected_scalar",
         );
         reject(
-            "fn f(x: int) -> int:\n\treturn f(x) + false",
+            "fn f(x: int) -> int:\n\treturn f(x) + [false]",
             "typed.expected Int",
         );
         let script = Script::parse("fn count(xs: List[int]) -> int:\n\treturn 999\nfn f(xs: List[int]) -> int:\n\treturn count(xs)").unwrap();

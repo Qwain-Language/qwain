@@ -14,6 +14,7 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
   qwain check FILE --json              Include conflicting example rows and their property.
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
+  qwain audit [FILE|DIR] [--entry NAME] [--json]  Look for violations of declared rules.
   qwain gaps FILE FUNCTION [--json]    Find missing examples with one implementation.
   qwain gaps FILE FUNCTION --ask INPUT --prediction VALUE --json
   qwain gaps FILE FUNCTION --ask INPUT [--expect REV --answer VALUE] [--out NEW_DIR] [--json]
@@ -105,6 +106,14 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                  Byte charges accumulate during execution. Measure peak RAM separately.\n\
                  --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
             );
+        }
+        if name == "audit" {
+            println!("\nUse trusted code only. Check examples where and function contracts in both interpreters.\n\
+                Choose a pure function with 1 to 32 required int or bool inputs and an int or bool result.\n\
+                A project includes only the selected entry and reachable imports. No files are changed.\n\
+                Up to 256 calls per function, 4096 per audit. Only small domains can be exhaustive.\n\
+                Exit 0 means no counterexample found, 1 means a violation, 2 means incomplete or no rules.\n\
+                Try qwain audit examples/shop/properties.qw");
         }
         if name == "gaps" {
             println!(

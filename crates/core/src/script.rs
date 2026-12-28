@@ -33,8 +33,9 @@ pub mod typed;
 mod types;
 mod why;
 pub use behavior::{
-    BehaviorAnswer, BehaviorDecision, BehaviorQuestion, BehaviorSide, ExampleQuestion, Gap,
-    GapReport, ProjectQuestion, RepairSelection, Requirement, MAX_REPAIRS,
+    AuditReport, AuditedFunction, BehaviorAnswer, BehaviorDecision, BehaviorQuestion, BehaviorSide,
+    ExampleQuestion, Finding, Gap, GapReport, ObservedCall, ProjectQuestion, RepairSelection,
+    Requirement, MAX_REPAIRS,
 };
 pub use choices::{Alternative, ComparisonChoices, Probe};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
@@ -537,11 +538,7 @@ impl Script {
         with_stack(|| {
             work(&|args| {
                 let mut vm = Vm::new(self, &[], None);
-                for value in &args {
-                    vm.charge(value)?;
-                }
-                vm.call(name, args.into_iter().map(|v| (None, v)).collect(), None)
-                    .map_err(|e| format!("{} {e}", vm.location(self)))
+                vm.invoke_pure(self, name, args)
             })
         })
     }

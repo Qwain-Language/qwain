@@ -111,6 +111,8 @@ pub struct ProjectQuestion {
     total: usize,
 }
 
+mod audit;
+pub use audit::{AuditReport, AuditedFunction, Finding, ObservedCall};
 mod gaps;
 mod requirement;
 mod selection;

@@ -822,14 +822,37 @@ impl Vm<'_> {
         target: Option<&str>,
         env: &mut Env,
     ) -> Result<Args> {
+        let argument = |vm: &mut Self, expr: &Expr, env: &mut Env| -> Result<Value> {
+            if let (Some(target), Expr::Name(name)) = (target, expr.ungrouped()) {
+                if let Some(value @ Value::List(items)) = env.vars.get(name) {
+                    if matches!(items.first(), Some(Value::Record(..)))
+                        && vm
+                            .program
+                            .owner(target)
+                            .functions
+                            .get(target)
+                            .is_some_and(|f| !f.aggregate)
+                    {
+                        vm.expression_step()?;
+                        vm.charge_argument(value)?;
+                        vm.trace_local(env, name);
+                        return Ok(value.clone());
+                    }
+                }
+            }
+            vm.eval(expr, env)
+        };
         let mut out = Args::new();
         for (i, arg) in args.iter().enumerate() {
             match arg {
-                Arg::Pos(e) => out.push((None, self.eval(e, env)?)),
+                Arg::Pos(e) => out.push((None, argument(self, e, env)?)),
                 Arg::Named {
                     key, value, line, ..
                 } => {
-                    let v = self.eval_at(line.unwrap_or(self.line), value, env)?;
+                    let parent = self.line;
+                    self.line = line.unwrap_or(parent);
+                    let v = argument(self, value, env)?;
+                    self.line = parent;
                     out.push((Some(key.clone()), v))
                 }
                 Arg::Spread(e) => {

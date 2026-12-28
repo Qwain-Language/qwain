@@ -822,7 +822,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
     ) -> Result<Vec<Option<Value>>> {
         let mut values = Vec::with_capacity(target.slots.len());
         values.resize_with(target.result_slot, || None);
-        self.fill_arguments(&mut values, args)?;
+        let direct = target.receiver.is_none() && target.first_slot.is_none();
+        self.fill_arguments(&mut values, args, direct)?;
         Ok(values)
     }
 
@@ -830,10 +831,23 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         &mut self,
         values: &mut [Option<Value>],
         args: &[(usize, TypedExpr)],
+        direct: bool,
     ) -> Result<()> {
         for (index, expr) in args {
             let slot = values.get_mut(*index).ok_or("call.arity")?;
-            if slot.replace(self.eval_operand(expr)?).is_some() {
+            let value = match expr.kind {
+                Node::Load(index) if direct => {
+                    let parent = self.budget.line;
+                    self.budget.line = expr.line.unwrap_or(parent);
+                    self.budget.expression_step()?;
+                    let value = self.slots[index].as_ref().ok_or("typed.uninitialized")?;
+                    self.budget.charge_argument(value)?;
+                    self.budget.line = parent;
+                    value.clone()
+                }
+                _ => self.eval_operand(expr)?,
+            };
+            if slot.replace(value).is_some() {
                 return Err("call.duplicate_argument".into());
             }
         }
@@ -878,7 +892,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
             }
         }
-        self.fill_arguments(&mut values, args)?;
+        self.fill_arguments(&mut values, args, false)?;
         self.constructor()?;
         if values.iter().any(Option::is_none) {
             let defaults = self.plan.constructors.get(name).ok_or("call.arity")?;
