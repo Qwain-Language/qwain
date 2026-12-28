@@ -81,7 +81,10 @@ fn reject_invalid_declarations_and_executable_expressions_without_running_them()
     }
     for row in ["(1 // 0, 1) => 0", "(0, 1) => 1 // 0", "(0, 1) => f(0, 1)"] {
         let src = pair("symmetric(x, y)", row, "(2, 2) => 0");
-        assert_eq!(Script::parse(&src).unwrap_err(), "3 example.property_literal");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            "3 example.property_literal"
+        );
     }
     let src = SHOP.replace("nonincreasing(total)", "nonincreasing(express)");
     assert!(Script::parse(&src).unwrap_err().contains("property_order"));
@@ -103,6 +106,23 @@ fn a_missing_partner_prompts_a_question_even_without_a_branch() {
     let src = src.replace("nondecreasing", "nonincreasing");
     let report = Script::parse(&src).unwrap().gaps("f").unwrap();
     assert!(report.questions.is_empty());
+}
+
+#[test]
+fn confirming_an_answer_cannot_silently_override_an_existing_property() {
+    let left = Script::parse(SHOP).unwrap();
+    let fixed = SHOP.replace("x >= 7 and y >= 3", "x >= 3 and y >= 3 and (x >= 7 or y >= 7)");
+    let right = Script::parse(&fixed).unwrap();
+    let question = left.distinguish(&right, "vote").unwrap();
+    assert_eq!(question.example(), "(3, 7) => ?");
+    let err = left.confirm(&right, &question, 0).unwrap_err();
+    assert!(err.contains("example.conflict"));
+    let decision = left.confirm(&right, &question, 1).unwrap();
+    let (_, candidate) = decision.candidate.unwrap();
+    assert!(candidate.contains("examples where symmetric(x, y):"));
+    assert!(candidate.contains("(3, 7) => 1"));
+    let script = Script::parse(&candidate).unwrap();
+    assert!(script.test_typed_all().unwrap().iter().all(|r| r.passed()));
 }
 
 #[test]
