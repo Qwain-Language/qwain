@@ -708,7 +708,9 @@ function explainError(message) {
     case 'type.arithmetic':
     case 'type.comparison': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
     case 'type.membership': return field || 'Expected a collection for membership testing.';
-    case 'type.cast': return field ? 'Cannot convert ' + field : 'Invalid conversion.';
+    case 'type.cast':
+      if (field === 'Bytes -> str') return 'Cannot convert Bytes -> str directly. Use .to_hex() for hex or .to_utf8() for checked text.';
+      return field ? 'Cannot convert ' + field : 'Invalid conversion.';
     case 'type.option_annotation':
     case 'type.pattern_fallback':
     case 'example.conflict': return field;
@@ -734,8 +736,10 @@ function explainError(message) {
       return problem ? 'Dictionary keys must be strings. This key for ' + problem[1] + ' has type ' + problem[2] + '.' : message;
     }
     case 'typed.dict_annotation': return 'Give the empty dictionary a value type, for example var prices: Dict[str, int] = {}.';
-    case 'edit.immutable': return (field ? field + ' is read-only.' : 'This value is read-only.') +
-      ' Use var for a local copy you want to change.';
+    case 'edit.immutable':
+      if (field === 'Bytes') return 'Bytes are immutable. Edit a List[int] first and pass it to Bytes.from_list().';
+      return (field ? field + ' is read-only.' : 'This value is read-only.') +
+        ' Use var for a local copy you want to change.';
     case 'stream.reducer': return 'Pass the function name as the third argument to fold_lines, for example add.';
     case 'stream.signature': return 'Use a pure function such as ' + field +
       '(state: int, line: str) -> Result[int, IoError]. The input and result state types must match.';
@@ -754,7 +758,9 @@ function explainError(message) {
     case 'syntax.bracket': return 'Check the opening and closing brackets.';
     case 'syntax.string': return 'Close the string on this line.';
     case 'json.ambiguous_null': return 'Some(None) and None would both become null. Choose one level of absence or use a record with an explicit flag.';
-    case 'json.unsupported_type': return 'Choose a JSON value such as a record, a list or a dictionary with string keys. Handle a Result before encoding it.';
+    case 'json.unsupported_type':
+      if (field === 'Bytes') return 'Choose a text encoding for Bytes before writing JSON. Use .to_hex() or check the result of .to_utf8().';
+      return 'Choose a JSON value such as a record, a list or a dictionary with string keys. Handle a Result before encoding it.';
     case 'json.duplicate': return 'Two dictionary entries would have the same JSON key.';
     case 'limit.json_depth': return 'A JSON value is nested more than 40 levels deep. Check its lists, fields and options.';
     case 'limit.save': return 'A run can save one file. Combine the changes before calling runtime.files.save.';
