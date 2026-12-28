@@ -136,6 +136,35 @@ fn unsupported_shapes_and_lossy_nulls_never_produce_a_document() {
 }
 
 #[test]
+fn generic_aggregate_results_are_encoded_with_their_actual_items() {
+    let source = r#"agg copies[T](item: T) -> List[T]:
+    let value = first else return []
+    return [value, value]
+
+fn write(items: List[int]) -> str:
+    return copies(items).to_json()
+
+fn unsupported(items: List[Result[int, str]]) -> str:
+    return copies(items).to_json()"#;
+    let script = Script::parse(source).unwrap();
+    assert_eq!(
+        run(&script, "write", List(vec![])).unwrap(),
+        Str("[]".into())
+    );
+    assert_eq!(
+        run(&script, "write", List(vec![Int(17)])).unwrap(),
+        Str("[17,17]".into())
+    );
+    let wrong = List(vec![Variant("Ok".into(), vec![Int(2)])]);
+    let error = run(&script, "unsupported", wrong).unwrap_err();
+    assert!(error.ends_with("json.unsupported_type"), "{error}");
+
+    let concrete = "type T = Unit\nfn write(items: List[T]) -> str:\n    return items.to_json()";
+    let error = Script::parse(concrete).unwrap_err();
+    assert!(error.ends_with("json.unsupported_type Unit"), "{error}");
+}
+
+#[test]
 fn escaped_bytes_and_nested_values_are_bounded() {
     let text = codec("", "str");
     let inside = "\n".repeat((1 << 19) - 1);

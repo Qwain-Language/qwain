@@ -299,6 +299,66 @@ def json_orders(binary, folder, examples):
     print(f"Both interpreters processed {count} orders and located the next invalid quantity.")
 
 
+def json_round_trip(binary, folder):
+    """Compare actual bytes with an independent JSON writer on a nested schema."""
+    app = folder / "normalize.qw"
+    app.write_bytes(b"""type Row:
+    label: str
+    count: int
+    enabled: bool
+    limits: List[Option[int]]
+
+type Table = Dict[str, List[Row]]
+
+fn main() -> Result[Unit, IoError] uses [files.read, files.save]:
+    let text = runtime.files.read_text("sample table.json") else return
+    let table = Table.from_json(text) else return
+    return runtime.files.save("sample table.json", table.to_json())
+""")
+    path = folder / "sample table.json"
+    grants = ("--allow-read", path.name, "--allow-save", path.name)
+    bounds = [-(1 << 63), -1, 0, 1, (1 << 63) - 1]
+    strings = ["", "e\u0301", "é", "茶🍵", '"\\/{user}', "".join(map(chr, range(32)))]
+    rows = {
+        key: [
+            dict(label=value, count=n, enabled=n > 0, limits=[None, n])
+            for value in strings for n in bounds
+        ] for key in reversed(strings)
+    }
+    # Force escape decoding and declaration order even when the file disagrees.
+    reversed_fields = {key: [dict(reversed(item.items())) for item in items]
+                       for key, items in rows.items()}
+    incoming = json.dumps(reversed_fields, ensure_ascii=True, indent=2).replace("\n", "\r\n").encode()
+    expected = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+    for payload in (incoming, expected):
+        budgets = []
+        for typed in (False, True):
+            path.write_bytes(payload)
+            result = run(binary, folder, app, typed, "--budget", *grants)
+            if path.read_bytes() != expected or (folder / f".qwain-{path.name}.pending").exists():
+                raise SystemExit("Incorrect JSON normalization or incomplete save")
+            budgets.append(json.loads(result.stderr))
+        if budgets[0] != budgets[1]:
+            raise SystemExit("Interpreters disagree on JSON round-trip budgets")
+    for payload, reason in [
+        (b'{"private":[],"pr\\u0069vate":[]}', b"json.duplicate $.*"),
+        (b'{"private":[{"label":"private","count":1e0}]}', b"json.type $.*[0].count"),
+        (b'{"private":[{"label":"private","count":9223372036854775808}]}', b"json.range $.*[0].count"),
+        (b'{"private":[{"label":"private"}]}', b"json.missing $.*[0].count"),
+        (b'{"private":[{"private":1}]}', b"json.unknown $.*[0]"),
+        (b'{"private":[{"label":"\\ud800"}]}', b"json.syntax $.*[0].label"),
+    ]:
+        path.write_bytes(payload)
+        for flags in ([], ["--typed"]):
+            result = subprocess.run([binary, "run", app.name, *flags, *grants], cwd=folder,
+                                    capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+            if (result.returncode != 1 or result.stdout or reason not in result.stderr
+                    or b"private" in result.stderr or path.read_bytes() != payload
+                    or (folder / f".qwain-{path.name}.pending").exists()):
+                raise SystemExit(f"Failed to preserve rejected JSON on {reason!r}")
+    print("Both interpreters preserved nested JSON and rejected invalid rewrites.")
+
+
 def shipments(binary, folder, examples):
     """Replay the same batch across processes. A rejected batch must leave no trace."""
     app = examples / "ship.qw"
@@ -622,6 +682,7 @@ def verify_workloads(binary, orders_dir=None):
         indices(binary, Path(tmp))
         orders(binary, Path(tmp), examples)
         json_orders(binary, Path(tmp), examples)
+        json_round_trip(binary, Path(tmp))
         shipments(binary, Path(tmp), examples)
         cumulative_budget(binary, Path(tmp))
         text_growth(binary, Path(tmp))

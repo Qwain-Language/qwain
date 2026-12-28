@@ -48,6 +48,24 @@ enum Shape {
 pub(super) struct Schemas(BTreeMap<String, Shape>);
 
 impl Schemas {
+    // Inside an aggregate (or on its result), T becomes concrete at the
+    // call site. A container of T can be encoded just like T itself. Keep
+    // checking the outer shape, but never register a decoder for a hole.
+    pub(super) fn check_output(&mut self, script: &Script, name: &str) -> Result<()> {
+        let mut ty = script.resolve_alias(name);
+        while let Some((kind, parts)) = types::components(ty) {
+            let item = match (kind, parts.as_slice()) {
+                ("List" | "Option", [item]) | ("Dict", ["str", item]) => *item,
+                _ => return Err(format!("json.unsupported_type {ty}")),
+            };
+            ty = script.resolve_alias(item);
+        }
+        if ty == "T" && script.functions.values().any(|f| f.generic_item) {
+            return Ok(());
+        }
+        self.register(script, name)
+    }
+
     // Walk the reachable declarations once, even for recursive records.
     // Keep references by name rather than expanding aliases at each use.
     pub(super) fn register(&mut self, script: &Script, name: &str) -> Result<()> {

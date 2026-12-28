@@ -543,9 +543,7 @@ impl Scope<'_> {
             if let Some(ty) = self.hint(base) {
                 if !self.script.custom_to_json(ty) {
                     positional(args, 0)?;
-                    if ty != "T" {
-                        self.json.borrow_mut().register(self.script, ty)?;
-                    }
+                    self.json.borrow_mut().check_output(self.script, ty)?;
                     return Ok(());
                 }
             } else if args.is_empty() {
