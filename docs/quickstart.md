@@ -69,7 +69,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 Both modes check conversions and string templates before running your code. For example, `[true] -> int` now fails at `qwain check`, even in a branch that no example visits. The same check runs before `main` can open a file.
 
-The typed interpreter also builds a plan for every reachable function. It can still reject a script that runs in source mode. For example, after `var data = {}` and `data["items"] = []` the type of the list elements may still be unknown. Give `data` a type such as `Dict[str, List[int]]`. A `typed.disagreement` means the two interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
+The typed interpreter also builds a plan for every reachable function. It can still reject a script that runs in source mode. One remaining case is `let pair = ({}, 1)`. To supply the missing dictionary type, write `let pair: (Dict[str, int], int) = ({}, 1)`. A `typed.disagreement` means the two interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
 Upgrading? Check the changes since [preview.11](#moving-a-program-from-preview11), [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
@@ -482,6 +482,10 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 
 The program prints `[4,3]`. Change the 4 on the assignment line to 5. Both interpreters report `type.expected List[Score]` at that line. A row taken from a matrix or a tuple keeps its own list bounds too. A mutable copy of a `Dict[str, Score]` still checks every new score.
 
+**Which errors can I forward?** With `let value = read(n) else return`, the caller forwards the original `Err`. The caller must return a `Result` with the same error type. It may have a different success type. For example, to turn a text error into an integer code, write `let value = read(n) else return Err(4)`. To forward `None`, the caller must return an `Option`. Qwain reports `type.propagation` when it can prove that the two types disagree, even in a branch the examples skip.
+
+A method that returns `Err` cannot attach field changes to that return. A successful call commits its changes after the result and the contract pass. A later failed call leaves those earlier changes in place.
+
 **Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches. A tuple rest also produces a list, so the captured fields must share one item type in typed mode.
 
 If you also need a first element, write an explicit fallback such as `let first, ..items = input else return None`. A successful `Some([])` contains no failure to propagate. When the payload is a known list, `qwain check` reports `type.pattern_fallback` on this pattern with a bare `else return`. The same rule applies to `Ok([])`. For a `Result`, you can write `else return Err("empty list")` if the error type is `str`.
@@ -526,6 +530,24 @@ fn labels() -> Dict[str, List[str]]:
 The same rule works for `let data = []` in a function returning `List[str]`. A parameter or a local with a declared type can also supply the missing type. An empty `let` can supply both `Dict[str, int]` and `Dict[str, str]`. Each use gets an empty value. No existing elements change type.
 
 For `var data = {}` or `var data = []`, Qwain checks writes in all branches, including whole-variable assignments. When the writes leave the element type open, the return type or a parameter can supply it. For example, the function above also works with `var data = {}`. A new declaration inside a branch has its own type. If you start with `var count = 0` and later assign `count = "one"`, the checker points to both lines, even in a branch the examples skip.
+
+An empty row can wait for its first item. The following code returns `["oak"]`. The copy taken before the edit still contains an empty list.
+
+```qwain
+fn first_label() -> List[str]:
+	var data = {}
+	data["items"] = []
+	let saved = data
+	edit data["items"] as row:
+		row.push!("oak")
+	else:
+		return []
+	if saved["items"] != []:
+		return []
+	return data["items"]
+```
+
+An empty list and an empty dictionary have different shapes. When another row supplies a type, all the empty rows must fit it. For instance, both `[[], ["oak"]]` and `[["oak"], []]` are lists of string lists.
 
 Use `var prices: Dict[str, int] = {}` to specify the value type directly. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
 

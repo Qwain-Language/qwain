@@ -613,7 +613,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                                 .separate(slots.len(), *rest, alternative)?
                                 .ok_or("pattern.arity")?
                         }
-                        _ => return Err("typed.propagation".into()),
+                        _ => return Err("type.propagation".into()),
                     };
                     self.bind(slots, values)?;
                 }

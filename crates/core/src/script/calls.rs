@@ -27,42 +27,74 @@ pub(super) fn signature(name: &str) -> Option<&'static RuntimeMethod> {
         }
     }
     const METHODS: &[RuntimeMethod] = &[
-        method("runtime.files.read_text", "files.read", &["str"], "str"),
+        method(
+            "runtime.files.read_text",
+            "files.read",
+            &["str"],
+            "Result[str, str]",
+        ),
         method(
             "runtime.files.read_lines",
             "files.read",
             &["str"],
-            "List[str]",
+            "Result[List[str], str]",
         ),
-        method("runtime.files.read_bytes", "files.read", &["str"], "Bytes"),
+        method(
+            "runtime.files.read_bytes",
+            "files.read",
+            &["str"],
+            "Result[Bytes, str]",
+        ),
         method(
             "runtime.files.create",
             "files.create",
             &["str", "str"],
-            "Unit",
+            "Result[Unit, str]",
         ),
         method(
             "runtime.files.create_bytes",
             "files.create",
             &["str", "Bytes"],
-            "Unit",
+            "Result[Unit, str]",
         ),
-        method("runtime.files.save", "files.save", &["str", "str"], "Unit"),
+        method(
+            "runtime.files.save",
+            "files.save",
+            &["str", "str"],
+            "Result[Unit, str]",
+        ),
         method(
             "runtime.files.save_bytes",
             "files.save",
             &["str", "Bytes"],
-            "Unit",
+            "Result[Unit, str]",
         ),
-        method("runtime.channel.receive", "channel.read", &[], "Bytes"),
-        method("runtime.channel.send", "channel.write", &["Bytes"], "Unit"),
+        // Like runtime.args, this reads VM state in main without a host grant.
+        method("runtime.channel.remaining", "", &[], "int"),
+        method(
+            "runtime.channel.receive",
+            "channel.read",
+            &[],
+            "Result[Bytes, str]",
+        ),
+        method(
+            "runtime.channel.send",
+            "channel.write",
+            &["Bytes"],
+            "Result[Unit, str]",
+        ),
         method(
             "runtime.crypto.verify_ml_dsa_65",
             "crypto.verify",
             &["Bytes", "Bytes"],
-            "bool",
+            "Result[bool, str]",
         ),
-        method("runtime.out.write", "console.write", &["str"], "Unit"),
+        method(
+            "runtime.out.write",
+            "console.write",
+            &["str"],
+            "Result[Unit, str]",
+        ),
     ];
     METHODS.iter().find(|spec| spec.name == name)
 }
@@ -215,7 +247,7 @@ impl<'a> Vm<'a> {
         let main = self.program.functions.get("main").ok_or("name.no_main")?;
         if name != "runtime.args" {
             let method = signature(name).ok_or_else(|| format!("effect.denied {name}"))?;
-            if !main.effects.iter().any(|e| e == method.effect) {
+            if !method.effect.is_empty() && !main.effects.iter().any(|e| e == method.effect) {
                 return Err(format!("effect.denied {}", method.effect));
             }
             if args.len() != method.params.len() {
@@ -231,6 +263,7 @@ impl<'a> Vm<'a> {
             }
         }
         match (name, args.as_slice()) {
+            ("runtime.channel.remaining", []) => Ok(Value::Int(self.frames_left() as i64)),
             ("runtime.channel.receive", []) => self.receive_frame(),
             ("runtime.channel.send", [(None, Value::Bytes(data))]) => {
                 self.send_frame(data.as_slice())

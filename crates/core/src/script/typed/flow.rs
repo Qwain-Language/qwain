@@ -77,6 +77,7 @@ impl Lower<'_> {
                 };
                 Node::Present(Box::new(self.expr_as(v, inner)?))
             }
+            (Expr::List(items), Type::EmptyList) if items.is_empty() => Node::List(vec![]),
             (Expr::Dict, Type::Dict(_) | Type::EmptyDict) => {
                 Node::Constant(Value::Dict(Default::default()))
             }
@@ -391,11 +392,7 @@ impl Lower<'_> {
                 if bindings.names.len() > 1 && !matches!(ty, Type::Tuple(_)) {
                     return Err(bindings::SHORT_LIST.into());
                 }
-                match (&init.ty, &self.result) {
-                    (Type::Result(_, a), Type::Result(_, b)) if a == b => (),
-                    (Type::Option(_), Type::Option(_)) => (),
-                    _ => return Err("typed.propagation".into()),
-                }
+                init.ty.check_propagation(&self.result)?;
                 Recovery::Propagate
             }
             Fallback::Return(Some(e)) => Recovery::Return(self.expr_as(e, &self.result.clone())?),

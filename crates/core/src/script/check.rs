@@ -81,8 +81,9 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
         }
     }
     // Guard discovery, lowering and execution all consume the same facts.
-    script.inferred = inferred.into_inner();
-    dictionaries::finish(dict_types.into_inner(), &mut script.inferred);
+    let mut inferred = inferred.into_inner();
+    dictionaries::finish(script, dict_types.into_inner(), &mut inferred)?;
+    script.inferred = inferred;
     script.json = json.into_inner();
     for (f, mut guards) in pending {
         typed::check_body(script, &f, &mut guards, None)?;
@@ -1138,6 +1139,45 @@ impl Scope<'_> {
                 .is_some_and(|ty| self.canonical(&ty).starts_with("List["))
     }
 
+    // A bare else return forwards the original failure. A replacement
+    // expression, by contrast, has its own check against the result type.
+    fn propagation(&self, value: &Expr) -> Result<()> {
+        use typed::Type;
+        let Some(f) = self.function else {
+            return Ok(());
+        };
+        let source = match value {
+            Expr::Each(name, _) => {
+                let owner = self.script.owner(name);
+                let Some(step) = owner.functions.get(name) else {
+                    return Ok(());
+                };
+                // Direct each stops only on Result. Other mappings can
+                // still have a fallback for list destructuring.
+                let Ok(ty @ Type::Result(..)) = Type::declared(owner, &step.result) else {
+                    return Ok(());
+                };
+                ty
+            }
+            _ => {
+                let Some(ty) = self.evidence(value) else {
+                    return Ok(());
+                };
+                let Ok(source @ (Type::Result(..) | Type::Option(_))) =
+                    Type::declared(self.script, &ty)
+                else {
+                    return Ok(());
+                };
+                source
+            }
+        };
+        // Concrete generic arguments may be known only at specialization.
+        if let Ok(result) = Type::declared(self.script, f.body_result()) {
+            source.check_propagation(&result)?;
+        }
+        Ok(())
+    }
+
     fn statement(&mut self, row: &Statement) -> Result<()> {
         match &row.kind {
             Stmt::Let {
@@ -1187,6 +1227,9 @@ impl Scope<'_> {
                     && self.list_payload(value, guarded.as_ref())
                 {
                     return Err(bindings::SHORT_LIST.into());
+                }
+                if matches!(fallback, Some(Fallback::Return(None))) {
+                    self.propagation(value)?;
                 }
                 if ty.is_none() && !matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]) {
                     let source = match &guarded {
@@ -1314,9 +1357,7 @@ impl Scope<'_> {
                     return Err("edit.target".into());
                 }
                 self.place(place)?;
-                let mut inner = self.nested();
-                inner.bind(key, true, None)?;
-                inner.block(yes)?;
+                self.edit_body(place, key, row.line, yes)?;
                 self.nested().block(no)?;
             }
             Stmt::Return(value, fields) => {
@@ -1331,6 +1372,12 @@ impl Scope<'_> {
                         .and_then(|f| f.name.split_once('.'))
                         .ok_or("edit.invalid_return")?
                         .0;
+                    // Reject explicit Err patches even on paths no example executes.
+                    // An indirect result is still checked before committing the receiver.
+                    if matches!(value.ungrouped(), Expr::Call(callee, _) if matches!(callee.ungrouped(), Expr::Name(n) if n == "Err"))
+                    {
+                        return Err("edit.invalid_return".into());
+                    }
                     self.fields(owner, fields)?;
                 }
             }

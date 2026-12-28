@@ -429,7 +429,7 @@ fn located(line: usize, error: String) -> String {
 
 impl Type {
     // Ranges affect runtime membership, not the set of available operations.
-    fn declared(script: &Script, name: &str) -> Result<Self> {
+    pub(super) fn declared(script: &Script, name: &str) -> Result<Self> {
         Self::with_item(script, name, None)
     }
 
@@ -508,6 +508,42 @@ impl Type {
         }
     }
 
+    pub(super) fn check_propagation(&self, destination: &Type) -> Result<()> {
+        match (self, destination) {
+            (Self::Result(_, a), Self::Result(_, b)) if a == b => Ok(()),
+            (Self::Option(_), Self::Option(_)) => Ok(()),
+            _ => Err("type.propagation".into()),
+        }
+    }
+
+    pub(super) fn vacant(shape: &bindings::Vacant) -> Result<Self> {
+        use bindings::Vacant;
+        Ok(match shape {
+            Vacant::List => Self::EmptyList,
+            Vacant::Dict => Self::EmptyDict,
+            Vacant::Rows(item) => Self::vacant(item)?.list()?,
+            Vacant::Table(item) => Self::Dict(Box::new(Self::vacant(item)?)),
+            Vacant::Tuple(fields) => {
+                Self::Tuple(fields.iter().map(Self::vacant).collect::<Result<_>>()?)
+            }
+        })
+    }
+
+    // Widen only a proven empty leaf. An element already present in
+    // a list, tuple or dictionary must retain its original type.
+    pub(super) fn fits(&self, expected: &Self) -> bool {
+        match (self, expected) {
+            (Self::EmptyList, ty) => matches!(ty, Self::EmptyList) || ty.element().is_ok(),
+            (Self::EmptyDict, Self::Dict(_)) => true,
+            (Self::Dict(a), Self::Dict(b)) | (Self::List(a), Self::List(b)) => a.fits(b),
+            (Self::List(a), b) => b.element().is_ok_and(|item| a.fits(&item)),
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
+                a.iter().zip(b).all(|(item, ty)| item.fits(ty))
+            }
+            _ => self == expected,
+        }
+    }
+
     fn list(self) -> Result<Self> {
         match self {
             Type::Int => Ok(Type::IntList),
@@ -534,16 +570,11 @@ impl TypedExpr {
     }
 
     fn expect(mut self, ty: Type) -> Result<Self> {
-        let empty_list = self.ty == Type::EmptyList
-            || matches!(&self.kind, Node::List(items) if items.is_empty());
-        if (empty_list && ty.element().is_ok())
-            || (self.ty == Type::EmptyDict && matches!(ty, Type::Dict(_)))
-        {
-            self.ty = ty.clone();
-        }
-        if self.ty != ty {
+        let empty_list = matches!(&self.kind, Node::List(items) if items.is_empty());
+        if !(self.ty.fits(&ty) || empty_list && ty.element().is_ok()) {
             return Err(format!("typed.expected {ty:?} got {:?}", self.ty));
         }
+        self.ty = ty;
         Ok(self)
     }
 
@@ -876,6 +907,8 @@ impl<'a> Lower<'a> {
                 let declared = bindings.constraint(0);
                 let init = if let Some(t) = declared {
                     self.expr_as(value, &self.annotation(t)?)?
+                } else if let Some(shape) = bindings.vacant() {
+                    self.expr_as(value, &Type::vacant(shape)?)?
                 } else if bindings.encoded() {
                     let item = self.encoded_item_type()?;
                     self.expr_as(value, &Type::Dict(Box::new(item)))?
@@ -1218,13 +1251,19 @@ impl<'a> Lower<'a> {
             }
             Expr::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
-                // Leading None literals have no effects. Take the item type
-                // from the first present value and keep the original order.
+                // Infer from a populated sibling first. Lowering may look
+                // ahead but runtime evaluation stays in source order.
+                if !items.is_empty() {
+                    if let Some(shape) = bindings::Vacant::literal(e) {
+                        return self.expr_as(e, &Type::vacant(&shape)?);
+                    }
+                }
                 let mut item_ty = Int;
                 if !items.is_empty() {
                     let i = items
                         .iter()
-                        .position(|x| !self.absent(x))
+                        .position(|x| !self.absent(x) && bindings::Vacant::literal(x).is_none())
+                        .or_else(|| items.iter().position(|x| !self.absent(x)))
                         .ok_or(super::check::MISSING_OPTION)?;
                     let first = self.expr(&items[i])?;
                     item_ty = first.ty.clone();

@@ -120,6 +120,7 @@ test('list edits and runtime files have distinct tokens without a CLI', () => {
     expectToken(hosted, effect, 'support.constant.effect');
   }
   expectToken('runtime.channel.receive()', 'receive', 'support.function');
+  expectToken('runtime.channel.remaining()', 'remaining', 'support.function');
   expectToken('runtime.crypto.verify_ml_dsa_65(m, s)', 'verify_ml_dsa_65', 'support.function');
   expectToken('runtime.channel.send(m)', 'send', 'support.function');
   expectToken('runtime.files.send(m)', 'send', 'entity.name.function.call');

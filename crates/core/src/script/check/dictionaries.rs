@@ -1,6 +1,6 @@
 //! Collect evidence at writes in the lexical checker. All paths contribute,
 //! even a loop with no iterations. Never execute a value to discover its type.
-use super::bindings::{Inferences, Inferred, Site};
+use super::bindings::{Inferences, Inferred, Site, Vacant};
 use super::{types, BTreeMap, BTreeSet, ByteOp, Expr, Fallback, RefCell, Result, Scope, Script};
 
 #[derive(Clone)]
@@ -56,9 +56,30 @@ pub(super) struct Writes {
     // The expected type at a use is weaker than a write. Keep it out of
     // inferred until every branch has been visited, even a zero-trip loop.
     contexts: Inferences,
+    vacant: BTreeMap<Site, Vacant>,
+    conflict: Option<Site>,
+    copies: BTreeMap<Site, BTreeSet<Site>>,
 }
 
-pub(super) fn finish(writes: Writes, inferred: &mut Inferences) {
+impl Writes {
+    fn record_shape(&mut self, site: Site, value: Vacant) {
+        if let Some(shape) = self.vacant.get_mut(&site) {
+            if !shape.merge(value) {
+                self.conflict.get_or_insert(site);
+            }
+        } else {
+            self.vacant.insert(site, value);
+        }
+    }
+}
+
+pub(super) fn finish(script: &Script, writes: Writes, inferred: &mut Inferences) -> Result<()> {
+    use super::typed::Type;
+    if let Some((_, line)) = writes.conflict {
+        return Err(format!(
+            "{line} type.collection_shape incompatible empty rows"
+        ));
+    }
     for (site, (_, item)) in writes.entries {
         let binding = match item {
             Item::Known(ty) => Inferred::Collection(format!("Dict[str, {ty}]")),
@@ -67,9 +88,43 @@ pub(super) fn finish(writes: Writes, inferred: &mut Inferences) {
         };
         inferred.insert(site, binding);
     }
+    // Resolve direct copies from completed writes. A cycle without any
+    // element evidence supplies no type and does not trigger a retry.
+    let mut copies = Inferences::new();
+    for (target, sources) in writes.copies {
+        let mut hints = sources.iter().filter_map(|s| match inferred.get(s) {
+            Some(Inferred::Collection(ty)) => Some(ty),
+            _ => None,
+        });
+        if let Some(first) = hints.next() {
+            if hints.all(|ty| ty == first) {
+                copies.insert(target, Inferred::Collection(first.clone()));
+            }
+        }
+    }
+    for (site, ty) in copies {
+        inferred.entry(site).or_insert(ty);
+    }
     for (site, context) in writes.contexts {
         inferred.entry(site).or_insert(context);
     }
+    for (site, shape) in writes.vacant {
+        // A later populated row takes precedence, but it must still
+        // accommodate every earlier empty leaf (including dead branches).
+        if let Some(Inferred::Collection(name)) = inferred.get(&site) {
+            if let Ok(ty) = Type::declared(script, name) {
+                if !Type::vacant(&shape)?.fits(&ty) {
+                    return Err(format!(
+                        "{} type.collection_shape empty row cannot fit {name}",
+                        site.1
+                    ));
+                }
+            }
+        } else {
+            inferred.entry(site).or_insert(Inferred::Vacant(shape));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -188,8 +243,20 @@ impl Scope<'_> {
         if mutable && matches!(value.ungrouped(), Expr::Dict) {
             return Some(Evidence::Empty(self.site(line)));
         }
-        if mutable && !known && matches!(value.ungrouped(), Expr::List(xs) if xs.is_empty()) {
-            return Some(Evidence::EmptyList(self.site(line)));
+        if mutable && !known {
+            let site = self.site(line);
+            match self.vacant_value(value) {
+                Some(Vacant::List) => return Some(Evidence::EmptyList(site)),
+                Some(Vacant::Dict) => return Some(Evidence::Empty(site)),
+                Some(rows @ Vacant::Rows(_)) => {
+                    self.dictionaries
+                        .writes
+                        .borrow_mut()
+                        .record_shape(site, rows);
+                    return Some(Evidence::EmptyList(site));
+                }
+                _ => {}
+            }
         }
         // The binding already carries an explicit or inferred type.
         if known {
@@ -311,7 +378,7 @@ impl Scope<'_> {
                         if let Some(spec) =
                             crate::script::calls::signature(&format!("runtime.{service}.{method}"))
                         {
-                            return Some(format!("Result[{}, str]", spec.output));
+                            return Some(spec.output.to_owned());
                         }
                     }
                 }
@@ -391,11 +458,17 @@ impl Scope<'_> {
                 return Some(tuple);
             }
             Expr::List(items) => {
-                let (first, rest) = items.split_first()?;
-                let item = self.evidence(first)?;
+                let index = items
+                    .iter()
+                    .position(|v| Vacant::literal(v).is_none() && !self.untyped_absence(v))?;
+                let item = self.evidence(&items[index])?;
                 // A slice may exclude the first element. A heterogeneous
                 // literal supplies no reliable element type to its slices.
-                if !rest.iter().all(|other| self.fits_item(other, &item)) {
+                if !items
+                    .iter()
+                    .enumerate()
+                    .all(|(i, other)| i == index || self.fits_item(other, &item))
+                {
                     return None;
                 }
                 let list = format!("List[{item}]");
@@ -413,9 +486,13 @@ impl Scope<'_> {
                 return self.evidence(base);
             }
             Expr::If(_, yes, no) => {
-                let a = self.evidence(yes)?;
-                let b = self.evidence(no)?;
-                return (a == b).then_some(a);
+                let (empty, other) = if Vacant::literal(yes).is_some() {
+                    (yes, no)
+                } else {
+                    (no, yes)
+                };
+                let ty = self.evidence(other)?;
+                return self.fits_item(empty, &ty).then_some(ty);
             }
             Expr::Binary(a, op, b) if !matches!(op.as_str(), "and" | "or") => {
                 let left = self.evidence(a)?;
@@ -487,6 +564,136 @@ impl Scope<'_> {
 
     // An empty initializer can take its element type from a concrete write.
     // Branches share the declaration site, while shadowing creates a new site.
+    // Only syntactically empty data qualifies. Never infer from an
+    // unexecuted call or carry a constraint across a shadowed name.
+    fn vacant_value(&self, value: &Expr) -> Option<Vacant> {
+        match value.ungrouped() {
+            Expr::Name(name) => {
+                let &Evidence::Literal(origin, kind) = self.dictionaries.locals.get(name)? else {
+                    return None;
+                };
+                let leaf = if kind == "List[" {
+                    Vacant::List
+                } else {
+                    Vacant::Dict
+                };
+                // A proven empty let can be used with several item types.
+                self.inferred
+                    .borrow_mut()
+                    .insert(origin, Inferred::Vacant(leaf.clone()));
+                Some(leaf)
+            }
+            Expr::Index(base, index) if !self.is_range(index) => {
+                let Expr::Name(name) = base.ungrouped() else {
+                    return None;
+                };
+                let (parent, _) = self.collection_site(name)?;
+                self.dictionaries
+                    .writes
+                    .borrow()
+                    .vacant
+                    .get(&parent)?
+                    .leaf()
+            }
+            _ => Vacant::literal(value),
+        }
+    }
+
+    fn collection_site(&self, name: &str) -> Option<(Site, bool)> {
+        match *self.dictionaries.locals.get(name)? {
+            Evidence::Empty(site) => Some((site, true)),
+            Evidence::EmptyList(site) => Some((site, false)),
+            _ => None,
+        }
+    }
+
+    fn vacant_item(&self, site: Site, value: &Expr, dict: bool) {
+        if matches!(value.ungrouped(), Expr::Index(..)) {
+            // Another row can hold live data even when a sibling was empty.
+            return;
+        }
+        if let Some(item) = self.vacant_value(value) {
+            self.dictionaries
+                .writes
+                .borrow_mut()
+                .record_shape(site, item.container(dict));
+        }
+    }
+
+    // Treat the edited row as a new mutable binding. Its writes belong
+    // to the containing collection only after leaving the lexical scope.
+    pub(super) fn edit_body(
+        &self,
+        place: &Expr,
+        key: &str,
+        line: usize,
+        body: &super::Block,
+    ) -> Result<()> {
+        let mut inner = self.nested();
+        inner.bind(key, true, None)?;
+        let Expr::Index(base, _) = place else {
+            return Err("edit.target".into());
+        };
+        let Expr::Name(name) = base.ungrouped() else {
+            return inner.block(body);
+        };
+        let Some((parent, dict)) = self.collection_site(name) else {
+            return inner.block(body);
+        };
+        let leaf = self
+            .dictionaries
+            .writes
+            .borrow()
+            .vacant
+            .get(&parent)
+            .and_then(Vacant::leaf);
+        let site = self.site(line);
+        let row = match leaf {
+            Some(Vacant::List) => Evidence::EmptyList(site),
+            Some(Vacant::Dict) => Evidence::Empty(site),
+            _ => return inner.block(body),
+        };
+        inner.dictionaries.insert(key, row);
+        inner.block(body)?;
+        let mut writes = self.dictionaries.writes.borrow_mut();
+        if let Some(shape) = writes.vacant.remove(&site) {
+            writes.record_shape(parent, shape.container(dict));
+        }
+        let nested = writes.entries.remove(&site);
+        drop(writes);
+        let ty = match nested {
+            Some((_, Item::Known(item))) => Some(format!("Dict[str, {item}]")),
+            _ => match self.inferred.borrow_mut().remove(&site) {
+                Some(Inferred::Collection(ty)) => Some(ty),
+                _ => None,
+            },
+        };
+        if let Some(ty) = ty {
+            if dict {
+                self.record_entry(parent, name, line, Item::Known(ty))?;
+            } else {
+                self.record_list(parent, name, &format!("List[{ty}]"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_list(&self, site: Site, name: &str, ty: &str) -> Result<()> {
+        self.script.validate_type(ty)?;
+        let mut inferred = self.inferred.borrow_mut();
+        if let Some(Inferred::Collection(prior)) = inferred.get(&site) {
+            if !self.script.same_field_type(prior, ty, &mut BTreeSet::new()) {
+                return Err(format!(
+                    "type.assignment {name} expected {prior} got {ty} (line {})",
+                    site.1
+                ));
+            }
+        } else {
+            inferred.insert(site, Inferred::Collection(ty.to_owned()));
+        }
+        Ok(())
+    }
+
     pub(super) fn expect_list_item(&self, base: &Expr, value: &Expr) -> Result<()> {
         if let Some(ty) = self.evidence(base) {
             if let Some(("List", parts)) = types::components(self.canonical(&ty)) {
@@ -497,11 +704,9 @@ impl Scope<'_> {
         } else if let Expr::Name(name) = base.ungrouped() {
             if let Some(Evidence::EmptyList(site)) = self.dictionaries.locals.get(name) {
                 if let Some(item) = self.evidence(value) {
-                    let ty = format!("List[{item}]");
-                    self.script.validate_type(&ty)?;
-                    self.inferred
-                        .borrow_mut()
-                        .insert(*site, Inferred::Collection(ty));
+                    self.record_list(*site, name, &format!("List[{item}]"))?;
+                } else {
+                    self.vacant_item(*site, value, false);
                 }
             }
         }
@@ -531,6 +736,26 @@ impl Scope<'_> {
                 let dict = matches!(fact, Evidence::Empty(_));
                 let kind = if dict { "Dict" } else { "List" };
                 let Some(actual) = self.evidence(value) else {
+                    if let Some(shape) = self.vacant_value(value) {
+                        if matches!(shape, Vacant::Rows(_)) && !dict {
+                            self.dictionaries
+                                .writes
+                                .borrow_mut()
+                                .record_shape(*site, shape);
+                        }
+                    } else if let Expr::Name(source) = value.ungrouped() {
+                        if let Some((origin, kind)) = self.collection_site(source) {
+                            if kind == dict {
+                                self.dictionaries
+                                    .writes
+                                    .borrow_mut()
+                                    .copies
+                                    .entry(*site)
+                                    .or_default()
+                                    .insert(origin);
+                            }
+                        }
+                    }
                     if matches!(
                         (dict, value.ungrouped()),
                         (true, Expr::List(_)) | (false, Expr::Dict | Expr::DictFor(..))
@@ -547,20 +772,7 @@ impl Scope<'_> {
                     Some(("Dict", parts)) if dict && parts.len() == 2 && parts[0] == "str" => {
                         self.record_entry(*site, name, line, Item::Known(parts[1].to_owned()))
                     }
-                    Some(("List", _)) if !dict => {
-                        let mut inferred = self.inferred.borrow_mut();
-                        if let Some(Inferred::Collection(prior)) = inferred.get(site) {
-                            if !self.script.same_field_type(prior, ty, &mut BTreeSet::new()) {
-                                return Err(format!(
-                                    "type.assignment {name} expected {prior} got {ty} (line {})",
-                                    site.1
-                                ));
-                            }
-                        } else {
-                            inferred.insert(*site, Inferred::Collection(ty.to_owned()));
-                        }
-                        Ok(())
-                    }
+                    Some(("List", _)) if !dict => self.record_list(*site, name, ty),
                     _ => Err(format!(
                         "type.assignment {name} expected {kind} got {ty} (line {})",
                         site.1
@@ -586,6 +798,7 @@ impl Scope<'_> {
                 return Err(format!("type.dict_key {name} expected str got {ty}"));
             }
         }
+        self.vacant_item(site, value, true);
         let item = match value.ungrouped() {
             Expr::List(xs) if xs.is_empty() => Item::Needs("List"),
             Expr::Dict => Item::Needs("Dict"),

@@ -947,7 +947,7 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
         (
             EACH.replace("Result[List[int], int]", "Result[List[int], str]"),
             "guarded",
-            "typed.propagation",
+            "type.propagation",
         ),
         (
             STOCK.replace(
@@ -997,5 +997,156 @@ fn explicit_string_conversion_keeps_groups_and_numeric_subtraction() {
             vec![],
             Str(expected.into()),
         );
+    }
+}
+
+#[test]
+fn empty_rows_get_types_from_their_siblings_without_changing_evaluation_order() {
+    for rows in [r#"[[], ["a"]]"#, r#"[["a"], []]"#] {
+        let src = format!("fn rows() -> str:\n    let xs = {rows}\n    return xs.to_json()");
+        same(&src, "rows", vec![], Str(rows.replace(", ", ",")));
+    }
+    let source = r#"fn empty() -> str:
+    var d = {}
+    d["rows"] = []
+    d["matrix"] = [[]]
+    let xs = [[], [[]]]
+    var pairs = []
+    pairs.push!(([], {}))
+    return d["matrix"].to_json() + xs.to_json()
+"#;
+    same(source, "empty", vec![], Str("[[]][[],[[]]]".into()));
+    let reversed = source.replace(
+        "d[\"rows\"] = []\n    d[\"matrix\"] = [[]]",
+        "d[\"matrix\"] = [[]]\n    d[\"rows\"] = []",
+    );
+    same(&reversed, "empty", vec![], Str("[[]][[],[[]]]".into()));
+    let alias = r#"fn read(xs: List[str]) -> int:
+    return 3
+fn f() -> int:
+    let empty = []
+    var data = {}
+    data["pending"] = empty
+    var other = empty
+    other.push!(7)
+    return read(empty) + other[0]"#;
+    same(alias, "f", vec![], Int(10));
+}
+
+#[test]
+fn nested_edits_refine_only_the_target_and_preserve_earlier_snapshots() {
+    let source = r#"fn append(n: int) -> int:
+    var data = {}
+    data["a"] = {}
+    edit data["a"] as row:
+        row["v"] = []
+        edit row["v"] as items:
+            items.push!(n)
+        else:
+            return -1
+    else:
+        return -2
+    return data["a"]["v"][0]"#;
+    same(source, "append", vec![Int(37)], Int(37));
+    for init in ["var m = [[]]", "var m = []\n    m.push!([])"] {
+        let src = format!(
+            r#"fn f() -> int:
+    {init}
+    let snapshot = m
+    edit m[0] as m:
+        m.push!(8)
+    else:
+        return -1
+    if snapshot[0] != []:
+        return -2
+    return m[0][0]"#
+        );
+        same(&src, "f", vec![], Int(8));
+    }
+    let copy = r#"fn f() -> str:
+    var d = {}
+    d["pending"] = []
+    var full = {}
+    full["a"] = ["ok"]
+    d = full
+    return d["a"][0]"#;
+    same(copy, "f", vec![], Str("ok".into()));
+}
+
+#[test]
+fn a_bare_guard_must_preserve_the_failure_type_even_in_a_skipped_branch() {
+    let prefix = r#"fn read(n: int) -> Result[int, str]:
+    if n < 0:
+        return Err("negative")
+    return Ok(n)
+
+fn f(n: int) -> Result[int, int]:
+    if n < 0:
+        let saved = read(n)
+        let item = "#;
+    for expr in ["read(n)", "saved", "each read in [n]", "[n].get(0)"] {
+        let src = format!("{prefix}{expr} else return\n    return Ok(n)");
+        assert_eq!(Script::parse(&src).unwrap_err(), "9 type.propagation");
+        let mapped = src.replace("else return", "else return Err(4)");
+        same(
+            &mapped,
+            "f",
+            vec![Int(1)],
+            Variant("Ok".into(), vec![Int(1)]),
+        );
+        if expr != "[n].get(0)" {
+            same(
+                &mapped,
+                "f",
+                vec![Int(-1)],
+                Variant("Err".into(), vec![Int(4)]),
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_error_cannot_patch_a_receiver_even_before_a_call() {
+    let src = r#"type Box:
+    n: int
+fn Box.add!(delta: int) -> Result[int, str]:
+    if delta < 0:
+        return Err("negative")
+            n: 0
+    return Ok(self.n)"#;
+    assert_eq!(Script::parse(src).unwrap_err(), "5 edit.invalid_return");
+    let safe = src.replace("            n: 0\n", "").replace(
+        "return Ok(self.n)",
+        "return Ok(self.n + delta)\n        n: self.n + delta",
+    );
+    let script = Script::parse(&safe).unwrap();
+    let method = script.typed("Box.add!").unwrap();
+    let mut receiver = Record("Box".into(), vec![("n".into(), Int(3))]);
+    assert_eq!(
+        method.call_method(&mut receiver, vec![Int(4)]).unwrap(),
+        Variant("Ok".into(), vec![Int(7)])
+    );
+    let committed = receiver.clone();
+    assert_eq!(
+        method.call_method(&mut receiver, vec![Int(-2)]).unwrap(),
+        Variant("Err".into(), vec![Str("negative".into())])
+    );
+    assert_eq!(receiver, committed);
+    assert_eq!(receiver, Record("Box".into(), vec![("n".into(), Int(7))]));
+}
+
+#[test]
+fn incompatible_empty_shapes_do_not_depend_on_the_order_of_writes() {
+    for (a, b) in [("[[]]", "[{}]"), ("[[]]", "[1]"), ("[]", "7")] {
+        for (first, last) in [(a, b), (b, a)] {
+            for body in [
+                format!("var rows = []\n    rows.push!({first})\n    if false:\n        rows.push!({last})"),
+                format!("var rows = {{}}\n    rows['a'] = {first}\n    if false:\n        rows['b'] = {last}"),
+            ] {
+                let src = format!("fn f() -> int:\n    {body}\n    return 0");
+                let err = Script::parse(&src).unwrap_err();
+                assert!(["type.collection_shape", "type.dict_conflict", "type.expected"].iter().any(|key| err.contains(key)), "{src}\n{err}");
+            }
+        }
     }
 }

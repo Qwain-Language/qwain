@@ -78,6 +78,27 @@ Use `compare({cli, source, receive, verifier, allowWrite: true})` for a bounded 
 
 `frames(stream)` reads a four-byte unsigned big-endian size followed by exactly that many bytes. Zero means an empty message. The largest frame is 65,536 bytes. Each run allows 16 reads and writes combined, plus 16 verification attempts. These limits include failed host calls. The VM also charges steps against the program's existing budget. The adapter sets a five-second deadline per run by default (`timeoutMs`, 1–30,000). A timeout stops the child. Keep callbacks asynchronous and handle cancellation. The deadline cannot interrupt a blocked parent event loop.
 
+## Leave room for an acknowledgement
+
+`runtime.channel.remaining()` returns the number of reads and writes left in this run as an `int`. Check it **before** receiving the next item. This loop handles one frame per item and sends one receipt. It leaves the next frame with the parent when fewer than two operations remain.
+
+```qwain
+fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:
+	let batch = runtime.channel.receive() else return
+	let plan = runtime.channel.receive() else return
+	let ready = runtime.channel.send(batch) else return
+	for i in 0..plan.len():
+		if runtime.channel.remaining() < 2:
+			break
+		let item = runtime.channel.receive() else return
+		let ack = runtime.channel.send(item) else return
+	return Ok(())
+```
+
+Here each byte of `plan` requests one item. Setup costs three operations. Six items use twelve more. With one operation left, the seventh item waits for another run. The parent can count receipts and supply the unsent items with a fresh plan. In an interactive exchange use `run` and wait for each callback to finish. A receipt in this example only echoes the frame. If the receipt promises durable storage, persist the item before acknowledging it.
+
+The query reads a local counter in `main`. It sends no request, grants no access and uses no frame. A failed read or write still counts. Verification has its own counter. If an item spans multiple frames, include all its reads and the receipt in the check. The query cannot reserve capacity or predict other limits, cancellation or a transport failure. A seventeenth operation still fails with `limit.channel`.
+
 ## Embedding
 
 Rust embedders can implement the three optional methods on `FileHost` and set their own deadlines. All three default to denial. For the CLI bridge, use private binary pipes with the parent supervising the child's lifetime. Never pass raw socket traffic to stdin.

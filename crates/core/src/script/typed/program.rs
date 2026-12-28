@@ -114,7 +114,7 @@ impl Lower<'_> {
         }
         let output = Type::declared(self.script, spec.output)?;
         Ok((
-            Type::Result(Box::new(output), Box::new(Type::Str)),
+            output,
             Node::Runtime(
                 spec.name,
                 args.iter()

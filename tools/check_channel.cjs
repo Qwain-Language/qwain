@@ -118,6 +118,30 @@ async function check(temp) {
     return Buffer.alloc(0);
   } }), /host.disagreement/);
 
+  // Three setup frames leave room for six complete read/ack pairs.
+  // Stop before taking ownership of the next item.
+  const batch = join(temp, 'batch.qw');
+  fs.writeFileSync(batch, [
+    'fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:',
+    '\tlet id = runtime.channel.receive() else return',
+    '\tlet header = runtime.channel.receive() else return',
+    '\tlet ready = runtime.channel.send(id) else return',
+    '\twhile runtime.channel.remaining() >= 2:',
+    '\t\tlet item = runtime.channel.receive() else return',
+    '\t\tlet ack = runtime.channel.send(item) else return',
+    '\treturn Ok(())',
+  ].join('\n'));
+  const pending = Array.from({ length: 9 }, (_, i) => Buffer.from([i]));
+  const resultBatch = await compare({
+    cli, source: batch, allowWrite: true, receive: () => pending.shift(),
+  });
+  assert.equal(resultBatch.code, 0);
+  assert.deepEqual(resultBatch.output.map(data => data[0]), [0, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(pending, [Buffer.from([8])]);
+  assert.equal(resultBatch.budget.channel_reads, 8);
+  assert.equal(resultBatch.budget.channel_writes, 7);
+  assert.deepEqual(resultBatch.budget, resultBatch.typedBudget);
+
   const echo = join(temp, 'echo.qw');
   fs.writeFileSync(echo, [
     'fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:',
@@ -152,7 +176,7 @@ async function check(temp) {
     assert.deepEqual(fail.stdout, Buffer.from('QH1R\0\0\0\0'));
     assert.equal(fail.stderr.length, 0);
   }
-  console.log('ML-DSA-65, roles, refusal lines, denial, replay, fragmentation, limits, timeout and two local Qwain processes passed.');
+  console.log('ML-DSA-65, roles, refusal lines, batch limits, denial, replay, fragmentation, limits, timeout and two local Qwain processes passed.');
 }
 
 const tmp = fs.mkdtempSync(join(os.tmpdir(), 'qwain-host-'));
