@@ -663,6 +663,8 @@ function typeAt(index, line, text, start, word) {
   const before = text.slice(0, start).replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '');
   if (/[#'"]/.test(before)) return;
   if (/(?:^|[^\w.])runtime\.files\.$/.test(before) && /^\s*\(/.test(text.slice(start + word.length))) {
+    if (word === 'fold_bytes') return 'runtime.files.fold_bytes(path, initial, step)\n' +
+      'Pass each block of up to 65,536 bytes to step(state, chunk: Bytes). Requires files.read and --allow-read PATH.';
     if (word === 'fold_lines') return 'runtime.files.fold_lines(path, initial, step)\n' +
       'Calls step(state, line) for each UTF-8 line. Stops at the first Err. Requires files.read in main.';
     if (word === 'read_bytes') return 'runtime.files.read_bytes(path: str) -> Result[Bytes, IoError]\n' +
@@ -746,7 +748,7 @@ function explainError(message) {
       if (field === 'Bytes') return 'Bytes are immutable. Edit a List[int] first and pass it to Bytes.from_list().';
       return (field ? field + ' is read-only.' : 'This value is read-only.') +
         ' Use var for a local copy you want to change.';
-    case 'stream.reducer': return 'Pass the function name as the third argument to fold_lines, for example add.';
+    case 'stream.reducer': return 'Pass a function name as the third argument to fold_lines or fold_bytes, for example add.';
     case 'stream.signature': return 'Use a pure function such as ' + field +
       '(state: int, line: str) -> Result[int, IoError]. The input and result state types must match.';
     case 'effect.denied': return 'Declare ' + field + ' in the uses list of main.';

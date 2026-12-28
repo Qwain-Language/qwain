@@ -102,7 +102,7 @@
           ]
         },
         {
-          "match": "(?<!\\.)\\b(runtime)(\\.)(files(?=\\.(?:fold_lines|read_lines|read_text|read_bytes|create_bytes|save_bytes|create|save)\\b)|channel(?=\\.(?:receive|send)\\b)|crypto(?=\\.verify_ml_dsa_65\\b))(\\.)(\\w+)(?=\\s*\\()",
+          "match": "(?<!\\.)\\b(runtime)(\\.)(files(?=\\.(?:fold_lines|fold_bytes|read_lines|read_text|read_bytes|create_bytes|save_bytes|create|save)\\b)|channel(?=\\.(?:receive|send)\\b)|crypto(?=\\.verify_ml_dsa_65\\b))(\\.)(\\w+)(?=\\s*\\()",
           "captures": {
             "1": { "name": "variable.language.qwain" },
             "2": { "name": "punctuation.accessor.qwain" },

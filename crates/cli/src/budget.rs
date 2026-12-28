@@ -34,6 +34,12 @@ pub(super) fn json(
             )
         })
         .unwrap_or_default();
+    if u.stream_input_bytes != 0 {
+        detail.push_str(&format!(
+            r#","stream_input_bytes":{}"#,
+            u.stream_input_bytes
+        ));
+    }
     if u.channel_reads + u.channel_writes + u.verification_calls != 0 {
         detail.push_str(&format!(
             r#","channel_reads":{},"channel_writes":{},"channel_bytes":{},"verification_calls":{},"verification_bytes":{}"#,

@@ -72,6 +72,9 @@ impl Display for TypedExpr {
                 }
                 out.write_str(")")
             }
+            FoldBytes(path, seed, step) => {
+                write!(out, "runtime.files.fold_bytes({path}, {seed}, {step})")
+            }
             FoldLines(path, seed, step) => {
                 write!(out, "runtime.files.fold_lines({path}, {seed}, {step})")
             }

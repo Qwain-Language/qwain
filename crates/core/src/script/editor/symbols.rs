@@ -58,10 +58,12 @@ fn interpolations(t: Token, mut visit: impl FnMut(&str, usize)) {
 fn reducers(ts: &[Token]) -> BTreeSet<usize> {
     let mut offsets = BTreeSet::new();
     for (i, head) in ts.windows(6).enumerate() {
-        if head
+        if head[..4]
             .iter()
             .map(|t| t.text)
-            .eq(["runtime", ".", "files", ".", "fold_lines", "("])
+            .eq(["runtime", ".", "files", "."])
+            && matches!(head[4].text, "fold_lines" | "fold_bytes")
+            && head[5].text == "("
         {
             if let Some(args) = arguments(&ts[i + head.len()..]) {
                 if let [_, _, [step]] = args.as_slice() {

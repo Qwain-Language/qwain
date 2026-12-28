@@ -141,6 +141,7 @@ pub enum Node {
     Spread(String, Box<TypedExpr>, Vec<(usize, TypedExpr)>),
     Runtime(&'static str, Vec<TypedExpr>),
     FoldLines(Box<TypedExpr>, Box<TypedExpr>, String),
+    FoldBytes(Box<TypedExpr>, Box<TypedExpr>, String),
     Constant(Value),
     Load(usize),
     List(Vec<TypedExpr>),

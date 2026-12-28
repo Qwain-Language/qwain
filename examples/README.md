@@ -5,6 +5,7 @@ Start in the root of the archive or the repository with `qwain` on your PATH.
 | Program | Try changing one rule |
 | --- | --- |
 | [Two players](shop/pair.qw) | [Ask about a counterexample](../docs/repair.md#keep-a-counterexample) and save your answer as a test. |
+| [Read a binary journal](chunks.qw) | [Read in chunks](../docs/quickstart.md#read-a-binary-file-in-chunks) and distinguish a short last chunk from a truncated frame. |
 | [Forward two frames](forward.qw) | [Try the TLS exchange](../docs/host.md#send-a-batch-over-tls). What can you conclude when the receipt never arrives? |
 | [Signed message](signed.qw) | [Run two interpreters on one message](../docs/host.md) with a local Node.js host. What reaches the receiver if the context changes? |
 | [Two parcels](shop/freight.qw) | Does it matter which one you hand over first? [Keep your answer and compare two fixes](../docs/repair.md#keep-the-example-while-you-review-a-fix). |

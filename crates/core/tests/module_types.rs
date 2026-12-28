@@ -50,6 +50,28 @@ fn records_cross_modules_even_when_their_local_type_indices_differ() {
 }
 
 #[test]
+fn public_record_defaults_work_on_both_sides_of_the_import() {
+    let rules =
+        "pub type Policy:\n\tenabled: bool = false\n\tamount: int = -7\n\tlabel: str = \"quiet\"\n\
+        pub fn standard() -> Policy:\n\treturn Policy()";
+    let main = "import rules.Policy\nimport rules.standard\n\
+        fn explicit() -> bool:\n\tlet p = Policy(false)\n\treturn p.enabled\n\
+        fn omitted() -> bool:\n\tlet p = Policy()\n\treturn p.enabled\n\
+        fn named() -> bool:\n\tlet p = Policy(enabled: true)\n\treturn p.enabled\n\
+        fn same() -> bool:\n\tlet a = Policy()\n\tlet b = standard()\n\treturn a.amount == -7 and a.amount == b.amount and b.label == \"quiet\"";
+    let app = Script::parse_project("main.qw", &[("main.qw", main), ("rules.qw", rules)]).unwrap();
+    for (name, expected) in [
+        ("explicit", false),
+        ("omitted", false),
+        ("named", true),
+        ("same", true),
+    ] {
+        assert_eq!(app.call(name, vec![]).unwrap(), Value::Bool(expected));
+        assert_eq!(app.call_typed(name, vec![]).unwrap(), Value::Bool(expected));
+    }
+}
+
+#[test]
 fn a_private_record_stays_in_its_defining_module() {
     let lib = "type Internal:\n\tid: int\n\
                pub fn number() -> int:\n\tlet row = Internal(id: 7)\n\treturn row.id";
@@ -140,8 +162,16 @@ fn a_type_import_cannot_overwrite_a_declaration_or_another_import() {
 fn unsupported_public_shapes_are_rejected_before_any_call() {
     for (source, error) in [
         (
-            "pub type Cost:\n\tprice: int = 0",
-            "module.record_default Cost",
+            "pub type Cost:\n\tprice: int = 1 + 1",
+            "module.record_default Cost.price",
+        ),
+        (
+            "pub type Cost:\n\tprice: int = base()\nfn base() -> int:\n\treturn 2",
+            "module.record_default Cost.price",
+        ),
+        (
+            "pub type Cost:\n\tprice: int\n\tlabel: str = \"{price}\"",
+            "module.record_default Cost.label",
         ),
         (
             "pub type Cost:\n\tFree\n\tPaid(n: int)",

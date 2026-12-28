@@ -956,13 +956,13 @@ impl Vm<'_> {
         }
         if let Expr::Field(root, service) = &**base {
             if matches!(&**root, Expr::Name(name) if name == "runtime") && service != "args" {
-                let result = if service == "files" && method == "fold_lines" {
+                let result = if let Some(input) = stream::Input::method(service, method) {
                     let [Arg::Pos(path), Arg::Pos(seed), Arg::Pos(Expr::Name(step))] = args else {
                         return Err("stream.reducer".into());
                     };
                     let path = self.eval(path, env)?;
                     let seed = self.eval(seed, env)?;
-                    self.fold_lines(path, seed, step, |vm, state, line| {
+                    self.fold_file(input, path, seed, step, |vm, state, line| {
                         vm.call(step, vec![(None, state), (None, line)], None)
                     })?
                 } else {

@@ -268,25 +268,30 @@ fn inspect_links_the_reducer_to_the_function_and_the_seed_to_the_local() {
         "\t) else return\n",
         "\treturn runtime.out.write(\"{total}\")\n",
     );
-    let out = ide(&["inspect"], src, 0);
-    for (kind, decl, name) in [
-        (
-            "function",
-            src.find("add(").unwrap(),
-            src.rfind("add").unwrap(),
-        ),
-        (
-            "local",
-            src.find("add =").unwrap(),
-            src.find("add),").unwrap(),
-        ),
-    ] {
-        let key = format!(r#""name":"add","kind":"{kind}","definition":{decl},"#);
-        let entry = out.split_once(&key).unwrap().1.split('}').next().unwrap();
-        assert!(
-            entry.contains(&format!(r#""rename":true,"refs":[[{name},"name"]]"#)),
-            "{out}"
-        );
+    let binary = src
+        .replace("fold_lines", "fold_bytes")
+        .replace("line: str", "line: Bytes");
+    for src in [src, &binary] {
+        let out = ide(&["inspect"], src, 0);
+        for (kind, decl, name) in [
+            (
+                "function",
+                src.find("add(").unwrap(),
+                src.rfind("add").unwrap(),
+            ),
+            (
+                "local",
+                src.find("add =").unwrap(),
+                src.find("add),").unwrap(),
+            ),
+        ] {
+            let key = format!(r#""name":"add","kind":"{kind}","definition":{decl},"#);
+            let entry = out.split_once(&key).unwrap().1.split('}').next().unwrap();
+            assert!(
+                entry.contains(&format!(r#""rename":true,"refs":[[{name},"name"]]"#)),
+                "{out}"
+            );
+        }
     }
 }
 

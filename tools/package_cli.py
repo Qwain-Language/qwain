@@ -34,7 +34,7 @@ BUNDLE_FILES = (
     "examples/postage/packages/higher/price.qwain", "examples/postage/packages/higher/rates.qw",
     "examples/postage/packages/strict/price.qwain", "examples/postage/packages/strict/rates.qw",
     "examples/postage/packages/capped/price.qwain", "examples/postage/packages/capped/rates.qw",
-    "examples/bytes.qw", "examples/packet.qw", "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
+    "examples/bytes.qw", "examples/chunks.qw", "examples/packet.qw", "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
     "examples/bracket.qw", "examples/warehouse.qw", "examples/records.qw",
     "examples/total.qw", "examples/stream.qw", "examples/amounts.txt",
     "examples/orders/before.qw", "examples/orders/after.qw",
@@ -251,6 +251,7 @@ def verify(binary, version):
         expected="score = -1")
     run("check", "examples/signed.qw", expected="checked: 1 functions")
     run("check", "examples/forward.qw", expected="checked: 1 functions")
+    run("test", "examples/chunks.qw", "--typed", expected="9/9 examples passed")
     run("test", "examples/shop/pair.qw", "--typed", expected="2/2 examples passed")
     run("audit", "examples/shop/pair.qw", "--ask", "qualify", "--json",
         expected="(Player(3, true), Player(7, true)) => ?")
