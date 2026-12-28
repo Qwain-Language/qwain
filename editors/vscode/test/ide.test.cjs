@@ -382,6 +382,12 @@ test('type names retain the source vocabulary and skip ambiguous names', () => {
 });
 
 test('runtime hovers skip user methods, comments and strings', () => {
+  for (const [word, expected] of [['save', /--allow-save PATH/], ['read_text', /preserving line endings/]]) {
+    const text = 'return runtime.files.' + word + '("state.json")';
+    assert.match(core.typeAt({ functions: [] }, 1, text, text.indexOf(word), word), expected);
+    const other = text.replace('runtime', 'storage');
+    assert.equal(core.typeAt({ functions: [] }, 1, other, other.indexOf(word), word), undefined);
+  }
   for (const prefix of ['# ', '"', 'store.', 'my_']) {
     const text = prefix + 'runtime.files.create("sum.txt", "42")';
     assert.equal(core.typeAt({ functions: [] }, 1, text, text.indexOf('create'), 'create'), undefined);
@@ -443,6 +449,31 @@ test('budget errors keep the source line, function and diagnostic code', { skip:
   assert.match(core.commandError('why.incomplete_trace'), /Run the example separately.*why\.incomplete_trace/);
   assert.equal(core.commandError('10 syntax.unknown'), '10 syntax.unknown');
   assert.equal(core.diagnostic('12: Store.update! limit.steps').code, 'limit.steps');
+});
+
+test('JSON errors keep the code and identify the enclosing function', { skip: !cli }, async () => {
+  const source = 'fn encode(n: int) -> str:\n\texamples:\n\t\t1 => "null"\n' +
+    '\tlet value: Option[Option[int]] = Some(None)\n\treturn value.to_json()';
+  await assert.rejects(core.request(cli, source, 'test'), error => {
+    const problem = core.diagnostic(error.message);
+    assert.equal(problem.line, 5);
+    assert.equal(problem.code, 'json.ambiguous_null');
+    assert.match(problem.message, /^encode · .*Some\(None\).*null/);
+    return true;
+  });
+  assert.equal(core.diagnostic('12: Store.update! json.unsupported_type').code, 'json.unsupported_type');
+  assert.match(core.commandError('12 json.ambiguous_null'), /Some\(None\)/);
+});
+
+test('imported runtime diagnostics keep the module, line and error code', () => {
+  const d = core.diagnostic('codec:3 show json.ambiguous_null');
+  assert.equal(d.line, 3);
+  assert.equal(d.code, 'json.ambiguous_null');
+  assert.equal(d.raw, 'json.ambiguous_null');
+  assert.match(d.message, /^codec:3 · show · .*Some\(None\)/);
+  assert.match(core.commandError('data.codec:14: Box.emit! json.ambiguous_null'),
+    /^data\.codec:14 · Box\.emit! · .*Some\(None\).*\(json\.ambiguous_null\)$/);
+  assert.equal(core.diagnostic('codec:3 show limit.memory').code, 'limit.memory');
 });
 
 test('field diagnostics ignore quotes, comments, ambiguous names and arithmetic', () => {

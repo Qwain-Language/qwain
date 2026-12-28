@@ -1,0 +1,78 @@
+## A delivery can arrive twice. A paid order must leave the warehouse once.
+type Item:
+	sku: str
+	qty: int in 1..=999
+
+type Order:
+	id: str
+	paid: bool
+	items: List[Item]
+
+type Orders = List[Order]
+type Shipped = Dict[str, List[Item]]
+
+type Dispatch:
+	shipped: Shipped
+	units: int in 0..
+
+## A replay must agree with the shipment we recorded, down to item order.
+fn pending(order: Order, sent: Option[List[Item]]) -> Result[int, str]:
+	examples:
+		(Order("A", true, [Item("tea", 2)]), None) => Ok(2)
+		(Order("A", true, [Item("tea", 2)]), Some([Item("tea", 2)])) => Ok(0)
+		(Order("A", true, [Item("tea", 3)]), Some([Item("tea", 2)])) => Err("shipment conflict")
+		(Order("A", false, [Item("tea", 2)]), Some([Item("tea", 2)])) => Err("shipment conflict")
+		(Order("B", false, [Item("cup", 1)]), None) => Ok(0)
+		(Order("C", true, []), None) => Err("empty order")
+		(Order("", true, [Item("tea", 2)]), None) => Err("missing ID")
+		(Order("D", true, [Item("", 2)]), None) => Err("missing SKU")
+
+	if order.id == "":
+		return Err("missing ID")
+	match sent:
+		Some(let items):
+			if order.paid and items == order.items:
+				return Ok(0)
+			return Err("shipment conflict")
+		None:
+			if not order.paid:
+				return Ok(0)
+
+	var units = 0
+	for item in order.items:
+		if item.sku == "":
+			return Err("missing SKU")
+		units = units + item.qty
+	if units == 0:
+		return Err("empty order")
+	return Ok(units)
+
+fn prepare(history: Shipped, orders: Orders) -> Result[Dispatch, str]:
+	var shipped: Shipped = history
+	var units = 0
+	for i, order in 1.., orders:
+		match pending(order, shipped.get(order.id)):
+			Err(let reason):
+				return Err("Order {i}: {reason}")
+			Ok(let amount):
+				if amount > 0:
+					shipped[order.id] = order.items
+					units = units + amount
+	return Ok(Dispatch(.shipped, .units))
+
+fn main() -> Result[Unit, IoError] uses [files.read, files.save, console.write]:
+	let input = runtime.args.get(0) else return Err("Supply init or an orders file")
+	let path = runtime.args.get(1) else "shipped.json"
+	if input == "init":
+		let empty: Shipped = {}
+		return runtime.files.save(path, empty.to_json())
+
+	let previous = runtime.files.read_text(path) else return
+	let history = Shipped.from_json(previous) else return
+	let text = runtime.files.read_text(input) else return
+	let orders = Orders.from_json(text) else return
+	let dispatch = prepare(history, orders) else return
+	if dispatch.units == 0:
+		return runtime.out.write("No new shipments\n")
+	let _ = runtime.files.save(path, dispatch.shipped.to_json()) else return
+	return runtime.out.write("Ship {dispatch.units} units\n")

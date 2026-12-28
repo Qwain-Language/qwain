@@ -37,7 +37,7 @@ Execution
   qwain ide project distinguish|confirm PATH LINE   Compare two repairs in one project snapshot.
   qwain ide narrow LINE | ide project narrow PATH LINE   Compare 2-8 repairs and replay answers from stdin.
   qwain ide project repair PATH LINE [--sites|--replace PATH:ID] | verify
-  qwain run FILE [--typed] [--module PATH]... [--profile] [--budget] [--allow-read PATH]... [--out NEW_DIR] [--] [ARGS...]
+  qwain run FILE [--typed] [--module PATH]... [--profile] [--budget] [--allow-read PATH]... [--allow-save PATH] [--out NEW_DIR] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
   qwain check FILE [--module PATH]...
   qwain test FILE [--typed] [--module PATH]... [FUNCTION]
@@ -82,6 +82,8 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
             println!(
                 "\nUse -- before program arguments to pass them without granting file access.\n\
                  --allow-read PATH grants one input. Repeat for each file.\n\
+                 --allow-save PATH publishes one file after main succeeds. To update an existing file,\n\
+                 grant --allow-read for the same path and read it with runtime.files.read_text first.\n\
                  --out NEW_DIR lets files.create write new files. The filesystem must support hard links.\n\
                  --profile shows the lines that spent the most memory budget on stderr.\n\
                  --budget writes JSON counters to stderr. Add --profile to include per-line costs.\n\

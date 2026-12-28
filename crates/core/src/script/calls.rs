@@ -22,9 +22,11 @@ impl<'a> Vm<'a> {
             memory_failure: None,
             profile,
             output: String::new(),
+            pending_save: None,
             in_main: false,
             trace: None,
             dependencies: None,
+            guards: BTreeMap::new(),
             steps: stream::VM_STEPS,
             bytes_left: stream::VM_BYTES,
             depth: 0,
@@ -54,12 +56,52 @@ impl<'a> Vm<'a> {
         }
     }
 
-    pub(super) fn returns_result(&self, name: &str) -> bool {
+    // An override on T can turn a local into a Result. Use the same
+    // lexical analysis as the concrete typed call, never a sample of the
+    // mapped values. An empty list still has the same propagation mode.
+    fn bind_guards(&mut self, f: &Function, input: Option<&Value>, env: &mut Env) -> Result<()> {
+        let Some(defaults) = self.program.generic_guards.get(&f.line) else {
+            return Ok(());
+        };
+        let Some(Value::Record(name, _)) = input else {
+            return Ok(());
+        };
+        if !self.program.custom_to_json(name) {
+            return Ok(());
+        }
+        let id = self
+            .program
+            .records
+            .keys()
+            .position(|k| k == name)
+            .ok_or("typed.unknown_record")?;
+        let key = (self.program.module_name(), f.line, id);
+        let sites = match self.guards.entry(key) {
+            std::collections::btree_map::Entry::Occupied(e) => Arc::clone(e.get()),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let mut sites = defaults.clone();
+                typed::check_body(self.program, f, &mut sites, Some(id))?;
+                Arc::clone(e.insert(Arc::new(sites)))
+            }
+        };
+        env.bound_guards = Some(sites);
+        Ok(())
+    }
+
+    pub(super) fn returns_result(&self, name: &str, env: &Env) -> bool {
         let owner = self.program.owner(name);
         owner.functions.get(name).is_some_and(|f| {
             let result = owner.resolve_alias(&f.result);
             result.starts_with("Result[")
-                || (result == "T" && self.program.generic_result_sites.contains(&self.line))
+                || (result == "T"
+                    && match env
+                        .bound_guards
+                        .as_ref()
+                        .and_then(|sites| sites.get(&self.line))
+                    {
+                        Some(mode) => *mode == check::EachMode::Propagate,
+                        None => self.program.generic_result_sites.contains(&self.line),
+                    })
         })
     }
 
@@ -68,19 +110,40 @@ impl<'a> Vm<'a> {
             return Err("effect.runtime_scope".into());
         }
         let main = self.program.functions.get("main").ok_or("name.no_main")?;
-        let permits = |effect: &str| main.effects.iter().any(|e| e == effect);
+        let required = match name {
+            "runtime.args" => None,
+            "runtime.files.read_text" | "runtime.files.read_lines" => Some("files.read"),
+            "runtime.files.create" => Some("files.create"),
+            "runtime.files.save" => Some("files.save"),
+            "runtime.out.write" => Some("console.write"),
+            _ => return Err(format!("effect.denied {name}")),
+        };
+        if let Some(action) = required {
+            if !main.effects.iter().any(|e| e == action) {
+                return Err(format!("effect.denied {action}"));
+            }
+            if args
+                .iter()
+                .any(|(_, value)| !matches!(value, Value::Str(_)))
+            {
+                return Err("type.expected str".into());
+            }
+        }
         match (name, args.as_slice()) {
             ("runtime.args", []) => Ok(Value::List(
                 self.args.iter().cloned().map(Value::Str).collect(),
             )),
-            ("runtime.files.read_lines", [(None, Value::Str(path))]) if permits("files.read") => {
+            (
+                "runtime.files.read_lines" | "runtime.files.read_text",
+                [(None, Value::Str(path))],
+            ) => {
                 let input = match self.host.as_mut().ok_or("effect.files.read")?.open(path) {
                     Ok(input) => input,
                     Err(message) => return Ok(stream::io_error(&message)),
                 };
                 // Check the byte cap before decoding. The lookahead byte can be
                 // the first byte of a valid multibyte character.
-                const INPUT_BYTES: usize = 1 << 20;
+                const INPUT_BYTES: usize = eval::MAX_TEXT;
                 let mut bytes = Vec::new();
                 if let Err(e) = input.take((INPUT_BYTES + 1) as u64).read_to_end(&mut bytes) {
                     return Ok(stream::io_error(&e.to_string()));
@@ -88,10 +151,10 @@ impl<'a> Vm<'a> {
                 if bytes.len() > INPUT_BYTES {
                     return Err("limit.input".into());
                 }
-                let text = match std::str::from_utf8(&bytes) {
+                let text = match String::from_utf8(bytes) {
                     Ok(text) => text,
                     Err(e) => {
-                        let number = bytes[..e.valid_up_to()]
+                        let number = e.as_bytes()[..e.utf8_error().valid_up_to()]
                             .iter()
                             .filter(|&&b| b == b'\n')
                             .count()
@@ -99,15 +162,33 @@ impl<'a> Vm<'a> {
                         return Ok(stream::io_error(&format!("line {number} io.invalid_utf8")));
                     }
                 };
-                if text.lines().count() > 65_536 {
+                if name == "runtime.files.read_text" {
+                    self.host
+                        .as_mut()
+                        .ok_or("effect.files.read")?
+                        .observed_text(path, &text);
+                    return Ok(eval::success(Value::Str(text)));
+                }
+                if text.lines().count() > eval::MAX_ITEMS {
                     return Err("limit.input".into());
                 }
                 let rows = text.lines().map(|s| Value::Str(s.into())).collect();
                 Ok(Value::Variant("Ok".into(), vec![Value::List(rows)]))
             }
-            ("runtime.files.create", [(None, Value::Str(name)), (None, Value::Str(text))])
-                if permits("files.create") =>
-            {
+            ("runtime.files.save", [(None, Value::Str(path)), (None, Value::Str(text))]) => {
+                if self.pending_save.is_some() {
+                    return Err("limit.save".into());
+                }
+                self.streams.reserve_output(text.len())?;
+                let host = self.host.as_mut().ok_or("effect.files.save")?;
+                if let Err(message) = host.check_save(path) {
+                    return Ok(stream::io_error(&message));
+                }
+                self.take_bytes(path.len() + text.len(), Charge::Materialize, || "save")?;
+                self.pending_save = Some((path.clone(), text.clone()));
+                Ok(eval::success(Value::Unit))
+            }
+            ("runtime.files.create", [(None, Value::Str(name)), (None, Value::Str(text))]) => {
                 self.streams.reserve_output(text.len())?;
                 match self
                     .host
@@ -119,14 +200,14 @@ impl<'a> Vm<'a> {
                     Err(e) => Ok(stream::io_error(&e)),
                 }
             }
-            ("runtime.out.write", [(None, Value::Str(text))]) if permits("console.write") => {
+            ("runtime.out.write", [(None, Value::Str(text))]) => {
                 if self.output.len() + text.len() > 1_048_576 {
                     return Err("limit.output".into());
                 }
                 self.output.push_str(text);
                 Ok(Value::Variant("Ok".into(), vec![Value::Unit]))
             }
-            _ => Err(format!("effect.denied {name}")),
+            _ => Err("call.arity".into()),
         }
     }
 
@@ -283,6 +364,9 @@ impl<'a> Vm<'a> {
             }
             let p = &f.params[0];
             self.program.check_aggregate(f, &items)?;
+            if f.generic_item {
+                self.bind_guards(f, items.first(), &mut env)?;
+            }
             if let Some(item) = items.first() {
                 self.charge(item)?;
             }
@@ -298,6 +382,9 @@ impl<'a> Vm<'a> {
             }
             env.aggregate = Some((p.name.clone(), items));
         } else {
+            if f.generic_item {
+                self.bind_guards(f, args.first().map(|(_, v)| v), &mut env)?;
+            }
             self.bind(&f.params, args, &mut env, Some(name))?;
             self.program.check_items(f, env.vars.values())?;
         }
@@ -317,7 +404,14 @@ impl<'a> Vm<'a> {
             self.returned();
             (none, vec![])
         } else {
-            let Flow::Return(value, changes) = self.block(&f.body, &mut env)? else {
+            // Contracts resolve names in the signature. A body local can
+            // have the same spelling as a type used by a contract.
+            let flow = if f.contracts.is_empty() {
+                self.block(&f.body, &mut env)?
+            } else {
+                self.nested(&f.body, &mut env, false)?
+            };
+            let Flow::Return(value, changes) = flow else {
                 return Err(format!("return.missing {name}"));
             };
             (
@@ -332,6 +426,10 @@ impl<'a> Vm<'a> {
         let returned_line = self.line;
         self.program.ensure(&f.result, &value)?;
         if !f.contracts.is_empty() {
+            if f.aggregate {
+                env.vars.remove("first");
+                env.origins.remove("first");
+            }
             env.vars.insert("result".into(), value.clone());
         }
         if let Some(obj) = receiver {

@@ -13,7 +13,34 @@ impl Script {
     /// Lower and execute one function. Unsupported code is an error.
     /// Retain the result of Script::typed to run the same function repeatedly.
     pub fn call_typed(&self, name: &str, args: Vec<Value>) -> Result<Value> {
-        with_stack(|| self.compile_local(name)?.invoke(args, None))
+        with_stack(|| self.compile_input(name, &args)?.invoke_bound(args, None))
+    }
+
+    pub(in crate::script) fn compile_input(
+        &self,
+        name: &str,
+        args: &[Value],
+    ) -> Result<TypedFunction<'_>> {
+        self.local_function(name)?;
+        let binding = self.owner(name).record_binding(name, args);
+        super::link::compile_bound(self, name, binding)
+    }
+
+    // A generic function called from Rust has no typed call site. Use the
+    // concrete input before choosing the plan, just as a Qwain caller does.
+    fn record_binding<'a>(&self, name: &str, args: &'a [Value]) -> Option<&'a str> {
+        let f = self.functions.get(name)?;
+        if !f.generic_item {
+            return None;
+        }
+        let value = match args.first()? {
+            Value::List(items) if f.aggregate => items.first()?,
+            value => value,
+        };
+        match value {
+            Value::Record(key, _) if self.custom_to_json(key) => Some(key),
+            _ => None,
+        }
     }
 
     /// Build the complete main call graph before accepting any host operation.
@@ -35,9 +62,7 @@ impl Script {
             let mut vm = Vm::new(self, args, Some(&mut host));
             vm.in_main = true;
             let value = plan.execute(vec![], &mut vm, None);
-            vm.report_usage();
-            let value = value.map_err(|e| format!("{} {e}", vm.location(self)))?;
-            super::super::finish_main(value, vm.output)
+            vm.finish_run(self, value)
         })
     }
 }
@@ -86,6 +111,19 @@ impl<'script> TypedFunction<'script> {
 
     // The public call APIs and the example runner already own a stack worker.
     pub(in crate::script) fn invoke(
+        &self,
+        args: Vec<Value>,
+        receiver: Option<&mut Value>,
+    ) -> Result<Value> {
+        let plan = self.plan();
+        if let Some(record) = plan.script.record_binding(plan.name, &args) {
+            return super::link::compile_bound(plan.script, plan.name, Some(record))?
+                .invoke_bound(args, receiver);
+        }
+        self.invoke_bound(args, receiver)
+    }
+
+    pub(in crate::script) fn invoke_bound(
         &self,
         args: Vec<Value>,
         receiver: Option<&mut Value>,
@@ -471,10 +509,19 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
                 Action::Edit(slot, key, local, body, missing) => {
                     self.budget.expression_step()?;
-                    let map = self.load(*slot)?;
-                    let key = self.eval(key)?;
-                    let item = eval::lookup(&map, &key)?;
-                    drop(map);
+                    let (key, item) = if matches!(self.layout[*slot].ty, Type::Dict(_)) {
+                        let key = self.eval(key)?;
+                        let Some(Value::Dict(entries)) = &self.slots[*slot] else {
+                            return Err("typed.uninitialized".into());
+                        };
+                        let item = self.budget.dict_for_edit(entries, &key)?;
+                        (key, item)
+                    } else {
+                        let map = self.load(*slot)?;
+                        let key = self.eval(key)?;
+                        let item = eval::lookup(&map, &key)?;
+                        (key, item)
+                    };
                     let flow = if let Some(item) = item {
                         let (flow, updated) = self.scoped(|s| {
                             s.store(*local, item)?;
@@ -697,6 +744,14 @@ impl<'frame, 'script> Frame<'frame, 'script> {
 
     fn update(&mut self, index: usize, key: Value, value: Value) -> Result<()> {
         self.budget.expression_step()?;
+        if let Some(Value::Dict(entries)) = self.slots[index].as_mut() {
+            return self.budget.write_dict(
+                entries,
+                key,
+                value,
+                self.layout[index].declared.as_deref(),
+            );
+        }
         if let Some(target @ Value::List(_)) = self.slots[index].as_mut() {
             return self.budget.write_item(
                 target,
@@ -969,10 +1024,14 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
         }
         self.budget.eval_depth += 1;
+        let returned = matches!(
+            expr.kind,
+            Node::Call(..) | Node::Method(..) | Node::ValueMethod(..)
+        );
         let value = self.node(&expr.kind);
         self.budget.eval_depth -= 1;
         let value = value?;
-        if matches!(expr.kind, Node::Call(..) | Node::Method(..)) {
+        if returned {
             self.budget.charge_return(&value)?;
         } else if matches!(
             expr.kind,
@@ -1096,6 +1155,12 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
                 Ok(result)
             }
+            Node::ValueMethod(base, name, args) => {
+                let target = self.target(name)?;
+                let mut owner = self.eval(base)?;
+                let values = self.arguments(target, args)?;
+                target.execute(self.graph, values, self.budget, Some(&mut owner))
+            }
             Node::Wrap(success, inner) => {
                 let v = self.eval(inner)?;
                 self.constructor()?;
@@ -1105,14 +1170,46 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 ))
             }
             Node::Variant(name, args) => self.construct(name, args, true, None),
+            Node::FromJson(name, raw) => {
+                let raw = self.eval(raw)?;
+                self.budget.decode_json(name, raw)
+            }
+            Node::ToJson(value) => {
+                let input = self.eval(value)?;
+                // A heterogeneous host input must never silently use the
+                // built-in encoder for an override outside the linked plan.
+                if matches!(&input, Value::Record(key, _) if self.plan.script.custom_to_json(key)) {
+                    return Err("type.generic_mismatch".into());
+                }
+                self.budget.encode_json(&input)
+            }
             Node::Split(text, sep) => {
                 eval::split_text(vec![(None, self.eval(text)?), (None, self.eval(sep)?)])
             }
             Node::ParseInt(raw) => eval::int_sum(std::iter::once(self.eval(raw))),
             Node::IntSum(parts) => eval::int_sum(parts.iter().map(|part| self.cast_term(part))),
-            Node::Contains(a, b, negate) => Ok(Value::Bool(
-                eval::compare(&self.eval(a)?, "in", &self.eval(b)?)? != *negate,
-            )),
+            Node::Contains(a, b, negate) => {
+                let key = self.eval(a)?;
+                if let Node::Load(slot) = &b.kind {
+                    if let Some(Value::Dict(entries)) = &self.slots[*slot] {
+                        self.budget.expression_step()?;
+                        return Ok(Value::Bool(
+                            self.budget.dict_contains(entries, &key, *negate)?,
+                        ));
+                    }
+                }
+                Ok(Value::Bool(
+                    eval::compare(&key, "in", &self.eval(b)?)? != *negate,
+                ))
+            }
+            Node::LocalGet(slot, index) => {
+                self.budget.expression_step()?;
+                let key = self.eval(index)?;
+                let Some(Value::Dict(entries)) = &self.slots[*slot] else {
+                    return Err("typed.uninitialized".into());
+                };
+                Ok(option_value(self.budget.dict_get(entries, &key)?))
+            }
             Node::Get(base, key) => Ok(match eval::lookup(&self.eval(base)?, &self.eval(key)?)? {
                 Some(v) => Value::Variant("Some".into(), vec![v]),
                 None => Value::Variant("None".into(), vec![]),

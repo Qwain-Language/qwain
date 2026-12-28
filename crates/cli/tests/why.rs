@@ -224,3 +224,18 @@ fn graph_output_retains_synthetic_state_but_escapes_control_characters() {
     assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn an_escaped_json_object_is_a_literal_but_interpolation_is_not() {
+    let file = "../../examples/orders/pick.qw";
+    let out = run(&[file, r#"pick('[{{"id":"B"}}]')"#, "--view", "summary"], 0);
+    assert!(out.contains("json.missing $[0].paid"), "{out}");
+    for input in [
+        "pick('{value}')",
+        "pick('{value.name}')",
+        "pick('{{}}{value}')",
+    ] {
+        let out = run(&[file, input, "--json"], 2);
+        assert!(out.contains("why.literal_argument"), "{out}");
+    }
+}

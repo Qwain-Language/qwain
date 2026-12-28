@@ -4,6 +4,8 @@ Start in the root of the archive or the repository with `qwain` on your PATH.
 
 | Program | Try changing one rule |
 | --- | --- |
+| [Picking list](orders/pick.qw) | [Read JSON orders](../docs/json.md) as an array or one per line. What happens when the last order requests zero units? |
+| [Shipment journal](orders/ship.qw) | [Run a batch twice](../docs/json.md#ship-an-order-once). Then change one quantity on a paid order. What should happen to the file? |
 | [Boxes per order](packing/order.qw) | Eight items, seven per box. Why does the quote charge for one box? [Check the agent's formula](../docs/repair.md#give-an-agent-one-module) against all 13 examples. Five fail in the original. |
 | [Orders above average](orders/before.qw) | [Profile the loop](../docs/quickstart.md#which-line-spent-the-budget) with 512 orders, then try 640. How many times does the [second version](orders/after.qw) add up the orders? |
 | [A file of payments](stream.qw) | Change the second number in [amounts.txt](amounts.txt) to `two`. [Run it again](../docs/quickstart.md#read-one-line-at-a-time) and see which line stops the fold. |

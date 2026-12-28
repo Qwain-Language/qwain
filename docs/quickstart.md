@@ -47,7 +47,7 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.10.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.11.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -65,7 +65,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
-If you're upgrading, see [what changed in preview.10](#moving-a-program-from-preview9) or [check your loops, aggregates and constructor names](#moving-a-program-from-preview8) for older programs.
+Upgrading from an older CLI? Check the changes since [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
 ## Who pays for shipping?
 
@@ -163,6 +163,10 @@ agg total(value: int) -> int:
 
 From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module.
 
+## Read JSON
+
+The [picking list](json.md) checks an array of orders against the record types in the program. Try the same rules on a file with one order per line. When a quantity is out of range, Qwain reports the line, the item index and the field.
+
 ## Read one line at a time
 
 The [payments example](../examples/stream.qw) reads [three amounts](../examples/amounts.txt). Run it from the root of either archive or the repository. Choose a directory name that doesn't exist yet.
@@ -182,11 +186,13 @@ Try changing the second line to `two` and running again with a different output 
 
 The last argument names a function. It takes the current state and a UTF-8 line without its LF or CRLF and returns `Result[State, IoError]` or `Result[State, str]`. It has no access to the caller's files or console. Declare `files.read` in `main` and repeat `--allow-read PATH` for each input. Put program arguments after `--`. For a filename starting with `--`, use a path such as `./--sample` in the grant.
 
-Writing requires `files.create` and `--out NEW_DIR`. Choose a trusted parent directory on a filesystem that supports hard links. For example, on Windows you can read from an exFAT drive and write to an NTFS directory with `--out "$env:LOCALAPPDATA\qwain-payments"` in PowerShell.
+Writing checkpoints requires `files.create` and `--out NEW_DIR`. Choose a trusted parent directory on a filesystem that supports hard links. For example, on Windows you can read from an exFAT drive and write to an NTFS directory with `--out "$env:LOCALAPPDATA\qwain-payments"` in PowerShell.
 
 The CLI creates the directory on the first write and keeps it open until the run ends. You need permission to read and write that directory. Keep its parent path stable throughout the run. The CLI accepts simple filenames only and refuses overwrites.
 
 Each completed file survives a later error. Killing the process during a write can leave a temporary `.qwain-partial` file. To resume, grant read access to a completed checkpoint and choose a fresh `--out` directory.
+
+To [save a single file when the whole run succeeds](json.md#save-one-file), use `files.save` with `--allow-save PATH`. Updating an existing file also requires `--allow-read PATH` and a successful `read_text` of that exact path.
 
 Across all folds, one run can attempt 128 opens and read up to 65,536 lines or 64 MiB, whichever comes first. Each line can hold 64 KiB of UTF-8 text. Line endings count towards the total. Qwain budgets up to 4 MiB for the carried value, including its nested values.
 
@@ -262,7 +268,7 @@ For a program with explicit imports, put `--typed` first if you use it, then any
 | `bytes`, `charges` | Total bytes and count of paid, nonzero charges. A refused operation can leave earlier charges on the same line. |
 | `operations` | Byte counts by operation. Their sum equals `bytes`. Zero entries are omitted. |
 
-`read` and `return` cover snapshots. `iterate` reserves loop bindings, `materialize` charges a full numeric list or matrix and `detach` covers copies made by a write. `carry` and `input` belong to the line that called `fold_lines`, in the row budget. `value` covers other evaluated values. The [first unpaid charge](#find-the-operation-that-ran-out-of-budget) stays separate.
+`read` and `return` cover snapshots. `iterate` reserves loop bindings, `materialize` charges a full numeric list, a matrix or work done by the JSON decoder, and `detach` covers copies made by a write. `carry` and `input` belong to the line that called `fold_lines`, in the row budget. `value` covers other evaluated values. The [first unpaid charge](#find-the-operation-that-ran-out-of-budget) stays separate.
 
 Rust hosts can return `Some(&mut self.profile)` from `FileHost::memory_profile`. Qwain fills the `MemoryProfile` before calling `report_run`. Use `Script::profile_modules()` to look up module numbers.
 
@@ -334,6 +340,14 @@ At the repository root, run `qwain run examples/bracket.qw --typed`. Expect `3`.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
 
+## Moving a program from preview.10
+
+Programs that only read files can keep their existing commands. To [update a file](json.md#save-one-file), add `files.save` to `main` and grant `--allow-save PATH`. Once you use this flag, grant each input separately with `--allow-read PATH`. A save takes effect after a successful return from `main`. An earlier checkpoint created with `files.create` stays on disk even if the run fails.
+
+An explicit method named `to_json` still takes precedence on a record. The built-in encoder visits nested records as data. Check [the supported types and nulls](json.md#write-json-from-a-value) before relying on a round trip.
+
+Reading or updating a single key in a local dictionary now charges for the search and the values involved. If a loop does many lookups, check `steps` as well as `main_bytes` in [the budget report](#find-the-operation-that-ran-out-of-budget). Dictionary order and earlier copies stay intact.
+
 ## Moving a program from preview.9
 
 Check assignments to record fields with a restricted range. Both interpreters now enforce the field's declared bounds even when you let Qwain infer the type of the record variable. A write outside the range fails on the assignment.
@@ -367,7 +381,9 @@ In a single-value binding such as `let price: int`, every path that reaches the 
 | `let values = each head in rows else return` | Collect integers. On the first `Err`, return it from the function and skip the remaining rows. |
 | `let a, b = (each head in rows) else return 0` | Keep each result. Return zero if the list has fewer or more than two items. |
 
-The caller's item type decides what the direct `each … else` handles, even for an empty outer list. If Qwain reports `type.each_source`, declare the source list's type.
+Look at the item type where you write `each`. With `List[List[Result[int, str]]]`, a direct `each head in rows else …` handles the first error, even if you also unpack the list into `a, b`. The type determines this behavior before the first iteration.
+
+Inside `agg pair[T](item: T)`, a list declared as `List[List[T]]` keeps `T` opaque. Here `let a, b = each head in rows else return []` checks the list length and keeps both items intact. This holds even when a caller passes `Err("bad")` as data. For a single binding, `let values = each head in rows else …` has no length check. If Qwain reports `type.each_source`, give the items a concrete `Result` type to handle errors, or omit `else` to collect the values.
 
 **Which declaration owns a name?** A record, variant and function or aggregate can no longer compete for the same constructor name. This check also covers built-in tags such as `Ok` and declarations the program never calls. Rename one of the declarations. In a module that defines or imports an aggregate with `[T]`, use a different name for a concrete type or alias called `T`.
 

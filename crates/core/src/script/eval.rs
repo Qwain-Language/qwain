@@ -283,8 +283,8 @@ pub(super) fn split_text(args: Args) -> Result<Value> {
     }
 }
 
-// A method in an argument or index can change the receiver. Keep a snapshot
-// in that case. Ordinary calls receive arguments by value in their own frame.
+// Only a mutating call in an argument or index can replace a local.
+// Ordinary calls and read-only methods use values in their own frame.
 pub(super) fn stable_argument(expr: &Expr) -> bool {
     use Expr::*;
     match expr {
@@ -299,8 +299,13 @@ pub(super) fn stable_argument(expr: &Expr) -> bool {
         }
         If(test, yes, no) => stable_argument(test) && stable_argument(yes) && stable_argument(no),
         List(xs) | Tuple(xs) => xs.iter().all(stable_argument),
-        Call(callee, args) if matches!(**callee, Name(_)) => {
-            args.iter().all(|arg| stable_argument(arg.value()))
+        Call(callee, args) => {
+            let stable = match &**callee {
+                Name(_) => true,
+                Field(base, method) => !method.ends_with('!') && stable_argument(base),
+                _ => false,
+            };
+            stable && args.iter().all(|arg| stable_argument(arg.value()))
         }
         _ => false,
     }
@@ -638,9 +643,11 @@ impl Vm<'_> {
             }
             Index(base, key) => {
                 // Read the local first, then evaluate the key exactly once.
-                // When the key cannot mutate the list, only copy the result.
+                // When the key cannot mutate the collection, only copy the result.
                 if let Some(name) = local_name(base) {
-                    if matches!(env.vars.get(name), Some(Value::List(_))) && stable_argument(key) {
+                    if matches!(env.vars.get(name), Some(Value::List(_) | Value::Dict(_)))
+                        && stable_argument(key)
+                    {
                         self.expression_step()?;
                         self.trace_local(env, name);
                         let key = self.eval(key, env)?;
@@ -690,6 +697,22 @@ impl Vm<'_> {
             }
             Compare(first, rest) => {
                 let mut left = self.eval(first, env)?;
+                if let [(op, right)] = rest.as_slice() {
+                    if let Some((name, map @ Value::Dict(entries))) = local_name(right)
+                        .filter(|_| matches!(op.as_str(), "in" | "not in"))
+                        .and_then(|n| Some((n, env.vars.get(n)?)))
+                    {
+                        self.expression_step()?;
+                        self.trace_local(env, name);
+                        let found = self.dict_contains(entries, &left, op == "not in")?;
+                        self.observe(
+                            || WhyAction::Compute,
+                            &Value::Bool(found),
+                            Some((&left, op, map)),
+                        );
+                        return Ok(Value::Bool(found));
+                    }
+                }
                 for (op, other) in rest {
                     let right = self.eval(other, env)?;
                     let result = compare(&left, op, &right)?;
@@ -850,6 +873,15 @@ impl Vm<'_> {
         let Expr::Field(base, method) = callee else {
             return Err("type.callee".into());
         };
+        if let Some(name) = base.json_receiver(method, |n| env.vars.contains_key(n)) {
+            let [Arg::Pos(raw)] = args else {
+                return Err("call.arity".into());
+            };
+            let raw = self.eval(raw, env)?;
+            let result = self.decode_json(name, raw)?;
+            self.charge(&result)?;
+            return Ok(result);
+        }
         if let Expr::Field(root, service) = &**base {
             if matches!(&**root, Expr::Name(name) if name == "runtime") && service != "args" {
                 let result = if service == "files" && method == "fold_lines" {
@@ -870,6 +902,19 @@ impl Vm<'_> {
             }
         }
 
+        if let (Some(name), "get", [Arg::Pos(arg)]) = (local_name(base), method.as_str(), args) {
+            if matches!(env.vars.get(name), Some(Value::Dict(_))) && stable_argument(arg) {
+                self.expression_step()?;
+                self.trace_local(env, name);
+                let key = self.eval(arg, env)?;
+                let Value::Dict(entries) = &env.vars[name] else {
+                    unreachable!()
+                };
+                let result = option_value(self.dict_get(entries, &key)?);
+                self.charge(&result)?;
+                return Ok(result);
+            }
+        }
         let owner = if method.ends_with('!') {
             match &**base {
                 Expr::Name(name) if env.mutable.contains(name) => Some(name.as_str()),
@@ -891,6 +936,14 @@ impl Vm<'_> {
             }
         }
         let mut value = self.eval(base, env)?;
+        if method == "to_json"
+            && args.is_empty()
+            && !matches!(&value, Value::Record(name, _) if self.program.custom_to_json(name))
+        {
+            let result = self.encode_json(&value)?;
+            self.charge(&result)?;
+            return Ok(result);
+        }
         if method != "get" {
             self.charge_materialized(&value)?;
         }
@@ -952,7 +1005,7 @@ impl Vm<'_> {
         if items.len() > MAX_ITEMS {
             return Err("limit.collection".into());
         }
-        let propagate = unwrap && self.returns_result(name);
+        let propagate = unwrap && self.returns_result(name, env);
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             self.tick()?;

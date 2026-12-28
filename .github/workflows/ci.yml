@@ -29,6 +29,8 @@ jobs:
         run: python -B tools/benchmark.py target/release/qwain --training --rounds 1
       - name: Check string workloads in both interpreters
         run: python -B tools/benchmark.py target/release/qwain --strings --rounds 1
+      - name: Check JSON, large journals and replays in both interpreters
+        run: python -B tools/benchmark_json.py target/release/qwain --rounds 1
       - name: Check repeated calls against Python and Rust
         run: python -B tools/languages/benchmark.py --reuse-worker --rounds 4 --out target/languages.json
       - name: Replay example repairs up to 32 files and 256 examples

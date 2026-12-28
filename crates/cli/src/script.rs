@@ -1,5 +1,7 @@
 //! Host for the script interpreter. Paths from a program are never used
-//! directly to open files. Only an argument supplied by the user can be read.
+//! directly to open files. Only paths supplied by the user can be granted.
+mod save;
+
 use super::{budget, manifest};
 use qwain_core::script::{FileHost, MemoryFailure, MemoryProfile, Script, Usage, MAX_MODULE_FILES};
 use std::fs::{self, File};
@@ -170,7 +172,7 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
                 options = rest;
                 break;
             }
-            "--allow-read" | "--out" => {
+            "--allow-read" | "--allow-save" | "--out" => {
                 let [path, tail @ ..] = rest else {
                     return Err(super::USAGE.into());
                 };
@@ -179,6 +181,11 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
                 }
                 if flag == "--allow-read" {
                     host.permits.push(path);
+                } else if flag == "--allow-save" {
+                    if host.save.is_some() {
+                        return Err(super::USAGE.into());
+                    }
+                    host.save = Some(save::Target::grant(path)?);
                 } else {
                     if host.out.is_some() {
                         return Err(super::USAGE.into());
@@ -196,7 +203,11 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
             }
             _ if flag.starts_with("--") => return Err(super::USAGE.into()),
             _ => {
-                if !use_manifest && host.permits.is_empty() && host.out.is_none() {
+                if !use_manifest
+                    && host.permits.is_empty()
+                    && host.out.is_none()
+                    && host.save.is_none()
+                {
                     host.permits.push(flag);
                 }
                 break;
@@ -213,7 +224,13 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
     };
     match result {
         Ok(out) => {
-            std::io::stdout().lock().write_all(out.as_bytes())?;
+            // A short answer without a newline can stay in the stdout buffer.
+            // Report delivery failure even if the save already succeeded.
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(out.as_bytes())
+                .and_then(|_| stdout.flush())
+                .map_err(|error| format!("io.stdout {error}"))?;
             Ok(true)
         }
         Err(e) if e.starts_with("main.error") => {
@@ -230,6 +247,7 @@ struct Files<'a> {
     profile: Option<MemoryProfile>,
     modules: Vec<&'a str>,
     permits: Vec<&'a String>,
+    save: Option<save::Target<'a>>,
     out: Option<&'a Path>,
     output_dir: Option<File>,
 }
@@ -253,6 +271,9 @@ impl FileHost for Files<'_> {
             .iter()
             .find(|p| p.as_str() == requested)
             .ok_or("effect.read_denied")?;
+        if let Some(target) = self.save.as_ref().filter(|s| s.path == requested) {
+            target.check_input()?;
+        }
         if !fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
             return Err("io.not_file".into());
         }
@@ -261,6 +282,28 @@ impl FileHost for Files<'_> {
             return Err("io.not_file".into());
         }
         Ok(Box::new(BufReader::new(input)))
+    }
+
+    fn observed_text(&mut self, path: &str, text: &str) {
+        if let Some(target) = self.save.as_mut().filter(|s| s.path == path) {
+            target.observe(text);
+        }
+    }
+
+    fn check_save(&mut self, path: &str) -> std::result::Result<(), String> {
+        self.save
+            .as_ref()
+            .ok_or("effect.save_denied")?
+            .check(path)?;
+        Ok(())
+    }
+
+    fn save(&mut self, path: &str, text: &str) -> std::result::Result<(), String> {
+        self.save
+            .as_ref()
+            .ok_or("effect.save_denied")?
+            .publish(path, text)?;
+        Ok(())
     }
 
     fn create(&mut self, name: &str, text: &str) -> std::result::Result<(), String> {
@@ -362,12 +405,23 @@ fn output_name(name: &str) -> bool {
     {
         return false;
     }
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        && !matches!(
+    !reserved_name(name)
+}
+
+fn reserved_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
             stem.as_bytes(),
             [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
         )
+        || (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && matches!(stem.get(3..), Some("¹" | "²" | "³"))
 }
 
 #[cfg(any(unix, windows))]

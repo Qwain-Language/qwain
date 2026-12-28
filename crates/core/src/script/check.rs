@@ -5,11 +5,12 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 mod dictionaries;
+pub(super) use dictionaries::DictType;
 use dictionaries::Dictionaries;
 
 // A direct "each ... else" can either handle a failed call or a short list.
 // For an aggregate returning T the answer depends on the caller's element type.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EachMode {
     Values,
     Propagate,
@@ -21,11 +22,13 @@ pub(super) type GuardSites = BTreeMap<usize, EachMode>;
 pub(super) fn check(script: &mut Script) -> Result<()> {
     let generic_guards = RefCell::new(BTreeMap::new());
     let dict_types = RefCell::new(BTreeMap::new());
+    let json = RefCell::new(json::Schemas::default());
     let mut pending = Vec::new();
     let empty = Scope {
         script,
         generic_guards: &generic_guards,
         dictionaries: Dictionaries::new(&dict_types),
+        json: &json,
         function: None,
         loop_value: None,
         locals: BTreeMap::new(),
@@ -72,8 +75,12 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
     // Guard discovery also lowers the body. Give it the same dictionary
     // types as the ordinary interpreter and the executable typed plan.
     script.inferred_dicts = dictionaries::finish(dict_types.into_inner());
+    script.json = json.into_inner();
     for (f, mut guards) in pending {
-        typed::check_body(script, &f, &mut guards)?;
+        typed::check_body(script, &f, &mut guards, None)?;
+        if f.generic_item && !guards.is_empty() {
+            script.generic_guards.insert(f.line, guards.clone());
+        }
         for (line, mode) in guards {
             match mode {
                 EachMode::Propagate => { script.generic_result_sites.insert(line); }
@@ -92,6 +99,7 @@ struct Scope<'a> {
     script: &'a Script,
     generic_guards: &'a RefCell<GuardSites>,
     dictionaries: Dictionaries<'a>,
+    json: &'a RefCell<json::Schemas>,
     // Only the function body can access runtime, never defaults, examples or contracts.
     function: Option<&'a Function>,
     loop_value: Option<bool>,
@@ -362,6 +370,19 @@ impl Scope<'_> {
         }
     }
 
+    // After an early return, the local can only hold a successfully decoded
+    // value. A replacement supplied by an else expression needs its own check.
+    fn decoded_type<'a>(&'a self, value: &'a Expr) -> Option<&'a str> {
+        let Expr::Call(callee, _) = value.ungrouped() else {
+            return None;
+        };
+        let Expr::Field(base, method) = callee.as_ref() else {
+            return None;
+        };
+        let name = base.json_receiver(method, |n| self.locals.contains_key(n))?;
+        Some(self.canonical(name))
+    }
+
     fn hint<'a>(&'a self, e: &'a Expr) -> Option<&'a str> {
         use Expr::*;
         let ty = match e {
@@ -383,6 +404,19 @@ impl Scope<'_> {
             Group(e) => return self.hint(e),
             Name(n) => self.locals.get(n)?.1.as_deref()?,
             Call(base, _) => {
+                if let Field(receiver, method) = base.as_ref() {
+                    if method == "to_json" {
+                        let owner = self.hint(receiver)?;
+                        // The caller supplies T. A record method may return
+                        // something other than the built-in encoder's str.
+                        if owner == "T" {
+                            return None;
+                        }
+                        if !self.script.custom_to_json(owner) {
+                            return Some("str");
+                        }
+                    }
+                }
                 let Name(n) = &**base else { return None };
                 if self.script.records.contains_key(n) {
                     n
@@ -483,22 +517,60 @@ impl Scope<'_> {
         Ok(())
     }
 
+    // Host paths, payloads and JSON documents all require text. The
+    // shallow checker knows a literal's outer shape even without an item
+    // type. Leave genuinely dynamic values for the interpreter to check.
+    fn text_argument(&self, value: &Expr) -> Result<()> {
+        match value.ungrouped() {
+            Expr::If(_, yes, no) => {
+                self.text_argument(yes)?;
+                self.text_argument(no)
+            }
+            Expr::Dict | Expr::List(_) | Expr::Tuple(_) | Expr::Range(..) => {
+                Err("type.expected str".into())
+            }
+            e => match self.hint(e) {
+                Some("str" | "T") | None => Ok(()),
+                Some(_) => Err("type.expected str".into()),
+            },
+        }
+    }
+
     fn method(&self, base: &Expr, method: &str, args: &[Arg]) -> Result<()> {
+        if let Some(name) = base.json_receiver(method, |n| self.locals.contains_key(n)) {
+            positional(args, 1)?;
+            self.text_argument(args[0].value())?;
+            return self.json.borrow_mut().register(self.script, name);
+        }
         if let Expr::Field(root, service) = base {
             if matches!(&**root, Expr::Name(n) if n=="runtime") && service != "args" {
-                if service == "files" && method == "create" {
-                    self.effect("files.create")?;
-                    return positional(args, 2);
-                }
-                self.effect(match (service.as_str(), method) {
-                    ("files", "read_lines") => "files.read",
-                    ("out", "write") => "console.write",
+                let (action, arity) = match (service.as_str(), method) {
+                    ("files", "create") => ("files.create", 2),
+                    ("files", "save") => ("files.save", 2),
+                    ("files", "read_lines" | "read_text") => ("files.read", 1),
+                    ("out", "write") => ("console.write", 1),
                     _ => return Err(format!("name.unknown_method {service}.{method}")),
-                })?;
-                return positional(args, 1);
+                };
+                self.effect(action)?;
+                positional(args, arity)?;
+                return args
+                    .iter()
+                    .try_for_each(|arg| self.text_argument(arg.value()));
             }
         }
         self.value(base)?;
+        if method == "to_json" {
+            if let Some(ty) = self.hint(base) {
+                if !self.script.custom_to_json(ty) {
+                    positional(args, 0)?;
+                    self.json.borrow_mut().check_output(self.script, ty)?;
+                    return Ok(());
+                }
+            } else if args.is_empty() {
+                // A loop variable or pattern can have only a runtime type.
+                return Ok(());
+            }
+        }
         if method.ends_with('!') {
             self.writable(base)?;
         }
@@ -740,12 +812,27 @@ impl Scope<'_> {
                         self.expected(value, ty)?;
                     }
                 }
-                let hint = ty.clone().or_else(|| {
-                    if fallback.is_none() && names.len() == 1 && !mutable {
-                        self.hint(value).map(str::to_owned)
-                    } else {
-                        None
+                let hint = ty.clone().or_else(|| match (names.as_slice(), fallback) {
+                    ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
+                        if self.function.is_some_and(|f| f.aggregate && f.generic_item)
+                            && matches!(value.ungrouped(), Expr::Name(n) if n == "first")
+                            && self.hint(value) == Some("Option[T]")
+                        {
+                            Some("T".into())
+                        } else {
+                            self.decoded_type(value).map(str::to_owned)
+                        }
                     }
+                    ([_], None) if !mutable => match self.hint(value) {
+                        // A call such as head([2]) has a concrete type. When
+                        // forwarding the caller's item instead, keep its T
+                        // until we know which encoder the caller supplied.
+                        Some("T") if matches!(value.ungrouped(), Expr::Call(..)) => {
+                            Some(self.evidence(value).unwrap_or_else(|| "T".into()))
+                        }
+                        hint => hint.map(str::to_owned),
+                    },
+                    _ => None,
                 });
                 let evidence = match (names.as_slice(), ty, fallback) {
                     ([Pattern::Bind(name)], None, None) => self

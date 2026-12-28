@@ -9,11 +9,13 @@ mod calls;
 mod check;
 mod choices;
 mod diagnose;
+mod dictionary;
 pub mod editor;
 mod eval;
 mod execute;
 mod expr;
 mod fold;
+mod json;
 mod list;
 pub use list::Items;
 mod modules;
@@ -210,6 +212,7 @@ struct Env {
     types: BTreeMap<String, String>,
     scopes: Vec<BTreeMap<String, Option<Binding>>>,
     aggregate: Option<(String, Items)>,
+    bound_guards: Option<Arc<check::GuardSites>>,
 }
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
@@ -226,6 +229,7 @@ struct Vm<'a> {
     standard_call: Option<(&'static str, usize)>,
     args: &'a [String],
     output: String,
+    pending_save: Option<(String, String)>,
     host: Option<&'a mut dyn FileHost>,
     streams: stream::Budget,
     usage: Usage,
@@ -234,6 +238,8 @@ struct Vm<'a> {
     in_main: bool,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,
+    // Per-run specialization, keyed by module, declaration and record.
+    guards: BTreeMap<(&'a str, usize, usize), Arc<check::GuardSites>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -296,8 +302,18 @@ pub struct Script {
     // Guarded each sites whose aggregate returns T and binds T to a Result.
     // A site belongs to this module, including when called via an import.
     generic_result_sites: std::collections::BTreeSet<usize>,
+    generic_guards: BTreeMap<usize, check::GuardSites>,
     // Keyed by the declaration in this module, never by the local's spelling.
-    inferred_dicts: BTreeMap<usize, String>,
+    inferred_dicts: BTreeMap<usize, check::DictType>,
+    // Checked once per module, shared by every row and both interpreters.
+    json: json::Schemas,
+}
+
+// Usually every example shares one plan. A generic declaration has no
+// caller to supply T, so its examples may need different method signatures.
+struct ExamplePlan<'a> {
+    name: &'a str,
+    shared: Option<typed::TypedFunction<'a>>,
 }
 
 /// Script examples compare both the return value and the entire receiver.
@@ -375,7 +391,8 @@ impl Script {
     /// Execute the selected function or method's examples through both paths.
     /// A disagreement between interpreters is distinct from a wrong example.
     pub fn test_typed(&self, name: &str) -> Result<Vec<ExampleResult>> {
-        self.test_selected(Some(&self.typed(name)?), None)
+        let plan = with_stack(|| self.example_plan(name))?;
+        self.test_selected(Some(&plan), None)
     }
 
     /// Check every local example with both engines. An unsupported function
@@ -392,14 +409,30 @@ impl Script {
         })
     }
 
-    // Called on a stack worker. Lower once per function, then run each
-    // interpreter with a fresh VM and budget for each example.
+    fn example_plan(&self, name: &str) -> Result<ExamplePlan<'_>> {
+        let f = self.local_function(name)?;
+        let by_input = f.generic_item
+            && !f.examples.is_empty()
+            && self.functions.keys().any(|key| key.ends_with(".to_json"));
+        let shared = if by_input {
+            None
+        } else {
+            Some(self.compile_local(name)?)
+        };
+        Ok(ExamplePlan {
+            name: &f.name,
+            shared,
+        })
+    }
+
+    // Called on a stack worker. Run each interpreter with a fresh VM and
+    // budget for each example.
     fn visit_typed_examples(
         &self,
         mut visit: impl FnMut(ExampleResult) -> Result<()>,
     ) -> Result<()> {
         for f in self.local_functions().filter(|f| !f.examples.is_empty()) {
-            let plan = self.compile_local(&f.name)?;
+            let plan = self.example_plan(&f.name)?;
             for case in &f.examples {
                 let (row, _) = self.check_case(f, case, Some(&plan), false)?;
                 visit(row)?;
@@ -410,13 +443,13 @@ impl Script {
 
     fn test_selected(
         &self,
-        plan: Option<&typed::TypedFunction<'_>>,
+        plan: Option<&ExamplePlan<'_>>,
         line: Option<usize>,
     ) -> Result<Vec<ExampleResult>> {
         with_stack(|| {
             let mut rows = vec![];
             for f in self.local_functions() {
-                if plan.is_some_and(|p| p.name() != f.name) {
+                if plan.is_some_and(|p| p.name != f.name) {
                     continue;
                 }
                 for case in &f.examples {
@@ -436,7 +469,7 @@ impl Script {
         &self,
         f: &Function,
         case: &Example,
-        plan: Option<&typed::TypedFunction<'_>>,
+        plan: Option<&ExamplePlan<'_>>,
         track: bool,
     ) -> Result<(ExampleResult, Option<project::Dependencies>)> {
         let mut vm = Vm::new(self, &[], None);
@@ -447,7 +480,23 @@ impl Script {
             .map_err(|e| format!("{} {} {e}", vm.location(self), f.name))?;
         if let Some(plan) = plan {
             let mut receiver = row.receiver.clone();
-            let typed = plan.invoke(row.inputs.clone(), receiver.as_mut())?;
+            let bound;
+            let active = if let Some(shared) = &plan.shared {
+                shared
+            } else {
+                bound = self.compile_input(&f.name, &row.inputs)?;
+                // A per-example plan needs its own full static dependency
+                // closure, including branches skipped by the interpreter.
+                if vm
+                    .dependencies
+                    .as_mut()
+                    .is_some_and(|deps| !deps.plan(&bound))
+                {
+                    vm.dependencies = None;
+                }
+                &bound
+            };
+            let typed = active.invoke_bound(row.inputs.clone(), receiver.as_mut())?;
             if typed != row.actual || receiver != row.actual_receiver {
                 return Err(format!("{} typed.disagreement {}", case.line, f.name));
             }
@@ -494,10 +543,25 @@ impl Script {
         with_stack(move || {
             let mut vm = Vm::new(self, args, Some(&mut host));
             let result = vm.call("main", vec![], None);
-            vm.report_usage();
-            let result = result.map_err(|e| format!("{} {e}", vm.location(self)))?;
-            finish_main(result, vm.output)
+            vm.finish_run(self, result)
         })
+    }
+}
+
+impl Vm<'_> {
+    // Both interpreters keep stdout and the save private until the final
+    // return, including the contract check and the last budget charge.
+    fn finish_run(mut self, root: &Script, result: Result<Value>) -> Result<String> {
+        self.report_usage();
+        let value = result.map_err(|e| format!("{} {e}", self.location(root)))?;
+        let output = finish_main(value, self.output)?;
+        if let Some((path, text)) = self.pending_save {
+            self.host
+                .ok_or("effect.save_denied")?
+                .save(&path, &text)
+                .map_err(|e| format!("main.error {}", e.escape_debug()))?;
+        }
+        Ok(output)
     }
 }
 
@@ -505,7 +569,10 @@ fn finish_main(result: Value, output: String) -> Result<String> {
     match result {
         Value::Unit => Ok(output),
         Value::Variant(tag, fields) if tag == "Ok" && fields == [Value::Unit] => Ok(output),
-        Value::Variant(tag, fields) if tag == "Err" => Err(format!("main.error {fields:?}")),
+        Value::Variant(tag, fields) if tag == "Err" => match fields.as_slice() {
+            [Value::Str(reason)] => Err(format!("main.error {}", reason.escape_debug())),
+            _ => Err(format!("main.error {fields:?}")),
+        },
         _ => Err("type.main_result".into()),
     }
 }

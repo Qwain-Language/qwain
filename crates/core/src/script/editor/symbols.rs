@@ -178,10 +178,15 @@ impl Script {
             }
         }
 
+        // A schema name can be shadowed in one branch and become visible
+        // again in its sibling. Keep only the bindings on this lexical path.
+        let mut scopes = Vec::<BTreeSet<&str>>::new();
         for row in &lines {
             if row.depth == 0 {
                 owner = row.no;
+                scopes.clear();
             }
+            scopes.resize_with(row.depth + 1, BTreeSet::new);
             let ts = &groups[&row.no];
             let at = |i| ts.get(i).map_or("", |t: &Token| t.text);
             let reducers = reducers(ts);
@@ -208,6 +213,23 @@ impl Script {
                     && matches!(next, "" | "," | ")");
                 if prev == "." && !short {
                     continue;
+                }
+                // A schema reference can follow return, an argument
+                // separator or a nested expression. A new binding is
+                // still out of scope in its own initializer.
+                if next == "." && at(i + 2) == "from_json" && at(i + 3) == "(" {
+                    let bound = scopes.iter().any(|scope| scope.contains(t.text));
+                    if !bound {
+                        if let Some(&j) = globals.get(t.text) {
+                            if symbols[j].kind == "type" {
+                                symbols[j].references.push(Reference {
+                                    offset: t.offset,
+                                    form: "name",
+                                });
+                                continue;
+                            }
+                        }
+                    }
                 }
                 if next == "(" || prev == "each" || reducers.contains(&t.offset) {
                     if let Some(&j) = globals.get(t.text) {
@@ -248,6 +270,16 @@ impl Script {
                     }
                 }
             }
+            if let Some(f) = headers.get(&row.no) {
+                if f.aggregate {
+                    scopes[0].insert("first");
+                } else {
+                    scopes[0].extend(f.params.iter().map(|p| p.name.as_str()));
+                }
+            }
+            let depth = row.depth + usize::from(matches!(at(0), "for" | "edit"));
+            scopes.resize_with(depth + 1, BTreeSet::new);
+            scopes[depth].extend(binding_tokens(ts).map(|k| ts[k].text));
         }
         symbols
     }

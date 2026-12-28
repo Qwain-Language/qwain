@@ -1,0 +1,261 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+const NEW: &str = r#"fn main() -> Result[Unit, IoError] uses [files.save]:
+    return runtime.files.save("state.json", "first\r\n")"#;
+const UPDATE: &str = r#"fn main() -> Result[Unit, IoError] uses [files.read, files.save, console.write]:
+    let text = runtime.files.read_text("state.json") else return
+    let staged = runtime.files.save("state.json", text + "next\n") else return
+    return runtime.out.write("saved\n")"#;
+const GRANTS: &[&str] = &["--allow-read", "state.json", "--allow-save", "state.json"];
+
+fn run(dir: &Path, typed: bool, source: &str, flags: &[&str]) -> Output {
+    fs::write(dir.join("app.qw"), source).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qwain"));
+    command.current_dir(dir).args(["run", "app.qw"]);
+    if typed {
+        command.arg("--typed");
+    }
+    command.args(flags).output().unwrap()
+}
+
+fn reject(out: Output, code: i32, error: &str) {
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(error),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn permissions_do_not_spread_to_other_paths_or_other_operations() {
+    for typed in [false, true] {
+        let dir = common::temp_dir("save-rights");
+        for flags in [
+            &["state.json"][..],
+            &["--allow-read", "state.json"],
+            &["--out", "new-folder"],
+            &["--", "--allow-save", "state.json"],
+            &["--allow-save", "other.json"],
+            &["--allow-save", "./state.json"],
+        ] {
+            reject(run(&dir, typed, NEW, flags), 1, "effect.save_denied");
+        }
+        let create = NEW.replace("files.save", "files.create");
+        let grant = &["--allow-save", "state.json"];
+        reject(run(&dir, typed, &create, grant), 1, "effect.create_denied");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        let created = run(&dir, typed, NEW, grant);
+        assert!(
+            created.status.success() && created.stdout.is_empty(),
+            "{created:?}"
+        );
+        let path = dir.join("state.json");
+        assert_eq!(fs::read(&path).unwrap(), b"first\r\n");
+        reject(run(&dir, typed, NEW, GRANTS), 1, "save.read_required");
+        reject(run(&dir, typed, UPDATE, grant), 1, "effect.read_denied");
+        reject(
+            run(
+                &dir,
+                typed,
+                UPDATE,
+                &["--allow-save", "state.json", "state.json"],
+            ),
+            1,
+            "effect.read_denied",
+        );
+        let lines = UPDATE
+            .replace("read_text", "read_lines")
+            .replace("text + ", "");
+        reject(run(&dir, typed, &lines, GRANTS), 1, "save.read_required");
+        assert_eq!(fs::read(&path).unwrap(), b"first\r\n");
+        for i in 1..=2 {
+            let saved = run(&dir, typed, UPDATE, GRANTS);
+            assert!(saved.status.success(), "{saved:?}");
+            assert_eq!(saved.stdout, b"saved\n");
+            assert!(saved.stderr.is_empty());
+            assert_eq!(
+                fs::read(&path).unwrap(),
+                format!("first\r\n{}", "next\n".repeat(i)).as_bytes()
+            );
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn a_failed_main_or_a_busy_destination_never_publishes_a_partial_answer() {
+    let dir = common::temp_dir("save-abort");
+    let file = dir.join("state.json");
+    let pending = dir.join(".qwain-state.json.pending");
+    for typed in [false, true] {
+        let fail = UPDATE.replace(
+            r#"return runtime.out.write("saved\n")"#,
+            "return Err('cancel')",
+        );
+        fs::write(&file, "old").unwrap();
+        reject(run(&dir, typed, &fail, GRANTS), 1, "main.error cancel");
+        let twice = UPDATE.replace(
+            r#"return runtime.out.write("saved\n")"#,
+            "return runtime.files.save('state.json', 'more')",
+        );
+        reject(run(&dir, typed, &twice, GRANTS), 2, "limit.save");
+        assert!(!pending.exists());
+        fs::write(&pending, "someone else").unwrap();
+        reject(run(&dir, typed, UPDATE, GRANTS), 1, "save.busy");
+        assert_eq!(fs::read(&pending).unwrap(), b"someone else");
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        fs::remove_file(&pending).unwrap();
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+#[test]
+fn a_generic_result_guard_handles_errors_before_saving() {
+    let source = r#"type Row:
+    n: int
+
+fn Row.to_json() -> Result[str, str]:
+    if self.n == 0:
+        return Ok("ok")
+    return Err("bad")
+
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+agg encode[T](item: T) -> str:
+    let x = first else return "0"
+    let p = x.to_json()
+    let a, b = each head in [[p], [p]] else return "0"
+    return "1"
+
+fn main() -> Result[Unit, IoError] uses [files.save]:
+    return runtime.files.save("state.json", encode([Row(2)]))"#;
+    let grouped = source.replace("each head in [[p], [p]]", "(each head in [[p], [p]])");
+    for typed in [false, true] {
+        for (src, expected) in [(source, b"0"), (grouped.as_str(), b"1")] {
+            let dir = common::temp_dir("save-guard");
+            let out = run(&dir, typed, src, &["--allow-save", "state.json"]);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(fs::read(dir.join("state.json")).unwrap(), expected);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_chain_of_custom_encoders_writes_the_same_bytes_in_both_engines() {
+    let source = r#"type Row:
+    qty: int
+type Payload:
+    qty: int
+
+fn Row.to_json() -> Payload:
+    return Payload(self.qty)
+
+fn Payload.to_json() -> str:
+    return self.qty -> str
+
+agg encode[T](item: T) -> str:
+    let x = first else return "null"
+    let payload = x.to_json()
+    return payload.to_json()
+
+fn main() -> Result[Unit, IoError] uses [files.save]:
+    return runtime.files.save("state.json", encode([Row(2)]))"#;
+    for typed in [false, true] {
+        let dir = common::temp_dir("save-custom");
+        let out = run(&dir, typed, source, &["--allow-save", "state.json"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(dir.join("state.json")).unwrap(), b"2");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn an_override_inside_an_aggregate_publishes_the_same_bytes_in_both_engines() {
+    let source = r#"type Item:
+    qty: int
+
+fn Item.to_json() -> str:
+    return self.qty -> str
+
+agg first_json[T](item: T) -> str:
+    let value = first else return "null"
+    return value.to_json()
+
+fn main() -> Result[Unit, IoError] uses [files.save]:
+    return runtime.files.save("state.json", first_json([Item(2)]))"#;
+    for typed in [false, true] {
+        let dir = common::temp_dir("save-custom");
+        let out = run(&dir, typed, source, &["--allow-save", "state.json"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(dir.join("state.json")).unwrap(), b"2");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_failed_stdout_flush_reports_the_error_after_saving() {
+    let dir = common::temp_dir("save-stdout");
+    let file = dir.join("state.json");
+    let short = UPDATE.replace(r#""saved\n""#, r#""ok""#);
+    fs::write(dir.join("app.qw"), short).unwrap();
+    for typed in [false, true] {
+        fs::write(&file, "old").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_qwain"));
+        command.current_dir(&dir).args(["run", "app.qw"]);
+        if typed {
+            command.arg("--typed");
+        }
+        let full = fs::File::options().write(true).open("/dev/full").unwrap();
+        let result = command.args(GRANTS).stdout(full).output().unwrap();
+        reject(result, 2, "io.stdout");
+        assert_eq!(fs::read(&file).unwrap(), b"oldnext\n");
+        assert!(!dir.join(".qwain-state.json.pending").exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn grants_reject_bad_names_and_duplicate_flags_without_writing() {
+    let dir = common::temp_dir("save-path");
+    for name in [
+        ".qwain-data.pending",
+        "name.",
+        "NUL.txt",
+        "aux",
+        "LPT¹",
+        "a:stream",
+        "C:state.json",
+        "state.json:stream",
+        "dir/",
+        "COM2 .txt",
+    ] {
+        reject(
+            run(&dir, false, NEW, &["--allow-save", name]),
+            2,
+            "save.name",
+        );
+    }
+    for flags in [
+        &["--allow-save"][..],
+        &["--allow-save", "--"],
+        &["--allow-save", "state.json", "--allow-save", "state.json"],
+    ] {
+        assert_eq!(run(&dir, false, NEW, flags).status.code(), Some(2));
+    }
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    let source = NEW.replace("state.json", "мой склад.json");
+    let out = run(&dir, true, &source, &["--allow-save", "мой склад.json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read(dir.join("мой склад.json")).unwrap(), b"first\r\n");
+    fs::remove_dir_all(dir).unwrap();
+}

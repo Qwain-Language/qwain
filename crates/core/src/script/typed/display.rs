@@ -133,8 +133,11 @@ impl Display for TypedExpr {
             TryEach(name, source) => write!(out, "try each {name} in {source}"),
             Wrap(ok, value) => write!(out, "{}({value})", if *ok { "Ok" } else { "Err" }),
             Split(raw, sep) => write!(out, "split({raw}, {sep})"),
+            FromJson(name, raw) => write!(out, "{name}.from_json({raw})"),
+            ToJson(value) => write!(out, "{value}.to_json()"),
             ParseInt(raw) => write!(out, "{raw} -> int"),
             Get(xs, key) => write!(out, "{xs}.get({key})"),
+            LocalGet(slot, key) => write!(out, "%{slot}.get({key})"),
             Contains(a, b, negate) => {
                 write!(out, "({a} {}in {b})", if *negate { "not " } else { "" })
             }
@@ -160,9 +163,14 @@ impl Display for TypedExpr {
                 }
                 Ok(())
             }
-            Call(name, args) | Record(name, args) | Variant(name, args) | Method(_, name, args) => {
+            Call(name, args)
+            | Record(name, args)
+            | Variant(name, args)
+            | Method(_, name, args)
+            | ValueMethod(_, name, args) => {
                 match &self.kind {
                     Method(i, ..) => write!(out, "call %{i}.{name}(")?,
+                    ValueMethod(base, ..) => write!(out, "call ({base}).{name}(")?,
                     Record(..) => write!(out, "record {name}(")?,
                     Variant(..) => write!(out, "variant {name}(")?,
                     _ => write!(out, "call {name}(")?,

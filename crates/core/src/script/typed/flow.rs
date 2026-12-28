@@ -153,11 +153,25 @@ impl Lower<'_> {
         method: &str,
         args: &[Arg],
     ) -> Result<(Type, Node)> {
-        let slot = self.variable(base, method.ends_with('!'))?;
-        if self.slots[slot].ty.element().is_ok() {
-            return self.list_method(slot, method, args);
+        if method.ends_with('!') {
+            self.variable(base, true)?;
         }
-        let Type::Record(id) = self.slots[slot].ty else {
+        let receiver = self.expr(base)?;
+        if let Node::Load(slot) = receiver.kind {
+            if receiver.ty.element().is_ok() {
+                return self.list_method(slot, method, args);
+            }
+        }
+        self.record_method(receiver, method, args)
+    }
+
+    fn record_method(
+        &mut self,
+        value: TypedExpr,
+        method: &str,
+        args: &[Arg],
+    ) -> Result<(Type, Node)> {
+        let Type::Record(id) = value.ty else {
             return Err("typed.call".into());
         };
         let owner = self.script.records.keys().nth(id).ok_or("typed.receiver")?;
@@ -165,10 +179,42 @@ impl Lower<'_> {
         let function = self.script.local_function(&qualified)?;
         let args = self.arguments(&function.params, args)?;
         self.dependency(&qualified, &function.params, args.iter().map(|(i, _)| *i));
-        Ok((
-            Type::declared(self.script, &function.result)?,
-            Node::Method(slot, qualified, args),
-        ))
+        let ty = Type::declared(self.script, &function.result)?;
+        let call = match value.kind {
+            Node::Load(slot) => Node::Method(slot, qualified, args),
+            _ => Node::ValueMethod(Box::new(value), qualified, args),
+        };
+        Ok((ty, call))
+    }
+
+    pub(super) fn encoded_item_type(&self) -> Result<Type> {
+        if let Some(Type::Record(id)) = self.type_parameter {
+            let owner = self.script.records.keys().nth(id).ok_or("typed.receiver")?;
+            if let Some(f) = self.script.functions.get(&format!("{owner}.to_json")) {
+                return Type::declared(self.script, &f.result);
+            }
+        }
+        Ok(Type::Str)
+    }
+
+    pub(super) fn json_output(&mut self, base: &Expr) -> Result<(Type, Node)> {
+        // There is no payload to inspect in a bare None, [] or {}. Choose
+        // a private empty shape only for this direct serialization.
+        let value = match base.ungrouped() {
+            Expr::Name(n) if n == "None" && self.resolve(n).is_err() => {
+                self.expr_as(base, &Type::Option(Box::new(Type::Unit)))?
+            }
+            Expr::List(xs) if xs.is_empty() => self.expr_as(base, &Type::Unit.list()?)?,
+            Expr::Dict => self.expr_as(base, &Type::Dict(Box::new(Type::Unit)))?,
+            _ => self.expr(base)?,
+        };
+        if let Type::Record(id) = value.ty {
+            let name = self.script.records.keys().nth(id).ok_or("typed.receiver")?;
+            if self.script.custom_to_json(name) {
+                return self.record_method(value, "to_json", &[]);
+            }
+        }
+        Ok((Type::Str, Node::ToJson(Box::new(value))))
     }
 
     pub(super) fn index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
@@ -240,6 +286,7 @@ impl Lower<'_> {
 
     pub(super) fn guard(
         &mut self,
+        line: usize,
         mutable: bool,
         names: &[Pattern],
         declared: Option<&str>,
@@ -261,6 +308,22 @@ impl Lower<'_> {
         }
         let rest = names.iter().position(|p| matches!(p, Pattern::Rest(_)));
         let unpack = names.len() != 1 || rest.is_some();
+        // Inside a generic body, T itself carries no Result contract.
+        // Destructuring can still fail on length, but a single binding
+        // has no such fallback. Do not silently assume T is a Result.
+        if !unpack
+            && matches!(value, Expr::Each(..))
+            && matches!(&init.ty, Type::List(t) if **t == Type::Parameter)
+        {
+            if let Some(mode) = self
+                .generic_guards
+                .as_mut()
+                .and_then(|sites| sites.get_mut(&line))
+            {
+                *mode = EachMode::Infer;
+            }
+            return Err("type.each_source".into());
+        }
         let ty = match &init.ty {
             Type::Result(ok, _) | Type::Option(ok) => &**ok,
             ty if unpack => ty,

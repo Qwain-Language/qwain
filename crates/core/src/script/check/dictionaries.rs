@@ -15,6 +15,7 @@ pub(super) enum Evidence {
 pub(super) enum Item {
     Known(String),
     Needs(&'static str),
+    Encoded,
 }
 
 impl Item {
@@ -22,6 +23,7 @@ impl Item {
         match self {
             Self::Known(ty) => types::components(ty).map_or(ty.as_str(), |(name, _)| name),
             Self::Needs(kind) => kind,
+            Self::Encoded => "T.to_json()",
         }
     }
 
@@ -29,11 +31,13 @@ impl Item {
         match self {
             Self::Known(ty) => ty,
             Self::Needs(kind) => kind,
+            Self::Encoded => "T.to_json()",
         }
     }
 
     fn compatible(&self, script: &Script, other: &Self) -> bool {
         match (self, other) {
+            (Self::Encoded, _) | (_, Self::Encoded) => true,
             (Self::Known(a), Self::Known(b)) => script.same_field_type(a, b, &mut BTreeSet::new()),
             _ => self.kind() == other.kind(),
         }
@@ -42,11 +46,18 @@ impl Item {
 
 pub(super) type Writes = BTreeMap<usize, (usize, Item)>;
 
-pub(super) fn finish(writes: Writes) -> BTreeMap<usize, String> {
+#[derive(Debug)]
+pub(in crate::script) enum DictType {
+    Known(String),
+    Encoded,
+}
+
+pub(super) fn finish(writes: Writes) -> BTreeMap<usize, DictType> {
     writes
         .into_iter()
         .filter_map(|(line, (_, item))| match item {
-            Item::Known(ty) => Some((line, format!("Dict[str, {ty}]"))),
+            Item::Known(ty) => Some((line, DictType::Known(format!("Dict[str, {ty}]")))),
+            Item::Encoded => Some((line, DictType::Encoded)),
             Item::Needs(_) => None,
         })
         .collect()
@@ -86,7 +97,10 @@ impl Script {
         declared: Option<&'a str>,
     ) -> Option<&'a str> {
         if declared.is_none() && matches!(value.ungrouped(), Expr::Dict) {
-            self.inferred_dicts.get(&line).map(String::as_str)
+            match self.inferred_dicts.get(&line)? {
+                DictType::Known(ty) => Some(ty),
+                DictType::Encoded => None,
+            }
         } else {
             declared
         }
@@ -220,7 +234,31 @@ impl Scope<'_> {
 
     // Only use facts independent of evaluation order. A bare [], None or
     // {} can consume context from another write but cannot supply it.
-    fn evidence(&self, value: &Expr) -> Option<String> {
+    pub(super) fn evidence(&self, value: &Expr) -> Option<String> {
+        if let Expr::Call(callee, args) = value.ungrouped() {
+            if let Expr::Field(base, method) = callee.as_ref() {
+                if let Some(ty) = base.json_receiver(method, |n| self.locals.contains_key(n)) {
+                    let result = format!("Result[{ty}, str]");
+                    self.script.validate_type(&result).ok()?;
+                    return Some(result);
+                }
+                if method == "to_json" && args.is_empty() {
+                    if matches!(base.ungrouped(), Expr::Dict)
+                        || matches!(base.ungrouped(), Expr::List(xs) if xs.is_empty())
+                        || matches!(base.ungrouped(), Expr::Name(n) if n=="None" && !self.locals.contains_key(n))
+                    {
+                        return Some("str".into());
+                    }
+                    let ty = self.evidence(base)?;
+                    let ty = self.script.resolve_alias(&ty);
+                    if self.script.custom_to_json(ty) {
+                        let f = self.script.functions.get(&format!("{ty}.to_json"))?;
+                        return Some(self.canonical(&f.result).to_owned());
+                    }
+                    return Some("str".into());
+                }
+            }
+        }
         match value.ungrouped() {
             Expr::Name(name) => {
                 if let Some(Evidence::Value(ty)) = self.dictionaries.locals.get(name) {
@@ -268,6 +306,23 @@ impl Scope<'_> {
             _ => {}
         }
         let ty = self.hint(value)?;
+        if ty == "T" {
+            if let Expr::Call(callee, args) = value.ungrouped() {
+                if let Expr::Name(name) = callee.as_ref() {
+                    let f = self.script.functions.get(name)?;
+                    if f.generic_item && f.aggregate {
+                        let source = self.evidence(args.first()?.value())?;
+                        let ("List", parts) = types::components(&source)? else {
+                            return None;
+                        };
+                        let [item] = parts.as_slice() else {
+                            return None;
+                        };
+                        return Some(self.canonical(item).to_owned());
+                    }
+                }
+            }
+        }
         // A generic result may depend on the arguments. Never treat T
         // as a concrete type or substitute a guessed element type.
         if ty
@@ -327,6 +382,15 @@ impl Scope<'_> {
             Expr::Name(n) if n == "None" && !self.locals.contains_key(n) => Item::Needs("Option"),
             _ => match self.evidence(value) {
                 Some(ty) => Item::Known(ty),
+                // A proven receiver type wins, even inside a generic
+                // aggregate. Only defer an actual call on an opaque T.
+                None if self.function.is_some_and(|f| f.generic_item)
+                    && matches!(value.ungrouped(), Expr::Call(callee, args)
+                        if args.is_empty() && matches!(callee.as_ref(), Expr::Field(base, method)
+                            if method == "to_json" && self.hint(base) == Some("T"))) =>
+                {
+                    Item::Encoded
+                }
                 None => return Ok(()),
             },
         };
@@ -339,7 +403,7 @@ impl Scope<'_> {
                     expected.label()
                 ));
             }
-            if matches!(expected, Item::Known(_)) {
+            if matches!(expected, Item::Known(_)) || matches!(item, Item::Encoded) {
                 return Ok(());
             }
         }

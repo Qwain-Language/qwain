@@ -102,7 +102,9 @@ impl Lower<'_> {
                 ));
             }
             ("files", "read_lines", [_]) => ("runtime.files.read_lines", Type::Str.list()?),
+            ("files", "read_text", [_]) => ("runtime.files.read_text", Type::Str),
             ("files", "create", [_, _]) => ("runtime.files.create", Type::Unit),
+            ("files", "save", [_, _]) => ("runtime.files.save", Type::Unit),
             ("out", "write", [_]) => ("runtime.out.write", Type::Unit),
             _ => return Err("effect.runtime_scope".into()),
         };

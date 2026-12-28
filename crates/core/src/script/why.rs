@@ -305,7 +305,11 @@ impl Vm<'_> {
 fn literal(e: &Expr) -> bool {
     match e {
         Expr::Int(_) | Expr::Bool(_) => true,
-        Expr::Str(s) => !s.contains(['{', '}']),
+        Expr::Str(s) => super::eval::template(s, 1, |part| match part {
+            super::eval::Fragment::Text(_) => Ok(()),
+            _ => Err("why.literal_argument".into()),
+        })
+        .is_ok(),
         Expr::List(items) | Expr::Tuple(items) => items.iter().all(literal),
         Expr::Group(e) => literal(e),
         Expr::Unary(op, e) => op == "-" && matches!(**e, Expr::Int(_)),

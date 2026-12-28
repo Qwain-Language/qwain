@@ -108,16 +108,19 @@ pub(in crate::script) struct Dependencies {
 impl Dependencies {
     // Unlike the VM, lowering visits skipped branches and all defaults.
     // Record the full static closure before reusing a successful type check.
-    fn plan(&mut self, root: &TypedFunction<'_>) -> bool {
+    pub(in crate::script) fn plan(&mut self, root: &TypedFunction<'_>) -> bool {
         let mut pending = vec![root.clone()];
+        let mut visited = BTreeSet::new();
         while let Some(f) = pending.pop() {
-            let count = self.calls.len();
+            // The same declaration can have multiple concrete sets of
+            // callees. Visit each node once, even on a recursive edge.
+            if !visited.insert(f.node_index()) {
+                continue;
+            }
             if !self.record(f.module_name(), f.name(), None) {
                 return false;
             }
-            if self.calls.len() != count {
-                pending.extend(f.callees());
-            }
+            pending.extend(f.callees());
         }
         true
     }
@@ -184,6 +187,10 @@ impl TestSession {
                         changed
                             .as_ref()
                             .is_some_and(|set| deps.calls.is_disjoint(set))
+                            && (!f.generic_item
+                                || edited
+                                    .as_ref()
+                                    .is_some_and(|set| deps.calls.is_disjoint(set)))
                             && old
                                 .and_then(|s| s.functions.get(&f.name))
                                 .and_then(|prior| prior.examples.get(i))
@@ -215,10 +222,14 @@ impl TestSession {
                     }
                     continue;
                 }
-                let plan = script.typed(&f.name).map_err(|e| format!("{path}:{e}"))?;
+                let plan = with_stack(|| script.example_plan(&f.name))
+                    .map_err(|e| format!("{path}:{e}"))?;
+                if plan.shared.is_none() && run.is_empty() {
+                    continue;
+                }
                 rows.checked.push(f.name.clone());
                 let mut deps = Dependencies::default();
-                if remaining > 0 && deps.plan(&plan) {
+                if remaining > 0 && plan.shared.as_ref().is_some_and(|shared| deps.plan(shared)) {
                     let cost = deps.bytes + path.len() + f.name.len() + 128;
                     if remaining >= cost {
                         remaining -= cost;

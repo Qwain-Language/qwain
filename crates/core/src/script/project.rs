@@ -134,7 +134,11 @@ impl Script {
     }
 
     pub fn function_info(&self) -> Vec<FunctionInfo<'_>> {
-        self.declarations()
+        // A generic declaration alone cannot reveal which record methods
+        // its callers selected. Merge the dependency edges of those plans.
+        let mut bound = BTreeMap::<&str, BTreeMap<String, BTreeSet<String>>>::new();
+        let mut info: Vec<_> = self
+            .declarations()
             .into_iter()
             .map(|declaration| {
                 let name = declaration.name;
@@ -145,7 +149,23 @@ impl Script {
                 } else {
                     self.typed(name)
                 };
-                let slots = plan.map(|plan| {
+                let slots = plan.and_then(|plan| {
+                    let examples = self.example_specializations(f)?;
+                    for generic in std::iter::once(&plan)
+                        .chain(examples.iter())
+                        .flat_map(|p| p.local_generics())
+                    {
+                        let edges = bound.entry(generic.name()).or_default();
+                        for target in generic.callees() {
+                            let callee = target.name();
+                            if self.owner(callee).functions[callee].standard.is_none() {
+                                edges
+                                    .entry(format!("{}.{callee}", target.module_name()))
+                                    .or_default()
+                                    .extend(generic.omitted(callee).iter().cloned());
+                            }
+                        }
+                    }
                     for target in plan.callees() {
                         let callee = target.name();
                         if self.owner(callee).functions[callee].standard.is_some() {
@@ -156,7 +176,8 @@ impl Script {
                             plan.omitted(callee).clone(),
                         );
                     }
-                    plan.slots()
+                    Ok(plan
+                        .slots()
                         .iter()
                         .map(|s| {
                             (
@@ -164,7 +185,7 @@ impl Script {
                                 s.declared.clone().unwrap_or_else(|| s.ty.to_string()),
                             )
                         })
-                        .collect()
+                        .collect())
                 });
                 FunctionInfo {
                     declaration,
@@ -181,7 +202,13 @@ impl Script {
                     calls,
                 }
             })
-            .collect()
+            .collect();
+        for item in &mut info {
+            if let Some(edges) = bound.remove(item.declaration.name) {
+                item.calls.extend(edges);
+            }
+        }
+        info
     }
 }
 

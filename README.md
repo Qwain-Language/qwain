@@ -110,6 +110,8 @@ What if the agent only sees one module? [Let the shop choose between two packing
 
 Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 
+What if the warehouse receives the same order twice? [Save a shipment and replay the batch](docs/json.md#ship-an-order-once). Change the quantity on a paid order and Qwain reports a conflict. The saved order stays intact.
+
 [Add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. If a run stops at `limit.memory`, [`--budget`](docs/quickstart.md#find-the-operation-that-ran-out-of-budget) shows which operation ran out of room. [`--profile`](docs/quickstart.md#which-line-spent-the-budget) shows where the budget went. [Browse the examples](examples/README.md).
 
 ## Preview limits
@@ -117,7 +119,7 @@ Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/w
 - Start with `qwain run` and `qwain test`. Use `test --typed` to compare results and receiver state across both interpreters. `run --typed` runs only the typed interpreter, which [supports a subset](docs/quickstart.md#which-command-should-i-use).
 - `distinguish` tries up to 256 probes. [A search can miss a real difference](docs/quickstart.md#what-can-the-search-miss). Agents can replace selected single-line expressions. The syntax and JSON formats can change.
 
-**Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants read access to that file. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. [`--out NEW_DIR`](docs/quickstart.md#read-one-line-at-a-time) lets a program create files in a new directory. Check JSON reports for private inputs and object state before sharing them.
+**Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants read access to that file. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. [`--out NEW_DIR`](docs/quickstart.md#read-one-line-at-a-time) lets a program create checkpoints. [`--allow-save PATH`](docs/json.md#save-one-file) permits one file to be saved and can replace a file the program has read. Check JSON reports for private inputs and object state before sharing them.
 
 ## License and credits
 

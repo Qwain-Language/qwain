@@ -1,0 +1,54 @@
+## How many units should the warehouse pick for paid orders?
+type Quantity = int in 1..=999
+
+type Item:
+	sku: str
+	qty: Quantity
+
+type Order:
+	id: str
+	paid: bool
+	items: List[Item]
+
+type Orders = List[Order]
+
+fn units(order: Order) -> int:
+	examples:
+		Order("A", true, [Item("tea", 2), Item("cup", 3)]) => 5
+		Order("B", false, [Item("tea", 4)]) => 0
+		Order("C", true, []) => 0
+
+	if not order.paid:
+		return 0
+	var total = 0
+	for item in order.items:
+		total = total + item.qty
+	return total
+
+fn add_order(total: int, line: str) -> Result[int, str]:
+	let order = Order.from_json(line) else return
+	return Ok(total + units(order))
+
+fn pick(text: str) -> Result[int, str]:
+	examples:
+		"[]" => Ok(0)
+		'[{{"id":"A","paid":true,"items":[]}}]' => Ok(0)
+		'[{{"id":"B"}}]' => Err("json.missing $[0].paid at 1:11 required field")
+
+	let orders = Orders.from_json(text) else return
+	var total = 0
+	for order in orders:
+		total = total + units(order)
+	return Ok(total)
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+	let path = runtime.args.get(0) else return Err("Supply an orders file")
+	let format = runtime.args.get(1) else "json"
+	if format == "lines":
+		let total = runtime.files.fold_lines(path, 0, add_order) else return
+		return runtime.out.write("Pick {total} units\n")
+	if format != "json":
+		return Err("Use json or lines")
+	let text = runtime.files.read_text(path) else return
+	let total = pick(text) else return
+	return runtime.out.write("Pick {total} units\n")

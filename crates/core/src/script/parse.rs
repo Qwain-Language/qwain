@@ -246,7 +246,10 @@ fn function(
             .ok_or("syntax.uses")?;
         let mut effects = vec![];
         for effect in split(actions, ",") {
-            if !matches!(effect, "files.read" | "files.create" | "console.write") {
+            if !matches!(
+                effect,
+                "files.read" | "files.create" | "files.save" | "console.write"
+            ) {
                 return Err(format!("effect.unknown {effect}"));
             }
             effects.push(effect.into());

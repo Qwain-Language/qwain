@@ -266,3 +266,49 @@ fn checking_a_changed_leaf_does_not_relower_its_sibling_in_the_same_file() {
     assert_eq!(result[0].reused.len(), 2);
     assert!(session.check(&after).unwrap()[0].checked.is_empty());
 }
+
+#[test]
+fn a_generic_encoder_tracks_every_bound_method_even_on_skipped_paths() {
+    let source = r#"type Box:
+    n: int
+
+fn Box.to_json(prefix: str = "v") -> str:
+    return "{prefix}{self.n}"
+
+agg encode[T](item: T) -> str:
+    examples:
+        [Box(2)] => "v2"
+        [3] => "3"
+    let x = first else return "empty"
+    return x.to_json()
+
+fn show(n: int) -> str:
+    examples:
+        0 => "0"
+    if n > 0:
+        return encode([Box(n)])
+    return encode([n])"#;
+    let build = |text: &str| Snapshot::parse("entry.qw", &[("entry.qw", text)]).unwrap();
+    let before = build(source);
+    let index = before.index();
+    assert!(index.complete());
+    let affected = index.impact("entry.Box.to_json", Some("prefix")).unwrap();
+    assert!(affected
+        .iter()
+        .any(|a| a.chain == ["entry.show", "entry.encode", "entry.Box.to_json"]));
+    let alone = build(source.split("fn show").next().unwrap());
+    let index = alone.index();
+    assert!(index.complete());
+    let affected = index.impact("entry.Box.to_json", Some("prefix")).unwrap();
+    assert!(affected
+        .iter()
+        .any(|a| a.chain == ["entry.encode", "entry.Box.to_json"]));
+    let mut session = TestSession::default();
+    compare(&mut session, &before, (3, 0, 0));
+    compare(&mut session, &before, (0, 3, 0));
+    let changed = build(&source.replace(" = \"v\"", " = \"x\""));
+    compare(&mut session, &changed, (1, 2, 1));
+    let broken = build(&source.replace("return \"{prefix}{self.n}\"", "return 1 + false"));
+    assert!(session.check(&broken).is_err());
+    compare(&mut session, &before, (1, 2, 0));
+}

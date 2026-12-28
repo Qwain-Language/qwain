@@ -146,13 +146,17 @@ pub enum Node {
     /// Source order is preserved. Each argument carries its declaration index.
     Call(String, Vec<(usize, TypedExpr)>),
     Method(usize, String, Vec<(usize, TypedExpr)>),
+    ValueMethod(Box<TypedExpr>, String, Vec<(usize, TypedExpr)>),
     Record(String, Vec<(usize, TypedExpr)>),
     Variant(String, Vec<(usize, TypedExpr)>),
     Wrap(bool, Box<TypedExpr>),
     Split(Box<TypedExpr>, Box<TypedExpr>),
+    FromJson(String, Box<TypedExpr>),
+    ToJson(Box<TypedExpr>),
     ParseInt(Box<TypedExpr>),
     IntSum(Vec<CastTerm>),
     Get(Box<TypedExpr>, Box<TypedExpr>),
+    LocalGet(usize, Box<TypedExpr>),
     Contains(Box<TypedExpr>, Box<TypedExpr>, bool),
     DictFor(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>),
     Field(Box<TypedExpr>, usize),
@@ -241,6 +245,24 @@ impl<'a> TypedFunction<'a> {
         &self.graph[self.index]
     }
 
+    pub(in crate::script) fn node_index(&self) -> usize {
+        self.index
+    }
+
+    pub(in crate::script) fn local_generics(&self) -> impl Iterator<Item = Self> + '_ {
+        self.graph
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                std::ptr::eq(p.script, self.plan().script)
+                    && p.script.functions[p.name].generic_item
+            })
+            .map(|(index, _)| Self {
+                graph: Arc::clone(&self.graph),
+                index,
+            })
+    }
+
     pub fn module_name(&self) -> &'a str {
         self.plan().script.module_name()
     }
@@ -280,8 +302,13 @@ impl<'a> TypedFunction<'a> {
 
 // Use the same lexical inference for an aggregate returning T on both paths.
 // Only inspect this definition. Never link its callees or execute the source.
-pub(super) fn check_body(script: &Script, f: &Function, guards: &mut GuardSites) -> Result<()> {
-    let plan = Lower::function(script, f, Some(guards));
+pub(super) fn check_body(
+    script: &Script,
+    f: &Function,
+    guards: &mut GuardSites,
+    record: Option<usize>,
+) -> Result<()> {
+    let plan = Lower::function(script, f, Some(guards), record.map(Type::Record));
     // Field contracts require a complete proof. For other functions the
     // source interpreter also accepts bodies outside the typed subset.
     if f.constraint.is_some() {
@@ -291,6 +318,46 @@ pub(super) fn check_body(script: &Script, f: &Function, guards: &mut GuardSites)
 }
 
 impl Script {
+    // Analyze the input expression without running an example. A generic
+    // method dependency may exist only in an inline example.
+    pub(super) fn example_specializations<'a>(
+        &'a self,
+        f: &'a Function,
+    ) -> Result<Vec<TypedFunction<'a>>> {
+        if !f.generic_item
+            || f.examples.is_empty()
+            || !self.functions.keys().any(|key| key.ends_with(".to_json"))
+        {
+            return Ok(vec![]);
+        }
+        with_stack(|| {
+            let mut records = BTreeSet::new();
+            for case in &f.examples {
+                let arg = match case.args.ungrouped() {
+                    Expr::Tuple(args) => args.first().ok_or("example.arity")?,
+                    other => other,
+                };
+                let mut lower = Lower::new(self, f, None, None)?;
+                let input = lower.expr(arg).map_err(|e| located(case.line, e))?;
+                let ty = if f.aggregate {
+                    input.ty.element()?
+                } else {
+                    input.ty
+                };
+                if let Type::Record(id) = ty {
+                    let name = self.records.keys().nth(id).ok_or("typed.unknown_record")?;
+                    if self.custom_to_json(name) {
+                        records.insert(name);
+                    }
+                }
+            }
+            records
+                .into_iter()
+                .map(|name| link::compile_bound(self, &f.name, Some(name)))
+                .collect()
+        })
+    }
+
     /// Lower the selected function or method and all of its reachable callees.
     /// Unrelated declarations may use the rest of the script language.
     pub fn typed(&self, name: &str) -> Result<TypedFunction<'_>> {
@@ -307,7 +374,7 @@ impl Script {
         with_stack(|| link::compile(self, "main"))
     }
 
-    fn local_function(&self, name: &str) -> Result<&Function> {
+    pub(super) fn local_function(&self, name: &str) -> Result<&Function> {
         let function = self
             .functions
             .get(name)
@@ -499,11 +566,13 @@ struct Lower<'a> {
     slots: Vec<Slot>,
     scopes: Vec<BTreeMap<String, usize>>,
     dependencies: BTreeMap<String, BTreeSet<String>>,
+    targets: BTreeSet<link::Target>,
     pending_fields: BTreeSet<(String, usize)>,
 }
 
 impl<'a> Lower<'a> {
     fn dependency(&mut self, name: &str, params: &[Param], supplied: impl Iterator<Item = usize>) {
+        self.targets.insert(link::Target::new(name, None));
         let omitted = self.dependencies.entry(name.to_owned()).or_default();
         if params.iter().any(|p| p.default.is_some()) {
             let given: BTreeSet<_> = supplied.collect();
@@ -515,13 +584,14 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn function(
+    fn new(
         script: &'a Script,
         f: &'a Function,
         generic_guards: Option<&'a mut GuardSites>,
-    ) -> Result<Plan<'a>> {
-        let type_parameter = f.generic_item.then_some(Type::Parameter);
-        let mut lower = Self {
+        binding: Option<Type>,
+    ) -> Result<Self> {
+        let type_parameter = f.generic_item.then(|| binding.unwrap_or(Type::Parameter));
+        Ok(Self {
             script,
             generic_guards,
             aggregate_item: f.aggregate.then(|| f.params[0].name.clone()),
@@ -533,8 +603,18 @@ impl<'a> Lower<'a> {
             slots: Vec::new(),
             scopes: vec![BTreeMap::new()],
             dependencies: BTreeMap::new(),
+            targets: BTreeSet::new(),
             pending_fields: BTreeSet::new(),
-        };
+        })
+    }
+
+    fn function(
+        script: &'a Script,
+        f: &'a Function,
+        generic_guards: Option<&'a mut GuardSites>,
+        binding: Option<Type>,
+    ) -> Result<(Plan<'a>, BTreeSet<link::Target>)> {
+        let mut lower = Self::new(script, f, generic_guards, binding)?;
         // Callers pass arguments by declaration index. Reserve that prefix
         // and the result before lowering defaults, since a comprehension
         // inside a default can allocate its own temporary slots.
@@ -607,7 +687,7 @@ impl<'a> Lower<'a> {
         }
         let slots = std::mem::take(&mut lower.slots);
         let constructors = lower.field_defaults()?;
-        Ok(Plan {
+        let plan = Plan {
             script,
             name: &f.name,
             standard: f.standard,
@@ -623,7 +703,8 @@ impl<'a> Lower<'a> {
             callees: BTreeMap::new(),
             omitted: lower.dependencies,
             call_depth: 0,
-        })
+        };
+        Ok((plan, lower.targets))
     }
 
     fn annotation(&self, name: &str) -> Result<Type> {
@@ -772,6 +853,14 @@ impl<'a> Lower<'a> {
                 let ty = self.script.binding_type(row.line, value, ty.as_deref());
                 let init = if let Some(t) = ty {
                     self.expr_as(value, &self.annotation(t)?)?
+                } else if matches!(value.ungrouped(), Expr::Dict)
+                    && matches!(
+                        self.script.inferred_dicts.get(&row.line),
+                        Some(super::check::DictType::Encoded)
+                    )
+                {
+                    let item = self.encoded_item_type()?;
+                    self.expr_as(value, &Type::Dict(Box::new(item)))?
                 } else {
                     self.expr(value)?
                 };
@@ -821,7 +910,7 @@ impl<'a> Lower<'a> {
                 ty,
                 value,
                 fallback: Some(fallback),
-            } => self.guard(*mutable, names, ty.as_deref(), value, fallback)?,
+            } => self.guard(row.line, *mutable, names, ty.as_deref(), value, fallback)?,
             Stmt::Return(value, changes) => return Ok((self.returning(value, changes)?, true)),
             Stmt::Expr(e) => Action::Eval(self.expr(e)?),
             Stmt::Assign(Expr::Index(base, key), value) => self.write(base, key, value)?,
@@ -1148,12 +1237,19 @@ impl<'a> Lower<'a> {
                 }
                 (Expr::Field(base, method), [Arg::Pos(key)]) if method == "get" => {
                     let base = self.expr(base)?;
-                    let (key, ty) = self.index(&base.ty, key)?;
-                    (
-                        Type::Option(Box::new(ty)),
-                        Node::Get(Box::new(base), Box::new(key)),
-                    )
+                    let (index, ty) = self.index(&base.ty, key)?;
+                    let call = match base.kind {
+                        Node::Load(slot)
+                            if matches!(base.ty, Type::Dict(_))
+                                && super::eval::stable_argument(key) =>
+                        {
+                            Node::LocalGet(slot, Box::new(index))
+                        }
+                        _ => Node::Get(Box::new(base), Box::new(index)),
+                    };
+                    (Type::Option(Box::new(ty)), call)
                 }
+                (Expr::Field(base, method), []) if method == "to_json" => self.json_output(base)?,
                 (Expr::Field(list, method), []) if method == "sort" => {
                     let source = self.expr(list)?;
                     if !matches!(source.ty, Type::Record(_)) {
@@ -1165,7 +1261,20 @@ impl<'a> Lower<'a> {
                         self.method(list, method, args)?
                     }
                 }
-                (Expr::Field(base, method), args) => self.method(base, method, args)?,
+                (Expr::Field(base, method), args) => {
+                    if let Some(name) = base.json_receiver(method, |n| self.resolve(n).is_ok()) {
+                        let [Arg::Pos(raw)] = args else {
+                            return Err("call.arity".into());
+                        };
+                        let output = Type::declared(self.script, name)?;
+                        (
+                            Type::Result(Box::new(output), Box::new(Str)),
+                            Node::FromJson(name.into(), self.checked(raw, Str)?),
+                        )
+                    } else {
+                        self.method(base, method, args)?
+                    }
+                }
                 _ => return Err("typed.call".into()),
             },
             Expr::Index(list, index) => {
@@ -1173,7 +1282,7 @@ impl<'a> Lower<'a> {
                 let (key, ty) = self.index(&list.ty, index)?;
                 let node = match list.kind {
                     Node::Load(slot)
-                        if matches!(key.ty, Type::Int | Type::Range)
+                        if matches!(key.ty, Type::Int | Type::Range | Type::Str)
                             && super::eval::stable_argument(index) =>
                     {
                         Node::LocalIndex(slot, Box::new(key))

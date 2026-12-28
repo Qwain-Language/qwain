@@ -1001,3 +1001,32 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     return runtime.out.write("{first} {second} {a} {size}")"#;
     run(source, "11 8 12 0");
 }
+#[test]
+fn a_generic_item_is_opaque_until_a_result_type_is_visible() {
+    let source = r#"agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+agg pair[T](item: T) -> int:
+    let p = first else return 0
+    let a, b = each head in [[p], [p]] else return 0
+    return 1
+
+fn value(n: int) -> Result[int, str]:
+    return Err("bad")
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    return runtime.out.write(pair([value(1)]) -> str)"#;
+    // T is opaque here, even when the caller supplied an Err as data.
+    run(source, "1");
+    let single = source.replace("let a, b =", "let values =");
+    assert!(Script::parse(&single)
+        .unwrap_err()
+        .contains("type.each_source"));
+    // A concrete Result in the same position makes both guards propagate.
+    for body in [source, &single] {
+        let concrete = body.replace("agg pair[T](item: T)", "agg pair(item: Result[int, str])");
+        run(&concrete, "0");
+    }
+}

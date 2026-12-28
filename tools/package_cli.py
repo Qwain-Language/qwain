@@ -28,6 +28,8 @@ BUNDLE_FILES = (
     "examples/bracket.qw", "examples/warehouse.qw", "examples/records.qw",
     "examples/total.qw", "examples/stream.qw", "examples/amounts.txt",
     "examples/orders/before.qw", "examples/orders/after.qw",
+    "examples/orders/pick.qw", "examples/orders/paid.json", "examples/orders/delivery.jsonl",
+    "examples/orders/ship.qw", "docs/json.md",
     "examples/list-values.qw", "examples/impact/main.qw", "examples/impact/graph.qw",
     "examples/quasimodo/tournament.qwain", "examples/quasimodo/cup.txt",
     "examples/quasimodo/expected.txt", "std/stats.qw", "std/text.qw",
@@ -202,6 +204,10 @@ def verify(binary, version):
             raise SystemExit("Installed CLI differs from the archive")
         subprocess.run([home / name, "--version"], env=env, cwd=home, timeout=30, check=True)
     run("test", "examples/bracket.qw", "--typed", expected="9/9 examples passed")
+    run("test", "examples/orders/pick.qw", "--typed", expected="6/6 examples passed")
+    run("test", "examples/orders/ship.qw", "--typed", expected="8/8 examples passed")
+    run("run", "examples/orders/pick.qw", "--typed", "examples/orders/paid.json",
+        expected="Pick 5 units")
     run("test", "examples/why-xor/xor.qw", "--typed", expected="8/8 examples passed")
     run("why", "examples/why-xor/xor.qw", "predict(1,1,1,-2,0)", "--view", "layers",
         expected="score = -1")
@@ -259,7 +265,8 @@ def verify(binary, version):
     ]:
         raise SystemExit(f"Unexpected boundary explanation: {check!r}")
     # Both the CLI and editor packagers call verify on the unpacked executable.
-    subprocess.run([sys.executable, "-B", ROOT / "tools/check_workloads.py", binary], check=True)
+    subprocess.run([sys.executable, "-B", ROOT / "tools/check_workloads.py", binary,
+                    "--orders-dir", binary.parent / "examples/orders"], check=True)
 
 
 def main():

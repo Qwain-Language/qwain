@@ -267,10 +267,156 @@ def check_profile(budget):
                 raise SystemExit(f"Incorrect charges at {row}")
 
 
-def orders(binary, folder):
+def json_orders(binary, folder, examples):
+    # The stream is larger than read_text's 1 MiB cap. Never print a
+    # partial total or the input value when the very last record is bad.
+    program = examples / "pick.qw"
+    row = b'{"id":"A","paid":true,"items":[{"sku":"tea","qty":2}]}\n'
+    path = folder / "orders.jsonl"
+    count = 20_000
+    path.write_bytes(row * count)
+    if path.stat().st_size <= 1 << 20:
+        raise SystemExit("Order stream must exceed the document size limit")
+    reports = []
+    for typed in (False, True):
+        result = run(binary, folder, program, typed, "--budget", path.name, "lines",
+                     expected=f"Pick {2 * count} units\n".encode())
+        report = json.loads(result.stderr)
+        if report["rows"] != count or report["row_bytes"] <= 0:
+            raise SystemExit("Incorrect JSON Lines accounting")
+        reports.append(report)
+    if reports[0] != reports[1]:
+        raise SystemExit("Interpreters disagree on JSON Lines budgets")
+    with path.open("ab") as out:
+        out.write(row.replace(b'"qty":2', b'"qty":"private-value"'))
+    for flags in ([], ["--typed"]):
+        bad = subprocess.run([binary, "run", program, *flags, path.name, "lines"],
+                             cwd=folder, capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+        expected = f"line {count + 1} json.type $.items[0].qty at ".encode()
+        if (bad.returncode != 1 or bad.stdout or expected not in bad.stderr
+                or b"private-value" in bad.stderr):
+            raise SystemExit("Unexpected final JSON Lines error")
+    print(f"Both interpreters processed {count} orders and located the next invalid quantity.")
+
+
+def json_round_trip(binary, folder):
+    """Compare actual bytes with an independent JSON writer on a nested schema."""
+    app = folder / "normalize.qw"
+    app.write_bytes(b"""type Row:
+    label: str
+    count: int
+    enabled: bool
+    limits: List[Option[int]]
+
+type Table = Dict[str, List[Row]]
+
+fn main() -> Result[Unit, IoError] uses [files.read, files.save]:
+    let text = runtime.files.read_text("sample table.json") else return
+    let table = Table.from_json(text) else return
+    return runtime.files.save("sample table.json", table.to_json())
+""")
+    path = folder / "sample table.json"
+    grants = ("--allow-read", path.name, "--allow-save", path.name)
+    bounds = [-(1 << 63), -1, 0, 1, (1 << 63) - 1]
+    strings = ["", "e\u0301", "é", "茶🍵", '"\\/{user}', "".join(map(chr, range(32)))]
+    rows = {
+        key: [
+            dict(label=value, count=n, enabled=n > 0, limits=[None, n])
+            for value in strings for n in bounds
+        ] for key in reversed(strings)
+    }
+    # Force escape decoding and declaration order even when the file disagrees.
+    reversed_fields = {key: [dict(reversed(item.items())) for item in items]
+                       for key, items in rows.items()}
+    incoming = json.dumps(reversed_fields, ensure_ascii=True, indent=2).replace("\n", "\r\n").encode()
+    expected = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode()
+    for payload in (incoming, expected):
+        budgets = []
+        for typed in (False, True):
+            path.write_bytes(payload)
+            result = run(binary, folder, app, typed, "--budget", *grants)
+            if path.read_bytes() != expected or (folder / f".qwain-{path.name}.pending").exists():
+                raise SystemExit("Incorrect JSON normalization or incomplete save")
+            budgets.append(json.loads(result.stderr))
+        if budgets[0] != budgets[1]:
+            raise SystemExit("Interpreters disagree on JSON round-trip budgets")
+    for payload, reason in [
+        (b'{"private":[],"pr\\u0069vate":[]}', b"json.duplicate $.*"),
+        (b'{"private":[{"label":"private","count":1e0}]}', b"json.type $.*[0].count"),
+        (b'{"private":[{"label":"private","count":9223372036854775808}]}', b"json.range $.*[0].count"),
+        (b'{"private":[{"label":"private"}]}', b"json.missing $.*[0].count"),
+        (b'{"private":[{"private":1}]}', b"json.unknown $.*[0]"),
+        (b'{"private":[{"label":"\\ud800"}]}', b"json.syntax $.*[0].label"),
+    ]:
+        path.write_bytes(payload)
+        for flags in ([], ["--typed"]):
+            result = subprocess.run([binary, "run", app.name, *flags, *grants], cwd=folder,
+                                    capture_output=True, timeout=30, stdin=subprocess.DEVNULL)
+            if (result.returncode != 1 or result.stdout or reason not in result.stderr
+                    or b"private" in result.stderr or path.read_bytes() != payload
+                    or (folder / f".qwain-{path.name}.pending").exists()):
+                raise SystemExit(f"Failed to preserve rejected JSON on {reason!r}")
+    print("Both interpreters preserved nested JSON and rejected invalid rewrites.")
+
+
+def shipments(binary, folder, examples):
+    """Replay the same batch across processes. A rejected batch must leave no trace."""
+    app = examples / "ship.qw"
+    paid = (examples / "paid.json").read_bytes()
+    incoming = folder / "incoming.json"
+    state = folder / "shipped.json"
+    grants = ("--allow-read", state.name, "--allow-read", incoming.name)
+    write = ("--allow-save", state.name)
+    args = ("--", incoming.name)
+    reports = []
+    for typed in (False, True):
+        def reject(*flags, reason):
+            mode = ["--typed"] if typed else []
+            before = state.read_bytes()
+            bad = subprocess.run([binary, "run", app, *mode, *flags], cwd=folder,
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            if (bad.returncode != 1 or bad.stdout or reason not in bad.stderr
+                    or state.read_bytes() != before or (folder / ".qwain-shipped.json.pending").exists()):
+                raise SystemExit(f"Unexpected shipment refusal: {bad!r}")
+
+        run(binary, folder, app, typed, *write, "--", "init")
+        if state.read_bytes() != b"{}":
+            raise SystemExit("Expected an empty shipment journal")
+        reject(*write, "--", "init", reason=b"save.read_required")
+        incoming.write_bytes(paid)
+        reject(*grants, *args, reason=b"effect.save_denied")
+        result = run(binary, folder, app, typed, "--budget", "--profile", *grants, *write, *args,
+                     expected=b"Ship 5 units\n")
+        report = json.loads(result.stderr)
+        check_profile(report)
+        reports.append(report)
+        first = state.read_bytes()
+        if first != b'{"A":[{"sku":"tea","qty":2},{"sku":"cup","qty":3}]}':
+            raise SystemExit(f"Incorrect first shipment: {first!r}")
+        # A replay succeeds without a save grant. A duplicate with different
+        # quantities must discard even a valid earlier item from this batch.
+        run(binary, folder, app, typed, *grants, *args, expected=b"No new shipments\n")
+        old, new = json.loads(paid)
+        new["paid"] = True
+        old["items"][0]["qty"] += 1
+        incoming.write_text(json.dumps([new, old]), encoding="utf-8")
+        reject(*grants, *write, *args, reason=b"Order 2: shipment conflict")
+        if state.read_bytes() != first:
+            raise SystemExit("A conflict changed the original shipment")
+        incoming.write_text(json.dumps([new, new]), encoding="utf-8")
+        run(binary, folder, app, typed, *grants, *write, *args, expected=b"Ship 4 units\n")
+        if json.loads(state.read_bytes()) != {**json.loads(first), "B": new["items"]}:
+            raise SystemExit("A repeated order in one batch must be shipped exactly once")
+        state.unlink()
+    if reports[0] != reports[1]:
+        raise SystemExit("Shipment budget or profile differed between interpreters")
+    print("Both interpreters agreed on atomic saves, shipment replays and conflicting orders.")
+
+
+def orders(binary, folder, examples):
     # Keep program output, budget accounting and line attribution connected.
     # The repeated call to std.stats.sum must point back to the user's loop.
-    root = Path(__file__).resolve().parents[1] / "examples/orders"
+    root = examples
     costs = []
     for version in ("before", "after"):
         source = root / f"{version}.qw"
@@ -479,7 +625,27 @@ os.execv(sys.argv[1], sys.argv[1:])
                     raise SystemExit("A short write changed a completed checkpoint or left a partial file")
             elif dest.exists():
                 raise SystemExit("A short first write left an output directory")
-    print("Short writes preserved complete checkpoints in both interpreters.")
+        for existing in (False, True):
+            state = folder / "saved.txt"
+            program = "fn main() -> Result[Unit, IoError] uses [files.read, files.save]:\n"
+            if existing:
+                state.write_bytes(b"keep")
+                program += '\tlet prior = runtime.files.read_text("saved.txt") else return\n'
+            program += '\treturn runtime.files.save("saved.txt", "abcdefghijklmnopqrstuvwxyz")\n'
+            (folder / "save.qw").write_bytes(program.encode())
+            p = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", launcher, binary, "run", "save.qw",
+                 *mode, "--allow-save", state.name, "--allow-read", state.name],
+                cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                env=dict(os.environ, PATH="")
+            )
+            if (p.returncode != 1 or p.stdout or b"main.error save.write" not in p.stderr
+                    or state.exists() != existing or (existing and state.read_bytes() != b"keep")
+                    or (folder / ".qwain-saved.txt.pending").exists()):
+                raise SystemExit(f"Unexpected interrupted save: {p!r}")
+            if existing:
+                state.unlink()
+    print("Short writes preserved complete checkpoints and saved files in both interpreters.")
 
 
 def why(binary, folder):
@@ -503,8 +669,9 @@ fn add(xs: List[int]) -> int:
     print(f"Why explained the computed index in {report['recorded']} events.")
 
 
-def verify_workloads(binary):
+def verify_workloads(binary, orders_dir=None):
     binary = Path(binary).resolve()
+    examples = (orders_dir or Path(__file__).resolve().parents[1] / "examples/orders").resolve()
     if os.name == "nt" and not binary.suffix:
         binary = binary.with_suffix(".exe")
     if not binary.is_file():
@@ -513,7 +680,10 @@ def verify_workloads(binary):
         isolation(binary, Path(tmp))
         dictionaries(binary, Path(tmp))
         indices(binary, Path(tmp))
-        orders(binary, Path(tmp))
+        orders(binary, Path(tmp), examples)
+        json_orders(binary, Path(tmp), examples)
+        json_round_trip(binary, Path(tmp))
+        shipments(binary, Path(tmp), examples)
         cumulative_budget(binary, Path(tmp))
         text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))
@@ -527,4 +697,6 @@ def verify_workloads(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    verify_workloads(parser.parse_args().binary)
+    parser.add_argument("--orders-dir", type=Path, help="Test the orders examples from an unpacked kit")
+    args = parser.parse_args()
+    verify_workloads(args.binary, args.orders_dir)

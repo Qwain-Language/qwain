@@ -1,0 +1,3 @@
+{"id":"A","paid":true,"items":[{"sku":"tea","qty":2},{"sku":"cup","qty":3}]}
+{"id":"B","paid":false,"items":[{"sku":"coffee","qty":4}]}
+{"id":"C","paid":true,"items":[{"sku":"milk","qty":0}]}
