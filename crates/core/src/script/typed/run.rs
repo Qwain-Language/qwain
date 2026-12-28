@@ -469,10 +469,19 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
                 Action::Edit(slot, key, local, body, missing) => {
                     self.budget.expression_step()?;
-                    let map = self.load(*slot)?;
-                    let key = self.eval(key)?;
-                    let item = eval::lookup(&map, &key)?;
-                    drop(map);
+                    let (key, item) = if matches!(self.layout[*slot].ty, Type::Dict(_)) {
+                        let key = self.eval(key)?;
+                        let Some(Value::Dict(entries)) = &self.slots[*slot] else {
+                            return Err("typed.uninitialized".into());
+                        };
+                        let item = self.budget.dict_for_edit(entries, &key)?;
+                        (key, item)
+                    } else {
+                        let map = self.load(*slot)?;
+                        let key = self.eval(key)?;
+                        let item = eval::lookup(&map, &key)?;
+                        (key, item)
+                    };
                     let flow = if let Some(item) = item {
                         let (flow, updated) = self.scoped(|s| {
                             s.store(*local, item)?;
@@ -695,6 +704,14 @@ impl<'frame, 'script> Frame<'frame, 'script> {
 
     fn update(&mut self, index: usize, key: Value, value: Value) -> Result<()> {
         self.budget.expression_step()?;
+        if let Some(Value::Dict(entries)) = self.slots[index].as_mut() {
+            return self.budget.write_dict(
+                entries,
+                key,
+                value,
+                self.layout[index].declared.as_deref(),
+            );
+        }
         if let Some(target @ Value::List(_)) = self.slots[index].as_mut() {
             return self.budget.write_item(
                 target,
@@ -1116,9 +1133,28 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
             Node::ParseInt(raw) => eval::int_sum(std::iter::once(self.eval(raw))),
             Node::IntSum(parts) => eval::int_sum(parts.iter().map(|part| self.cast_term(part))),
-            Node::Contains(a, b, negate) => Ok(Value::Bool(
-                eval::compare(&self.eval(a)?, "in", &self.eval(b)?)? != *negate,
-            )),
+            Node::Contains(a, b, negate) => {
+                let key = self.eval(a)?;
+                if let Node::Load(slot) = &b.kind {
+                    if let Some(Value::Dict(entries)) = &self.slots[*slot] {
+                        self.budget.expression_step()?;
+                        return Ok(Value::Bool(
+                            self.budget.dict_contains(entries, &key, *negate)?,
+                        ));
+                    }
+                }
+                Ok(Value::Bool(
+                    eval::compare(&key, "in", &self.eval(b)?)? != *negate,
+                ))
+            }
+            Node::LocalGet(slot, index) => {
+                self.budget.expression_step()?;
+                let key = self.eval(index)?;
+                let Some(Value::Dict(entries)) = &self.slots[*slot] else {
+                    return Err("typed.uninitialized".into());
+                };
+                Ok(option_value(self.budget.dict_get(entries, &key)?))
+            }
             Node::Get(base, key) => Ok(match eval::lookup(&self.eval(base)?, &self.eval(key)?)? {
                 Some(v) => Value::Variant("Some".into(), vec![v]),
                 None => Value::Variant("None".into(), vec![]),

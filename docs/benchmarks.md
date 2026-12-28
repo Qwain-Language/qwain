@@ -34,6 +34,20 @@ The [script tagged preview.8](https://github.com/Qwain-Language/qwain/blob/v0.1.
 
 Use the same machine and power settings for both programs. A run that stops before producing the answer cannot establish a speedup. Short runs include a substantial share of startup time. The [preview.7 measurements](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.7) include the hardware, sample sizes and results for the first version with shared numeric lists.
 
+## How much work does a replay take?
+
+Build the CLI in release mode. From the repository root, run
+
+```sh
+python -B tools/benchmark_json.py target/release/qwain --rounds 12 --out orders.json
+```
+
+The script generates orders with Unicode, quotes and control characters. It checks a 1,024-order document, a round trip back to compact JSON, and a 20,000-line stream. Then it runs the [shipment journal](json.md#ship-an-order-once) with batches of 64, 512 and 2,048 orders. Four of every five are paid. Each save starts from an empty journal. Each replay starts from an already processed batch.
+
+The timer covers a full CLI process, including startup, parsing and file operations. Preparing inputs and checking answers happen outside the timer. The script runs both interpreters, checks their budget reports separately, warms each configuration and rotates their order. It verifies the journal bytes after every save and replay. The budget counts cumulative work, so use a system profiler to measure peak RAM.
+
+To compare two builds that support `files.save`, add `--baseline PATH`. If the older build exhausts its memory budget on a journal, the report records the refusal only after checking that the original file is intact. That run supplies no timing sample.
+
 ## Follow a weight through a training loop
 
 With preview.9 or later, add `--training` to run two more cases. Both use generated integers. You can run them without a model or a dataset.

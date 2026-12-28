@@ -291,6 +291,11 @@ impl Vm<'_> {
     }
 
     pub(super) fn index_value(&mut self, list: &Value, key: &Value) -> Result<Value> {
+        if let Value::Dict(entries) = list {
+            return self
+                .dict_get(entries, key)?
+                .ok_or_else(|| "bounds.index".into());
+        }
         let value = super::eval::lookup(list, key)?.ok_or("bounds.index")?;
         // A slice allocates fresh pages, whereas an indexed row shares them.
         if matches!(key, Value::Range(..)) {

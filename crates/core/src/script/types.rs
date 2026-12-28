@@ -287,6 +287,26 @@ impl Script {
         }
     }
 
+    pub(super) fn ensure_dict_entry(&self, declared: &str, value: &Value) -> Result<()> {
+        let mut ty = declared;
+        let mut depth = 1;
+        while let Some(alias) = self.aliases.get(ty) {
+            depth += 1;
+            ty = alias;
+        }
+        if ty == "T" {
+            return Ok(());
+        }
+        if let Some(("Dict", parts)) = components(ty) {
+            if let ["str", item] = parts.as_slice() {
+                if self.accepts(item, value, depth) {
+                    return Ok(());
+                }
+            }
+        }
+        Err(format!("type.expected {declared}"))
+    }
+
     // The existing prefix was checked on store. Preserve the alias and depth
     // checks of accepts when validating a single changed item or matrix cell.
     pub(super) fn ensure_list_element(

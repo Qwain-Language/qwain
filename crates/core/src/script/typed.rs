@@ -155,6 +155,7 @@ pub enum Node {
     ParseInt(Box<TypedExpr>),
     IntSum(Vec<CastTerm>),
     Get(Box<TypedExpr>, Box<TypedExpr>),
+    LocalGet(usize, Box<TypedExpr>),
     Contains(Box<TypedExpr>, Box<TypedExpr>, bool),
     DictFor(Vec<usize>, Vec<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>),
     Field(Box<TypedExpr>, usize),
@@ -1150,11 +1151,17 @@ impl<'a> Lower<'a> {
                 }
                 (Expr::Field(base, method), [Arg::Pos(key)]) if method == "get" => {
                     let base = self.expr(base)?;
-                    let (key, ty) = self.index(&base.ty, key)?;
-                    (
-                        Type::Option(Box::new(ty)),
-                        Node::Get(Box::new(base), Box::new(key)),
-                    )
+                    let (index, ty) = self.index(&base.ty, key)?;
+                    let call = match base.kind {
+                        Node::Load(slot)
+                            if matches!(base.ty, Type::Dict(_))
+                                && super::eval::stable_argument(key) =>
+                        {
+                            Node::LocalGet(slot, Box::new(index))
+                        }
+                        _ => Node::Get(Box::new(base), Box::new(index)),
+                    };
+                    (Type::Option(Box::new(ty)), call)
                 }
                 (Expr::Field(base, method), []) if method == "to_json" => {
                     let value = self.expr(base)?;
@@ -1205,7 +1212,7 @@ impl<'a> Lower<'a> {
                 let (key, ty) = self.index(&list.ty, index)?;
                 let node = match list.kind {
                     Node::Load(slot)
-                        if matches!(key.ty, Type::Int | Type::Range)
+                        if matches!(key.ty, Type::Int | Type::Range | Type::Str)
                             && super::eval::stable_argument(index) =>
                     {
                         Node::LocalIndex(slot, Box::new(key))

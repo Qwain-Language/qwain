@@ -9,6 +9,7 @@ mod calls;
 mod check;
 mod choices;
 mod diagnose;
+mod dictionary;
 pub mod editor;
 mod eval;
 mod execute;

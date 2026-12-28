@@ -638,9 +638,11 @@ impl Vm<'_> {
             }
             Index(base, key) => {
                 // Read the local first, then evaluate the key exactly once.
-                // When the key cannot mutate the list, only copy the result.
+                // When the key cannot mutate the collection, only copy the result.
                 if let Some(name) = local_name(base) {
-                    if matches!(env.vars.get(name), Some(Value::List(_))) && stable_argument(key) {
+                    if matches!(env.vars.get(name), Some(Value::List(_) | Value::Dict(_)))
+                        && stable_argument(key)
+                    {
                         self.expression_step()?;
                         self.trace_local(env, name);
                         let key = self.eval(key, env)?;
@@ -690,6 +692,22 @@ impl Vm<'_> {
             }
             Compare(first, rest) => {
                 let mut left = self.eval(first, env)?;
+                if let [(op, right)] = rest.as_slice() {
+                    if let Some((name, map @ Value::Dict(entries))) = local_name(right)
+                        .filter(|_| matches!(op.as_str(), "in" | "not in"))
+                        .and_then(|n| Some((n, env.vars.get(n)?)))
+                    {
+                        self.expression_step()?;
+                        self.trace_local(env, name);
+                        let found = self.dict_contains(entries, &left, op == "not in")?;
+                        self.observe(
+                            || WhyAction::Compute,
+                            &Value::Bool(found),
+                            Some((&left, op, map)),
+                        );
+                        return Ok(Value::Bool(found));
+                    }
+                }
                 for (op, other) in rest {
                     let right = self.eval(other, env)?;
                     let result = compare(&left, op, &right)?;
@@ -879,6 +897,19 @@ impl Vm<'_> {
             }
         }
 
+        if let (Some(name), "get", [Arg::Pos(arg)]) = (local_name(base), method.as_str(), args) {
+            if matches!(env.vars.get(name), Some(Value::Dict(_))) && stable_argument(arg) {
+                self.expression_step()?;
+                self.trace_local(env, name);
+                let key = self.eval(arg, env)?;
+                let Value::Dict(entries) = &env.vars[name] else {
+                    unreachable!()
+                };
+                let result = option_value(self.dict_get(entries, &key)?);
+                self.charge(&result)?;
+                return Ok(result);
+            }
+        }
         let owner = if method.ends_with('!') {
             match &**base {
                 Expr::Name(name) if env.mutable.contains(name) => Some(name.as_str()),

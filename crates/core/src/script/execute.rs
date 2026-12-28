@@ -354,18 +354,19 @@ impl Vm<'_> {
         let Expr::Name(name) = base else {
             return Err("edit.target".into());
         };
-        if matches!(env.vars.get(name), Some(Value::List(_))) {
+        if matches!(env.vars.get(name), Some(Value::List(_) | Value::Dict(_))) {
             if !env.mutable.contains(name) {
                 return Err(format!("edit.immutable {name}"));
             }
             self.expression_step()?;
             self.trace_local(env, name);
-            self.write_item(
-                env.vars.get_mut(name).unwrap(),
-                key,
-                value,
-                env.types.get(name).map(String::as_str),
-            )?;
+            let target = env.vars.get_mut(name).unwrap();
+            let ty = env.types.get(name).map(String::as_str);
+            if let Value::Dict(entries) = target {
+                self.write_dict(entries, key, value, ty)?;
+            } else {
+                self.write_item(target, key, value, ty)?;
+            }
             self.trace_update(env, name);
             return Ok(());
         }
@@ -393,17 +394,6 @@ impl Vm<'_> {
         value: Value,
     ) -> Result<()> {
         match (target, key) {
-            (Value::Dict(xs), Value::Str(k)) => {
-                if let Some((_, v)) = xs.iter_mut().find(|(key, _)| *key == k) {
-                    self.charge_replacement(v, &value)?;
-                    *v = value;
-                } else if xs.len() < 65_536 {
-                    self.charge_materialized(&value)?;
-                    xs.push((k, value));
-                } else {
-                    return Err("limit.collection".into());
-                }
-            }
             (Value::Record(owner, fields), Value::Str(k)) => {
                 // Inferred locals have no binding annotation to recheck on
                 // store. The record's own field type still applies, including
@@ -979,16 +969,29 @@ impl Vm<'_> {
                 let Expr::Index(base, key) = target else {
                     return Err("edit.target".into());
                 };
-                let collection = self.eval(base, env)?;
-                let key = self.eval(key, env)?;
-                if !matches!(
-                    (&collection, &key),
-                    (Value::List(_), Value::Int(_)) | (Value::Dict(_), Value::Str(_))
-                ) {
-                    return Err("type.index".into());
-                }
-                let item = eval::lookup(&collection, &key)?;
-                drop(collection);
+                let Expr::Name(name) = base.as_ref() else {
+                    return Err("edit.target".into());
+                };
+                let (key, item) = if matches!(env.vars.get(name), Some(Value::Dict(_))) {
+                    // A key expression cannot assign to a dictionary slot.
+                    // The edit body still gets its own copy of the selected value.
+                    self.expression_step()?;
+                    self.trace_local(env, name);
+                    let key = self.eval(key, env)?;
+                    let Value::Dict(entries) = &env.vars[name] else {
+                        unreachable!()
+                    };
+                    let item = self.dict_for_edit(entries, &key)?;
+                    (key, item)
+                } else {
+                    let collection = self.eval(base, env)?;
+                    let key = self.eval(key, env)?;
+                    if !matches!((&collection, &key), (Value::List(_), Value::Int(_))) {
+                        return Err("type.index".into());
+                    }
+                    let item = eval::lookup(&collection, &key)?;
+                    (key, item)
+                };
                 let input = self.graph().map(|g| g.current());
                 if input.is_some() {
                     self.observe(

@@ -137,6 +137,7 @@ impl Display for TypedExpr {
             ToJson(value) => write!(out, "{value}.to_json()"),
             ParseInt(raw) => write!(out, "{raw} -> int"),
             Get(xs, key) => write!(out, "{xs}.get({key})"),
+            LocalGet(slot, key) => write!(out, "%{slot}.get({key})"),
             Contains(a, b, negate) => {
                 write!(out, "({a} {}in {b})", if *negate { "not " } else { "" })
             }
