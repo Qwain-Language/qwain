@@ -523,3 +523,91 @@ test('reopening a dismissed retry picker preserves the passed result without ano
   assert.deepEqual(ui.tested.map(c => c.fix.replacement), ['total >= 50']);
   assert.equal(ui.seen.length, 2);
 });
+
+async function localExample(source, line) {
+  const uri = { scheme: 'untitled', toString: () => 'untitled:case.qw' };
+  const state = { doc: { uri }, source, index: {}, controller: new AbortController() };
+  const run = (mode, arg) => core.request(cli, source, mode, arg);
+  const report = await run('repair', { line, sites: true });
+  const [choice] = await models.targets(state, cli, report, line, signal);
+  return { state, task: taskFor(choice, report, line), run };
+}
+
+const vote = '## Оценки\r\nfn vote(x: int, y: int) -> int:\r\n\texamples:\r\n' +
+  '\t\t(2, 8) => 0\r\n\t\t(7, 3) => 1\r\n\t\t(6, 6) => 0\r\n\t\t(9, 1) => 0\r\n' +
+  '\treturn if x >= 7 or y >= 7: 1 else: 0\r\n';
+const symmetric = 'if (x >= 7 and y >= 3) or (y >= 7 and x >= 3): 1 else: 0';
+
+test('review both the supplied return and its expression before checking a model edit', setup, async () => {
+  const { state, run, task } = await localExample(vote, 4);
+  const { start, controls } = editor();
+  controls.models = [1, 2];
+  controls.consent = true;
+  controls.reply = n => statement(n === 1 ? 'return ' + symmetric : symmetric);
+  await start(state, 4, run, signal);
+  await controls.commands.sendModels();
+  assert.equal(controls.tested.length, 0);
+  assert.ok(controls.doc.getText().includes('Model returned "return ' + symmetric + '"'));
+  assert.ok(controls.doc.getText().includes('Removed the extra return keyword.\n    ' + symmetric));
+  assert.match(controls.doc.getText(), /Same as #1/);
+  controls.execute = true;
+  await controls.commands.checkModels();
+  assert.equal(controls.tested.length, 1);
+  const { fix, report } = controls.tested[0];
+  assert.equal(fix.replacement, symmetric);
+  assert.equal(report.total, 4);
+  assert.equal(repair.resolve(state, fix).text, vote.replace(task.site.original, symmetric));
+  assert.match(repair.traceHint(fix), /\(3, 7\) => \?/);
+  assert.equal(state.source, vote);
+});
+
+test('return normalization never changes manual input, a predicate, nested targets or extra statements', setup, async () => {
+  const { state, task, run } = await localExample(vote, 4);
+  const raw = 'return ' + symmetric;
+  assert.equal(repair.proposal(state, [task.site], statement(raw)).replacement, raw);
+  const bad = ['return', 'return return 1', 'return 1\nreturn 0', 'return 1 # hide',
+    'return 1; return 2', 'return \u202e1', 'return 1\r', 'return ' + task.site.original];
+  const rows = await models.collect(state, task, bad.map((s, i) => stub(i, statement(s))), signal);
+  assert.ok(rows.every(r => !r.fix && r.status === models.invalid));
+  assert.equal(rows.at(-1).unchanged, true);
+  const branch = await shipping();
+  const answer = [stub('a', statement('return true'))];
+  for (const [s,t] of [[branch.state, branch.task], [state, { ...task, site: { ...task.site, parent: 'e0' } }]]) {
+    const [row] = await models.collect(s, t, answer, signal);
+    assert.equal(row.status, models.invalid);
+  }
+  const [wrong] = await models.collect(state, task, answer, signal);
+  const result = await models.check(state, 4, [wrong], run, signal);
+  assert.equal(result.checked.length, 0);
+  assert.equal(result.failed.length, 1);
+});
+
+test('one isolated trial reports a fixed example and a regression without copying private diagnostics', setup, async () => {
+  const source = 'fn direction(x: int) -> int:\n\texamples:\n\t\t-4 => -1\n\t\t0 => 0\n\t\t9 => 1\n' +
+    '\treturn if x < 0: -1 else: 1\n';
+  const { state, task } = await localExample(source, 4);
+  const expr = 'if x == 0: 0 else: 1';
+  const [row] = await models.collect(state, task, [stub('retry', statement(expr))], signal);
+  const fake = { ...task, report: { failure: { actual: 'DO-NOT-SEND' }, trials: ['PRIVATE'] } };
+  const again = await models.retryTask(cli, fake, row, signal);
+  assert.match(again.prompt, /1 fixed, 1 regressed, 0 still failing/);
+  assert.match(again.prompt, /line 4 now passes\. Expected 0, got 0 \(was 1\)\. Inputs \[0\]/);
+  assert.match(again.prompt, /line 3 now fails\. Expected -1, got 1 \(was -1\)\. Inputs \[-4\]/);
+  assert.doesNotMatch(again.prompt, /DO-NOT-SEND|PRIVATE|before_events/);
+  await models.refresh(state, cli, { ...again, report: task.report }, signal);
+});
+
+test('a remaining public failure is distinct from a new regression', setup, async () => {
+  const { state, task } = await localExample(vote, 4);
+  const expr = 'if x >= 7: 1 else: 0';
+  const [row] = await models.collect(state, task, [stub('vote', statement(expr))], signal);
+  const retry = await models.retryTask(cli, task, row, signal);
+  assert.match(retry.retry.hint, /1 fixed, 0 regressed, 1 still failing/);
+  assert.match(retry.retry.hint, /line 7 still fails\. Expected 0, got 1 \(was 1\)\. Inputs \[9,1\]/);
+  const original = 'fn label(x: int) -> str:\n\texamples:\n\t\t1 => "right"\n\treturn "before"\n';
+  const strings = await localExample(original, 3);
+  const [wrong] = await models.collect(strings.state, strings.task, [stub('l', statement('"after"'))], signal);
+  const next = await models.retryTask(cli, strings.task, wrong, signal);
+  assert.match(next.retry.hint, /line 3 still fails/);
+  assert.doesNotMatch(next.retry.hint, /before|after|right/);
+});

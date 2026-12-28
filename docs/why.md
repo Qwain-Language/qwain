@@ -233,6 +233,7 @@ The [VS Code extension](https://github.com/Qwain-Language/qwain/blob/main/editor
 | `qwain ide fixes` | Original expression, byte offset and replacement for each candidate that passes every example in both engines. |
 | `qwain ide repair LINE [--sites]` | [A repair report](repair.md#read-a-repair-report) for that failing example. Use `--sites` to skip the search. |
 | `qwain ide repair LINE --explain` | [Compare built-in edits](repair.md#which-example-would-break) against every reachable example. The report contains observations only. |
+| `qwain ide repair LINE --explain --replace ID` | Explain one proposal against the single source on stdin. Send the expression, LF and the unchanged source. The response has one observation trial and grants no permission to apply the edit. |
 | `qwain ide repair LINE --replace ID` | Check one proposal. Send a single expression and LF before the unchanged source. |
 | `qwain ide verify` | Run every local example in both interpreters on the supplied buffer. |
 

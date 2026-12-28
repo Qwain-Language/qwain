@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-For **Explain fixes…** and `--explain`, build the CLI and extension from the same commit on `next`. The preview.12 downloads support the other walkthroughs. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+For **Explain fixes…**, `--explain`, the new retry hints and argument order checks, build the CLI and extension from the same commit on `next`. The preview.12 downloads support the other walkthroughs. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -93,6 +93,16 @@ All three examples in `packing.qw` pass. An order for `9223372036854775807` item
 
 Choose **Retry with feedback** for the rejected formula. This runs the shared file on its own. Qwain checks its examples and tries a fixed boundary input. Here the original division works, but the proposed addition overflows on `boxes(9223372036854775807, 5)`. The new message includes that generated call, the shared source and the model's own formula. The order, price and other models' replies stay local.
 
+When the failing example is in the shared file, Qwain can explain how the last proposal changed the results. Suppose a function returns the sign of a number. The proposal `if x == 0: 0 else: 1` fixes zero but breaks negative inputs. The retry can include these two observations.
+
+```text
+1 fixed, 1 regressed, 0 still failing.
+The example on line 4 now passes. Expected 0, got 0 (was 1). Inputs [0].
+The example on line 3 now fails. Expected -1, got 1 (was -1). Inputs [-4].
+```
+
+The editor sends counts and line numbers, with numeric evidence only for safe integers. A third observation can show another example that still fails. The full Why trace stays local. Review the exact message before sending it.
+
 If a model writes `elif` inside a one-line expression, the parser can reject it before any example runs. When Qwain recognizes this pattern, the retry shows how to nest the second condition.
 
 ```qwain
@@ -110,6 +120,28 @@ The boundary check covers eligible functions with one or two integer parameters.
 Qwain checks the export again before sending. Save the selected module first. If you changed the manifest, reopen the request. A manual project made from open buffers has no export list. Open the manifest folder to use this command. A standalone file outside a manifest project can be sent in full, including a new untitled buffer.
 
 The editor accepts a single JSON object with the selected target and a one-line `replace` string. It groups identical proposals, ignores malformed replies and stops waiting after 90 seconds per model. Closing a request or canceling a pending comparison cannot recall a message already sent. [Model selection and local Ollama setup](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.9/editors/vscode/README.md#ask-models-for-a-fix).
+
+If a model returns `return x + 1` for the whole expression in `return x`, the proposal tab shows the supplied text and the expression `x + 1` that Qwain will check. This adjustment only applies to a whole returned expression. A condition, an index or a manually pasted proposal keeps its usual rules. Reviewing a proposal never applies it.
+
+## What if the inputs trade places?
+
+Both scores must reach 3, and at least one must reach 7. This proposed fix passes all four examples.
+
+```qwain
+fn vote(x: int, y: int) -> int:
+	examples:
+		(2, 8) => 0
+		(7, 3) => 1
+		(6, 6) => 0
+		(9, 1) => 0
+	return if x >= 7 and y >= 3 and (x >= 7 or y >= 7): 1 else: 0
+```
+
+What should `vote(3, 7)` return? The expression gives 0. The rule requires 1. Adding `(3, 7) => 1` catches the mistake.
+
+A passing repair can suggest `(3, 7) => ?` in its trace as `missing_swap`. The hint uses two distinct integer arguments from an example when both values occur in conditions and the reverse order is missing. It runs no extra code. You supply the answer. Many functions depend on argument order.
+
+When comparing versions, `distinguish` and the editor's group review try these reversals first, then local neighbors, other reversed integer pairs and guard literals. All share the 256-probe limit. A question requires an actual difference on a valid input. The original receiver stays in place.
 
 ## What if two fixes pass?
 

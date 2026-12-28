@@ -41,6 +41,39 @@ function syntaxHint(message, expression) {
   return prefix + 'Check Qwain syntax.';
 }
 
+// An observation may contain strings, records or a receiver. Only bounded
+// numbers from this file belong in a message to the model.
+function impact(report, edit) {
+  const { target, replacement, exampleLine } = edit;
+  const site = report.sites?.find(s => s.path === '' && s.target === target);
+  const t = report.trials?.[0];
+  if (report.status !== 'explained' || report.path !== '' || report.failure?.line !== exampleLine ||
+      report.probes !== 1 || report.trials?.length !== 1 || t?.path !== '' ||
+      t.target !== target || t.replacement !== replacement || !site ||
+      ['offset', 'original', 'line'].some(k => site[k] !== edit[k])) throw new Error(core.stale);
+  if (t.status !== 'rejected') return;
+  const count = n => Number.isSafeInteger(n) && n >= 0 && n <= 256;
+  if (![report.total, report.failures, t.fixed, t.regressed, t.remaining].every(count) ||
+      t.fixed + t.remaining !== report.failures || t.regressed > report.total - report.failures ||
+      t.selected?.line !== exampleLine || !!t.regression !== (t.regressed > 0) ||
+      !t.regressed && !t.remaining) throw new Error(core.stale);
+  const parts = [t.fixed + ' fixed, ' + t.regressed + ' regressed, ' + t.remaining + ' still failing.'];
+  for (const row of [t.selected, t.regression, t.unresolved]) {
+    if (!row) continue;
+    if (row.path !== '' || !Number.isSafeInteger(row.line) || row.line < 1 ||
+        typeof row.passed !== 'boolean') throw new Error(core.stale);
+    const status = row === t.regression ? ' now fails.' : row.passed ? ' now passes.' : ' still fails.';
+    parts.push('The example on line ' + row.line + status);
+    if (!row.field && [row.expected, row.after, row.before].every(Number.isSafeInteger)) {
+      parts.push('Expected ' + row.expected + ', got ' + row.after + ' (was ' + row.before + ').');
+      if (row.inputs?.length && row.inputs.length <= 4 && row.inputs.every(Number.isSafeInteger)) {
+        parts.push('Inputs ' + JSON.stringify(row.inputs) + '.');
+      }
+    }
+  }
+  return parts.join(' ');
+}
+
 async function explain(binary, source, edit, signal) {
   const changed = core.change(source, edit).text;
   const run = (text, mode, arg) => core.request(binary, text, mode, arg, signal);
@@ -53,6 +86,16 @@ async function explain(binary, source, edit, signal) {
     return; // Imports may need private modules. Never resolve them here.
   }
   try {
+    // A project target can be in a different module from the failing example.
+    // Only ask Core about a line that belongs to the reviewed source itself.
+    if (edit.exampleLine !== undefined) {
+      const report = await run(source, 'repair', {
+        line: edit.exampleLine, explain: { target: edit.target, replacement: edit.replacement }
+      });
+      const hint = impact(report, edit);
+      if (hint) return hint;
+      // Preserve the existing fixed syntax/type hints for a failed trial.
+    }
     const test = await run(changed, 'test');
     const failure = test.failures?.[0];
     if (failure) {

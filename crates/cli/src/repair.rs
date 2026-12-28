@@ -7,8 +7,8 @@ use super::{
 };
 use qwain_core::{
     script::{
-        ExampleResult, Repair, RepairMode, RepairObservation, RepairSite, RepairTrace, Script,
-        Value, MAX_MODULE_FILES,
+        ExampleResult, Repair, RepairMode, RepairObservation, RepairProposal, RepairSite, RepairTrace,
+        Script, Value, MAX_MODULE_FILES,
     },
     MAX_SOURCE,
 };
@@ -31,15 +31,20 @@ fn proposal<'a>(addressed: &'a str, replacement: &'a str) -> RepairMode<'a> {
 }
 
 fn trace_json(trace: &Option<RepairTrace>) -> String {
-    trace.as_ref().map_or_else(|| "null".into(), |diff| {
-            format!(
-                r#"{{"before_events":{},"after_events":{},"removed_inputs":[{}],"added_inputs":[{}]}}"#,
-                diff.before_events,
-                diff.after_events,
-                join(&diff.removed_inputs, |name| quoted(name)),
-                join(&diff.added_inputs, |name| quoted(name))
-            )
-        })
+    let Some(diff) = trace else {
+        return "null".into();
+    };
+    let mut review = String::new();
+    if let Some(row) = &diff.missing_swap {
+        review = format!(r#","missing_swap":{}"#, quoted(row));
+    }
+    format!(
+        r#"{{"before_events":{},"after_events":{},"removed_inputs":[{}],"added_inputs":[{}]{review}}}"#,
+        diff.before_events,
+        diff.after_events,
+        join(&diff.removed_inputs, |name| quoted(name)),
+        join(&diff.added_inputs, |name| quoted(name))
+    )
 }
 
 fn site_json(s: &RepairSite) -> String {
@@ -158,7 +163,8 @@ pub(super) fn ide(args: &[String], project: bool) -> Result<String> {
     };
     let (n, opts) = args.split_first().ok_or(USAGE)?;
     let line = n.parse()?;
-    let op = if matches!(opts, [flag, _] if flag == "--replace") {
+    let specific = matches!(opts, [a, b, _] if a == "--explain" && b == "--replace");
+    let op = if specific || matches!(opts, [flag, _] if flag == "--replace") {
         "replace"
     } else {
         "repair"
@@ -181,10 +187,19 @@ pub(super) fn ide(args: &[String], project: bool) -> Result<String> {
         .into());
     }
     let (text, source) = ide::split_query(&data, op)?;
+    let trial;
     let mode = match opts {
         [] => RepairMode::Probe,
         [flag] if flag == "--sites" => RepairMode::Inspect,
         [flag] if flag == "--explain" => RepairMode::Explain(&[]),
+        [_, _, target] if specific && !project => {
+            trial = [RepairProposal {
+                path: "",
+                target,
+                replacement: text,
+            }];
+            RepairMode::Explain(&trial)
+        }
         [flag, target] if flag == "--replace" => proposal(target, text),
         _ => return Err(USAGE.into()),
     };
@@ -266,6 +281,10 @@ fn show(path: &str, mode: RepairMode<'_>, report: &Repair) {
                 report.total
             );
             show_trace(&s.trace);
+            if let Some(example) = s.trace.as_ref().and_then(|t| t.missing_swap.as_ref()) {
+                let name = &row.function;
+                println!("    Check the other argument order in {name}: {example}");
+            }
         }
     }
     if matches!(mode, RepairMode::Explain(_)) {

@@ -220,10 +220,8 @@ fn observe(callers: &[&Script], name: &str, guards: BTreeSet<i64>) -> Result<Vec
     let mut budgets: Vec<_> = callers.iter().map(|s| Budget::new(s)).collect();
     let mut retained = Vm::new(callers[0], &[], None);
     let mut probes: Vec<Probe> = Vec::new();
-    let inputs = std::iter::once(None)
-        .chain(guards.into_iter().take(WIDTH_LIMIT).map(Some))
-        .flat_map(|boundary| seeds.iter().flat_map(move |seed| seed.neighbors(boundary)));
-    for input in inputs.take(PROBE_LIMIT) {
+    let guards: Vec<_> = guards.into_iter().take(WIDTH_LIMIT).collect();
+    for input in probe_inputs(&seeds, &guards) {
         if seeds.contains(&input) || probes.iter().any(|p| p.input == input) {
             continue;
         }

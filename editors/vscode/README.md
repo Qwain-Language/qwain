@@ -41,6 +41,10 @@ Undo the change above, save the file, and run the examples. Click **Ask modelsâ€
 4. If a proposal fails, choose **Retry with feedback** to check the shared file on its own. This may run extra calls with large integers. Read the next message and confirm before sending it to the same model. Each review allows two retries in total. You decide which expressions to run each time.
 5. If one passes, review its diff. If several pass, answer the question in the comparison. **Apply Fix** is the only step that edits your buffers.
 
+On `next`, use the CLI and extension from the same commit. If the model supplied a whole `return` statement where Qwain asked for its expression, read both lines in the proposal tab. Only the expression goes through the usual checks. A retry can show which examples the last proposal fixed, broke or left failing in the shared file. Choose **Why?** for the execution trace. It stays local.
+
+A passing fix can leave a gap. If the examples include `(7, 3)` and both values appear in conditions, Qwain may suggest `(3, 7) => ?`. Decide whether the order matters before adding an example. The suggestion leaves the buffer untouched.
+
 For example, a formula can pass all three packing examples and still overflow on a large order. Qwain can show the model a generated call such as `boxes(9223372036854775807, 5)`. If only a private example reveals the problem, Qwain stops without preparing a new message. Choose **Review Passing Proposals** to return to earlier fixes without sending another request.
 
 For a project, open the folder containing `qwain.toml`. Only targets in a saved file listed in `agent.read` are available. Qwain sends the selected file. It keeps the other modules, test report and your answers local. For a standalone file, review the entire saved file or untitled buffer before sending.

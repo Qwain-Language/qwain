@@ -111,8 +111,10 @@ async function retryTask(binary, task, row, signal) {
   if (row.fix) {
     const { site, source } = task;
     if (['path', 'target', 'offset', 'line', 'original'].some(k => row.fix[k] !== site[k])) throw new Error(core.stale);
-    const { offset, original, line } = site;
-    hint = await feedback.explain(binary, source, { offset, original, line, replacement: row.fix.replacement }, signal);
+    const { offset, original, line, target } = site;
+    hint = await feedback.explain(binary, source, {
+      offset, original, line, target, exampleLine: task.exampleLine, replacement: row.fix.replacement
+    }, signal);
   } else if (row.status === invalid) {
     hint = row.unchanged ? 'You returned the original expression unchanged. Fix the bug.' :
       'Invalid response. Use exactly the requested target and one line of Qwain. No extra fields.';
@@ -138,7 +140,19 @@ function parse(state, site, text) {
   }
   const fix = repair.proposal(state, [site], text);
   if (hidden.test(fix.replacement)) throw new Error(invalid);
-  return fix;
+  // Accept a statement only where the entire returned expression is selected.
+  // Never strip a keyword from a branch, a nested index or a manual proposal.
+  const raw = fix.replacement;
+  if (!/^[ \t]*return\b/.test(raw)) return { fix };
+  const expression = raw.match(/^[ \t]*return[ \t]+([^ \t].*?)[ \t]*$/)?.[1];
+  if (site.action !== 'return' || site.parent || !expression ||
+      /^return\b/.test(expression) || /[#;]/.test(raw)) throw new Error(invalid);
+  const { before, start, end } = repair.resolve(state, fix);
+  const prefix = before.slice(before.lastIndexOf('\n', start - 1) + 1, start);
+  const newline = before.indexOf('\n', end);
+  const rest = before.slice(end, newline < 0 ? undefined : newline);
+  if (!/^[ \t]*return[ \t]+$/.test(prefix) || !/^[ \t]*(?:#.*)?\r?$/.test(rest)) throw new Error(invalid);
+  return { fix: { ...fix, replacement: expression }, supplied: raw };
 }
 
 // A provider can ignore cancellation, so stop waiting independently as well.
@@ -170,13 +184,14 @@ async function collect(state, task, providers, signal, timeout = 90000, beforePo
   return replies.map((text, i) => {
     const label = providers[i].label;
     if (text === 'Request failed' || text === 'Timed out') return { label, status: text };
-    let fix;
-    try { fix = parse(state, task.site, text); }
+    let proposal;
+    try { proposal = parse(state, task.site, text); }
     catch { return { label, status: invalid }; }
-    if (fix.replacement === task.site.original) return { label, status: invalid, unchanged: true };
-    if (unique.has(fix.replacement)) return { label, status: 'Same as #' + unique.get(fix.replacement) };
+    const { fix, supplied } = proposal;
+    if (fix.replacement === task.site.original) return { label, supplied, status: invalid, unchanged: true };
+    if (unique.has(fix.replacement)) return { label, supplied, status: 'Same as #' + unique.get(fix.replacement) };
     unique.set(fix.replacement, i + 1);
-    return { label, fix, number: i + 1 };
+    return { label, ...proposal, number: i + 1 };
   });
 }
 

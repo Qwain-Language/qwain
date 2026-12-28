@@ -145,11 +145,12 @@ function install(vscode, { subs, register, cli, actions, sameEditor, progress, p
     for (const [i, reply] of replies.entries()) {
       const number = page.slot || i + 1;
       const same = reply.fix && retained.find(r => r.fix.replacement === reply.fix.replacement);
-      const row = same ? { label: reply.label, status: 'Same as #' + same.origin.number } : reply;
+      const row = same ? { label: reply.label, supplied: reply.supplied, status: 'Same as #' + same.origin.number } : reply;
       rows.push({ ...row, number, recipient: selected[i], attempt });
     }
-    const report = rows.map(({ number, label, fix, status, unchanged, attempt }) =>
+    const report = rows.map(({ number, label, fix, supplied, status, unchanged, attempt }) =>
       '#' + number + '  ' + label + '  ·  Attempt ' + attempt + '/' + models.maxAttempts + '\n' +
+      (supplied ? '    Model returned ' + JSON.stringify(supplied) + '\n    Removed the extra return keyword.\n' : '') +
       (fix ? '    ' + fix.replacement : '    [' + (unchanged ? 'Unchanged expression' : status) + ']')).join('\n\n');
     const passed = retained.map(({ origin, fix }) =>
       '#' + origin.number + '  ' + origin.label + '  ·  Passed earlier\n    ' + fix.replacement).join('\n\n');

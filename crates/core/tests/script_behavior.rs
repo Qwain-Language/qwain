@@ -200,3 +200,65 @@ fn a_missed_square_root_is_not_evidence_of_equivalence() {
         right.call("square", vec![Value::Int(7)]).unwrap()
     );
 }
+
+#[test]
+fn reverse_two_arguments_without_assuming_the_result_is_symmetric() {
+    let source = "fn pair(x: int, y: int) -> int:\n\texamples:\n\t\t(7, 3) => 0\n\treturn 0";
+    let other = source.replace("return 0", "return if x == 3 and y == 7: 1 else: 0");
+    let left = checked(source);
+    let right = checked(&other);
+    let q = left.distinguish(&right, "pair").unwrap();
+    assert_eq!(q.example(), "(3, 7) => ?");
+    let answer = left.confirm(&right, &q, 1).unwrap();
+    let (side, revised) = answer.candidate.unwrap();
+    assert_eq!(side, BehaviorSide::Right);
+    assert_eq!(checked(&revised).test().unwrap().len(), 2);
+    assert!(left.confirm(&right, &q, 9).unwrap().candidate.is_none());
+}
+
+#[test]
+fn a_reversal_does_not_need_literals_in_the_guard() {
+    let source = "fn pair(x: int, y: int) -> int:\n\texamples:\n\t\t(7, 3) => 0\n\treturn 0";
+    let other = source.replace("return 0", "return if x + y == 10 and x < y: 1 else: 0");
+    let left = checked(source);
+    let q = left.distinguish(&checked(&other), "pair").unwrap();
+    assert_eq!(q.example(), "(3, 7) => ?");
+}
+
+#[test]
+fn a_single_vote_repair_suggests_the_same_missing_input_as_a_group() {
+    use qwain_core::script::RepairMode;
+
+    let source = concat!(
+        "fn vote(x: int, y: int) -> int:\n\texamples:\n",
+        "\t\t(2, 8) => 0\n\t\t(7, 3) => 1\n\t\t(6, 6) => 0\n\t\t(9, 1) => 0\n",
+        "\treturn if x >= 7 or y >= 7: 1 else: 0",
+    );
+    let script = Script::parse(source).unwrap();
+    let proposals = [
+        "if x >= 7 and y >= 3 and (x >= 7 or y >= 7): 1 else: 0",
+        "if (x >= 7 and y >= 3) or (y >= 7 and x >= 3): 1 else: 0",
+    ]
+    .map(|replacement| RepairMode::Check {
+        path: "",
+        target: "e1",
+        replacement,
+    });
+    let checked = script.repair(3, proposals[0]).unwrap();
+    let trace = checked.sites[0].trace.as_ref().unwrap();
+    assert_eq!(trace.missing_swap.as_deref(), Some("(3, 7) => ?"));
+    assert_eq!(checked.total, 4);
+    let group = script.narrow_repairs(3, "vote", &proposals, &[]).unwrap();
+    assert_eq!(group.question, trace.missing_swap);
+    assert!(group.source.is_none());
+    let answers = [("(3, 7) => ?", 1)];
+    let result = script
+        .narrow_repairs(3, "vote", &proposals, &answers)
+        .unwrap();
+    assert_eq!(result.remaining, [1]);
+    let covered = source.replace("\treturn", "\t\t(3, 7) => 1\n\treturn");
+    let script = Script::parse(&covered).unwrap();
+    let report = script.repair(3, proposals[1]).unwrap();
+    let trace = report.sites[0].trace.as_ref().unwrap();
+    assert!(trace.missing_swap.is_none());
+}

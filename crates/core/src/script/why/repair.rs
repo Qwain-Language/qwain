@@ -71,6 +71,8 @@ pub struct RepairTrace {
     pub after_events: usize,
     pub removed_inputs: Vec<String>,
     pub added_inputs: Vec<String>,
+    /// An unanswered example to review locally. This is never executed here.
+    pub missing_swap: Option<String>,
 }
 
 fn inputs<'a>(slice: &[&'a WhyStep]) -> BTreeSet<&'a str> {
@@ -331,7 +333,13 @@ impl<'a> Scope<'a> {
                 let difference = |a: &BTreeSet<&str>, b: &BTreeSet<&str>| {
                     a.difference(b).map(|name| (*name).to_owned()).collect()
                 };
+                let rows = before
+                    .iter()
+                    .filter(|((file, _), _)| file == path)
+                    .map(|(_, row)| row);
+                let missing_swap = trial.file(path)?.missing_swap(&original.function, rows);
                 impact.trace = Some(RepairTrace {
+                    missing_swap,
                     before_events,
                     after_events: after.len(),
                     removed_inputs: difference(&old_inputs, &new_inputs),

@@ -201,11 +201,13 @@ async function replay(state, line, chosen, run) {
 function traceHint(fix) {
   const trace = fix.trace;
   if (trace === null) return 'The edited trace exceeded the recording limit. Qwain could not compare result paths.';
-  if (!trace?.removed_inputs?.length) return;
+  const swap = typeof trace?.missing_swap === 'string' && /^\(-?\d{1,19}, -?\d{1,19}\) => \?$/.test(trace.missing_swap)
+    ? 'Check the other argument order: ' + trace.missing_swap : undefined;
+  if (!trace?.removed_inputs?.length) return swap;
   const shown = trace.removed_inputs.slice(0, 3).join(', ').slice(0, 100);
   const more = trace.removed_inputs.length > 3 || shown.length === 100 ? '…' : '';
   return `On this example the result path no longer includes ${shown}${more} ` +
-    `(${trace.before_events} → ${trace.after_events} events). Try another input before accepting.`;
+    `(${trace.before_events} → ${trace.after_events} events). ` + (swap || 'Try another input before accepting.');
 }
 
 // Neither side is reconstructed from a saved candidate.qw. Both reports have

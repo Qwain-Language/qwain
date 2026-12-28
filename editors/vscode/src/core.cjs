@@ -114,8 +114,13 @@ function request(file, source, mode, argument, signal, project) {
       if (!Number.isSafeInteger(line) || line < 1) throw new Error('example.unknown');
       args.push(String(line));
       if (explain) {
-        if (sites || target !== undefined || replacement !== undefined) throw new Error('repair.outside_slice');
+        if (sites || path || target !== undefined || replacement !== undefined) throw new Error('repair.outside_slice');
         args.push('--explain');
+        if (explain !== true) {
+          if (project || explain.path !== undefined) throw new Error('repair.outside_slice');
+          args.push('--replace', proposalAddress(undefined, '', explain.target, explain.replacement));
+          source = explain.replacement + '\n' + source;
+        }
       } else if (target !== undefined || replacement !== undefined) {
         if (sites) throw new Error('repair.outside_slice');
         args.push('--replace', proposalAddress(project, path, target, replacement));
