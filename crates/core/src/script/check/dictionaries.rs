@@ -1,11 +1,13 @@
 //! Collect evidence at writes in the lexical checker. All paths contribute,
 //! even a loop with no iterations. Never execute a value to discover its type.
+use super::bindings::{Inferences, Inferred, Site};
 use super::{types, BTreeMap, BTreeSet, Expr, Fallback, RefCell, Result, Scope, Script};
 
 #[derive(Clone)]
 pub(super) enum Evidence {
-    Empty(usize),
-    EmptyList(usize),
+    Empty(Site),
+    EmptyList(Site),
+    PartialTuple(Vec<Option<String>>),
     Value(String),
     Range,
     WrappedRange,
@@ -45,23 +47,17 @@ impl Item {
     }
 }
 
-pub(super) type Writes = BTreeMap<usize, (usize, Item)>;
+pub(super) type Writes = BTreeMap<Site, (usize, Item)>;
 
-#[derive(Debug)]
-pub(in crate::script) enum DictType {
-    Known(String),
-    Encoded,
-}
-
-pub(super) fn finish(writes: Writes) -> BTreeMap<usize, DictType> {
-    writes
-        .into_iter()
-        .filter_map(|(line, (_, item))| match item {
-            Item::Known(ty) => Some((line, DictType::Known(format!("Dict[str, {ty}]")))),
-            Item::Encoded => Some((line, DictType::Encoded)),
-            Item::Needs(_) => None,
-        })
-        .collect()
+pub(super) fn finish(writes: Writes, inferred: &mut Inferences) {
+    for (site, (_, item)) in writes {
+        let binding = match item {
+            Item::Known(ty) => Inferred::Collection(format!("Dict[str, {ty}]")),
+            Item::Encoded => Inferred::Encoded,
+            Item::Needs(_) => continue,
+        };
+        inferred.insert(site, binding);
+    }
 }
 
 #[derive(Clone)]
@@ -86,30 +82,6 @@ impl<'a> Dictionaries<'a> {
     pub(super) fn insert(&mut self, name: &str, evidence: Evidence) {
         if name != "_" {
             self.locals.insert(name.to_owned(), evidence);
-        }
-    }
-}
-
-impl Script {
-    pub(in crate::script) fn binding_type<'a>(
-        &'a self,
-        standard: Option<&'static str>,
-        line: usize,
-        value: &Expr,
-        declared: Option<&'a str>,
-    ) -> Option<&'a str> {
-        if let Some(ty) = declared {
-            return Some(ty);
-        }
-        if matches!(value.ungrouped(), Expr::Dict) {
-            match self.inferred_dicts.get(&line)? {
-                DictType::Known(ty) => Some(ty),
-                DictType::Encoded => None,
-            }
-        } else {
-            self.inferred_lists
-                .get(&(standard, line))
-                .map(String::as_str)
         }
     }
 }
@@ -155,19 +127,10 @@ impl Scope<'_> {
 
     // An else value must match the success payload. An else return
     // leaves only the payload, so the return expression is never evidence.
-    pub(super) fn guard_index(&self, value: &Expr, recovery: &Fallback) -> Option<Evidence> {
+    pub(super) fn guard_payload(&self, value: &Expr, recovery: &Fallback) -> Option<Evidence> {
         let integer = || Evidence::Value("int".to_owned());
         if self.wrapped_range(value) {
             return Some(Evidence::Range);
-        }
-        if let Expr::Call(base, args) = value.ungrouped() {
-            if let Expr::Field(list, method) = base.as_ref() {
-                if method == "get" {
-                    if let Some(ty) = self.indexed_type(list, args.first()?.value()) {
-                        return Some(Evidence::Value(ty));
-                    }
-                }
-            }
         }
         if let Some(ty) = self.evidence(value) {
             let (kind, parts) = types::components(&ty)?;
@@ -175,8 +138,7 @@ impl Scope<'_> {
                 return None;
             }
             let payload = self.canonical(parts.first()?);
-            return (payload == "int" || payload.starts_with("List["))
-                .then(|| Evidence::Value(payload.to_owned()));
+            return Some(Evidence::Value(payload.to_owned()));
         }
         if matches!(value.ungrouped(), Expr::Cast(_, t) if t == "int") {
             return Some(integer());
@@ -195,10 +157,10 @@ impl Scope<'_> {
         known: bool,
     ) -> Option<Evidence> {
         if mutable && matches!(value.ungrouped(), Expr::Dict) {
-            return Some(Evidence::Empty(line));
+            return Some(Evidence::Empty(self.site(line)));
         }
         if mutable && !known && matches!(value.ungrouped(), Expr::List(xs) if xs.is_empty()) {
-            return Some(Evidence::EmptyList(line));
+            return Some(Evidence::EmptyList(self.site(line)));
         }
         // The binding already carries an explicit or inferred type.
         if known {
@@ -210,8 +172,39 @@ impl Scope<'_> {
         if self.wrapped_range(value) {
             return Some(Evidence::WrappedRange);
         }
-        let ty = self.evidence(value)?;
-        (!mutable || matches!(ty.as_str(), "int" | "str" | "bool")).then_some(Evidence::Value(ty))
+        match self.evidence(value) {
+            Some(ty) if !mutable || matches!(ty.as_str(), "int" | "str" | "bool") => {
+                Some(Evidence::Value(ty))
+            }
+            None if !mutable => self.partial_tuple(value).map(Evidence::PartialTuple),
+            _ => None,
+        }
+    }
+
+    // One unknown field (e.g. []) must not erase a sibling's domain.
+    pub(super) fn partial_tuple(&self, value: &Expr) -> Option<Vec<Option<String>>> {
+        match value.ungrouped() {
+            Expr::Name(name) => match self.dictionaries.locals.get(name)? {
+                Evidence::PartialTuple(fields) => Some(fields.clone()),
+                _ => None,
+            },
+            Expr::Tuple(items) if items.len() >= 2 => self.tuple_fields(items),
+            _ => None,
+        }
+    }
+
+    fn tuple_fields(&self, items: &[Expr]) -> Option<Vec<Option<String>>> {
+        // A chain of (previous, previous) can double the inferred type at
+        // every step. Bound it before allocating the joined representation.
+        let mut remaining = crate::MAX_SOURCE;
+        items
+            .iter()
+            .map(|item| {
+                let field = self.evidence(item);
+                remaining = remaining.checked_sub(2 + field.as_ref().map_or(0, String::len))?;
+                Some(field)
+            })
+            .collect()
     }
 
     // A later element can use the first element's context. For example,
@@ -254,6 +247,14 @@ impl Scope<'_> {
                     self.script.validate_type(&result).ok()?;
                     return Some(result);
                 }
+                // Retain the payload before an else clause, even when the
+                // Option is saved in a local or passed through a tuple first.
+                if method == "get" && args.len() == 1 {
+                    let item = self.indexed_type(base, args[0].value())?;
+                    let option = format!("Option[{item}]");
+                    self.script.validate_type(&option).ok()?;
+                    return Some(option);
+                }
                 // Sorting preserves all elements, including their declared bounds.
                 // A user-defined record method named sort has no such guarantee.
                 if method == "sort" && args.is_empty() {
@@ -281,9 +282,11 @@ impl Scope<'_> {
             Expr::Name(name) => {
                 match self.dictionaries.locals.get(name) {
                     Some(Evidence::Value(ty)) => return Some(ty.clone()),
-                    Some(Evidence::EmptyList(line)) => {
-                        let module = self.function.and_then(|f| f.standard);
-                        return self.list_types.borrow().get(&(module, *line)).cloned();
+                    Some(Evidence::EmptyList(site)) => {
+                        return match self.inferred.borrow().get(site) {
+                            Some(Inferred::Collection(ty)) => Some(ty.clone()),
+                            _ => None,
+                        };
                     }
                     _ => {}
                 }
@@ -292,6 +295,15 @@ impl Scope<'_> {
                         return Some(owner.clone());
                     }
                 }
+            }
+            Expr::Tuple(items) if items.len() >= 2 => {
+                let fields = self
+                    .tuple_fields(items)?
+                    .into_iter()
+                    .collect::<Option<Vec<_>>>()?;
+                let tuple = format!("({})", fields.join(", "));
+                self.script.validate_type(&tuple).ok()?;
+                return Some(tuple);
             }
             Expr::List(items) => {
                 let (first, rest) = items.split_first()?;
@@ -394,12 +406,13 @@ impl Scope<'_> {
                 }
             }
         } else if let Expr::Name(name) = base.ungrouped() {
-            if let Some(Evidence::EmptyList(line)) = self.dictionaries.locals.get(name) {
+            if let Some(Evidence::EmptyList(site)) = self.dictionaries.locals.get(name) {
                 if let Some(item) = self.evidence(value) {
                     let ty = format!("List[{item}]");
                     self.script.validate_type(&ty)?;
-                    let module = self.function.and_then(|f| f.standard);
-                    self.list_types.borrow_mut().insert((module, *line), ty);
+                    self.inferred
+                        .borrow_mut()
+                        .insert(*site, Inferred::Collection(ty));
                 }
             }
         }

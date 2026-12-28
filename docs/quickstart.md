@@ -388,7 +388,23 @@ let evens: List[int]
 
 In a single-value binding such as `let price: int`, every path that reaches the next statement must supply a value. A final `if` needs an `else` branch. Either branch can use `return` to leave the function. A `break` inside a loop exits that loop. A completed list is charged to its `for` line.
 
+**What does the annotation cover?** In `var left, right: int = [1, 2]`, both names hold integers. This works in both interpreters. When you unpack a list, the rest keeps the list's element type.
+
+```qwain
+type Score = int in 0..=4
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let scores: List[Score] = [1, 2, 3]
+	var first, ..rest = scores
+	rest[0] = 4
+	return runtime.out.write(rest.to_json())
+```
+
+The program prints `[4,3]`. Change the 4 on the assignment line to 5. Both interpreters report `type.expected List[Score]` at that line. A row taken from a matrix or a tuple keeps its own list bounds too. A mutable copy of a `Dict[str, Score]` still checks every new score.
+
 **Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches. A tuple rest also produces a list, so the captured fields must share one item type in typed mode.
+
+If you also need a first element, write an explicit fallback such as `let first, ..items = input else return None`. A successful `Some([])` contains no failure to propagate. With a bare `else return`, typed mode rejects this pattern up front and source mode reports `pattern.arity` if the list is empty.
 
 **Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
 

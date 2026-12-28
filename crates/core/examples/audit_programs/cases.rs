@@ -207,12 +207,23 @@ impl Case {
                 };
                 let origin =
                     ["source", "source[0..1]", "(source)", "second"][(v / 16 % 4) as usize];
-                let program = |annotation| {
+                let binding = if v & 64 == 0 {
+                    format!("var copy = {origin}")
+                } else {
+                    [
+                        "var ..copy = source",
+                        "var _, copy = [source, source]",
+                        "var copy, _ = (source, 0)",
+                        "let ..tail = Some(source) else source\n    var copy = tail",
+                    ][(v / 16 % 4) as usize]
+                        .to_owned()
+                };
+                let program = |binding: &str| {
                     format!(
                         r#"type Score = int in 0..={x}
 {MAIN}    let source: List[Score] = [1]
     let second = source
-    var copy{annotation} = {origin}
+    {binding}
     {write}
     let a = source[0]
     let b = copy[{}]
@@ -226,7 +237,11 @@ impl Case {
                 } else {
                     Expected::Output(format!("1,{y}"))
                 };
-                pair(program(""), program(": List[Score]"), expected)
+                pair(
+                    program(&binding),
+                    program(&format!("var copy: List[Score] = {origin}")),
+                    expected,
+                )
             }
             "sort" | "get" | "result" => {
                 let origin = match self.name() {
@@ -393,6 +408,38 @@ fn main() -> Result[Unit, IoError] uses [files.read, files.save, console.write]:
                     run(format!("xs[{i}..{stop}]")),
                     run(format!("xs[{i}..={}]", stop - 1)),
                     format!("{},{n}", x + i + k),
+                )
+            }
+            "dict" if v & 128 != 0 => {
+                let update = x + v % 2;
+                let binding = [
+                    "var copy = source",
+                    "var copy, _ = (source, 0)",
+                    "var _, copy = [source, source]",
+                    "var copy = Some(source) else source",
+                ][(v / 2 % 4) as usize];
+                let run = |binding: &str| {
+                    format!(
+                        r#"type Score = int in 0..={x}
+{MAIN}    var source: Dict[str, Score] = {{}}
+    source["k"] = 1
+    {binding}
+    copy["k"] = {update}
+    let a = source["k"]
+    let b = copy["k"]
+{}"#,
+                        returned(r#""{a},{b}""#)
+                    )
+                };
+                let expected = if update > x {
+                    Expected::Error("type.expected Dict[str, Score]".into())
+                } else {
+                    Expected::Output(format!("1,{x}"))
+                };
+                pair(
+                    run(binding),
+                    run("var copy: Dict[str, Score] = source"),
+                    expected,
                 )
             }
             "dict" => {

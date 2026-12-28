@@ -73,6 +73,149 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn unpacked_collections_keep_their_own_constraints_across_aliases_and_guards() {
+    let src = r#"type Score = int in 0..=4
+type Row = List[Score]
+fn missing() -> Option[Row]:
+    return None
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let xs: Row = [1, 2, 3]
+    let rows: List[Row] = [xs, xs]
+    let pair: (Row, int) = (xs, 1)
+    INIT
+    row[0] = 4
+    let before = xs[0]
+    let after = row[0]
+    return runtime.out.write("{before},{after}")"#;
+    for init in [
+        "var _, ..row = xs",
+        "let _, ..tail, _ = xs\n    var row = tail",
+        "var ..row, _ = xs",
+        "var ..row = xs",
+        "var _, ..row = Some(xs) else xs",
+        "var _, ..row = missing() else xs",
+        "var _, ..row = xs[0..0] else xs",
+        "var row, _ = rows",
+        "var _, row = rows",
+        "var row, _ = pair",
+        "var row, _ = (xs, 2)",
+        "var row, _ = (xs, xs.get(0))",
+        "var row, _ = (xs, [])",
+        "let tagged = ([], xs)\n    var _, row = tagged",
+        "let pair2 = (xs, xs.get(0))\n    var row, _ = pair2",
+        "let maybe = xs.get(0..1)\n    var row = maybe else xs",
+        "let _, part = (1, xs)\n    var row = part",
+        "var row, ..others = rows else return Err(\"short\")",
+    ] {
+        let valid = src.replace("INIT", init);
+        run(&valid, "1,4");
+        let bad = valid.replace("row[0] = 4", "row[0] = 5");
+        let (error, usage) = measured(&bad);
+        let line = bad
+            .lines()
+            .position(|row| row.contains("row[0] = 5"))
+            .unwrap()
+            + 1;
+        assert_eq!(
+            error.unwrap_err(),
+            format!("{line} type.expected List[Score]"),
+            "{init}"
+        );
+        assert_eq!(usage.detach_bytes, 0);
+    }
+}
+
+#[test]
+fn an_unpack_annotation_checks_each_destination_and_each_later_store() {
+    let src = r#"type Score = int in 0..=4
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var a, b: Score = INIT
+    a = 4
+    return runtime.out.write("{a},{b}")"#;
+    for init in [
+        "[1, 2]",
+        "(1, 2)",
+        "[] else [1, 2]",
+        "Some([1, 2]) else return Err(\"short\")",
+    ] {
+        let valid = src.replace("INIT", init);
+        run(&valid, "4,2");
+        let bad = valid.replace("a = 4", "b = 5");
+        assert_eq!(measured(&bad).0.unwrap_err(), "4 type.expected Score");
+    }
+    let bad = src.replace("INIT", "[1, 5]");
+    assert_eq!(measured(&bad).0.unwrap_err(), "3 type.expected Score");
+    let strings = src
+        .replace("Score = int in 0..=4", "Score = str")
+        .replace("INIT", r#"["a", "b"]"#)
+        .replace("a = 4", r#"a = "x""#);
+    run(&strings, "x,b");
+    for init in [r#"[] else ["a", "b"]"#, r#"Some([]) else ["a", "b"]"#] {
+        run(&strings.replace(r#"["a", "b"]"#, init), "x,b");
+    }
+}
+
+#[test]
+fn dictionary_copies_retain_ranges_in_plain_and_guarded_bindings() {
+    let src = r#"type Score = int in 0..=4
+type Marks = Dict[str, Score]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var source: Marks = {}
+    source["a"] = 1
+    INIT
+    marks["a"] = 4
+    let before = source["a"]
+    let after = marks["a"]
+    return runtime.out.write("{before},{after}")"#;
+    for init in [
+        "var marks = source",
+        "var marks = Some(source) else source",
+        "var _, marks = (1, source)",
+        "var marks, _ = [source, source]",
+        "let old = source\n    var marks = old",
+    ] {
+        let valid = src.replace("INIT", init);
+        run(&valid, "1,4");
+        let bad = valid.replace("] = 4", "] = 5");
+        assert!(
+            measured(&bad)
+                .0
+                .unwrap_err()
+                .ends_with("type.expected Dict[str, Score]"),
+            "{init}"
+        );
+    }
+}
+
+#[test]
+fn two_destinations_on_one_line_can_have_different_bounds() {
+    let src = r#"type Score = int in 0..=4
+type Count = int in 0..=10
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let a: List[Score] = [1]
+    let b: List[Count] = [2]
+    var high, low = (b, a)
+    high[0] = 9
+    low[0] = 4
+    let h = high[0]
+    let l = low[0]
+    return runtime.out.write("{h},{l}")"#;
+    run(src, "9,4");
+    assert_eq!(
+        measured(&src.replace("low[0] = 4", "low[0] = 5"))
+            .0
+            .unwrap_err(),
+        "8 type.expected List[Score]"
+    );
+    assert_eq!(
+        measured(&src.replace("high[0] = 9", "high[0] = 11"))
+            .0
+            .unwrap_err(),
+        "7 type.expected List[Count]"
+    );
+}
+
+#[test]
 fn sorting_and_guarded_bindings_preserve_list_ranges() {
     let source = r#"type Score = int in 0..=9
 type Row = List[Score]
@@ -382,6 +525,12 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         .err()
         .unwrap()
         .ends_with("typed.propagation"));
+    // The failed match cannot turn a short successful input into a
+    // successful return from the enclosing source function.
+    assert!(script
+        .run(&[], |_| unreachable!())
+        .unwrap_err()
+        .ends_with("pattern.arity"));
 }
 
 #[test]

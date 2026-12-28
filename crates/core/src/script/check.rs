@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 mod dictionaries;
-pub(super) use dictionaries::DictType;
+use bindings::{Inferences, Inferred, Site};
 use dictionaries::Dictionaries;
 
 // A direct "each ... else" can either handle a failed call or a short list.
@@ -17,20 +17,18 @@ pub(super) enum EachMode {
     Infer,
 }
 
-// Bundled functions share this Script but have their own source lines.
-pub(super) type ListTypes = BTreeMap<(Option<&'static str>, usize), String>;
 pub(super) type GuardSites = BTreeMap<usize, EachMode>;
 
 pub(super) fn check(script: &mut Script) -> Result<()> {
     let generic_guards = RefCell::new(BTreeMap::new());
-    let list_types = RefCell::new(BTreeMap::new());
+    let inferred = RefCell::new(Inferences::new());
     let dict_types = RefCell::new(BTreeMap::new());
     let json = RefCell::new(json::Schemas::default());
     let mut pending = Vec::new();
     let empty = Scope {
         script,
         generic_guards: &generic_guards,
-        list_types: &list_types,
+        inferred: &inferred,
         dictionaries: Dictionaries::new(&dict_types),
         json: &json,
         function: None,
@@ -76,10 +74,9 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
             pending.push((Arc::clone(f), guards));
         }
     }
-    // Guard discovery also lowers the body. Give it the same dictionary
-    // types as the ordinary interpreter and the executable typed plan.
-    script.inferred_lists = list_types.into_inner();
-    script.inferred_dicts = dictionaries::finish(dict_types.into_inner());
+    // Guard discovery, lowering and execution all consume the same facts.
+    script.inferred = inferred.into_inner();
+    dictionaries::finish(dict_types.into_inner(), &mut script.inferred);
     script.json = json.into_inner();
     for (f, mut guards) in pending {
         typed::check_body(script, &f, &mut guards, None)?;
@@ -103,7 +100,7 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
 struct Scope<'a> {
     script: &'a Script,
     generic_guards: &'a RefCell<GuardSites>,
-    list_types: &'a RefCell<ListTypes>,
+    inferred: &'a RefCell<Inferences>,
     dictionaries: Dictionaries<'a>,
     json: &'a RefCell<json::Schemas>,
     // Only the function body can access runtime, never defaults, examples or contracts.
@@ -793,6 +790,77 @@ impl Scope<'_> {
         })
     }
 
+    fn site(&self, line: usize) -> Site {
+        (self.function.and_then(|f| f.standard), line)
+    }
+
+    fn collection(&self, ty: &str) -> Option<String> {
+        let ty = self.canonical(ty);
+        (ty.starts_with("List[") || ty.starts_with("Dict[")).then(|| ty.to_owned())
+    }
+
+    // Work out all destination types before any name shadows an outer one.
+    // A rest keeps the list's domain. A fixed position takes one element,
+    // which can itself be a restricted list or dictionary.
+    fn projections(
+        &self,
+        names: &[Pattern],
+        value: &Expr,
+        ty: Option<&str>,
+    ) -> Option<Vec<Option<String>>> {
+        let known = ty.map(|t| self.canonical(t));
+        let mut projected = match known.and_then(types::components) {
+            Some(("List", fields)) if fields.len() == 1 => names
+                .iter()
+                .map(|pat| match pat {
+                    Pattern::Rest(_) => known.map(str::to_owned),
+                    _ => self.collection(fields[0]),
+                })
+                .collect(),
+            Some(("Tuple", fields)) => {
+                self.tuple_slots(names, fields.into_iter().map(Some).collect())?
+            }
+            None => {
+                let fields = self.partial_tuple(value)?;
+                self.tuple_slots(names, fields.iter().map(Option::as_deref).collect())?
+            }
+            _ => return None,
+        };
+        for (pat, slot) in names.iter().zip(&mut projected) {
+            if matches!(pat, Pattern::Wild) || matches!(pat, Pattern::Rest(n) if n == "_") {
+                *slot = None;
+            }
+        }
+        projected.iter().any(Option::is_some).then_some(projected)
+    }
+
+    fn tuple_slots(
+        &self,
+        names: &[Pattern],
+        fields: Vec<Option<&str>>,
+    ) -> Option<Vec<Option<String>>> {
+        let mut slots: Vec<_> = fields
+            .iter()
+            .map(|t| t.and_then(|t| self.collection(t)))
+            .collect();
+        if let Some(i) = names.iter().position(|p| matches!(p, Pattern::Rest(_))) {
+            let span = bindings::rest_span(names.len(), i, fields.len())?;
+            let middle = &fields[span.clone()];
+            let rest = middle.first().copied().flatten().and_then(|first| {
+                if !middle.iter().all(|t| {
+                    t.is_some_and(|t| self.script.same_field_type(first, t, &mut BTreeSet::new()))
+                }) {
+                    return None;
+                }
+                let list = format!("List[{first}]");
+                self.script.validate_type(&list).ok()?;
+                Some(list)
+            });
+            slots.splice(span, [rest]);
+        }
+        (slots.len() == names.len()).then_some(slots)
+    }
+
     fn statement(&mut self, row: &Statement) -> Result<()> {
         match &row.kind {
             Stmt::Let {
@@ -831,54 +899,67 @@ impl Scope<'_> {
                         self.expected(value, ty)?;
                     }
                 }
-                // A guard binds the success payload, not the Option or Result.
-                // Keep the same list constraints as a separate let and var.
-                let guarded = match (names.as_slice(), ty, fallback) {
-                    ([Pattern::Bind(_)], None, Some(recovery)) => self.guard_index(value, recovery),
+                let guarded = match (ty, fallback) {
+                    (None, Some(recovery)) => self.guard_payload(value, recovery),
                     _ => None,
                 };
-                let list =
+                if ty.is_none() && !matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]) {
+                    let source = match &guarded {
+                        Some(dictionaries::Evidence::Value(t)) => Some(t.clone()),
+                        _ => self.evidence(value),
+                    };
+                    if let Some(slots) = self.projections(names, value, source.as_deref()) {
+                        for (pat, slot) in names.iter().zip(&slots) {
+                            self.pattern(pat, *mutable, slot.as_deref())?;
+                        }
+                        if *mutable {
+                            self.inferred
+                                .borrow_mut()
+                                .insert(self.site(row.line), Inferred::Unpack(slots));
+                        }
+                        return Ok(());
+                    }
+                }
+                let collection =
                     if *mutable && ty.is_none() && matches!(names.as_slice(), [Pattern::Bind(_)]) {
-                        let inferred = match (&guarded, fallback) {
-                            (_, None) => self.evidence(value),
-                            (Some(dictionaries::Evidence::Value(t)), _) => Some(t.clone()),
+                        match (&guarded, fallback) {
+                            (_, None) => self.evidence(value).and_then(|t| self.collection(&t)),
+                            (Some(dictionaries::Evidence::Value(t)), _) => self.collection(t),
                             _ => None,
-                        };
-                        inferred.filter(|t| self.canonical(t).starts_with("List["))
+                        }
                     } else {
                         None
                     };
-                if let Some(t) = &list {
-                    let module = self.function.and_then(|f| f.standard);
-                    self.list_types
+                if let Some(t) = &collection {
+                    self.inferred
                         .borrow_mut()
-                        .insert((module, row.line), t.clone());
+                        .insert(self.site(row.line), Inferred::Collection(t.clone()));
                 }
-                let hint = ty
-                    .clone()
-                    .or(list)
-                    .or_else(|| match (names.as_slice(), fallback) {
-                        ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
-                            if self.function.is_some_and(|f| f.aggregate && f.generic_item)
-                                && matches!(value.ungrouped(), Expr::Name(n) if n == "first")
-                                && self.hint(value) == Some("Option[T]")
-                            {
-                                Some("T".into())
-                            } else {
-                                self.decoded_type(value).map(str::to_owned)
+                let hint =
+                    ty.clone()
+                        .or(collection)
+                        .or_else(|| match (names.as_slice(), fallback) {
+                            ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
+                                if self.function.is_some_and(|f| f.aggregate && f.generic_item)
+                                    && matches!(value.ungrouped(), Expr::Name(n) if n == "first")
+                                    && self.hint(value) == Some("Option[T]")
+                                {
+                                    Some("T".into())
+                                } else {
+                                    self.decoded_type(value).map(str::to_owned)
+                                }
                             }
-                        }
-                        ([_], None) if !mutable => match self.hint(value) {
-                            // A call such as head([2]) has a concrete type. When
-                            // forwarding the caller's item instead, keep its T
-                            // until we know which encoder the caller supplied.
-                            Some("T") if matches!(value.ungrouped(), Expr::Call(..)) => {
-                                Some(self.evidence(value).unwrap_or_else(|| "T".into()))
-                            }
-                            hint => hint.map(str::to_owned),
-                        },
-                        _ => None,
-                    });
+                            ([_], None) if !mutable => match self.hint(value) {
+                                // A call such as head([2]) has a concrete type. When
+                                // forwarding the caller's item instead, keep its T
+                                // until we know which encoder the caller supplied.
+                                Some("T") if matches!(value.ungrouped(), Expr::Call(..)) => {
+                                    Some(self.evidence(value).unwrap_or_else(|| "T".into()))
+                                }
+                                hint => hint.map(str::to_owned),
+                            },
+                            _ => None,
+                        });
                 let evidence = match (names.as_slice(), ty, fallback) {
                     ([Pattern::Bind(name)], None, None) => self
                         .dictionary_binding(value, *mutable, row.line, hint.is_some())

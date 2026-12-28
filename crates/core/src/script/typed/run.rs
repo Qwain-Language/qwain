@@ -3,8 +3,9 @@ use super::{
     Action, CastTerm, Instruction, Loop, Node, Plan, Recovery, Type, TypedExpr, TypedFunction,
 };
 use crate::script::{
-    aggregate_first, eval, execute::truth, option_value, with_stack, Fields, Result, Script, Value,
-    Vm, MAX_CALL_DEPTH,
+    aggregate_first, eval,
+    execute::{truth, Guarded},
+    option_value, with_stack, Fields, Result, Script, Value, Vm, MAX_CALL_DEPTH,
 };
 use crate::Logic;
 use std::ops::ControlFlow;
@@ -590,30 +591,19 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
                 Action::Guard(slots, rest, init, recovery) => {
                     let raw = self.eval(init)?;
-                    let values = match raw {
-                        Value::Variant(tag, mut fields)
-                            if matches!(tag.as_str(), "Ok" | "Some") =>
-                        {
-                            self.budget.separate(
-                                slots.len(),
-                                *rest,
-                                fields.pop().ok_or("type.expected_result")?,
-                            )?
-                        }
-                        failure @ Value::Variant(_, _) => {
-                            if matches!(recovery, Recovery::Propagate) {
-                                return Ok(Some(Exit::Return(failure)));
-                            }
-                            None
-                        }
-                        value => self.budget.separate(slots.len(), *rest, value)?,
-                    };
-                    let values = match (values, recovery) {
-                        (Some(v), _) => v,
-                        (None, Recovery::Return(e)) => {
+                    let result = self.budget.guard_values(
+                        slots.len(),
+                        *rest,
+                        raw,
+                        matches!(recovery, Recovery::Propagate),
+                    )?;
+                    let values = match (result, recovery) {
+                        (Guarded::Bound(v), _) => v,
+                        (Guarded::Propagate(value), _) => return Ok(Some(Exit::Return(value))),
+                        (Guarded::Recover, Recovery::Return(e)) => {
                             return self.eval(e).map(Exit::Return).map(Some)
                         }
-                        (None, Recovery::Value(e)) => {
+                        (Guarded::Recover, Recovery::Value(e)) => {
                             let alternative = self.eval(e)?;
                             self.budget
                                 .separate(slots.len(), *rest, alternative)?

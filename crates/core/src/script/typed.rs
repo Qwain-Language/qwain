@@ -1,5 +1,6 @@
 //! Lower checked local functions and methods to typed expressions and slots.
 //! The snapshot is borrowed so a plan and its runtime type checks cannot drift.
+use super::bindings::{self, Bindings};
 use super::check::{EachMode, GuardSites};
 use super::{
     with_stack, Arg, Block, Expr, Function, Param, Pattern, Result, Script, Statement, Stmt, Value,
@@ -852,32 +853,25 @@ impl<'a> Lower<'a> {
                 value,
                 fallback: None,
             } => {
-                let ty = self
-                    .script
-                    .binding_type(self.standard, row.line, value, ty.as_deref());
-                let init = if let Some(t) = ty {
+                let bindings =
+                    self.script
+                        .bindings((self.standard, row.line), names, ty.as_deref());
+                if bindings.unpacks() {
+                    let init = self.binding_input(bindings, value)?;
+                    let slots = self.pattern_slots(bindings, &init.ty, *mutable)?;
+                    return Ok((Action::Unpack(slots, bindings.rest, init), false));
+                }
+                let declared = bindings.constraint(0);
+                let init = if let Some(t) = declared {
                     self.expr_as(value, &self.annotation(t)?)?
-                } else if matches!(value.ungrouped(), Expr::Dict)
-                    && matches!(
-                        self.script.inferred_dicts.get(&row.line),
-                        Some(super::check::DictType::Encoded)
-                    )
-                {
+                } else if bindings.encoded() {
                     let item = self.encoded_item_type()?;
                     self.expr_as(value, &Type::Dict(Box::new(item)))?
                 } else {
                     self.expr(value)?
                 };
-                let rest = names.iter().position(|p| matches!(p, Pattern::Rest(_)));
-                if names.len() > 1 || rest.is_some() {
-                    if ty.is_some() && names.len() > 1 {
-                        return Err("typed.unpack_annotation".into());
-                    }
-                    let slots = self.pattern_slots(names, &init.ty, true, ty, *mutable)?;
-                    return Ok((Action::Unpack(slots, rest, init), false));
-                }
                 let name = binding(names.first().ok_or("typed.binding")?)?;
-                let slot = self.bind(name, init.ty.clone(), ty, *mutable)?;
+                let slot = self.bind(name, init.ty.clone(), declared, *mutable)?;
                 Action::Store(slot, init)
             }
             Stmt::BindBlock(name, declared, body) => {
@@ -915,10 +909,10 @@ impl<'a> Lower<'a> {
                 value,
                 fallback: Some(fallback),
             } => {
-                let ty = self
-                    .script
-                    .binding_type(self.standard, row.line, value, ty.as_deref());
-                self.guard(row.line, *mutable, names, ty, value, fallback)?
+                let bindings =
+                    self.script
+                        .bindings((self.standard, row.line), names, ty.as_deref());
+                self.guard(row.line, *mutable, bindings, value, fallback)?
             }
             Stmt::Return(value, changes) => return Ok((self.returning(value, changes)?, true)),
             Stmt::Expr(e) => Action::Eval(self.expr(e)?),

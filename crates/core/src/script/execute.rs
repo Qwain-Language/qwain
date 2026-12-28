@@ -146,13 +146,41 @@ impl Env {
     }
 }
 
+pub(super) enum Guarded {
+    Bound(Vec<Value>),
+    Recover,
+    Propagate(Value),
+}
+
 impl Vm<'_> {
-    fn unpack(&mut self, patterns: &[Pattern], value: Value) -> Result<Option<Vec<Value>>> {
-        self.separate(
-            patterns.len(),
-            patterns.iter().position(|p| matches!(p, Pattern::Rest(_))),
-            value,
-        )
+    // Drop the input before a fallback can mutate an aliased list. Only
+    // Err and None can propagate. A short successful payload has no error
+    // to return, even if the source interpreter never lowered this function.
+    pub(super) fn guard_values(
+        &mut self,
+        size: usize,
+        rest: Option<usize>,
+        raw: Value,
+        propagate: bool,
+    ) -> Result<Guarded> {
+        let value = match raw {
+            Value::Variant(tag, mut args) if matches!(tag.as_str(), "Ok" | "Some") => {
+                args.pop().ok_or("type.expected_result")?
+            }
+            Value::Variant(tag, args) if matches!(tag.as_str(), "Err" | "None") => {
+                return Ok(if propagate {
+                    Guarded::Propagate(Value::Variant(tag, args))
+                } else {
+                    Guarded::Recover
+                });
+            }
+            value => value,
+        };
+        match self.separate(size, rest, value)? {
+            Some(parts) => Ok(Guarded::Bound(parts)),
+            None if propagate => Err("pattern.arity".into()),
+            None => Ok(Guarded::Recover),
+        }
     }
 
     pub(super) fn separate(
@@ -179,10 +207,10 @@ impl Vm<'_> {
             _ => return Ok(None),
         };
         if let Some(i) = rest {
-            let Some(n) = parts.len().checked_sub(size - 1) else {
+            let Some(span) = bindings::rest_span(size, i, parts.len()) else {
                 return Ok(None);
             };
-            let rest = parts.drain(i..i + n).collect();
+            let rest = parts.drain(span).collect();
             parts.insert(i, Value::List(rest));
         }
         Ok((size == parts.len()).then_some(parts))
@@ -672,13 +700,12 @@ impl Vm<'_> {
                 value,
                 fallback,
             } => {
-                let ty = self.program.binding_type(
-                    self.standard_call.map(|(module, _)| module),
-                    self.line,
-                    value,
+                let plan = self.program.bindings(
+                    (self.standard_call.map(|(module, _)| module), self.line),
+                    names,
                     ty.as_deref(),
                 );
-                let mut raw = match (value, fallback) {
+                let raw = match (value, fallback) {
                     (Expr::Each(name, source), Some(_)) => {
                         self.expression_step()?;
                         let value =
@@ -692,31 +719,27 @@ impl Vm<'_> {
                 if let ([Pattern::Bind(k)], None) = (names.as_slice(), fallback) {
                     self.observe_root(|| WhyAction::Bind(k.clone()), value, &raw);
                 }
-                let separated = match (&raw, fallback) {
-                    (Value::Variant(tag, args), Some(_))
-                        if matches!(tag.as_str(), "Ok" | "Some") && args.len() == 1 =>
-                    {
-                        self.unpack(names, args[0].clone())?
-                    }
-                    (Value::Variant(tag, _), Some(_)) if matches!(tag.as_str(), "Err" | "None") => {
-                        None
-                    }
-                    (_, Some(Fallback::Return(None))) => self.unpack(names, raw.clone())?,
-                    _ => self.unpack(names, std::mem::replace(&mut raw, Value::Unit))?,
-                };
-                let bindings = match separated {
-                    Some(v) => v,
-                    // The discarded payload can alias a mutable list. A
-                    // fallback may change that list, so release the payload
-                    // before evaluating it. Bare propagation needs it intact.
-                    None => match fallback {
-                        Some(Fallback::Return(ret)) => {
-                            let returned = match ret {
-                                Some(e) => {
-                                    drop(raw);
+                let parts = if let Some(recovery) = fallback {
+                    let result = self.guard_values(
+                        names.len(),
+                        plan.rest,
+                        raw,
+                        matches!(recovery, Fallback::Return(None)),
+                    )?;
+                    match (result, recovery) {
+                        (Guarded::Bound(parts), _) => parts,
+                        (Guarded::Recover, Fallback::Value(e)) => {
+                            let alternative = self.eval(e, env)?;
+                            self.separate(names.len(), plan.rest, alternative)?
+                                .ok_or("pattern.arity")?
+                        }
+                        (result, recovery) => {
+                            let returned = match (result, recovery) {
+                                (Guarded::Propagate(v), _) => v,
+                                (Guarded::Recover, Fallback::Return(Some(e))) => {
                                     self.eval(e, env)?
                                 }
-                                None => raw,
+                                _ => return Err("pattern.arity".into()),
                             };
                             if self.graph().is_some() {
                                 self.observe(|| WhyAction::Return, &returned, None);
@@ -724,22 +747,20 @@ impl Vm<'_> {
                             }
                             return Ok(Flow::Return(returned, vec![]));
                         }
-                        Some(Fallback::Value(e)) => {
-                            drop(raw);
-                            let alternative = self.eval(e, env)?;
-                            self.unpack(names, alternative)?.ok_or("pattern.arity")?
-                        }
-                        None => return Err("pattern.arity".into()),
-                    },
+                    }
+                } else {
+                    self.separate(names.len(), plan.rest, raw)?
+                        .ok_or("pattern.arity")?
                 };
                 let source = self.graph().map(|g| g.current());
-                for (name, v) in names.iter().zip(bindings) {
+                for (i, (name, v)) in names.iter().zip(parts).enumerate() {
+                    let ty = plan.constraint(i);
                     if let Some(t) = ty {
                         self.program.ensure(t, &v)?;
                     }
                     match name {
                         Pattern::Bind(k) | Pattern::Rest(k) => {
-                            if self.graph().is_some() && (fallback.is_some() || names.len() != 1) {
+                            if self.graph().is_some() && (fallback.is_some() || plan.unpacks()) {
                                 if let (Some(g), Some(src)) = (self.graph(), &source) {
                                     g.replace(src.clone());
                                 }

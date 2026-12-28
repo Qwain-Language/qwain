@@ -577,7 +577,28 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         (folder / "items.qw").write_bytes(code.replace("11", "9").encode())
         for typed in (False, True):
             run(binary, folder, "items.qw", typed, expected=b"9")
-    print("Both interpreters preserved list item types and copied ranges.")
+    for binding in ("var ..copy = original", "var copy, _ = (original, [])",
+                    "let _, row = [original, original]\n    var copy = row",
+                    "var ..copy = Some(original) else original",
+                    "let part = original.get(0..2)\n    var copy = part else original"):
+        code = source.replace("var copyANNOTATION = SOURCE", binding)
+        reject(code, ["test", "run"], b"type.expected List[Score]")
+    dictionary = """type Score = int in 0..=9
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let scores: Dict[str, Score] = {}
+    var copy = scores
+    copy["a"] = 11
+    return runtime.out.write(copy.to_json())
+"""
+    reject(dictionary, ["run"], b"type.expected Dict[str, Score]")
+    (folder / "items.qw").write_bytes(b'''fn main() -> Result[Unit, IoError] uses [console.write]:
+    var left, right: int = [1, 2]
+    left = left + right
+    return runtime.out.write("{left}")
+''')
+    for typed in (False, True):
+        run(binary, folder, "items.qw", typed, expected=b"3")
+    print("Both interpreters preserved list and dictionary constraints through copies and unpacking.")
 
 
 def text_growth(binary, folder):

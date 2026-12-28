@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 mod behavior;
+mod bindings;
 mod block;
 mod calls;
 mod check;
@@ -309,8 +310,7 @@ pub struct Script {
     generic_result_sites: std::collections::BTreeSet<usize>,
     generic_guards: BTreeMap<usize, check::GuardSites>,
     // Keyed by the declaration in this module, never by the local's spelling.
-    inferred_dicts: BTreeMap<usize, check::DictType>,
-    inferred_lists: check::ListTypes,
+    inferred: bindings::Inferences,
     // Checked once per module, shared by every row and both interpreters.
     json: json::Schemas,
 }
