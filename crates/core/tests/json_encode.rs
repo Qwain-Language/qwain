@@ -148,14 +148,14 @@ fn unsupported(items: List[Result[int, str]]) -> str:
     return copies(items).to_json()"#;
     let script = Script::parse(source).unwrap();
     assert_eq!(
-        run(&script, "write", List(vec![])).unwrap(),
+        run(&script, "write", List(vec![].into())).unwrap(),
         Str("[]".into())
     );
     assert_eq!(
-        run(&script, "write", List(vec![Int(17)])).unwrap(),
+        run(&script, "write", List(vec![Int(17)].into())).unwrap(),
         Str("[17,17]".into())
     );
-    let wrong = List(vec![Variant("Ok".into(), vec![Int(2)])]);
+    let wrong = List(vec![Variant("Ok".into(), vec![Int(2)])].into());
     let error = run(&script, "unsupported", wrong).unwrap_err();
     assert!(error.ends_with("json.unsupported_type"), "{error}");
 
