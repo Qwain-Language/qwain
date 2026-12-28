@@ -49,12 +49,12 @@ fn the_first_snapshot_is_not_refreshed_by_another_read() {
     let mut target = Target::grant(name).unwrap();
     target.observe("ABC\r\n");
     fs::write(&file, "ABD\r\n").unwrap();
-    assert_eq!(target.publish(name, "new"), Err("save.changed"));
+    assert_eq!(target.publish(name, "new"), Err("save.changed".into()));
     assert_eq!(fs::read(&file).unwrap(), b"ABD\r\n");
     assert!(!target.temp.exists());
     target.observe("ABD\r\n");
     fs::write(&file, "ABC\r\n").unwrap();
-    assert_eq!(target.publish(name, "new"), Err("save.changed"));
+    assert_eq!(target.publish(name, "new"), Err("save.changed".into()));
     assert_eq!(fs::read(&file).unwrap(), b"ABC\r\n");
     drop(target);
     fs::remove_dir_all(dir).unwrap();
@@ -67,12 +67,12 @@ fn creation_and_replacement_are_never_interchangeable() {
     let name = path.to_str().unwrap();
     let missing = Target::grant(name).unwrap();
     fs::write(&path, "other").unwrap();
-    assert_eq!(missing.publish(name, "mine"), Err("save.changed"));
+    assert_eq!(missing.publish(name, "mine"), Err("save.changed".into()));
     assert_eq!(fs::read(&path).unwrap(), b"other");
     let mut existing = Target::grant(name).unwrap();
     existing.observe("other");
     fs::remove_file(&path).unwrap();
-    assert_eq!(existing.publish(name, "mine"), Err("save.changed"));
+    assert_eq!(existing.publish(name, "mine"), Err("save.changed".into()));
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     drop((existing, missing));
     fs::remove_dir(dir).unwrap();
@@ -118,11 +118,20 @@ fn moved_parents_and_links_do_not_redirect_a_save() {
     let target = Target::grant(name).unwrap();
     symlink(&other, &path).unwrap();
     assert!(matches!(Target::grant(name), Err("save.not_file")));
-    assert_eq!(target.publish(name, "new"), Err("save.not_file"));
+    assert_eq!(target.publish(name, "new"), Err("save.not_file".into()));
     fs::rename(&dest, dir.join("moved")).unwrap();
     fs::create_dir(&dest).unwrap();
-    assert_eq!(target.publish(name, "new"), Err("save.directory"));
+    assert_eq!(target.publish(name, "new"), Err("save.directory".into()));
     assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
     assert_eq!(fs::read(other).unwrap(), b"other");
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn publish_errors_retain_the_os_number_without_copying_arbitrary_error_text() {
+    let code = "save.replace";
+    let message = super::publication_error(code, std::io::Error::from_raw_os_error(12345));
+    assert!(message.starts_with("save.replace os_error=12345 kind="));
+    let local = std::io::Error::other("private file name and data");
+    assert_eq!(super::publication_error(code, local), code);
 }

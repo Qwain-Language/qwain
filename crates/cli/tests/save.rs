@@ -259,3 +259,69 @@ fn grants_reject_bad_names_and_duplicate_flags_without_writing() {
     assert_eq!(fs::read(dir.join("мой склад.json")).unwrap(), b"first\r\n");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn shared_readers_can_block_the_open_or_the_rename_without_losing_the_original() {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    const READ: u32 = 1;
+    const WRITE: u32 = 2;
+    const DELETE: u32 = 4;
+    let dir = common::temp_dir("shared-readers");
+    let file = dir.join("state.json");
+    let pending = dir.join(".qwain-state.json.pending");
+    let open = |share| {
+        fs::File::options()
+            .read(true)
+            .share_mode(share)
+            .open(&file)
+            .unwrap()
+    };
+    for typed in [false, true] {
+        for (share, code) in [(READ, "save.access"), (READ | WRITE, "save.replace")] {
+            fs::write(&file, "original\r\n").unwrap();
+            let held = open(share);
+            let failure = run(&dir, typed, UPDATE, GRANTS);
+            let message = String::from_utf8_lossy(&failure.stderr);
+            let prefix = format!("main.error {code} os_error=");
+            let number = message
+                .split_once(&prefix)
+                .and_then(|(_, tail)| tail.split_whitespace().next())
+                .and_then(|n| n.parse::<i32>().ok());
+            assert!(matches!(number, Some(5 | 32 | 33)), "{message}");
+            assert!(
+                message.contains("kind=") && !message.contains("original"),
+                "{message}"
+            );
+            assert!(!message.contains(dir.to_str().unwrap()));
+            if code == "save.replace" {
+                assert!(message.contains("FileShare.Delete"));
+            }
+            reject(failure, 1, code);
+            assert_eq!(fs::read(&file).unwrap(), b"original\r\n");
+            assert!(!pending.exists());
+            drop(held);
+
+            // A new run must read the latest version, even if an external
+            // writer changed it after the first attempt was rejected.
+            fs::write(&file, "changed\r\n").unwrap();
+            let next = run(&dir, typed, UPDATE, GRANTS);
+            assert!(next.status.success(), "{next:?}");
+            assert_eq!(next.stdout, b"saved\n");
+            assert_eq!(fs::read(&file).unwrap(), b"changed\r\nnext\n");
+            assert!(!pending.exists());
+        }
+        fs::write(&file, "old\n").unwrap();
+        let mut reader = open(READ | WRITE | DELETE);
+        let saved = run(&dir, typed, UPDATE, GRANTS);
+        assert!(saved.status.success(), "{saved:?}");
+        assert_eq!(saved.stdout, b"saved\n");
+        assert_eq!(fs::read(&file).unwrap(), b"old\nnext\n");
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "old\n");
+        assert!(!pending.exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

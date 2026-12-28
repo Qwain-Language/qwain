@@ -10,6 +10,26 @@ use std::path::{Path, PathBuf};
 mod tests;
 
 type Result<T> = std::result::Result<T, &'static str>;
+type PublishResult = std::result::Result<(), String>;
+
+// Keep the stable diagnostic first. A platform code helps distinguish a
+// failed open from a failed replacement without exposing a path or file data.
+fn publication_error(code: &str, error: std::io::Error) -> String {
+    let Some(number) = error.raw_os_error() else {
+        return code.to_owned();
+    };
+    let detail = format!("{code} os_error={number} kind={:?}", error.kind());
+    #[cfg(windows)]
+    if matches!(number, 5 | 32 | 33) {
+        let hint = if code == "save.replace" {
+            "Check permissions and open readers. Close readers or allow FileShare.Delete."
+        } else {
+            "Check write permissions and whether other open handles allow writes."
+        };
+        return format!("{detail}  {hint}");
+    }
+    detail
+}
 
 pub(super) struct Target<'a> {
     pub(super) path: &'a str,
@@ -135,16 +155,16 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn compare(&self, before: &str) -> Result<()> {
+    fn compare(&self, before: &str) -> PublishResult {
         // Reopening with write permission also checks the destination's
         // access rules. Never truncate or write through its existing inode.
         let current = File::options()
             .read(true)
             .write(true)
             .open(self.path)
-            .map_err(|_| "save.access")?;
+            .map_err(|e| publication_error("save.access", e))?;
         if !regular(&current.metadata().map_err(|_| "save.inspect")?) {
-            return Err("save.not_file");
+            return Err("save.not_file".into());
         }
         let mut bytes = Vec::new();
         current
@@ -152,18 +172,18 @@ impl<'a> Target<'a> {
             .read_to_end(&mut bytes)
             .map_err(|_| "save.read")?;
         if bytes != before.as_bytes() {
-            return Err("save.changed");
+            return Err("save.changed".into());
         }
         Ok(())
     }
 
-    pub(super) fn publish(&self, requested: &str, text: &str) -> Result<()> {
+    pub(super) fn publish(&self, requested: &str, text: &str) -> PublishResult {
         self.stage(requested, text, |_| Err("save.publish"))
     }
 
-    pub(super) fn publish_package(&self, text: &str) -> Result<()> {
+    pub(super) fn publish_package(&self, text: &str) -> PublishResult {
         if !matches!(self.original, Original::Missing) {
-            return Err("save.exists");
+            return Err("save.exists".into());
         }
         self.stage(self.path, text, |_error| {
             // Windows exFAT cannot link the staged file. Keep the reservation
@@ -200,7 +220,7 @@ impl<'a> Target<'a> {
         requested: &str,
         text: &str,
         link_error: impl FnOnce(std::io::Error) -> Result<()>,
-    ) -> Result<()> {
+    ) -> PublishResult {
         self.check(requested)?;
         self.directory()?;
         let mut options = File::options();
@@ -227,16 +247,16 @@ impl<'a> Target<'a> {
         self.check_input()?;
         if let Original::Read(before) = &self.original {
             self.compare(before)?;
-            fs::rename(&self.temp, self.path).map_err(|_| "save.replace")?;
+            fs::rename(&self.temp, self.path).map_err(|e| publication_error("save.replace", e))?;
             // Another writer may already own the staging name.
             pending.moved = true;
         } else {
             // A new name never overwrites a file that arrived meanwhile.
             if let Err(e) = fs::hard_link(&self.temp, self.path) {
                 if e.kind() == ErrorKind::AlreadyExists {
-                    return Err("save.changed");
+                    return Err("save.changed".into());
                 }
-                return link_error(e);
+                return link_error(e).map_err(str::to_owned);
             }
         }
         Ok(())

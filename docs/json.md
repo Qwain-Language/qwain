@@ -146,6 +146,19 @@ Qwain reserves a sibling named `.qwain-<name>.pending`, writes and syncs it, the
 
 The sibling coordinates Qwain writers. Keep other programs from changing the directory or file between the comparison and rename. This is a new file on disk, with private creation permissions on Unix and directory inheritance on Windows. Do not rely on preservation of the old file's metadata or links, or on recovery after power loss.
 
+### When an open reader blocks a save
+
+On Windows, a process can allow reads and writes while preventing a file from being replaced. The CLI keeps the operation name and reports the OS error number and kind when available.
+
+| Diagnostic | Which step failed? |
+| --- | --- |
+| `save.access os_error=32 kind=Uncategorized` | Qwain could not reopen the file for comparison with read and write access. Check write permissions and sharing settings. |
+| `save.replace os_error=5 kind=PermissionDenied` | The contents matched, but Windows refused the rename. Check directory permissions and open readers. |
+
+These are examples. The number and kind depend on the OS and filesystem. Error 5 alone cannot identify the cause. Close a reader before saving. If you control a .NET reader and it can keep reading the old version, open it with `FileShare.ReadWrite | FileShare.Delete`. Reopen the path to see the new version.
+
+Qwain does not delete the destination first or retry a failed replacement. Before starting a new run, check for other writers and inspect the current file. A new run must read the state again. If a program trains a model or processes orders, make sure repeating the run will not apply the same work twice.
+
 ## Read a diagnostic
 
 The decoder stops at the first problem it encounters. `json.syntax` marks invalid syntax, `json.type` a mismatched kind and `json.range` an integer outside its bounds. Object errors distinguish `json.missing`, `json.duplicate` and `json.unknown`. An unknown key points to its opening quote. Dictionary keys appear as `.*` in paths. These messages omit raw input keys and values. A trace of an example can still include its input.
