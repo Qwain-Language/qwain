@@ -27,6 +27,17 @@ const uri = name => pathToFileURL(path.join(dir, name)).href;
 const main = { uri: uri('main.qw'), text: fs.readFileSync(path.join(dir, 'main.qw'), 'utf8') };
 const project = () => core.diskProject(dir, 'default', uri, [main]);
 (async () => {
+    const source = fs.readFileSync(path.join(dir, '../shop/properties.qw'), 'utf8');
+    const report = await core.request(binary, source, 'gaps', 'vote');
+    assert.equal(report.schema, 'qwain.gaps.v1');
+    assert.equal(report.questions[0].kind, 'property');
+    assert.equal(report.questions[0].example, '(3, 7) => ?');
+    const conflict = source.replace('\t\t(6, 6) => 0', '\t\t(3, 7) => 0');
+    await assert.rejects(core.request(binary, conflict, 'inspect'), error => {
+        assert.equal(error.conflict.property, 'symmetric(x, y)');
+        assert.deepEqual(error.conflict.examples, ['(7, 3) => 1', '(3, 7) => 0']);
+        return true;
+    });
     await assert.rejects(core.inspectProject(binary, project(), main.uri), /deps\.missing/);
     assert.ok(!fs.existsSync(path.join(dir, 'vendor')));
     require('node:child_process').execFileSync(binary, ['deps', 'restore'], {cwd: dir});
@@ -147,6 +158,13 @@ def install(root, commit):
                 subprocess.run([executable, "install", "--no-path"], cwd=home, env=env, check=True, timeout=30)
                 if digest(installed) != digest(executable):
                     raise ValueError("Installed CLI differs from the kit")
+            shop = kit / "examples/shop"
+            explanation = json.loads(subprocess.check_output(
+                [installed, "repair", "boundary.qw", "4", "--explain", "--json"],
+                cwd=shop, env=env, timeout=30))
+            if not any(t["status"] == "verified" and t["replacement"] == "total >= 50"
+                       for t in explanation["trials"]):
+                raise ValueError("The installed CLI could not explain the shipping fix")
             check(installed, kit / "examples/postage")
         unpack(vsix, work / "vsix")
         bridge = work / "vsix/extension/src/core.cjs"

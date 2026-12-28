@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-For **Explain fixes…**, `--explain`, the new retry hints and argument order checks, build the CLI and extension from the same commit on `next`. The preview.12 downloads support the other walkthroughs. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the preview.13 CLI with version 0.13.0 of the VS Code extension. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -119,7 +119,7 @@ The boundary check covers eligible functions with one or two integer parameters.
 
 Qwain checks the export again before sending. Save the selected module first. If you changed the manifest, reopen the request. A manual project made from open buffers has no export list. Open the manifest folder to use this command. A standalone file outside a manifest project can be sent in full, including a new untitled buffer.
 
-The editor accepts a single JSON object with the selected target and a one-line `replace` string. It groups identical proposals, ignores malformed replies and stops waiting after 90 seconds per model. Closing a request or canceling a pending comparison cannot recall a message already sent. [Model selection and local Ollama setup](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.9/editors/vscode/README.md#ask-models-for-a-fix).
+The editor accepts a single JSON object with the selected target and a one-line `replace` string. It groups identical proposals, ignores malformed replies and stops waiting after 90 seconds per model. Closing a request or canceling a pending comparison cannot recall a message already sent. [Model selection and local Ollama setup](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.13/editors/vscode/README.md#ask-models-for-a-fix).
 
 If a model returns `return x + 1` for the whole expression in `return x`, the proposal tab shows the supplied text and the expression `x + 1` that Qwain will check. This adjustment only applies to a whole returned expression. A condition, an index or a manually pasted proposal keeps its usual rules. Reviewing a proposal never applies it.
 
@@ -131,7 +131,7 @@ You have one implementation and all its examples pass. A $35 order pays for ship
 qwain gaps examples/shop/cart.qw shipping
 ```
 
-With a build from `next`, the first question is `50 => ?`. Core compared orders of $49 and $50. The fee changed, and neither order had an example. If the shop promises free shipping **from** $50, add `50 => 0` to `examples:`. Ask again and you'll see `49 => ?`. Once both rows are covered, the question disappears. The command never writes to the file.
+The first question is `50 => ?`. Core compared orders of $49 and $50. The fee changed, and neither order had an example. If the shop promises free shipping **from** $50, add `50 => 0` to `examples:`. Ask again and you'll see `49 => ?`. Once both rows are covered, the question disappears. The command never writes to the file.
 
 Try a rule with two inputs in [gaps.qw](../examples/shop/gaps.qw).
 
@@ -160,7 +160,7 @@ fn vote(x: int, y: int) -> int:
 	return if x >= 7 and y >= 3: 1 else: 0
 ```
 
-With a plain `examples:` block, both rows pass. With `symmetric(x, y)`, the two expected answers contradict each other. Save this as `vote.qw` and run `qwain check vote.qw --json` with a build from `next`. Core reports `example.conflict` on line 4 and points back to the row on line 3 and the property on line 2. It reaches that conclusion without executing the program.
+With a plain `examples:` block, both rows pass. With `symmetric(x, y)`, the two expected answers contradict each other. Save this as `vote.qw` and run `qwain check vote.qw --json`. Core reports `example.conflict` on line 4 and points back to the row on line 3 and the property on line 2. It reaches that conclusion without executing the program.
 
 If the rule is right, change the second answer to 1. Now `check` succeeds and `qwain test vote.qw --typed` exposes the bug in the code. If the players have different roles, reconsider the symmetry requirement instead. Qwain never chooses which requirement to drop.
 
