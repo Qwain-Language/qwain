@@ -12,7 +12,17 @@ const MAX = 65536;
 const SIG = 3309;
 const empty = Buffer.alloc(0);
 
+const MAX_BLOCK = 614400;
+
 function mlDsa65(publicKey, context) {
+  return verifier(publicKey, context, MAX);
+}
+
+function blockVerifier(publicKey, context) {
+  return verifier(publicKey, context, MAX_BLOCK);
+}
+
+function verifier(publicKey, context, limit) {
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 24 || (major === 24 && minor < 8)) throw Error('host.node_version');
   if (!Buffer.isBuffer(publicKey) || publicKey.length !== 1952 ||
@@ -23,7 +33,7 @@ function mlDsa65(publicKey, context) {
   if (key.asymmetricKeyType !== 'ml-dsa-65') throw Error('host.key_type');
   const policy = { key, context: Buffer.from(context) };
   return async (message, signature) => {
-    if (!Buffer.isBuffer(message) || message.length > MAX ||
+    if (!Buffer.isBuffer(message) || message.length > limit ||
         !Buffer.isBuffer(signature) || signature.length !== SIG) throw Error('host.length');
     const result = await check(null, message, policy, signature);
     if (typeof result !== 'boolean') throw Error('host.provider');
@@ -215,4 +225,4 @@ async function compare({ cli, source, receive, verifier, allowWrite = false, tim
   return { ...first, typedBudget: second.budget, output: first.code === 0 ? output : [] };
 }
 
-module.exports = { frames, mlDsa65, run, compare };
+module.exports = { frames, mlDsa65, run, compare, blockVerifier, MAX_BLOCK, MAX, SIG };

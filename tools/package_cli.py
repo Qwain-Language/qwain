@@ -25,6 +25,7 @@ BUNDLE_FILES = (
     "examples/shop/gaps.qw", "examples/shop/pair.qw", "examples/signed.qw", "docs/host.md",
     "tools/channel_host.cjs", "tools/check_channel.cjs", "tools/ml-dsa-65-public.json",
     "tools/channel_tls.cjs", "tools/check_tls.cjs", "examples/forward.qw",
+    "tools/test_identity.cjs", "tools/block_host.cjs", "tools/check_blocks.cjs", "examples/block.qw",
     "examples/shop/properties.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
     "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw",

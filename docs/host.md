@@ -100,3 +100,59 @@ The receiver sends a one-byte ready frame (`R`). The sender replies with a one-b
 - `transport.unconfirmed` means a send began and no valid receipt arrived. The receiver may have accepted the data. There is no automatic retry or duplicate detection across connections. If a repeat could charge a customer twice, use a durable application-level request ID before allowing retries.
 
 One deadline covers connection setup, the two runs on that endpoint and the receipt. Set `timeoutMs` to 1–30,000 milliseconds. The default is 5,000. Cancelling closes the connection and stops the running child. Local callbacks must observe their abort signals. A blocked event loop delays timer delivery. The optional transport grants no socket access to Qwain source.
+
+## Commit one signed block
+
+The receiver saved a block and the connection broke before the receipt arrived. Should you send it again? With the same ledger, you can. The receiver checks the signature again and returns the original position. [Try dropping the receipt](../tools/check_blocks.cjs) and restarting the receiver.
+
+```sh
+node tools/check_blocks.cjs ./qwain
+```
+
+On Windows use `node tools/check_blocks.cjs .\qwain.exe`. The exercise needs the same Node.js and OpenSSL versions as the TLS example, plus [Node's built-in SQLite module](https://nodejs.org/api/sqlite.html). Node 24 may print an experimental feature warning.
+
+### Set up the receiver
+
+Use one ledger for one application. Choose an absolute path in a private local directory. Provision it once. An existing file causes an error. On restart, open the same ledger by passing the job to `acceptBlock` again. Losing or rolling back this file loses replay protection.
+
+```js
+const { createLedger, applyBlock } = require('./tools/block_host.cjs')
+const { acceptBlock, sendBlock } = require('./tools/channel_tls.cjs')
+
+const job = {
+  cli, source, database, publicKey,
+  context: Buffer.from('inventory/events/v1'),
+  capacity: 10000
+}
+createLedger(job)  // Run once during setup.
+```
+
+Use absolute paths to the CLI and [block.qw](../examples/block.qw). The example adds the number of bytes in each new message to a running total. The initial state defaults to an empty Buffer. You can pass another Buffer of up to 65,536 bytes as the second argument to `createLedger`.
+
+In separate async functions, use the same endpoint options as the batch example.
+
+```js
+// Receiver
+const result = await acceptBlock(receiverEndpoint, job)
+
+// Sender
+const receipt = await sendBlock(senderEndpoint, { message, signature })
+```
+
+For offline replay use `await applyBlock(job, { message, signature })`. It runs the same checks without opening a socket. Its optional third argument takes `signal` and `timeoutMs`.
+
+### What gets committed?
+
+The parent verifies one detached ML-DSA-65 signature over the exact message bytes with the configured 1,952-byte public key. Choose a distinct nonempty context of up to 255 bytes and use it in [Node's signature API](https://nodejs.org/api/crypto.html#cryptoverifyalgorithm-data-key-signature-callback) on both sides. A ledger is bound to that key and context. Neither can come from the peer. Keep the application and its validation rules consistent across restarts.
+
+A successful receipt has `accepted: true`, a one-based `position`, a 32-byte `id` and a `duplicate` flag. The ID is SHA-256 of the message. Signing it again leaves the ID unchanged. If two identical orders should both count, include distinct order IDs **inside the signed bytes**. Arrival order determines position. To require a particular order or check embedded proofs, supply a trusted, side-effect-free `job.validate(message, nextPosition, signal)`. It receives a private copy for each new message and must return or resolve to `true`. Concurrent deliveries can run this check more than once. Callbacks must honour cancellation.
+
+The host passes the previous state to Qwain, then the message in parts and an empty end frame. It grants only channel reads and writes. Both interpreters must consume the entire input, succeed, agree on the transcript and budgets, and return exactly one state frame. The parent records that state and the message ID together in a short [SQLite transaction](https://www.sqlite.org/lang_transaction.html). It checks the current position again before committing. A concurrent duplicate gets the original position. A different block computed against an old state gets `accepted: false`. Database errors can leave the sender without a receipt. A full ledger still acknowledges duplicates and refuses new IDs. There is no automatic eviction.
+
+This guarantee covers the local checkpoint and replay index. It does not extend to an external payment, a second database, or code run by a callback. The ledger retains the latest state and the ID and position of every accepted message. Keep the original messages separately if you need to rebuild it.
+
+### Wire limits
+
+Each TLS connection negotiates `qwain-block/1` and carries one block. The receiver sends a framed `R`. The sender returns a framed four-byte big-endian message length (1–614,400), then frames of exactly 65,536 bytes except for the final part, then a 3,309-byte signature frame. The parent buffers one bounded message for verification. The Qwain frame limit stays at 65,536 bytes.
+
+A refusal is a framed `N`. A successful reply is one frame containing `A` for a new commit or `D` for a duplicate, a four-byte big-endian position and the 32-byte ID. A lost or mismatched reply after sending starts yields `transport.unconfirmed`. There is no automatic retry. A timeout or disconnect cannot undo a commit that already finished.

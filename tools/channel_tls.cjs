@@ -6,8 +6,9 @@ const { isIPv4 } = require('node:net');
 const { X509Certificate } = require('node:crypto');
 const { once } = require('node:events');
 const { isDeepStrictEqual } = require('node:util');
-const { compare, frames } = require('./channel_host.cjs');
+const { compare, frames, MAX, MAX_BLOCK, SIG } = require('./channel_host.cjs');
 
+const BLOCK = 'qwain-block/1';
 const PROTOCOL = 'qwain-batch/1';
 const READY = 82, ACCEPTED = 65, REJECTED = 78;
 
@@ -18,7 +19,7 @@ function localAddress(ip) {
     (a === 172 && b >= 16 && b <= 31);
 }
 
-function policy({ address, port, cert, key, peer, signal, timeoutMs = 5000 }, listener) {
+function policy({ address, port, cert, key, peer, signal, timeoutMs = 5000 }, listener, protocol) {
   if (!localAddress(address) || !Number.isInteger(port) || port < (listener ? 0 : 1) ||
       port > 65535 || !Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000 ||
       (signal !== undefined && !(signal instanceof AbortSignal)) ||
@@ -33,7 +34,7 @@ function policy({ address, port, cert, key, peer, signal, timeoutMs = 5000 }, li
     // exact leaf as well, even if a configured certificate could issue others.
     const options = {
       key: Buffer.from(key), cert: Buffer.from(cert), ca: pin.toString(),
-      minVersion: 'TLSv1.3', rejectUnauthorized: true, ALPNProtocols: [PROTOCOL],
+      minVersion: 'TLSv1.3', rejectUnauthorized: true, ALPNProtocols: [protocol],
     };
     return { address, port, options, pin, signal, timeoutMs };
   } catch {
@@ -76,7 +77,7 @@ async function connection(state, config, ready) {
     await once(socket, 'secureConnect', { signal });
   }
   state.socket = socket;
-  if (signal.aborted || !socket.authorized || socket.alpnProtocol !== PROTOCOL ||
+  if (signal.aborted || !socket.authorized || socket.alpnProtocol !== options.ALPNProtocols[0] ||
       !socket.getPeerCertificate()?.raw?.equals(pin.raw)) throw Error('transport.peer');
   // A disconnect while a child waits for a local callback also cancels it.
   socket.on('close', () => state.stop('transport.closed'));
@@ -142,15 +143,20 @@ async function consume(state, job, read) {
   return { accepted, output: accepted ? result.output : [] };
 }
 
-async function transfer(endpoint, job, ready) {
-  const config = policy(endpoint, Boolean(ready));
+async function batch(endpoint, job, ready) {
   if (!job || (!ready && job.allowWrite !== true) || (ready && job.receive !== undefined) ||
       (job.allowWrite !== undefined && typeof job.allowWrite !== 'boolean')) {
     throw Error('transport.options');
   }
+  return transfer(endpoint, ready, PROTOCOL, (state, read) =>
+    (ready ? consume : produce)(state, job, read));
+}
+
+async function transfer(endpoint, ready, protocol, exchange) {
+  const config = policy(endpoint, Boolean(ready), protocol);
   const control = new AbortController();
   const state = {
-    control, timeoutMs: config.timeoutMs, pending: false,
+    control, timeoutMs: config.timeoutMs, deadline: performance.now() + config.timeoutMs, pending: false,
     stop(code) {
       if (!control.signal.aborted) control.abort(code);
       state.socket?.destroy();
@@ -163,7 +169,7 @@ async function transfer(endpoint, job, ready) {
   try {
     const socket = await connection(state, config, ready);
     const read = frames(socket);
-    return await (ready ? consume : produce)(state, job, read);
+    return await exchange(state, read);
   } catch (error) {
     if (state.pending) throw Error('transport.unconfirmed');
     if (control.signal.aborted) throw Error(control.signal.reason);
@@ -182,11 +188,71 @@ async function transfer(endpoint, job, ready) {
 
 function acceptOnce(endpoint, job, onListening = () => {}) {
   if (typeof onListening !== 'function') throw Error('transport.options');
-  return transfer(endpoint, job, onListening);
+  return batch(endpoint, job, onListening);
 }
 
 function sendOnce(endpoint, job) {
-  return transfer(endpoint, job, null);
+  return batch(endpoint, job, null);
 }
 
-module.exports = { sendOnce, acceptOnce };
+// Blocks use a distinct ALPN so a batch can never be interpreted as a
+// checkpoint. Both lengths and receipt fields use network byte order.
+const { snapshot, digest, receiver } = require('./block_host.cjs');
+const DUPLICATE = 68;
+
+async function sendBlock(endpoint, data) {
+  const { message, signature } = snapshot(data.message, data.signature);
+  return transfer(endpoint, null, BLOCK, async (state, read) => {
+    const { socket, control: { signal } } = state;
+    if (await controlByte(read, signal) !== READY) throw Error('transport.protocol');
+    const size = Buffer.alloc(4);
+    size.writeUInt32BE(message.length);
+    state.pending = true;
+    await write(socket, size);
+    for (let i = 0; i < message.length; i += MAX) await write(socket, message.subarray(i, i + MAX));
+    await write(socket, signature);
+    const reply = await read(signal);
+    if (reply.length === 1 && reply[0] === REJECTED) return { accepted: false };
+    if (reply.length !== 37 || ![ACCEPTED, DUPLICATE].includes(reply[0]) ||
+        !reply.readUInt32BE(1) || !digest(message).equals(reply.subarray(5))) {
+      throw Error('transport.protocol');
+    }
+    return { accepted: true, duplicate: reply[0] === DUPLICATE,
+      position: reply.readUInt32BE(1), id: reply.subarray(5) };
+  });
+}
+
+async function acceptBlock(endpoint, job, onListening = () => {}) {
+  if (typeof onListening !== 'function') throw Error('transport.options');
+  const apply = receiver(job);
+  return transfer(endpoint, onListening, BLOCK, async (state, read) => {
+    const { socket, control: { signal } } = state;
+    await write(socket, Buffer.from([READY]));
+    const header = await read(signal);
+    if (header.length !== 4) throw Error('transport.protocol');
+    const length = header.readUInt32BE();
+    if (!length || length > MAX_BLOCK) throw Error('transport.protocol');
+    const message = Buffer.alloc(length);
+    for (let i = 0; i < length; i += MAX) {
+      const part = await read(signal);
+      if (part.length !== Math.min(MAX, length - i)) throw Error('transport.protocol');
+      part.copy(message, i);
+    }
+    const signature = await read(signal);
+    if (signature.length !== SIG) throw Error('transport.protocol');
+    const result = await apply({ message, signature }, signal, state.timeoutMs, state.deadline);
+    signal.throwIfAborted();
+    if (result.accepted) {
+      const receipt = Buffer.alloc(37);
+      receipt[0] = result.duplicate ? DUPLICATE : ACCEPTED;
+      receipt.writeUInt32BE(result.position, 1);
+      result.id.copy(receipt, 5);
+      await write(socket, receipt);
+    } else {
+      await write(socket, Buffer.from([REJECTED]));
+    }
+    return result;
+  });
+}
+
+module.exports = { sendOnce, acceptOnce, sendBlock, acceptBlock };

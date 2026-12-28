@@ -27,6 +27,8 @@ jobs:
         run: node tools/check_channel.cjs target/release/qwain
       - name: Exchange one signed batch over mutual TLS on loopback
         run: node tools/check_tls.cjs target/release/qwain
+      - name: Check block boundaries, concurrent delivery and restart
+        run: node tools/check_blocks.cjs target/release/qwain
       - name: Check signature benchmark answers without timing thresholds
         run: node tools/benchmark_verify.cjs --check
       - name: Check audit outcomes and probe counts

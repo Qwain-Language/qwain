@@ -190,7 +190,7 @@ A `Bytes` value holds up to 65,536 immutable bytes. Its `.len()`, indices and ra
 
 A [trusted parent process](host.md) can supply a channel and an ML-DSA-65 verifier to [a Qwain program](../examples/signed.qw). This optional example uses Node.js. Ordinary `run` does not grant channel or verification access.
 
-To try a real connection on loopback, [send one signed batch over TLS](host.md#send-a-batch-over-tls). The trusted parent chooses the peer and opens the socket.
+To try a real connection on loopback, [send one signed batch over TLS](host.md#send-a-batch-over-tls). The trusted parent chooses the peer and opens the socket. For a signed message larger than one frame, [commit a block in chunks](host.md#commit-one-signed-block). That exercise also retries a delivery after losing the receipt.
 
 ## Read and write a binary file
 
