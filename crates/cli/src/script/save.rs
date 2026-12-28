@@ -22,7 +22,7 @@ fn publication_error(code: &str, error: std::io::Error) -> String {
     #[cfg(windows)]
     if matches!(number, 5 | 32 | 33) {
         let hint = if code == "save.replace" {
-            "Check permissions and open readers. Close readers or allow FileShare.Delete."
+            "Check permissions and close open readers. FileShare.Delete may help on NTFS."
         } else {
             "Check write permissions and whether other open handles allow writes."
         };

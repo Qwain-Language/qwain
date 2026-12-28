@@ -278,8 +278,29 @@ fn shared_readers_can_block_the_open_or_the_rename_without_losing_the_original()
             .open(&file)
             .unwrap()
     };
+    // Some volumes (including exFAT) refuse to replace an open destination
+    // even with FILE_SHARE_DELETE. Check the same rename on this volume.
+    let control = dir.join("control");
+    fs::write(&file, "old").unwrap();
+    fs::write(&control, "new").unwrap();
+    let reader = open(READ | WRITE | DELETE);
+    let allowed = match fs::rename(&control, &file) {
+        Ok(()) => true,
+        Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 33)) => false,
+        Err(e) => panic!("unexpected control rename error: {e}"),
+    };
+    drop(reader);
+    if !allowed {
+        assert_eq!(fs::read(&file).unwrap(), b"old");
+        fs::rename(&control, &file).unwrap();
+    }
+    assert_eq!(fs::read(&file).unwrap(), b"new");
     for typed in [false, true] {
-        for (share, code) in [(READ, "save.access"), (READ | WRITE, "save.replace")] {
+        let mut blocked = vec![(READ, "save.access"), (READ | WRITE, "save.replace")];
+        if !allowed {
+            blocked.push((READ | WRITE | DELETE, "save.replace"));
+        }
+        for (share, code) in blocked {
             fs::write(&file, "original\r\n").unwrap();
             let held = open(share);
             let failure = run(&dir, typed, UPDATE, GRANTS);
@@ -311,6 +332,9 @@ fn shared_readers_can_block_the_open_or_the_rename_without_losing_the_original()
             assert_eq!(next.stdout, b"saved\n");
             assert_eq!(fs::read(&file).unwrap(), b"changed\r\nnext\n");
             assert!(!pending.exists());
+        }
+        if !allowed {
+            continue;
         }
         fs::write(&file, "old\n").unwrap();
         let mut reader = open(READ | WRITE | DELETE);

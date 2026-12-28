@@ -152,10 +152,11 @@ On Windows, a process can allow reads and writes while preventing a file from be
 
 | Diagnostic | Which step failed? |
 | --- | --- |
+| `save.read_only` | The destination is marked read-only. Qwain rejects the save before running the program. |
 | `save.access os_error=32 kind=Uncategorized` | Qwain could not reopen the file for comparison with read and write access. Check write permissions and sharing settings. |
 | `save.replace os_error=5 kind=PermissionDenied` | The contents matched, but Windows refused the rename. Check directory permissions and open readers. |
 
-These are examples. The number and kind depend on the OS and filesystem. Error 5 alone cannot identify the cause. Close a reader before saving. If you control a .NET reader and it can keep reading the old version, open it with `FileShare.ReadWrite | FileShare.Delete`. Reopen the path to see the new version.
+These are examples. The number and kind depend on the OS and filesystem. Error 5 alone cannot identify the cause. Close all readers before saving. If a reader must stay open, test this on the drive you use. On our Windows NTFS volume, a .NET reader opened with `FileShare.ReadWrite | FileShare.Delete` could keep reading the old bytes while Qwain replaced the file. On our exFAT volume the same reader still blocked replacement. Reopen the path to see the new version.
 
 Qwain does not delete the destination first or retry a failed replacement. Before starting a new run, check for other writers and inspect the current file. A new run must read the state again. If a program trains a model or processes orders, make sure repeating the run will not apply the same work twice.
 
