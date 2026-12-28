@@ -1075,35 +1075,6 @@ function activate(context) {
       await checkedDiff(state, selected.fix, selected.report, selected.origin);
     }
   });
-  async function findGaps(state, run) {
-    const choices = state.index.functions.filter(f => f.canFindGaps)
-      .map(f => ({ label: f.name, description: `L${f.line} · ${f.result}` }));
-    if (!choices.length) {
-      throw new Error('Choose a pure int or bool function with 1–64 examples and no defaults. Check that the CLI matches the extension.');
-    }
-    const fn = await window.showQuickPick(choices, {
-      title: 'Find Missing Examples',
-      placeHolder: 'Run examples and probe this function. Choose only code you trust.'
-    });
-    if (!fn) return;
-    const report = await run('gaps', fn.label);
-    const summary = `${report.probes} inputs tried · ${report.skipped} skipped` +
-      (report.limited ? ' · Search limit reached' : '');
-    if (!report.questions.length) {
-      return window.showInformationMessage(`Qwain · No missing example found within this search. ${summary}`);
-    }
-    const row = await window.showQuickPick(report.questions.map(q => ({
-      label: q.example, description: `L${q.line}`, detail: q.reason
-    })), {
-      title: `${fn.label} · ${summary}`,
-      placeHolder: 'Select a row to copy it. Replace ? with the result you expect.'
-    });
-    if (!row) return;
-    assertCurrent(state);
-    await vscode.env.clipboard.writeText(row.label);
-    window.setStatusBarMessage('Qwain · Example copied. Replace ? before running it.', 5000);
-  }
-
   for (const name of ['test', 'why', 'compare', 'gaps', 'fix', 'explainFixes', 'reviewRepair', 'askModels']) {
     register(name, async (uri, version, line, answer) => {
       const doc = uri ? workspace.textDocuments.find(d => key(d) === uri.toString()) : window.activeTextEditor?.document;
@@ -1129,7 +1100,7 @@ function activate(context) {
         return result;
       }
       try {
-        if (name === 'gaps') return await findGaps(state, run);
+        if (name === 'gaps') return await require('./gaps.cjs').findGaps(vscode, state, { run, assertCurrent, cli });
         if (name === 'askModels') {
           const failure = line ?? await failedLine(state, run);
           if (failure !== undefined) await ask(state, failure, run, action.controller.signal);

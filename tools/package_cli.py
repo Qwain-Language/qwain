@@ -21,7 +21,8 @@ BUNDLE_FILES = (
     "docs/projects.md", "docs/benchmarks.md", "docs/repair.md", "examples/README.md",
     "examples/packing/order.qw", "examples/packing/packing.qw", "examples/packing/qwain.toml",
     "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
-    "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/gaps.qw",
+    "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/freight.qw",
+    "examples/shop/gaps.qw",
     "examples/shop/properties.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
     "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw",
@@ -241,6 +242,8 @@ def verify(binary, version):
     run("check", "properties.qw", "--json", cwd=shop, expected="qwain.check.v1")
     run("test", "properties.qw", "--typed", cwd=shop, expected="5/5 examples passed")
     run("gaps", "properties.qw", "vote", cwd=shop, expected="(3, 7) => ?")
+    run("gaps", "freight.qw", "freight", "--ask", "(5, 9)", cwd=shop, data=b"11\n",
+        expected="The current code returns 10.")
     run("gaps", "cart.qw", "shipping", cwd=shop, expected="50 => ?")
     run("gaps", "gaps.qw", "discount", cwd=shop, expected="(69, true) => ?")
     run("gaps", "gaps.qw", "vote", cwd=shop, expected="(3, 7) => ?")

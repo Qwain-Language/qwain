@@ -15,6 +15,8 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain check FILE --json              Include conflicting example rows and their property.
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain gaps FILE FUNCTION [--json]    Find missing examples with one implementation.
+  qwain gaps FILE FUNCTION --ask INPUT --prediction VALUE --json
+  qwain gaps FILE FUNCTION --ask INPUT [--expect REV --answer VALUE] [--out NEW_DIR] [--json]
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
   qwain why FILE '@LINE' [--view summary|layers|trace] [--json]
   qwain why DIR '@PATH:LINE' [--entry NAME] [--view summary|layers|trace] [--json]
@@ -38,8 +40,8 @@ Execution
   qwain project [DIR] [--entry NAME] --sources   Read local editor sources, including private modules.
   qwain project FILE [--module PATH]... [--impact MODULE.FUNCTION [--default PARAM]] [--json]
   qwain project FILE [--module PATH]... --test [--json]
-  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH|gaps PATH]   Read a project from stdin.
-  qwain ide inspect|test [LINE]|why LINE|call|views|compare|gaps|fixes   Read one editor snapshot from stdin.
+  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH|gaps PATH|answer-gap PATH]   Read a project from stdin.
+  qwain ide inspect|test [LINE]|why LINE|call|views|compare|gaps|answer-gap|fixes   Read one editor snapshot from stdin.
   qwain ide repair LINE [--sites|--explain|--replace ID] | verify
   qwain ide distinguish | confirm   Compare two length-prefixed buffers from stdin.
   qwain ide project distinguish|confirm PATH LINE   Compare two repairs in one project snapshot.
@@ -105,7 +107,10 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                 "\nRun only trusted code. Choose a pure function with 1 to 64 passing examples.\n\
                  Use int or bool parameters without defaults and an int or bool result.\n\
                  The search tries at most 256 new inputs. An empty list cannot prove coverage.\n\
-                 Replace ? with the result you expect before adding a row to examples."
+                 Use --ask \"(3, 7)\" to answer one input. Enter a number, true or false. A blank line cancels.\n\
+                 With --json, read the question first. Repeat --ask with --expect REV --answer VALUE.\n\
+                 A --prediction can screen a question in JSON mode. It never writes files.\n\
+                 Use --out NEW_DIR with an answer to save requirements.qw even if the new row fails."
             );
         }
         if name == "deps" {

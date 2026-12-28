@@ -86,6 +86,8 @@ examples where symmetric(x, y):
 
 Run `qwain gaps properties.qw vote`. The first question is `(3, 7) => ?`. Add `(3, 7) => 0` and both orders match the code, but [the examples contradict each other](docs/repair.md#can-two-passing-examples-contradict-each-other). Change the answer to `1` and the examples agree. Now the test catches the bug.
 
+On the `next` branch, try `qwain gaps properties.qw vote --ask "(3, 7)" --out team`. You can [keep the failing example and review several fixes](docs/repair.md#keep-the-example-while-you-review-a-fix) without editing the original.
+
 ## Where the agent fits
 
 From `examples/shop`, take a snapshot and list the expressions an editor or agent can change.

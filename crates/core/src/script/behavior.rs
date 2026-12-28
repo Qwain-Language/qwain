@@ -84,8 +84,10 @@ pub struct ProjectQuestion {
 }
 
 mod gaps;
+mod requirement;
 mod selection;
 pub use gaps::{Gap, GapReport};
+pub use requirement::{ExampleQuestion, Requirement};
 pub use selection::{RepairSelection, MAX_REPAIRS};
 
 impl Snapshot {
@@ -95,11 +97,7 @@ impl Snapshot {
         source: &str,
         expected: usize,
     ) -> Result<Vec<ExampleResult>> {
-        let files: Vec<_> = self
-            .files()
-            .map(|(p, s)| (p, if p == path { source } else { s.source() }))
-            .collect();
-        let revised = Snapshot::refresh(Some(self), self.entry(), &files)?;
+        let revised = self.with_source(path, source)?;
         let mut caller = Vec::new();
         let mut total = 0;
         for (file, script) in revised.files() {

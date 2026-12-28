@@ -1,0 +1,8 @@
+## Charge the heavier parcel plus half of the lighter one, rounded down.
+fn freight(x: int in 0..=10, y: int in 0..=10) -> int:
+	examples where symmetric(x, y):
+		(9, 5) => 11
+		(5, 5) => 7
+		(0, 9) => 9
+		(3, 7) => 8
+	return if x >= y: x + y // 2 else: y + x // 3

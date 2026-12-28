@@ -113,3 +113,74 @@ fn bounded_search_is_deterministic_and_does_not_confuse_limits_with_coverage() {
     let long = Script::parse(&src).unwrap();
     assert_eq!(long.gaps("f").unwrap_err(), "gaps.example_limit");
 }
+
+#[test]
+fn a_new_input_can_be_useful_even_when_search_has_no_question() {
+    let source = "fn pool(x: int in 0..=10, y: int in 0..=10) -> int:\r\n    examples where symmetric(x, y):\r\n        (2, 4) => 3\r\n    # Keep me here\r\n    return x // 2 + y // 2";
+    let script = Script::parse(source).unwrap();
+    assert!(script.gaps("pool").unwrap().questions.is_empty());
+    let q = script.ask_example("pool", "5,5").unwrap();
+    assert_eq!(q.example(), "(5, 5) => ?");
+    let r = q.answer("5", &mut None).unwrap();
+    assert_eq!(r.row.actual, Value::Int(4));
+    assert!(!r.row.passed());
+    assert_eq!(
+        r.source,
+        source.replace("    #", "        (5, 5) => 5\r\n    #")
+    );
+    assert_eq!(script.source(), source);
+    assert!(q.answer("4", &mut None).unwrap().row.passed());
+    for input in [
+        "(2, 4)",
+        "11,0",
+        "0,false",
+        "1",
+        "2,4,0",
+        "1, 2+3",
+        "(3,4) => 7",
+        "1, 0\n",
+    ] {
+        assert!(script.ask_example("pool", input).is_err(), "{input}");
+    }
+    for value in [
+        "true",
+        "3 # comment",
+        "1\n\t\t(7, 7) => 5",
+        "1 + 1",
+        "9223372036854775808",
+    ] {
+        assert!(q.answer(value, &mut None).is_err(), "{value}");
+    }
+}
+
+#[test]
+fn checking_a_requirement_is_local_and_preserves_full_width_scalar_values() {
+    let source = "fn old(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\treturn x\nfn keep(x: int, yes: bool) -> bool:\n\texamples:\n\t\t(0, true) => true\n\treturn yes";
+    let s = Script::parse(source).unwrap();
+    assert!(s.ask_example("old", "3").is_err());
+    let q = s
+        .ask_example("keep", "(-9223372036854775808, false)")
+        .unwrap();
+    let r = q.answer("false", &mut None).unwrap();
+    assert_eq!(r.example, "(-9223372036854775808, false) => false");
+    assert!(r.row.passed());
+    assert!(q.answer("0", &mut None).is_err());
+    assert!(s.ask_example("keep", "0, true").is_err());
+    let limited =
+        Script::parse("fn f(x: int) -> int in 0..=2:\n\texamples:\n\t\t0 => 0\n\treturn 0")
+            .unwrap();
+    assert!(limited
+        .ask_example("f", "5")
+        .unwrap()
+        .answer("3", &mut None)
+        .is_err());
+}
+
+#[test]
+fn a_full_block_is_searchable_but_has_no_room_for_an_answer() {
+    let cases: String = (0..64).map(|i| format!("\t\t{i} => {i}\n")).collect();
+    let src = format!("fn f(x: int) -> int:\n\texamples:\n{cases}\treturn x");
+    let script = Script::parse(&src).unwrap();
+    assert!(script.can_find_gaps("f"));
+    assert!(matches!(script.ask_example("f", "80"), Err(e) if e == "gaps.example_limit"));
+}

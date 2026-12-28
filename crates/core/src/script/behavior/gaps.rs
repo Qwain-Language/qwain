@@ -28,7 +28,7 @@ pub struct GapReport {
 }
 
 impl Script {
-    fn gap_function(&self, name: &str) -> Result<&Function> {
+    pub(super) fn gap_function(&self, name: &str) -> Result<&Function> {
         let f = self.local_function(name)?;
         if !properties::supported(self, f) {
             return Err("gaps.unsupported".into());
@@ -45,12 +45,17 @@ impl Script {
         self.gap_function(name).is_ok()
     }
 
-    pub fn gaps(&self, name: &str) -> Result<GapReport> {
-        let f = self.gap_function(name)?;
+    pub(super) fn passing_examples(&self, name: &str) -> Result<Vec<ExampleResult>> {
         let rows = self.test_typed(name)?;
         if let Some(row) = rows.iter().find(|r| !r.passed()) {
             return Err(format!("{} gaps.failing_example", row.line));
         }
+        Ok(rows)
+    }
+
+    pub fn gaps(&self, name: &str) -> Result<GapReport> {
+        let f = self.gap_function(name)?;
+        let rows = self.passing_examples(name)?;
         with_stack(|| {
             let mut rules = Rules::default();
             rules.block(f, &f.body);
@@ -338,13 +343,7 @@ impl Search<'_> {
             self.report.limited = true;
             return;
         }
-        let example = match args.as_slice() {
-            [one] => format!("{} => ?", literal(one)),
-            _ => {
-                let values = args.iter().map(literal).collect::<Vec<_>>();
-                format!("({}) => ?", values.join(", "))
-            }
-        };
+        let example = requirement::question_text(&args);
         self.report.questions.push(Gap {
             kind,
             line,

@@ -148,6 +148,51 @@ The JSON report `qwain.gaps.v1` counts `examples`, new inputs tried (`probes`) a
 
 The search examines direct comparisons and flags, including pairs in the same condition. It can miss a threshold computed in a helper or a rule missing from the code entirely. It considers up to 32 pairs of points, 4,096 lookups including repeats and 256 distinct new inputs. It returns up to six questions. `limited` tells you if a bound cut the search short. Even an empty list with `limited: false` leaves coverage open.
 
+## Keep the example while you review a fix
+
+A courier charges full price for the heavier parcel and half price for the other, rounded down. The [four examples](../examples/shop/freight.qw) pass. A pair weighing 9 and 5 costs 11. How much does it cost if you hand over the lighter parcel first?
+
+```sh
+qwain gaps examples/shop/freight.qw freight
+qwain gaps examples/shop/freight.qw freight --ask "(5, 9)" --out order
+```
+
+Try `10` first. The code agrees, but the price now depends on the order of the parcels. Qwain reports `example.conflict` and creates no directory. Run the second command again and enter `11`. You now have a failing example on line 8 of `order/requirements.qw`. The original file and both copies of the calculation are unchanged.
+
+Check two fixes against that copy in PowerShell.
+
+```powershell
+$file = "order/requirements.qw"
+$sites = qwain repair $file 8 --sites --json | ConvertFrom-Json
+qwain repair $file 8 --explain --expect $sites.revision `
+    --replace e1 "11" `
+    --replace e1 "if x >= y: x + y // 2 else: y + x // 2"
+```
+
+The flat price fixes line 8 and breaks three earlier examples. Changing the divisor passes all five. Both trials leave your copy intact. Even a change to the new example invalidates the repair revision.
+
+You can supply an input the search missed. Use a single value like `50` or comma-separated arguments like `"35, false"`. Only decimal integers and lowercase booleans are accepted. The same limits as `gaps` apply. Leave one slot free in the block of 64 rows. A repeated input, a value outside its declared range or a conflict stops the operation.
+
+Press Enter on a blank line to cancel. Without `--out`, you get a preview. With it, Qwain creates a fresh directory and writes only `requirements.qw`. A passing row can protect existing behavior. A failing row records a bug. Both outcomes exit 0 because the answer was checked. Errors exit 2. Run `qwain test order/requirements.qw --typed` to test the whole copy.
+
+### Ask from a tool
+
+Run these commands on a trusted file. The examples execute locally. The first call returns a `qwain.requirement.v1` question. Display the function and `example` to the reviewer. Keep any predictions and proposed fixes out of the prompt.
+
+```powershell
+$file = "examples/shop/freight.qw"
+$q = qwain gaps $file freight --ask "(5, 9)" --json | ConvertFrom-Json
+$q.example
+$answer = Read-Host "Expected price"
+if ($answer) {
+    qwain gaps $file freight --ask "(5, 9)" --expect $q.revision --answer $answer --json
+}
+```
+
+Repeat the exact input text. The revision covers the CLI version, source bytes, function and input. Only the host knows who answered. Keep the revision and the decision to export under host control. Add `--out NEW_DIR` before `--json` on the second call to save the answer. Read `status` (`passes` or `fails`), `exported`, the one-based `line` and the complete row in `insert`. The observed value in `actual` is a string to preserve 64-bit integers. Obtain a fresh repair revision from the exported file.
+
+If a model also predicted a value, you can pass `--prediction VALUE` on the first JSON call. A disagreement returns `question`. A match returns `agrees` with the same unanswered example and revision. The model and the code may share a mistake. Keep the input available for review. A conflicting prediction raises `example.conflict`. Omit the prediction to ask about that input independently. Predictions cannot be exported or combined with an answer.
+
 ## Can two passing examples contradict each other?
 
 Either player can supply the higher score. Should swapping players change the decision?

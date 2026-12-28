@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const core = require('../src/core.cjs');
 const why = require('../src/why.cjs');
+const { findGaps, gapEdit } = require('../src/gaps.cjs');
 const cli = process.env.QWAIN_BIN;
 const boundary = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/boundary.qw'), 'utf8');
 
@@ -121,6 +122,47 @@ test('a large comparison pages both recordings and retains source addresses', { 
     assert.ok(last.html.includes('data-start="7900">Previous'));
     const layer = page({ side, tab: 'Layers', start: 8000 }).page;
     assert.ok(layer.html.includes('data-jump="' + side + '-' + focus + '"'));
+  }
+});
+
+test('a checked answer still needs an explicit click on the same buffer', { skip: !cli }, async () => {
+  const source = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/cart.qw'), 'utf8');
+  const index = await core.request(cli, source, 'inspect');
+  for (const action of ['cancel', 'stale', 'copy', 'pinned', 'accept', 'custom']) {
+    let current = true, edits = [], copied;
+    const doc = { lineAt: n => ({ range: { start: n } }) };
+    const window = {
+      showQuickPick: async (choices, opts) => opts.title.includes('inputs tried') && action === 'custom' ?
+        choices.at(-2) : opts.title.includes('inputs tried') && action === 'copy' ? choices.at(-1) : choices[0],
+      showInputBox: async opts => {
+        if (!opts.validateInput) return '51';
+        assert.match(opts.title, /5[01] => \?$/);
+        assert.ok(opts.validateInput('3 + 2'));
+        return '0';
+      },
+      showInformationMessage: async (label, opts, button) => {
+        assert.match(label, /5[01] => 0$/);
+        assert.ok(opts.modal && opts.detail.includes('passes'));
+        assert.equal(button, 'Add Example');
+        if (action === 'stale') current = false;
+        if (action !== 'cancel') return button;
+      },
+      showTextDocument: async () => ({ document: doc, edit: async fn => {
+        fn({ insert: (...args) => edits.push(args) });
+        return true;
+      } }),
+      setStatusBarMessage() {}
+    };
+    const env = { clipboard: { writeText: async text => { copied = text; } } };
+    const run = (mode, arg) => core.request(cli, source, mode, arg);
+    const assertCurrent = () => { if (!current) throw new Error(core.stale); };
+    const view = action === 'pinned' ? { ...index, project: { path: 'cart.qw', pinned: new Set(['cart.qw']) } } : index;
+    const call = findGaps({ window, env }, { doc, source, index: view }, { run, assertCurrent, cli: () => cli });
+    if (action === 'stale') await assert.rejects(call, { message: core.stale });
+    else await call;
+    assert.equal(copied, ['pinned', 'copy'].includes(action) ? '50 => ?' : undefined);
+    const expected = action === 'custom' ? '51' : '50';
+    assert.deepEqual(edits, ['accept', 'custom'].includes(action) ? [[4, '\t\t' + expected + ' => 0\n']] : []);
   }
 });
 
@@ -862,4 +904,42 @@ test('pinned modules use verified bytes even with unsaved overlays and late watc
   fs.writeFileSync(path.join(dir, name), changed.text);
   await assert.rejects(core.inspectProject(cli, load(rates), entry.uri), /deps\.modified/);
   assert.deepEqual((await group.agentFiles(cli)).map(f => f.path), ['offer.qw']);
+});
+
+test('only the answered row reaches the editor, including i64, CRLF and unsaved project inputs', { skip: !cli }, async () => {
+  const text = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/freight.qw'), 'utf8').replace(/\r?\n/g, '\r\n');
+  const args = ['freight', '(5, 9)', '11'];
+  const reply = await core.request(cli, text, 'answer-gap', args);
+  assert.equal(reply.status, 'fails');
+  assert.equal(reply.actual, '10');
+  const edit = gapEdit(text, ...args, reply);
+  assert.deepEqual(edit, { line: 8, insert: '\t\t(5, 9) => 11\r\n' });
+  for (const bad of [{ line: 1 }, { status: 'passes' }, { function: 'other' },
+    { insert: edit.insert + '\t\t(1, 1) => 2\r\n' }, { example: '(9, 5) => 11' }]) {
+    assert.throws(() => gapEdit(text, ...args, { ...reply, ...bad }));
+  }
+  await assert.rejects(core.request(cli, text, 'answer-gap', ['freight', '(5, 9)', '10']), e =>
+    e.conflict?.property === 'symmetric(x, y)' && e.conflict.lines.join() === '4,8');
+  for (const value of ['3 + 8', '11\nextra', '(11)', 'false']) {
+    await assert.rejects(core.request(cli, text, 'answer-gap', ['freight', '(5, 9)', value]));
+  }
+  const revised = text.replace('\treturn ', edit.insert + '\treturn ');
+  const check = await core.request(cli, revised, 'repair', { line: edit.line, explain: {
+    target: 'e1', replacement: '11'
+  } });
+  assert.equal(check.trials[0].regressed, 3);
+
+  const main = { uri: 'file:///demo/main.qw', text:
+    'import lib.rate\nfn cost(x: int) -> int:\n    examples:\n        0 => 0\n    return rate(x)' };
+  const helper = { uri: 'file:///demo/lib.qw', text: 'pub fn rate(x: int) -> int:\n    return x' };
+  const n = '9223372036854775807';
+  for (const [body, status] of [['x', 'passes'], ['0', 'fails']]) {
+    const group = core.openProject(main.uri, [main, { ...helper, text: helper.text.replace('return x', 'return ' + body) }]);
+    const index = await core.inspectProject(cli, group, main.uri);
+    const arg = ['cost', n, n];
+    const result = await core.projectRun(cli, index, 'answer-gap', arg);
+    assert.equal(result.status, status);
+    assert.equal(result.actual, body === 'x' ? n : '0');
+    assert.equal(gapEdit(main.text, ...arg, result).insert, '        ' + n + ' => ' + n + '\n');
+  }
 });

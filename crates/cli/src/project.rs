@@ -313,6 +313,17 @@ pub(super) fn ide(args: &[String]) -> Result<bool> {
             }
             let (query, data) = ide::split_query(&input, op)?;
             let project = snapshot(data, None)?;
+            if let [cmd, path] = args {
+                if cmd == "answer-gap" {
+                    let reply = super::gaps::ide_answer(
+                        query,
+                        |name, input| project.ask_example(path, name, input),
+                        &mut None,
+                    )?;
+                    println!("{reply}");
+                    return Ok(true);
+                }
+            }
             if args == ["verify"] {
                 tests(&project, true, true)?;
                 return Ok(true);

@@ -28,6 +28,39 @@ exports.run = async function () {
     const extension = vscode.extensions.getExtension('qwain-language.qwain');
     await extension.activate();
     log('Activated in VS Code ' + vscode.version);
+    {
+      const core = require(path.join(extension.extensionPath, 'src/core.cjs'));
+      const { findGaps } = require(path.join(extension.extensionPath, 'src/gaps.cjs'));
+      const file = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/freight.qw'), 'utf8');
+      const target = await workspace.openTextDocument({ language: 'qwain', content: file });
+      await window.showTextDocument(target);
+      const state = core.snapshot(target);
+      const cli = () => process.env.QWAIN_BIN;
+      const run = (mode, arg) => core.request(cli(), state.source, mode, arg);
+      state.index = await run('inspect');
+      const dialogs = {
+        showQuickPick: async choices => choices[0],
+        showInputBox: async opts => {
+          assert.equal(opts.title, 'freight · (5, 9) => ?');
+          return '11';
+        },
+        showInformationMessage: async (label, opts, action) => {
+          assert.ok(opts.modal && opts.detail.includes('returns 10'));
+          assert.equal(action, 'Add Example');
+          return action;
+        },
+        showTextDocument: (...args) => window.showTextDocument(...args),
+        setStatusBarMessage() {}
+      };
+      await findGaps({ window: dialogs }, state, { run, cli, assertCurrent: () => assert.ok(state.current()) });
+      const eol = state.source.includes('\r\n') ? '\r\n' : '\n';
+      assert.equal(target.getText(), state.source.replace('\treturn ', '\t\t(5, 9) => 11' + eol + '\treturn '));
+      assert.ok(target.isDirty);
+      await commands.executeCommand('undo');
+      await until(() => target.getText() === state.source, 'undo answered example');
+      await window.showTextDocument(doc);
+      log('One confirmed example inserted in the unsaved buffer and undone OK');
+    }
     const lenses = () => commands.executeCommand('vscode.executeCodeLensProvider', doc.uri);
     const buttons = await until(async () => {
       const results = await lenses();

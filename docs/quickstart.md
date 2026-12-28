@@ -62,6 +62,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | Run a program | `qwain run FILE` | Runs `main` in the source interpreter. |
 | Check examples | `qwain test FILE` | Runs the examples against their expected results in the source interpreter. |
 | Cross-check examples | `qwain test FILE --typed` | Compares both interpreters, including the receiver after a method call. |
+| Check an answer before changing code | `qwain gaps FILE FUNCTION --ask INPUT` | [Keep a new example](repair.md#keep-the-example-while-you-review-a-fix) with `--out NEW_DIR`. |
 | Find an input the examples missed | `qwain gaps FILE FUNCTION` | Probes one trusted function and [asks for the expected result](repair.md#which-examples-are-missing). |
 | Run the typed plan alone | `qwain run FILE --typed` | Checks reachable code and runs `main` once. An unsupported construct can stop the run before the first instruction. |
 

@@ -93,14 +93,14 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--impact', argument.id);
         if (argument.param) args.push('--default', argument.param);
       } else if (mode !== 'inspect') {
-        if (!['test', 'why', 'call', 'views', 'compare', 'gaps', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
+        if (!['test', 'why', 'call', 'views', 'compare', 'gaps', 'answer-gap', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
           throw new Error('Use single-file mode for this command.');
         }
         args.push(mode);
         if (mode !== 'verify') args.push(project.path);
       }
     } else args.push(mode);
-    if (['repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
+    if (['answer-gap', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
       throw new Error('The buffer contains invalid Unicode. Repair it before continuing.');
     }
     if (['distinguish', 'confirm', 'narrow'].includes(mode)) {
@@ -126,9 +126,10 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--replace', proposalAddress(project, path, target, replacement));
         source = replacement + '\n' + source;
       } else if (sites) args.push('--sites');
-    } else if (['call', 'views', 'compare', 'gaps'].includes(mode)) {
-      const queries = mode === 'compare' ? argument : [argument];
-      if (!Array.isArray(queries) || queries.length !== (mode === 'compare' ? 2 : 1)) throw new Error('why.query');
+    } else if (['call', 'views', 'compare', 'gaps', 'answer-gap'].includes(mode)) {
+      const count = mode === 'answer-gap' ? 3 : mode === 'compare' ? 2 : 1;
+      const queries = count > 1 ? argument : [argument];
+      if (!Array.isArray(queries) || queries.length !== count) throw new Error('why.query');
       for (const q of queries) {
         if (typeof q !== 'string' || !q || /[\r\n\0]/.test(q) || Buffer.byteLength(q) > 4096) throw new Error('why.query');
       }
@@ -160,6 +161,7 @@ function request(file, source, mode, argument, signal, project) {
         mode === 'confirm' ? 'qwain.ide.decision.v1' :
         mode === 'narrow' ? 'qwain.ide.selection.v1' :
         mode === 'repair' ? 'qwain.repair.v1' :
+        mode === 'answer-gap' ? 'qwain.requirement.v1' :
         mode === 'gaps' ? 'qwain.gaps.v1' :
         mode === 'views' ? 'qwain.why.views.v1' :
         mode === 'compare' ? 'qwain.why.views.compare.v1' :
@@ -168,7 +170,7 @@ function request(file, source, mode, argument, signal, project) {
         if (['distinguish', 'confirm', 'narrow'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
           return reject(new Error('This CLI cannot compare repairs in the editor. Choose the matching CLI with Qwain: Select CLI…'));
         }
-        if (['repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
+        if (['answer-gap', 'repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
           return reject(new Error('This CLI does not support example repairs. Use Qwain: Select CLI… to choose the executable from the same build as the extension.'));
         }
         return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix, conflict: reply.conflict }));

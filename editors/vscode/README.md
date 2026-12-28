@@ -27,7 +27,11 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 Remove the `50 => 0` row from the example above. Run **Qwain: Find Missing Examples…** and choose `shipping`. The remaining orders pass, but the fee changes between 50 and 51. What should the shop charge at 50?
 
-Select `50 => ?` to copy the row, replace `?` with your answer and add it to `examples:`. Escape dismisses the list. This command runs the selected function's examples and tries up to 256 additional inputs against the current buffer. Run it only on trusted code. It makes no edits and sends nothing to a model.
+Select `50 => ?` and enter the fee. Qwain checks your answer against the other examples and shows what the code does. Choose **Add Example** to insert just that row in the current buffer. Undo removes it. If the example fails, use **Qwain: Explain Fixes…** to review possible changes. You can keep the example even if you reject every fix.
+
+Use **Enter another input…** to check your own case, or **Copy a question…** to take it elsewhere. Pinned dependencies and full blocks of 64 examples allow copying only. Escape cancels. An edit during review invalidates the answer.
+
+Run this on trusted code. The search runs the selected function's examples and tries up to 256 additional inputs. Checking an answer runs the examples again in both interpreters. Nothing goes to a model.
 
 ## When two examples disagree
 
