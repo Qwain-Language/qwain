@@ -110,6 +110,8 @@ What if the agent only sees one module? [Let the shop choose between two packing
 
 Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 
+What if the warehouse receives the same order twice? [Save a shipment and replay the batch](docs/json.md#ship-an-order-once). Change the quantity on a paid order and Qwain reports a conflict. The saved order stays intact.
+
 [Add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. If a run stops at `limit.memory`, [`--budget`](docs/quickstart.md#find-the-operation-that-ran-out-of-budget) shows which operation ran out of room. [`--profile`](docs/quickstart.md#which-line-spent-the-budget) shows where the budget went. [Browse the examples](examples/README.md).
 
 ## Preview limits

@@ -25,7 +25,7 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 ## Ask models for a fix
 
-Use extension 0.10.0 with the preview.10 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
+Use extension 0.11.0 with the preview.11 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
 
 Undo the change above, save the file, and run the examples. Click **Ask models…** above the failing order or run **Qwain: Ask Models for Fixes…**. Pick `e1`, the expression `total > 50`.
 
@@ -166,13 +166,19 @@ For a cross-file repair, restore the default to 70 and change `>= passing` to `>
 
 The extension keeps separate local CLI processes for project analysis and explicit test runs. A session closes after two minutes of inactivity. Cancelling an active request discards its process. The next request starts from the complete current set of sources.
 
+## Trace a rejected order
+
+Open `examples/orders/pick.qw` from the editor kit. Use **Go to Definition** on `Orders` in `Orders.from_json(text)` to see the schema. Run the example that expects `json.missing`. The order has an ID, but the file says nothing about payment. Qwain asks for the missing field before the program can count the order.
+
+In `examples/orders/ship.qw`, hover over `save` to see the required permission. Running the examples never opens the shipment journal. To save an order from the CLI, follow [the journal walkthrough](https://github.com/Qwain-Language/qwain/blob/main/docs/json.md#ship-an-order-once).
+
 ## Connect the CLI
 
 Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe install --vscode` in PowerShell or `./qwain install --vscode` on Linux. Open a `.qw` file in a trusted folder, click **Use installed Qwain…** above the first line and check the path before you accept. The extension stores your choice in your user settings.
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.10.0.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.11.0.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -201,7 +207,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.10.0.vsix
+npm run package -- --out qwain-vscode-0.11.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

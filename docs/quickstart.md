@@ -47,7 +47,7 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.10.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.11.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -65,7 +65,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
-If you're upgrading, see [what changed in preview.10](#moving-a-program-from-preview9) or [check your loops, aggregates and constructor names](#moving-a-program-from-preview8) for older programs.
+Upgrading from an older CLI? Check the changes since [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
 ## Who pays for shipping?
 
@@ -339,6 +339,14 @@ At the repository root, run `qwain run examples/bracket.qw --typed`. Expect `3`.
 `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
+
+## Moving a program from preview.10
+
+Programs that only read files can keep their existing commands. To [update a file](json.md#save-one-file), add `files.save` to `main` and grant `--allow-save PATH`. Once you use this flag, grant each input separately with `--allow-read PATH`. A save takes effect after a successful return from `main`. An earlier checkpoint created with `files.create` stays on disk even if the run fails.
+
+An explicit method named `to_json` still takes precedence on a record. The built-in encoder visits nested records as data. Check [the supported types and nulls](json.md#write-json-from-a-value) before relying on a round trip.
+
+Reading or updating a single key in a local dictionary now charges for the search and the values involved. If a loop does many lookups, check `steps` as well as `main_bytes` in [the budget report](#find-the-operation-that-ran-out-of-budget). Dictionary order and earlier copies stay intact.
 
 ## Moving a program from preview.9
 
