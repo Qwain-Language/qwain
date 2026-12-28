@@ -121,10 +121,13 @@ fn record_fields_are_ordered_by_the_schema_and_data_stays_data() {
     let script = decoder("type Notes = Dict[str, Option[str]]", "Notes");
     assert_eq!(
         both(&script, r#"{"b":null,"a":"Q"}"#),
-        ok(Dict(vec![
-            ("b".into(), Variant("None".into(), vec![])),
-            ("a".into(), Variant("Some".into(), vec![Str("Q".into())])),
-        ]))
+        ok(Dict(
+            vec![
+                ("b".into(), Variant("None".into(), vec![])),
+                ("a".into(), Variant("Some".into(), vec![Str("Q".into())])),
+            ]
+            .into()
+        ))
     );
 }
 

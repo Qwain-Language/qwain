@@ -120,7 +120,12 @@ fn unused() -> int:
             rows(&Script::parse(source).unwrap()).unwrap(),
             "looped|looped\nok\n"
         );
-        let invalid = format!("{source} + false");
+        let scalar = format!("{source} + false");
+        assert_eq!(
+            Script::parse(&scalar).err().unwrap(),
+            "4 type.arithmetic int + bool"
+        );
+        let invalid = format!("{source} + [false]");
         assert!(rows(&Script::parse(&invalid).unwrap())
             .unwrap_err()
             .contains("typed.expected Int"));

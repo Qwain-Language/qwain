@@ -495,9 +495,14 @@ fn a_dictionary_keeps_first_key_order_and_last_value() {
         CUP,
         "positions",
         vec![List(vec![row("B"), row("A"), row("B")].into())],
-        Dict(vec![("B".into(), Int(3)), ("A".into(), Int(2))]),
+        Dict(vec![("B".into(), Int(3)), ("A".into(), Int(2))].into()),
     );
-    same(CUP, "positions", vec![List(vec![].into())], Dict(vec![]));
+    same(
+        CUP,
+        "positions",
+        vec![List(vec![].into())],
+        Dict(vec![].into()),
+    );
 }
 
 #[test]

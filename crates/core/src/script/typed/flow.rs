@@ -77,7 +77,7 @@ impl Lower<'_> {
                 };
                 Node::Present(Box::new(self.expr_as(v, inner)?))
             }
-            (Expr::Dict, Type::Dict(_)) => Node::Constant(Value::Dict(vec![])),
+            (Expr::Dict, Type::Dict(_)) => Node::Constant(Value::Dict(Default::default())),
             (Expr::Call(callee, args), Type::Result(ok, err)) if matches!(&**callee,Expr::Name(n) if n=="Ok" || n=="Err") =>
             {
                 let [Arg::Pos(v)] = args.as_slice() else {

@@ -40,7 +40,12 @@ impl Vm<'_> {
                 }
                 append(out, "]")
             }
-            Value::Record(_, fields) | Value::Dict(fields) => {
+            Value::Record(..) | Value::Dict(_) => {
+                let fields: &[(String, Value)] = match value {
+                    Value::Record(_, fields) => fields,
+                    Value::Dict(entries) => entries,
+                    _ => unreachable!(),
+                };
                 if fields.len() > eval::MAX_ITEMS {
                     return Err("limit.collection".into());
                 }

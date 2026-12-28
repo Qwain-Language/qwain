@@ -372,6 +372,12 @@ An explicit method named `to_json` still takes precedence on a record. The built
 
 Reading or updating a single key in a local dictionary now charges for the search and the values involved. If a loop does many lookups, check `steps` as well as `main_bytes` in [the budget report](#find-the-operation-that-ran-out-of-budget). Dictionary order and earlier copies stay intact.
 
+At 32 keys a dictionary builds a tree index. Iteration and JSON output keep the original insertion order. Updating a key leaves its position unchanged. An indexed search spends steps based on the dictionary size and the byte length of the key. A new key also pays for index storage and insertion. These charges are deterministic estimates of work.
+
+When a local dictionary lookup runs, `--budget` includes `dict_lookups` (attempts) and `dict_steps` (paid steps for these searches and index maintenance). The latter is part of `steps`. A rejected step reservation adds `step_failure`, including the line, operation, requested steps and steps left. The label `dict_lookup` identifies an index operation. The report omits key text.
+
+In Rust, `Value::Dict` now holds `script::Entries`. Use `Value::Dict(pairs.into())` with a `Vec<(String, Value)>`. Reading the entries as a slice keeps the insertion order.
+
 ## Moving a program from preview.9
 
 Check assignments to record fields with a restricted range. Both interpreters now enforce the field's declared bounds even when you let Qwain infer the type of the record variable. A write outside the range fails on the assignment.

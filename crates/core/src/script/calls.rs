@@ -60,7 +60,23 @@ impl<'a> Vm<'a> {
 
     #[inline]
     pub(super) fn tick(&mut self) -> Result<()> {
-        self.steps = self.steps.checked_sub(1).ok_or("limit.steps")?;
+        self.spend_steps(1, "execution")
+    }
+
+    #[inline]
+    pub(super) fn spend_steps(&mut self, n: usize, operation: &'static str) -> Result<()> {
+        let Some(left) = self.steps.checked_sub(n) else {
+            self.usage.step_failure.get_or_insert(StepFailure {
+                scope: "main",
+                operation,
+                line: self.line,
+                input_line: None,
+                requested_steps: n,
+                remaining_steps: self.steps,
+            });
+            return Err("limit.steps".into());
+        };
+        self.steps = left;
         Ok(())
     }
 

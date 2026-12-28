@@ -39,6 +39,7 @@ pub use behavior::{
 };
 pub use choices::{Alternative, ComparisonChoices, Probe};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
+pub use dictionary::Entries;
 use expr::expr;
 pub use modules::MAX_MODULE_FILES;
 pub use predicate::{ComparisonSite, Observation, Predicate};
@@ -68,7 +69,7 @@ pub enum Value {
     Str(String),
     List(Items),
     Tuple(Vec<Value>),
-    Dict(Fields),
+    Dict(Entries),
     Record(String, Fields),
     Variant(String, Vec<Value>),
     Range(i64, Option<i64>, bool),
@@ -223,7 +224,7 @@ struct Env {
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
-pub use stream::{FileHost, MemoryFailure, Usage};
+pub use stream::{FileHost, MemoryFailure, StepFailure, Usage};
 
 struct Vm<'a> {
     program: &'a Script,

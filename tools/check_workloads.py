@@ -467,6 +467,54 @@ def orders(binary, folder, examples):
     print("Both interpreters identified the repeated sum and agreed at 512 and 640 orders.")
 
 
+def dictionary_growth(binary, folder):
+    source = r"""fn main() -> Result[Unit, IoError] uses [console.write]:
+	let raw = runtime.args.get(0) else "8000"
+	let n = raw -> int else return Err("n")
+	var ids: Dict[str,int] = {}
+	for i in 0..n:
+		let key = i -> str
+		ids[key] = i
+	let last = (n - 1) -> str
+	let value = ids.get(last) else return Err("missing")
+	return runtime.out.write("{value}\n")
+"""
+    source = source.expandtabs(4)
+    update = source.replace("let last =", """for i in 0..n:
+        let key = (n - 1 - i) -> str
+        ids[key] = ids[key] + 1
+    var expected = 0
+    for key, value in ids:
+        if key != (expected -> str) or value != expected + 1:
+            return Err("wrong order or value")
+        expected = expected + 1
+    if expected != n:
+        return Err("wrong count")
+    let last =""")
+    steps = []
+    for label, text, n in [("grow", source, n) for n in (1000, 2000, 4000, 8000, 16000)] + [
+            ("update", update, 8000)]:
+        path = folder / (label + ".qw")
+        path.write_bytes(text.encode())
+        previous = None
+        for typed in (False, True):
+            expected = n if label == "update" else n - 1
+            r = run(binary, folder, path.name, typed, "--budget", "--profile", "--", str(n),
+                    expected=f"{expected}\n".encode())
+            budget = json.loads(r.stderr)
+            check_profile(budget)
+            lookups = (3 if label == "update" else 1) * n + 1
+            if (budget["dict_lookups"] != lookups or not 0 < budget["dict_steps"] < budget["steps"]
+                    or (previous is not None and previous != budget)):
+                raise SystemExit(f"Inconsistent dictionary profile for {label} {n}: {budget}")
+            previous = budget
+        if label == "grow":
+            steps.append(previous["steps"])
+    if any(b * 2 > a * 5 for a, b in zip(steps, steps[1:])):
+        raise SystemExit(f"Superlinear lookup regression: {steps}")
+    print("Dictionary steps from 1000 to 16000 keys:", steps)
+
+
 def record_loops(binary, folder):
     """Keep immutable parameter snapshots cheap, including the failing run."""
     source = r"""type Miner:
@@ -888,6 +936,7 @@ def verify_workloads(binary, orders_dir=None):
     with TemporaryDirectory(prefix="qwain workloads ") as tmp:
         isolation(binary, Path(tmp))
         dictionaries(binary, Path(tmp))
+        dictionary_growth(binary, Path(tmp))
         indices(binary, Path(tmp))
         orders(binary, Path(tmp), examples)
         json_orders(binary, Path(tmp), examples)

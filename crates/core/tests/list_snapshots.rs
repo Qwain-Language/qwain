@@ -1147,7 +1147,7 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         assert_eq!(&plan.slots()[i].name, name);
     }
     assert_eq!(plan.call(vec![]).unwrap(), Value::Int(7));
-    let dict = Value::Dict(vec![]);
+    let dict = Value::Dict(vec![].into());
     let error = plan
         .call(vec![dict.clone(), dict.clone(), dict])
         .unwrap_err();

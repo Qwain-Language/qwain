@@ -1269,7 +1269,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         entries.push((k, value));
                     }
                 }
-                Ok(Value::Dict(entries))
+                Ok(Value::Dict(crate::script::Entries::indexed(
+                    entries, indices,
+                )))
             }
             Node::Each(name, source) | Node::TryEach(name, source) => {
                 let target = self.target(name)?;

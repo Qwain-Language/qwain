@@ -198,7 +198,7 @@ pub(super) fn compare(a: &Value, op: &str, b: &Value) -> Result<bool> {
                 (Int(x), Range(start, end, inclusive)) => {
                     x >= start && end.is_none_or(|stop| *x < stop || (*inclusive && *x == stop))
                 }
-                (Str(key), Dict(entries)) => entries.iter().any(|(k, _)| k == key),
+                (Str(key), Dict(entries)) => entries.position(key).is_some(),
                 (_, List(items)) => items.iter().any(|item| item == a),
                 _ => return Err("type.membership".into()),
             };
@@ -237,10 +237,9 @@ pub(super) fn lookup(collection: &Value, key: &Value) -> Result<Option<Value>> {
         (Value::List(items), Value::Range(from, to, inclusive)) => Ok(items
             .slice_range(*from, *to, *inclusive)
             .map(|range| Value::List(range.map(|i| items[i].clone()).collect()))),
-        (Value::Dict(entries), Value::Str(key)) => Ok(entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())),
+        (Value::Dict(entries), Value::Str(key)) => {
+            Ok(entries.position(key).map(|i| entries[i].1.clone()))
+        }
         _ => Err("type.index".into()),
     }
 }
@@ -494,7 +493,12 @@ impl Vm<'_> {
                     self.charge_at(item, depth + 1, operation)?;
                 }
             }
-            Value::Record(_, fields) | Value::Dict(fields) => {
+            Value::Record(..) | Value::Dict(_) => {
+                let (fields, indexed): (&[(String, Value)], bool) = match value {
+                    Value::Record(_, fields) => (fields, false),
+                    Value::Dict(entries) => (entries, entries.has_index()),
+                    _ => unreachable!(),
+                };
                 if fields.len() > MAX_ITEMS {
                     return Err("limit.collection".into());
                 }
@@ -503,6 +507,9 @@ impl Vm<'_> {
                         return Err("limit.text".into());
                     }
                     self.take_bytes(size_of_val(key) + key.len(), operation, || "key")?;
+                    if indexed {
+                        self.charge_index_key(key, operation)?;
+                    }
                     self.charge_at(item, depth + 1, operation)?;
                 }
             }
@@ -617,7 +624,7 @@ impl Vm<'_> {
                     Value::Tuple(values)
                 })
             }
-            Dict => Ok(Value::Dict(vec![])),
+            Dict => Ok(Value::Dict(Default::default())),
             Field(base, field) => {
                 if e.is_runtime_args() {
                     return self.runtime("runtime.args", vec![]);
@@ -1089,7 +1096,7 @@ impl Vm<'_> {
                 entries.push((k, v));
             }
         }
-        Ok(Value::Dict(entries))
+        Ok(Value::Dict(Entries::indexed(entries, indices)))
     }
 }
 
@@ -1190,7 +1197,7 @@ mod tests {
         let values = evaluate("{for n, k in 1.., ['b', 'a', 'b']: last k => n}", &mut env).unwrap();
         assert_eq!(
             values,
-            Dict(vec![("b".into(), Int(3)), ("a".into(), Int(2))])
+            Dict(vec![("b".into(), Int(3)), ("a".into(), Int(2))].into())
         );
         assert_eq!(env.vars["k"], Int(-1));
         assert!(!env.vars.contains_key("n"));
