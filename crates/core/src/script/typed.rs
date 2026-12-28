@@ -1,5 +1,6 @@
 //! Lower checked local functions and methods to typed expressions and slots.
 //! The snapshot is borrowed so a plan and its runtime type checks cannot drift.
+use super::bindings::{self, Bindings};
 use super::check::{EachMode, GuardSites};
 use super::{
     with_stack, Arg, Block, Expr, Function, Param, Pattern, Result, Script, Statement, Stmt, Value,
@@ -22,6 +23,7 @@ pub enum Type {
     Int,
     Bool,
     Str,
+    Bytes,
     IntList,
     IntMatrix,
     /// Nominal record identifiers index the borrowed script's ordered declarations.
@@ -152,6 +154,7 @@ pub enum Node {
     Wrap(bool, Box<TypedExpr>),
     Split(Box<TypedExpr>, Box<TypedExpr>),
     FromJson(String, Box<TypedExpr>),
+    Bytes(super::ByteOp, Box<TypedExpr>),
     ToJson(Box<TypedExpr>),
     ParseInt(Box<TypedExpr>),
     IntSum(Vec<CastTerm>),
@@ -468,6 +471,7 @@ impl Type {
             "int" => Ok(Self::Int),
             "bool" => Ok(Self::Bool),
             "str" | "IoError" => Ok(Self::Str),
+            "Bytes" => Ok(Self::Bytes),
             _ if ty.starts_with("int in ") => Ok(Self::Int),
             _ => {
                 if let Some((kind, parts)) = super::types::components(ty) {
@@ -555,6 +559,7 @@ impl TypedExpr {
 /// Lexical names only exist during lowering. Each declaration gets one slot,
 /// even if an inner block shadows a variable or a variable is never read.
 struct Lower<'a> {
+    standard: Option<&'static str>,
     script: &'a Script,
     generic_guards: Option<&'a mut GuardSites>,
     aggregate_item: Option<String>,
@@ -593,6 +598,7 @@ impl<'a> Lower<'a> {
         let type_parameter = f.generic_item.then(|| binding.unwrap_or(Type::Parameter));
         Ok(Self {
             script,
+            standard: f.standard,
             generic_guards,
             aggregate_item: f.aggregate.then(|| f.params[0].name.clone()),
             result: Type::with_item(script, &f.result, type_parameter.as_ref())?,
@@ -850,30 +856,25 @@ impl<'a> Lower<'a> {
                 value,
                 fallback: None,
             } => {
-                let ty = self.script.binding_type(row.line, value, ty.as_deref());
-                let init = if let Some(t) = ty {
+                let bindings =
+                    self.script
+                        .bindings((self.standard, row.line), names, ty.as_deref());
+                if bindings.unpacks() {
+                    let init = self.binding_input(bindings, value)?;
+                    let slots = self.pattern_slots(bindings, &init.ty, *mutable)?;
+                    return Ok((Action::Unpack(slots, bindings.rest, init), false));
+                }
+                let declared = bindings.constraint(0);
+                let init = if let Some(t) = declared {
                     self.expr_as(value, &self.annotation(t)?)?
-                } else if matches!(value.ungrouped(), Expr::Dict)
-                    && matches!(
-                        self.script.inferred_dicts.get(&row.line),
-                        Some(super::check::DictType::Encoded)
-                    )
-                {
+                } else if bindings.encoded() {
                     let item = self.encoded_item_type()?;
                     self.expr_as(value, &Type::Dict(Box::new(item)))?
                 } else {
                     self.expr(value)?
                 };
-                let rest = names.iter().position(|p| matches!(p, Pattern::Rest(_)));
-                if names.len() > 1 || rest.is_some() {
-                    if ty.is_some() && names.len() > 1 {
-                        return Err("typed.unpack_annotation".into());
-                    }
-                    let slots = self.pattern_slots(names, &init.ty, true, ty, *mutable)?;
-                    return Ok((Action::Unpack(slots, rest, init), false));
-                }
                 let name = binding(names.first().ok_or("typed.binding")?)?;
-                let slot = self.bind(name, init.ty.clone(), ty, *mutable)?;
+                let slot = self.bind(name, init.ty.clone(), declared, *mutable)?;
                 Action::Store(slot, init)
             }
             Stmt::BindBlock(name, declared, body) => {
@@ -910,7 +911,12 @@ impl<'a> Lower<'a> {
                 ty,
                 value,
                 fallback: Some(fallback),
-            } => self.guard(row.line, *mutable, names, ty.as_deref(), value, fallback)?,
+            } => {
+                let bindings =
+                    self.script
+                        .bindings((self.standard, row.line), names, ty.as_deref());
+                self.guard(row.line, *mutable, bindings, value, fallback)?
+            }
             Stmt::Return(value, changes) => return Ok((self.returning(value, changes)?, true)),
             Stmt::Expr(e) => Action::Eval(self.expr(e)?),
             Stmt::Assign(Expr::Index(base, key), value) => self.write(base, key, value)?,
@@ -1138,6 +1144,11 @@ impl<'a> Lower<'a> {
         self.expr_with(e, None)
     }
 
+    fn absent(&self, e: &Expr) -> bool {
+        matches!(e.ungrouped(), Expr::Name(n) if n == "None" && self.resolve(n).is_err()
+            && !self.script.variants.contains_key(n))
+    }
+
     fn expr_with(&mut self, e: &Expr, expected: Option<&Type>) -> Result<TypedExpr> {
         use Type::{Bool, Int, Str};
         let (ty, kind) = match e {
@@ -1174,19 +1185,32 @@ impl<'a> Lower<'a> {
                     Node::DictFor(slots, sources, key, Box::new(value)),
                 )
             }
+            Expr::Name(_) if self.absent(e) => {
+                return Err(super::check::MISSING_OPTION.into());
+            }
             Expr::Name(n) => {
                 let slot = self.resolve(n)?;
                 (self.slots[slot].ty.clone(), Node::Load(slot))
             }
             Expr::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
+                // Leading None literals have no effects. Take the item type
+                // from the first present value and keep the original order.
                 let mut item_ty = Int;
-                for item in items {
-                    let elem = self.expr(item)?;
-                    if values.is_empty() {
-                        item_ty = elem.ty.clone();
+                if !items.is_empty() {
+                    let i = items
+                        .iter()
+                        .position(|x| !self.absent(x))
+                        .ok_or(super::check::MISSING_OPTION)?;
+                    let first = self.expr(&items[i])?;
+                    item_ty = first.ty.clone();
+                    for item in &items[..i] {
+                        values.push(self.expr_as(item, &item_ty)?);
                     }
-                    values.push(elem.expect(item_ty.clone())?);
+                    values.push(first);
+                    for item in &items[i + 1..] {
+                        values.push(self.expr_as(item, &item_ty)?);
+                    }
                 }
                 (item_ty.list()?, Node::List(values))
             }
@@ -1262,7 +1286,20 @@ impl<'a> Lower<'a> {
                     }
                 }
                 (Expr::Field(base, method), args) => {
-                    if let Some(name) = base.json_receiver(method, |n| self.resolve(n).is_ok()) {
+                    if let Some(op) =
+                        super::ByteOp::constructor(base, method, |n| self.resolve(n).is_ok())
+                    {
+                        let [Arg::Pos(input)] = args else {
+                            return Err("call.arity".into());
+                        };
+                        let ty = Type::declared(self.script, op.input())?;
+                        (
+                            Type::declared(self.script, op.output())?,
+                            Node::Bytes(op, self.checked(input, ty)?),
+                        )
+                    } else if let Some(name) =
+                        base.json_receiver(method, |n| self.resolve(n).is_ok())
+                    {
                         let [Arg::Pos(raw)] = args else {
                             return Err("call.arity".into());
                         };
@@ -1302,6 +1339,7 @@ impl<'a> Lower<'a> {
                     ("+", Int | Str) => Node::Add(a, b),
                     ("-", Int) => Node::Subtract(a, b),
                     ("*", Int) => Node::Multiply(a, b),
+                    ("/", Int) => return Err(super::check::INTEGER_DIVISION.into()),
                     ("//", Int) => Node::Divide(a, b),
                     ("%", Int) => Node::Remainder(a, b),
                     ("and", Bool) => Node::Logic(Logic::And, a, b),
@@ -1316,7 +1354,7 @@ impl<'a> Lower<'a> {
                 let right = self.expr(&tail[0].1)?;
                 let ty = match &right.ty {
                     Type::Dict(_) => Str,
-                    Type::Range => Int,
+                    Type::Range | Type::Bytes => Int,
                     t => t.element()?,
                 };
                 (
@@ -1341,7 +1379,20 @@ impl<'a> Lower<'a> {
                 (Bool, Node::Compare(Box::new(left), rest))
             }
             Expr::If(test, yes, no) => {
-                return TypedExpr::conditional(self.expr(test)?, self.expr(yes)?, self.expr(no)?)
+                let test = self.expr(test)?;
+                let (yes, no) = if self.absent(yes) {
+                    let no = self.expr(no)?;
+                    (self.expr_as(yes, &no.ty)?, no)
+                } else {
+                    let yes = self.expr(yes)?;
+                    let no = if self.absent(no) {
+                        self.expr_as(no, &yes.ty)?
+                    } else {
+                        self.expr(no)?
+                    };
+                    (yes, no)
+                };
+                return TypedExpr::conditional(test, yes, no);
             }
             Expr::Dict => return Err("typed.dict_annotation".into()),
             Expr::Cast(..) | Expr::Unary(..) => return Err("typed.expression".into()),
@@ -1379,10 +1430,6 @@ mod tests {
     fn rejects_inconsistent_types_even_on_unvisited_paths() {
         for (src, reason) in [
             (
-                "fn f() -> bool:\n\treturn true or 0 < 'x'",
-                "2 typed.expected Int",
-            ),
-            (
                 "fn f() -> bool:\n\treturn false and [0] < [1]",
                 "2 typed.comparison",
             ),
@@ -1394,25 +1441,19 @@ mod tests {
                 "fn f(a: List[int]) -> int:\n\tif false:\n\t\treturn a['x']\n\treturn 2",
                 "3 typed.expected Int",
             ),
+            // The common checker already catches plain mixed literals.
+            // Indexed values still require the typed lowering pass.
             (
-                "fn f() -> int:\n\treturn 1\n\tlet a = [1, false]",
+                "fn f() -> int:\n\treturn 1\n\tlet a = [1, [false][0]]",
                 "3 typed.expected Int",
+            ),
+            (
+                "fn f(x: List[int] = [1, [true][0]]) -> int:\n\treturn x[0]",
+                "1 typed.expected Int",
             ),
             (
                 "fn f(a: List[int]) -> int:\n\treturn a.sort()",
                 "2 typed.expected Int",
-            ),
-            (
-                "fn f() -> int:\n\tlet a = true + true\n\treturn 0",
-                "2 typed.operator",
-            ),
-            (
-                "fn f(x: List[int] = [1, true]) -> int:\n\treturn x[0]",
-                "1 typed.expected Int",
-            ),
-            (
-                "fn f(x: int) -> int where result == false:\n\treturn x",
-                "1 typed.expected Int",
             ),
         ] {
             reject(src, reason);
@@ -1488,7 +1529,7 @@ mod tests {
             "type.expected_scalar",
         );
         reject(
-            "fn f(x: int) -> int:\n\treturn f(x) + false",
+            "fn f(x: int) -> int:\n\treturn f(x) + [false]",
             "typed.expected Int",
         );
         let script = Script::parse("fn count(xs: List[int]) -> int:\n\treturn 999\nfn f(xs: List[int]) -> int:\n\treturn count(xs)").unwrap();

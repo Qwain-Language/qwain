@@ -467,6 +467,118 @@ def orders(binary, folder, examples):
     print("Both interpreters identified the repeated sum and agreed at 512 and 640 orders.")
 
 
+def dictionary_growth(binary, folder):
+    source = r"""fn main() -> Result[Unit, IoError] uses [console.write]:
+	let raw = runtime.args.get(0) else "8000"
+	let n = raw -> int else return Err("n")
+	var ids: Dict[str,int] = {}
+	for i in 0..n:
+		let key = i -> str
+		ids[key] = i
+	let last = (n - 1) -> str
+	let value = ids.get(last) else return Err("missing")
+	return runtime.out.write("{value}\n")
+"""
+    source = source.expandtabs(4)
+    update = source.replace("let last =", """for i in 0..n:
+        let key = (n - 1 - i) -> str
+        ids[key] = ids[key] + 1
+    var expected = 0
+    for key, value in ids:
+        if key != (expected -> str) or value != expected + 1:
+            return Err("wrong order or value")
+        expected = expected + 1
+    if expected != n:
+        return Err("wrong count")
+    let last =""")
+    steps = []
+    for label, text, n in [("grow", source, n) for n in (1000, 2000, 4000, 8000, 16000)] + [
+            ("update", update, 8000)]:
+        path = folder / (label + ".qw")
+        path.write_bytes(text.encode())
+        previous = None
+        for typed in (False, True):
+            expected = n if label == "update" else n - 1
+            r = run(binary, folder, path.name, typed, "--budget", "--profile", "--", str(n),
+                    expected=f"{expected}\n".encode())
+            budget = json.loads(r.stderr)
+            check_profile(budget)
+            lookups = (3 if label == "update" else 1) * n + 1
+            if (budget["dict_lookups"] != lookups or not 0 < budget["dict_steps"] < budget["steps"]
+                    or (previous is not None and previous != budget)):
+                raise SystemExit(f"Inconsistent dictionary profile for {label} {n}: {budget}")
+            previous = budget
+        if label == "grow":
+            steps.append(previous["steps"])
+    if any(b * 2 > a * 5 for a, b in zip(steps, steps[1:])):
+        raise SystemExit(f"Superlinear lookup regression: {steps}")
+    print("Dictionary steps from 1000 to 16000 keys:", steps)
+
+
+def record_loops(binary, folder):
+    """Keep immutable parameter snapshots cheap, including the failing run."""
+    source = r"""type Miner:
+	work: int
+	cost: int
+
+fn total(group: List[Miner]) -> int:
+	examples:
+		[Miner(7,1),Miner(6,1)] => 13
+	var amount = 0
+	for m in group:
+		amount = amount + m.work
+	return amount
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let raw = runtime.args.get(0) else "8000"
+	let rounds = raw -> int else return Err("Expected rounds")
+	var group: List[Miner] = []
+	for i in 0..16:
+		group.push!(Miner(6,1))
+	var result = 0
+	for j in 0..rounds:
+		result = result + total(group)
+	return runtime.out.write("{result}\n")
+"""
+    once = source.replace("var result", "let one = total(group)\n\tvar result").replace(
+        "result + total(group)", "result + one")
+    costs = []
+    for label, text, count in [("repeat", source, 1000), ("repeat", source, 8000),
+                               ("once", once, 8000), ("exhaust", source, 12000)]:
+        path = folder / (label + ".qw")
+        path.write_bytes(text.encode())
+        previous = None
+        for mode in ([], ["--typed"]):
+            result = subprocess.run([binary, "run", path.name, *mode, "--budget", "--profile", "--", str(count)],
+                                    cwd=folder, capture_output=True, timeout=30, env=dict(os.environ, PATH=""))
+            head, _, detail = result.stderr.partition(b"\n")
+            budget = json.loads(head)
+            check_profile(budget)
+            if previous is not None and previous != budget:
+                raise SystemExit(f"Record snapshot charges differ: {previous} vs {budget}")
+            previous = budget
+            if label == "exhaust":
+                failure = budget.get("memory_failure", {})
+                if (result.returncode != 2 or b"limit.memory" not in detail or result.stdout
+                        or budget["main_bytes"] + failure["remaining_bytes"] != 64 * 2**20):
+                    raise SystemExit(f"Expected a cumulative refusal: {result!r}")
+                continue
+            calls = 1 if label == "once" else count
+            if (result.returncode or detail or result.stdout != f"{96 * count}\n".encode()
+                    or budget["list_bindings"] != calls or budget["detach_bytes"] != 0
+                    or not 0 < budget["shared_read_bytes"] < budget["main_bytes"]):
+                raise SystemExit(f"Wrong result or snapshot cost: {result!r}")
+            if label == "repeat":
+                by_line = {r["line"]: r["operations"] for r in budget["profile"]["main"]["lines"]}
+                if not (by_line[9]["iterate"] and by_line[9]["read"] > by_line[21]["read"]
+                        and by_line[10]["read"] > 0):
+                    raise SystemExit(f"Expected the loop to remain visible: {by_line}")
+        costs.append(previous["main_bytes"])
+    if costs[2] * 10 >= costs[1]:
+        raise SystemExit(f"Hoisting should save most of the work: {costs}")
+    print("Record loop bytes (1000, 8000, hoisted 8000, refused 12000):", costs)
+
+
 def cumulative_budget(binary, folder):
     # Repeatedly reading one large string exhausts cumulative charges even
     # though only a handful of strings are live. Retaining 16 copies fits.
@@ -535,6 +647,218 @@ def cumulative_budget(binary, folder):
     print("Both interpreters agreed on the first unpaid read, page copy and loop allocation.")
 
 
+def list_constraints(binary, folder):
+    def reject(source, commands, diagnostic):
+        (folder / "items.qw").write_bytes(source.encode())
+        for command in commands:
+            for flags in ([[]] if command == "check" else [[], ["--typed"]]):
+                result = subprocess.run(
+                    [binary, command, "items.qw", *flags], cwd=folder, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+                )
+                if result.returncode != 2 or diagnostic not in result.stderr + result.stdout:
+                    raise SystemExit(f"{command} {flags} failed to reject the list write: "
+                                     f"{result.returncode} {result.stderr[:200]!r} {result.stdout[:200]!r}")
+
+    for init in ('[1, 2]\n    xs[1] = "bad"', '[1, "bad"]',
+                 '[]\n    xs.push!(1)\n    xs.push!("bad")'):
+        reject(f"""fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = {init}
+    return runtime.out.write(xs.to_json())
+""", ["check", "test", "run"], b"type.expected int")
+
+    source = """type Score = int in 0..=9
+fn load() -> Option[List[Score]]:
+    return Some([1, 2])
+fn updated(n: int) -> int:
+    examples:
+        11 => 11
+    let original: List[Score] = [1, 2]
+    var copyANNOTATION = SOURCE
+    copy[1] = n
+    return copy[1]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    return runtime.out.write(updated(11) -> str)
+"""
+    for annotation, origin in [("", "original"), (": List[Score]", "original"),
+                               ("", "original.sort()"), ("", "load() else original"),
+                               ("", "original.get(0..2) else return 0")]:
+        code = source.replace("ANNOTATION", annotation).replace("SOURCE", origin)
+        reject(code, ["test", "run"], b"type.expected List[Score]")
+        (folder / "items.qw").write_bytes(code.replace("11", "9").encode())
+        for typed in (False, True):
+            run(binary, folder, "items.qw", typed, expected=b"9")
+    for binding in ("var ..copy = original", "var copy, _ = (original, [])",
+                    "let _, row = [original, original]\n    var copy = row",
+                    "var ..copy = Some(original) else original",
+                    "let part = original.get(0..2)\n    var copy = part else original"):
+        code = source.replace("var copyANNOTATION = SOURCE", binding)
+        reject(code, ["test", "run"], b"type.expected List[Score]")
+    dictionary = """type Score = int in 0..=9
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let scores: Dict[str, Score] = {}
+    var copy = scores
+    copy["a"] = 11
+    return runtime.out.write(copy.to_json())
+"""
+    reject(dictionary, ["run"], b"type.expected Dict[str, Score]")
+    (folder / "items.qw").write_bytes(b'''fn main() -> Result[Unit, IoError] uses [console.write]:
+    var left, right: int = [1, 2]
+    left = left + right
+    return runtime.out.write("{left}")
+''')
+    for typed in (False, True):
+        run(binary, folder, "items.qw", typed, expected=b"3")
+    print("Both interpreters preserved list and dictionary constraints through copies and unpacking.")
+
+
+def audit_rules(binary, folder):
+    """Compare two calls the user did not write. Keep failures distinct from missing evidence."""
+    file = folder / "properties.qw"
+    body = """fn rate(n: int, fast: bool) -> int:
+    examples where nondecreasing(n):
+        (0, false) => 0
+    if fast and n == 37:
+        return 0
+    return n
+"""
+    for source, code, status in [
+        (body, 1, "counterexample"),
+        (body.replace("return 0", "return n"), 0, "no_counterexample"),
+        ("fn f(n: int) -> int where result >= 0:\n    return 1 // n", 2, "incomplete"),
+        ("fn f(n: int) -> int:\n    return n", 2, "no_rules"),
+    ]:
+        file.write_bytes(source.encode())
+        r = subprocess.run([binary, "audit", file.name, "--json"], cwd=folder, capture_output=True,
+                           timeout=30, env=dict(os.environ, PATH=""))
+        data = json.loads(r.stdout)
+        if (r.returncode != code or data["schema"] != "qwain.audit.v1" or data["status"] != status
+                or file.read_bytes() != source.encode() or len(r.stdout.splitlines()) != 1):
+            raise SystemExit(f"Misleading audit: {r!r}")
+        if code == 1:
+            finding = data["functions"][0]["finding"]
+            rows = sorted(finding["observations"], key=lambda row: row["inputs"][0])
+            a, b = rows
+            if (finding["rule"] != "nondecreasing(n)" or a["inputs"][1] is not True
+                    or b["inputs"] != [37, True] or not 0 < a["inputs"][0] < 37
+                    or a["actual"] != a["inputs"][0] or b["actual"] != 0):
+                raise SystemExit(f"Invalid witnesses: {rows}")
+        if status == "no_counterexample" and data["functions"][0]["exhaustive"]:
+            raise SystemExit("A sample of integers cannot cover this domain")
+    print("Both engines confirmed the broken rule. Incomplete searches and missing rules failed closed.")
+
+
+def semantic_diagnostics(binary, folder):
+    """The same invalid line must stop every front end before code can run."""
+    file = folder / "diagnostics.qw"
+    commands = [
+        ["check"], ["check", "--json"], ["test"], ["test", "--typed"],
+        ["test", "--json"], ["test", "--typed", "--json"],
+        ["run"], ["run", "--typed"], ["why", "f(4)"], ["why", "f(4)", "--json"], ["ide", "inspect"],
+        ["audit"], ["audit", "--json"]
+    ]
+    for body, expected in [
+        ("let bad = 'abc'.bytes()[false]\n    return n", "type.expected int or range"),
+        ("let bad = 'abc'.bytes() -> str\n    return n", "type.cast Bytes -> str"),
+        ("return n / 2", "operator.unsupported / (use // for integer division)"),
+        ("return n + 'abc'", "type.arithmetic int + str"),
+        ("return true -> int", "type.cast bool -> int"),
+        ("let bad = 1 < n < true\n    return n", "type.comparison int < bool"),
+        ("let bad = n in 2\n    return n", "type.membership "),
+        ("let x, _ = (n, None)\n    return x", "type.option_annotation "),
+        ("let x, ..rest = Some([n]) else return\n    return x", "type.pattern_fallback "),
+    ]:
+        source = ("fn f(n: int) -> int:\n    examples:\n        4 => 2\n    " + body + "\n"
+                  "fn main() -> Result[Unit, IoError] uses [console.write]:\n"
+                  '    return runtime.out.write("must not run")\n').encode()
+        file.write_bytes(source)
+        first = None
+        for cmd, *args in commands:
+            argv = [binary, cmd, *([] if cmd == "ide" else [file.name]), *args]
+            r = subprocess.run(argv, cwd=folder, input=source if cmd == "ide" else b"",
+                               capture_output=True, timeout=30, env=dict(os.environ, PATH=""))
+            problem = r.stderr.decode().strip().removeprefix(file.name + ":")
+            if r.returncode != 2 or not problem.startswith("4 " + expected) or (first and first != problem):
+                raise SystemExit(f"{cmd} {args} gave {r.returncode}, {r.stderr[:240]!r}, {r.stdout[:240]!r}")
+            first = problem
+            if cmd == "ide" or "--json" in args:
+                message = json.loads(r.stdout)["error"].removeprefix(file.name + ":")
+                if message != problem:
+                    raise SystemExit(f"{cmd} {args} JSON disagrees with stderr: {message!r}")
+            elif r.stdout:
+                raise SystemExit(f"{cmd} {args} unexpected output: {r.stdout[:240]!r}")
+        if file.read_bytes() != source:
+            raise SystemExit("Checking a diagnostic changed the file")
+
+
+def binary_files(binary, folder, sample):
+    """Exercise all three file operations on unpacked examples with fresh destinations."""
+    profiles = []
+    for typed in (False, True):
+        root = folder / ("packet-typed" if typed else "packet")
+        root.mkdir()
+        (root / "packet.qw").write_bytes(sample.read_bytes())
+        run(binary, root, "packet.qw", typed, "--out", "demo")
+        packet = root / "demo/packet.bin"
+        if packet.read_bytes() != b"QW\x00\xff\r\n":
+            raise SystemExit("create_bytes changed the sample")
+        results = []
+        for n in (0, 4, 65534):
+            raw = (bytes(range(256)) * 256)[:n] if n != 4 else b"\x00\xff\r\n"
+            packet.write_bytes(b"QW" + raw)
+            result = run(binary, root, "packet.qw", typed, "--budget", "--profile",
+                         "--allow-read", "demo/packet.bin", "--allow-save", "payload.bin",
+                         "--", "demo/packet.bin")
+            data = json.loads(result.stderr)
+            check_profile(data)
+            results.append(data)
+            output = root / "payload.bin"
+            if output.read_bytes() != raw or packet.read_bytes() != b"QW" + raw:
+                raise SystemExit(f"Packet changed in transit at {n} bytes")
+            output.unlink()
+        profiles.append(results)
+        packet.write_bytes(b"QW" + bytes(65535))
+        for args, code, error in [(["demo/packet.bin"], 1, b"effect.read_denied"),
+                                  (["--allow-read", "demo/packet.bin", "--allow-save", "payload.bin",
+                                    "--", "demo/packet.bin"], 2, b"limit.input")]:
+            result = subprocess.run([binary, "run", "packet.qw", *(["--typed"] if typed else []), *args],
+                                    cwd=root, capture_output=True, timeout=30, env=dict(os.environ, PATH=""))
+            if result.returncode != code or error not in result.stderr or result.stdout or output.exists():
+                raise SystemExit(f"Unexpected binary file result: {result!r}")
+    if profiles[0] != profiles[1]:
+        raise SystemExit("The interpreters charged different budgets for binary files")
+    print("Binary file grants, byte limits, exact payloads and profiles passed in both interpreters.")
+
+
+def binary_data(binary, folder):
+    """Check all octets against Python and catch full copies on repeated byte slices."""
+    raw = bytes(range(256)) * 32
+    file = folder / "binary.qw"
+    file.write_text("""fn main() -> Result[Unit, IoError] uses [console.write]:
+    let data = Bytes.from_hex("%s") else return
+    let small = Bytes.from_list([0, 255]) else return
+    var sum = 0
+    for i in 0..512:
+        let view = data[1..]
+        let part = view.get(0..8190) else return Err("view")
+        sum = sum + part[i]
+    let head = small.to_hex()
+    let hex = data.to_hex()
+    let n = data.len()
+    return runtime.out.write("{n}/{sum}/{head}/{hex}")
+""" % raw.hex().upper(), encoding="utf-8")
+    expected = f"{len(raw)}/{sum(raw[1:513])}/00ff/{raw.hex()}".encode()
+    budgets = []
+    for typed in (False, True):
+        result = run(binary, folder, file.name, typed, "--budget", "--profile", expected=expected)
+        budget = json.loads(result.stderr)
+        check_profile(budget)
+        budgets.append(budget)
+    if budgets[0] != budgets[1] or budgets[0]["main_bytes"] > 1_000_000:
+        raise SystemExit(f"Byte views disagree or copy the backing data: {budgets}")
+
+
 def text_growth(binary, folder):
     source = """import std.text.join
 fn main() -> Result[Unit, IoError] uses [console.write]:
@@ -552,15 +876,17 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 """
     costs = []
     for count in (10000, 20000):
-        (folder / "growth.qw").write_bytes(source.replace("SIZE", str(count)).encode())
         first = None
-        for typed in (False, True):
-            output = run(binary, folder, "growth.qw", typed, "--budget", "--profile",
-                         expected="Яя".encode() * count)
-            report = json.loads(output.stderr)
-            if first is not None and report != first:
-                raise SystemExit("String budgets differ between interpreters")
-            first = report
+        for operation in ("text + part", '"{text}{part}"'):
+            code = source.replace("SIZE", str(count)).replace("text + part", operation)
+            (folder / "growth.qw").write_bytes(code.encode())
+            for typed in (False, True):
+                output = run(binary, folder, "growth.qw", typed, "--budget", "--profile",
+                             expected="Яя".encode() * count)
+                report = json.loads(output.stderr)
+                if first is not None and report != first:
+                    raise SystemExit(f"String budgets differ for {operation}, typed={typed}")
+                first = report
         line = next(r for r in first["profile"]["main"]["lines"] if r["line"] == 7)
         if line["charges"] != count * 3:
             raise SystemExit("Missing string operand or result charges")
@@ -679,12 +1005,19 @@ def verify_workloads(binary, orders_dir=None):
     with TemporaryDirectory(prefix="qwain workloads ") as tmp:
         isolation(binary, Path(tmp))
         dictionaries(binary, Path(tmp))
+        dictionary_growth(binary, Path(tmp))
         indices(binary, Path(tmp))
         orders(binary, Path(tmp), examples)
         json_orders(binary, Path(tmp), examples)
         json_round_trip(binary, Path(tmp))
         shipments(binary, Path(tmp), examples)
         cumulative_budget(binary, Path(tmp))
+        record_loops(binary, Path(tmp))
+        list_constraints(binary, Path(tmp))
+        semantic_diagnostics(binary, Path(tmp))
+        audit_rules(binary, Path(tmp))
+        binary_files(binary, Path(tmp), examples.parent / 'packet.qw')
+        binary_data(binary, Path(tmp))
         text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))
         matrices(binary, Path(tmp))

@@ -7,6 +7,22 @@ use std::sync::Arc;
 const PAGE: usize = 64;
 type Page = Arc<Vec<Value>>;
 
+pub(super) fn bounds(
+    len: usize,
+    from: i64,
+    to: Option<i64>,
+    inclusive: bool,
+) -> Option<Range<usize>> {
+    let start = usize::try_from(from).ok()?;
+    let end = match to {
+        None => len,
+        Some(n) => usize::try_from(n)
+            .ok()?
+            .checked_add(usize::from(inclusive))?,
+    };
+    (start <= len && end <= len).then_some(start..end.max(start))
+}
+
 /// A Qwain list. Clones share their storage until a write. Construct one
 /// from a vector, an array or an iterator of [Value]s.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -48,6 +64,30 @@ impl Items {
     pub(super) fn matrix(&self) -> bool {
         self.rows == self.len
     }
+    fn record_argument_bytes(&self) -> Option<usize> {
+        use super::eval::{MAX_ITEMS, MAX_TEXT};
+        if self.len > MAX_ITEMS || !matches!(self.first(), Some(Value::Record(..))) {
+            return None;
+        }
+        let mut bytes = size_of::<Value>();
+        for row in self {
+            let Value::Record(name, fields) = row else {
+                return None;
+            };
+            if name.len() > MAX_TEXT || fields.len() > MAX_ITEMS {
+                return None;
+            }
+            bytes = bytes.checked_add(size_of::<&Value>() + name.len())?;
+            for (key, field) in fields {
+                if key.len() > MAX_TEXT || !matches!(field, Value::Int(_) | Value::Bool(_)) {
+                    return None;
+                }
+                bytes = bytes.checked_add(size_of::<&Value>() + key.len())?;
+            }
+        }
+        Some(bytes)
+    }
+
     fn row(value: &Value) -> bool {
         matches!(value, Value::List(items) if items.integers())
     }
@@ -111,14 +151,7 @@ impl Items {
         to: Option<i64>,
         inclusive: bool,
     ) -> Option<Range<usize>> {
-        let start = usize::try_from(from).ok()?;
-        let end = match to {
-            None => self.len,
-            Some(n) => usize::try_from(n)
-                .ok()?
-                .checked_add(usize::from(inclusive))?,
-        };
-        (start <= self.len && end <= self.len).then_some(start..end.max(start))
+        bounds(self.len, from, to, inclusive)
     }
 
     // A shared page table can contain pages whose own refcount is still one.
@@ -297,8 +330,8 @@ impl Vm<'_> {
                 .ok_or_else(|| "bounds.index".into());
         }
         let value = super::eval::lookup(list, key)?.ok_or("bounds.index")?;
-        // A slice allocates fresh pages, whereas an indexed row shares them.
-        if matches!(key, Value::Range(..)) {
+        // List slices allocate fresh pages. Byte slices only change the view.
+        if matches!(key, Value::Range(..)) && matches!(list, Value::List(_)) {
             self.charge_materialized(&value)?;
         }
         Ok(value)
@@ -341,7 +374,9 @@ impl Vm<'_> {
     }
 
     pub(super) fn charge_materialized(&mut self, value: &Value) -> Result<()> {
-        if matches!(value, Value::List(items) if items.integers() || items.matrix()) {
+        if matches!(value, Value::Bytes(_))
+            || matches!(value, Value::List(items) if items.integers() || items.matrix())
+        {
             self.charge_for(value, Charge::Materialize)?;
         }
         Ok(())
@@ -383,8 +418,23 @@ impl Vm<'_> {
         }
         self.charge_materialized(value)
     }
-    // Only numeric snapshots qualify. Composite construction, data crossing
-    // the host boundary and the stream state limit always use the full size.
+    // A direct list parameter shares pages. Validation visits record and
+    // field names and borrows each scalar, but never clones the fields.
+    // Charge for those visits too, so checking a large argument repeatedly
+    // is still bounded. Iteration, writes, composites and returns keep their
+    // normal charges. In particular Row::next clones the record it yields.
+    pub(super) fn charge_argument(&mut self, value: &Value) -> Result<()> {
+        if let Value::List(items) = value {
+            if let Some(bytes) = items.record_argument_bytes() {
+                self.take_bytes(bytes, Charge::Read, || "list")?;
+                self.usage.shared_read_bytes += bytes as u64;
+                return Ok(());
+            }
+        }
+        self.charge_read(value)
+    }
+
+    // Only numeric snapshots qualify for general reads and returns.
     pub(super) fn charge_read(&mut self, value: &Value) -> Result<()> {
         self.charge_snapshot(value, false)
     }
@@ -400,6 +450,9 @@ impl Vm<'_> {
         } else {
             Charge::Read
         };
+        if matches!(value, Value::Bytes(_)) {
+            return self.take_bytes(size_of_val(value), operation, || "bytes");
+        }
         if let Value::List(items) = value {
             if items.integers() || items.matrix() {
                 self.take_bytes(size_of_val(value), operation, || "list")?;

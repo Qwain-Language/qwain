@@ -177,7 +177,16 @@ fn main() -> Result[Unit, IoError] uses [files.read]:
 #[test]
 fn reducer_must_be_named_pure_and_preserve_its_state_type() {
     for (from, to, error) in [
-        ("str, line: str", "str, line: int", "stream.signature"),
+        (
+            "str, line: str",
+            "str, line: int",
+            "type.comparison int == str",
+        ),
+        (
+            "str, line: str",
+            "str, extra: str, line: str",
+            "stream.signature",
+        ),
         (
             "Result[str, IoError]",
             "Result[int, IoError]",

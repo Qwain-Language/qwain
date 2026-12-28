@@ -5,7 +5,13 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 mod dictionaries;
-pub(super) use dictionaries::DictType;
+
+// The lexical pass, lowering and execution all use the same diagnostic
+// when they first have enough evidence to reject an operation.
+pub(super) const INTEGER_DIVISION: &str = "operator.unsupported / (use // for integer division)";
+pub(super) const MISSING_OPTION: &str =
+    "type.option_annotation None needs a type (for example, let missing: Option[int] = None)";
+use bindings::{Inferences, Inferred, Site};
 use dictionaries::Dictionaries;
 
 // A direct "each ... else" can either handle a failed call or a short list.
@@ -21,12 +27,14 @@ pub(super) type GuardSites = BTreeMap<usize, EachMode>;
 
 pub(super) fn check(script: &mut Script) -> Result<()> {
     let generic_guards = RefCell::new(BTreeMap::new());
+    let inferred = RefCell::new(Inferences::new());
     let dict_types = RefCell::new(BTreeMap::new());
     let json = RefCell::new(json::Schemas::default());
     let mut pending = Vec::new();
     let empty = Scope {
         script,
         generic_guards: &generic_guards,
+        inferred: &inferred,
         dictionaries: Dictionaries::new(&dict_types),
         json: &json,
         function: None,
@@ -72,9 +80,9 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
             pending.push((Arc::clone(f), guards));
         }
     }
-    // Guard discovery also lowers the body. Give it the same dictionary
-    // types as the ordinary interpreter and the executable typed plan.
-    script.inferred_dicts = dictionaries::finish(dict_types.into_inner());
+    // Guard discovery, lowering and execution all consume the same facts.
+    script.inferred = inferred.into_inner();
+    dictionaries::finish(dict_types.into_inner(), &mut script.inferred);
     script.json = json.into_inner();
     for (f, mut guards) in pending {
         typed::check_body(script, &f, &mut guards, None)?;
@@ -98,6 +106,7 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
 struct Scope<'a> {
     script: &'a Script,
     generic_guards: &'a RefCell<GuardSites>,
+    inferred: &'a RefCell<Inferences>,
     dictionaries: Dictionaries<'a>,
     json: &'a RefCell<json::Schemas>,
     // Only the function body can access runtime, never defaults, examples or contracts.
@@ -351,6 +360,11 @@ impl Scope<'_> {
 
     fn place(&self, target: &Expr) -> Result<()> {
         self.value(target)?;
+        if let Expr::Index(base, _) = target {
+            if self.is_bytes(base) {
+                return Err("edit.immutable Bytes".into());
+            }
+        }
         self.writable(match target {
             Expr::Field(base, _) | Expr::Index(base, _) => base,
             _ => target,
@@ -405,6 +419,17 @@ impl Scope<'_> {
             Name(n) => self.locals.get(n)?.1.as_deref()?,
             Call(base, _) => {
                 if let Field(receiver, method) = base.as_ref() {
+                    if let Some(op) =
+                        ByteOp::constructor(receiver, method, |n| self.locals.contains_key(n))
+                    {
+                        return Some(op.output());
+                    }
+                    if let Some(op) = self
+                        .hint(receiver)
+                        .and_then(|ty| ByteOp::method(ty, method))
+                    {
+                        return Some(op.output());
+                    }
                     if method == "to_json" {
                         let owner = self.hint(receiver)?;
                         // The caller supplies T. A record method may return
@@ -449,7 +474,7 @@ impl Scope<'_> {
         }
         let expected = self.canonical(ty);
         let actual = self.hint(e);
-        if matches!(actual, Some("int" | "str" | "bool"))
+        if matches!(actual, Some("int" | "str" | "bool" | "Bytes"))
             && expected != "T"
             && actual != Some(expected)
         {
@@ -517,7 +542,7 @@ impl Scope<'_> {
         Ok(())
     }
 
-    // Host paths, payloads and JSON documents all require text. The
+    // Host paths, text payloads and JSON documents all require text. The
     // shallow checker knows a literal's outer shape even without an item
     // type. Leave genuinely dynamic values for the interpreter to check.
     fn text_argument(&self, value: &Expr) -> Result<()> {
@@ -530,6 +555,7 @@ impl Scope<'_> {
                 Err("type.expected str".into())
             }
             e => match self.hint(e) {
+                None if self.is_bytes(e) => Err("type.expected str".into()),
                 Some("str" | "T") | None => Ok(()),
                 Some(_) => Err("type.expected str".into()),
             },
@@ -537,6 +563,22 @@ impl Scope<'_> {
     }
 
     fn method(&self, base: &Expr, method: &str, args: &[Arg]) -> Result<()> {
+        if let Some(op) = ByteOp::constructor(base, method, |n| self.locals.contains_key(n)) {
+            positional(args, 1)?;
+            let input = args[0].value();
+            if op == ByteOp::FromHex {
+                return self.text_argument(input);
+            }
+            if let Some(ty) = self.evidence(input) {
+                if ty != "T"
+                    && ty != "List[int]"
+                    && !matches!(types::components(&ty),Some(("List",ref parts)) if parts.len()==1 && self.canonical(parts[0])=="int")
+                {
+                    return Err("type.expected List[int]".into());
+                }
+            }
+            return Ok(());
+        }
         if let Some(name) = base.json_receiver(method, |n| self.locals.contains_key(n)) {
             positional(args, 1)?;
             self.text_argument(args[0].value())?;
@@ -544,21 +586,40 @@ impl Scope<'_> {
         }
         if let Expr::Field(root, service) = base {
             if matches!(&**root, Expr::Name(n) if n=="runtime") && service != "args" {
-                let (action, arity) = match (service.as_str(), method) {
-                    ("files", "create") => ("files.create", 2),
-                    ("files", "save") => ("files.save", 2),
-                    ("files", "read_lines" | "read_text") => ("files.read", 1),
-                    ("out", "write") => ("console.write", 1),
-                    _ => return Err(format!("name.unknown_method {service}.{method}")),
-                };
-                self.effect(action)?;
-                positional(args, arity)?;
-                return args
-                    .iter()
-                    .try_for_each(|arg| self.text_argument(arg.value()));
+                let spec = calls::signature(&format!("runtime.{service}.{method}"))
+                    .ok_or_else(|| format!("name.unknown_method {service}.{method}"))?;
+                self.effect(spec.effect)?;
+                positional(args, spec.params.len())?;
+                for (arg, &ty) in args.iter().zip(spec.params) {
+                    if ty == "str" {
+                        self.text_argument(arg.value())?;
+                    } else {
+                        let value = arg.value();
+                        if matches!(
+                            value.ungrouped(),
+                            Expr::Dict | Expr::List(_) | Expr::Tuple(_) | Expr::Range(..)
+                        ) || self
+                            .evidence(value)
+                            .is_some_and(|t| self.canonical(&t) != ty)
+                        {
+                            return Err(format!("type.expected {ty}"));
+                        }
+                        self.expected(value, ty)?;
+                    }
+                }
+                return Ok(());
             }
         }
         self.value(base)?;
+        if matches!(method, "to_utf8" | "bytes" | "to_hex" | "len") {
+            match self.evidence(base).as_deref() {
+                Some(ty) if ByteOp::method(self.canonical(ty), method).is_some() => {
+                    return positional(args, 0)
+                }
+                None | Some("T") if args.is_empty() => return Ok(()),
+                _ => {}
+            }
+        }
         if method == "to_json" {
             if let Some(ty) = self.hint(base) {
                 if !self.script.custom_to_json(ty) {
@@ -566,10 +627,22 @@ impl Scope<'_> {
                     self.json.borrow_mut().check_output(self.script, ty)?;
                     return Ok(());
                 }
+            } else if self.is_bytes(base) {
+                return Err("json.unsupported_type Bytes".into());
             } else if args.is_empty() {
                 // A loop variable or pattern can have only a runtime type.
                 return Ok(());
             }
+        }
+        if self.is_bytes(base) {
+            if method == "get" {
+                positional(args, 1)?;
+                return self.byte_index(args[0].value());
+            }
+            if method.ends_with('!') {
+                return Err("edit.immutable Bytes".into());
+            }
+            return Err(format!("name.unknown_method Bytes.{method}"));
         }
         if method.ends_with('!') {
             self.writable(base)?;
@@ -603,7 +676,12 @@ impl Scope<'_> {
                 return Err(error);
             }
         };
-        positional(args, arity)
+        positional(args, arity)?;
+        match method {
+            "push!" => self.expect_list_item(base, args[0].value()),
+            "insert!" => self.expect_list_item(base, args[1].value()),
+            _ => Ok(()),
+        }
     }
 
     fn interpolation(&self, mut text: &str) -> Result<()> {
@@ -629,6 +707,9 @@ impl Scope<'_> {
                 return Err(format!("name.unknown_variable {name}"));
             }
             self.value(&field)?;
+            if self.is_bytes(&field) {
+                return Err("type.expected_scalar".into());
+            }
             text = rest;
         }
         Ok(())
@@ -644,6 +725,69 @@ impl Scope<'_> {
         }
         self.loop_evidence(&mut inner, names, sources);
         Ok(inner)
+    }
+
+    fn is_bytes(&self, base: &Expr) -> bool {
+        self.evidence(base)
+            .is_some_and(|ty| self.canonical(&ty) == "Bytes")
+    }
+
+    fn byte_index(&self, key: &Expr) -> Result<()> {
+        if !self.is_range(key)
+            && self
+                .evidence(key)
+                .is_some_and(|ty| self.canonical(&ty) != "int")
+        {
+            return Err("type.expected int or range".into());
+        }
+        Ok(())
+    }
+
+    // Only check operators when their operand types are known independently
+    // of execution. A constrained int is still an integer for this decision.
+    fn scalar(&self, e: &Expr) -> Option<&'static str> {
+        match self.canonical(&self.evidence(e)?) {
+            "int" => Some("int"),
+            "bool" => Some("bool"),
+            "str" => Some("str"),
+            "Bytes" => Some("Bytes"),
+            _ => None,
+        }
+    }
+
+    fn arithmetic(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
+        let (Some(left), Some(right)) = (self.scalar(a), self.scalar(b)) else {
+            return Ok(());
+        };
+        match (left, op, right) {
+            ("int", "/", "int") => Err(INTEGER_DIVISION.into()),
+            ("int", "+" | "-" | "*" | "//" | "%", "int") | ("str", "+", "str") => Ok(()),
+            _ => Err(format!("type.arithmetic {left} {op} {right}")),
+        }
+    }
+
+    fn comparison(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
+        let Some(right) = self.scalar(b) else {
+            return Ok(());
+        };
+        if matches!(op, "in" | "not in") {
+            if right == "Bytes" {
+                if self.scalar(a).is_some_and(|ty| ty != "int") {
+                    return Err("type.expected int".into());
+                }
+                return Ok(());
+            }
+            return Err(format!(
+                "type.membership expected a collection after {op}, got {right}"
+            ));
+        }
+        let Some(left) = self.scalar(a) else {
+            return Ok(());
+        };
+        if left != right || (matches!(left, "bool" | "Bytes") && !matches!(op, "==" | "!=")) {
+            return Err(format!("type.comparison {left} {op} {right}"));
+        }
+        Ok(())
     }
 
     fn value(&self, value: &Expr) -> Result<()> {
@@ -667,6 +811,31 @@ impl Scope<'_> {
                 self.value(e)?;
                 self.expected(e, if op == "not" { "bool" } else { "int" })?;
             }
+            Cast(e, target) if matches!(target.as_str(), "int" | "str") => {
+                // In x + y -> str the cast applies to each term. In
+                // (x + y) -> str the addition must type-check on its own.
+                for (head, subtract) in eval::cast_terms(e) {
+                    self.value(head)?;
+                    if subtract.is_empty() {
+                        if self.is_bytes(head) {
+                            return Err(format!("type.cast Bytes -> {target}"));
+                        }
+                        if target == "int" && self.scalar(head) == Some("bool") {
+                            return Err("type.cast bool -> int".into());
+                        }
+                    } else {
+                        self.expected(head, "int")?;
+                        for right in subtract {
+                            self.value(right)?;
+                            self.expected(right, "int")?;
+                        }
+                    }
+                }
+            }
+            Cast(e, target) if self.is_bytes(e) || self.canonical(target) == "Bytes" => {
+                self.value(e)?;
+                return Err("type.cast".into());
+            }
             Cast(e, _) | Group(e) => self.value(e)?,
             Binary(a, op, b) if matches!(op.as_str(), "and" | "or") => {
                 for operand in [a, b] {
@@ -674,14 +843,25 @@ impl Scope<'_> {
                     self.expected(operand, "bool")?;
                 }
             }
-            Index(a, b) | Binary(a, _, b) => {
+            Binary(a, op, b) => {
                 self.value(a)?;
                 self.value(b)?;
+                self.arithmetic(a, op, b)?;
+            }
+            Index(a, b) => {
+                self.value(a)?;
+                self.value(b)?;
+                if self.is_bytes(a) {
+                    self.byte_index(b)?;
+                }
             }
             Compare(first, tail) => {
                 self.value(first)?;
-                for (_, e) in tail {
+                let mut left = first.as_ref();
+                for (op, e) in tail {
                     self.value(e)?;
+                    self.comparison(left, op, e)?;
+                    left = e;
                 }
             }
             Range(start, end, _) => {
@@ -697,8 +877,16 @@ impl Scope<'_> {
                 self.value(no)?;
             }
             List(items) | Tuple(items) => {
+                let mut scalar = None;
                 for e in items {
                     self.value(e)?;
+                    if matches!(value, List(_)) {
+                        if let Some(ty) = scalar {
+                            self.expected(e, ty)?;
+                        } else if let Some(ty @ ("int" | "str" | "bool")) = self.hint(e) {
+                            scalar = Some(ty);
+                        }
+                    }
                 }
             }
             Each(name, source) => {
@@ -774,6 +962,114 @@ impl Scope<'_> {
         })
     }
 
+    fn site(&self, line: usize) -> Site {
+        (self.function.and_then(|f| f.standard), line)
+    }
+
+    fn collection(&self, ty: &str) -> Option<String> {
+        let ty = self.canonical(ty);
+        (ty.starts_with("List[") || ty.starts_with("Dict[")).then(|| ty.to_owned())
+    }
+
+    // Work out all destination types before any name shadows an outer one.
+    // A rest keeps the list's domain. A fixed position takes one element,
+    // which can itself be a restricted list or dictionary.
+    fn projections(
+        &self,
+        names: &[Pattern],
+        value: &Expr,
+        ty: Option<&str>,
+    ) -> Option<Vec<Option<String>>> {
+        let known = ty.map(|t| self.canonical(t));
+        let mut projected = match known.and_then(types::components) {
+            Some(("List", fields)) if fields.len() == 1 => names
+                .iter()
+                .map(|pat| match pat {
+                    Pattern::Rest(_) => known.map(str::to_owned),
+                    _ => self.collection(fields[0]),
+                })
+                .collect(),
+            Some(("Tuple", fields)) => {
+                self.tuple_slots(names, fields.into_iter().map(Some).collect())?
+            }
+            None => {
+                let fields = self.partial_tuple(value)?;
+                self.tuple_slots(names, fields.iter().map(Option::as_deref).collect())?
+            }
+            _ => return None,
+        };
+        for (pat, slot) in names.iter().zip(&mut projected) {
+            if matches!(pat, Pattern::Wild) || matches!(pat, Pattern::Rest(n) if n == "_") {
+                *slot = None;
+            }
+        }
+        projected.iter().any(Option::is_some).then_some(projected)
+    }
+
+    fn tuple_slots(
+        &self,
+        names: &[Pattern],
+        fields: Vec<Option<&str>>,
+    ) -> Option<Vec<Option<String>>> {
+        let mut slots: Vec<_> = fields
+            .iter()
+            .map(|t| t.and_then(|t| self.collection(t)))
+            .collect();
+        if let Some(i) = names.iter().position(|p| matches!(p, Pattern::Rest(_))) {
+            let span = bindings::rest_span(names.len(), i, fields.len())?;
+            let middle = &fields[span.clone()];
+            let rest = middle.first().copied().flatten().and_then(|first| {
+                if !middle.iter().all(|t| {
+                    t.is_some_and(|t| self.script.same_field_type(first, t, &mut BTreeSet::new()))
+                }) {
+                    return None;
+                }
+                let list = format!("List[{first}]");
+                self.script.validate_type(&list).ok()?;
+                Some(list)
+            });
+            slots.splice(span, [rest]);
+        }
+        (slots.len() == names.len()).then_some(slots)
+    }
+
+    // A tuple does not constrain one field from the type of its neighbour.
+    // A list or conditional can borrow context from a present sibling.
+    fn untyped_absence(&self, value: &Expr) -> bool {
+        match value.ungrouped() {
+            Expr::Name(name) => {
+                name == "None"
+                    && !self.locals.contains_key(name)
+                    && !self.script.variants.contains_key(name)
+            }
+            Expr::Tuple(fields) => fields.iter().any(|e| self.untyped_absence(e)),
+            Expr::List(items) => !items.is_empty() && items.iter().all(|e| self.untyped_absence(e)),
+            Expr::If(_, yes, no) => self.untyped_absence(yes) && self.untyped_absence(no),
+            _ => false,
+        }
+    }
+
+    fn list_payload(&self, value: &Expr, guarded: Option<&dictionaries::Evidence>) -> bool {
+        if let Some(dictionaries::Evidence::Value(ty)) = guarded {
+            return self.canonical(ty).starts_with("List[");
+        }
+        // [] has no element type but is still a list. This also covers
+        // Ok, whose error type may be supplied by the enclosing function.
+        let payload = match value.ungrouped() {
+            Expr::Call(base, args)
+                if matches!(base.as_ref(), Expr::Name(n) if n=="Some" || n=="Ok")
+                    && args.len() == 1 =>
+            {
+                args[0].value()
+            }
+            other => other,
+        };
+        matches!(payload.ungrouped(), Expr::List(_))
+            || self
+                .evidence(payload)
+                .is_some_and(|ty| self.canonical(&ty).starts_with("List["))
+    }
+
     fn statement(&mut self, row: &Statement) -> Result<()> {
         match &row.kind {
             Stmt::Let {
@@ -812,35 +1108,80 @@ impl Scope<'_> {
                         self.expected(value, ty)?;
                     }
                 }
-                let hint = ty.clone().or_else(|| match (names.as_slice(), fallback) {
-                    ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
-                        if self.function.is_some_and(|f| f.aggregate && f.generic_item)
-                            && matches!(value.ungrouped(), Expr::Name(n) if n == "first")
-                            && self.hint(value) == Some("Option[T]")
-                        {
-                            Some("T".into())
-                        } else {
-                            self.decoded_type(value).map(str::to_owned)
+                if ty.is_none() && fallback.is_none() && self.untyped_absence(value) {
+                    return Err(MISSING_OPTION.into());
+                }
+                let guarded = fallback
+                    .as_ref()
+                    .and_then(|recovery| self.guard_payload(value, recovery));
+                if matches!(fallback, Some(Fallback::Return(None)))
+                    && names.len() > 1
+                    && self.list_payload(value, guarded.as_ref())
+                {
+                    return Err(bindings::SHORT_LIST.into());
+                }
+                if ty.is_none() && !matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]) {
+                    let source = match &guarded {
+                        Some(dictionaries::Evidence::Value(t)) => Some(t.clone()),
+                        _ => self.evidence(value),
+                    };
+                    if let Some(slots) = self.projections(names, value, source.as_deref()) {
+                        for (pat, slot) in names.iter().zip(&slots) {
+                            self.pattern(pat, *mutable, slot.as_deref())?;
                         }
+                        if *mutable {
+                            self.inferred
+                                .borrow_mut()
+                                .insert(self.site(row.line), Inferred::Unpack(slots));
+                        }
+                        return Ok(());
                     }
-                    ([_], None) if !mutable => match self.hint(value) {
-                        // A call such as head([2]) has a concrete type. When
-                        // forwarding the caller's item instead, keep its T
-                        // until we know which encoder the caller supplied.
-                        Some("T") if matches!(value.ungrouped(), Expr::Call(..)) => {
-                            Some(self.evidence(value).unwrap_or_else(|| "T".into()))
+                }
+                let collection =
+                    if *mutable && ty.is_none() && matches!(names.as_slice(), [Pattern::Bind(_)]) {
+                        match (&guarded, fallback) {
+                            (_, None) => self.evidence(value).and_then(|t| self.collection(&t)),
+                            (Some(dictionaries::Evidence::Value(t)), _) => self.collection(t),
+                            _ => None,
                         }
-                        hint => hint.map(str::to_owned),
-                    },
-                    _ => None,
-                });
+                    } else {
+                        None
+                    };
+                if let Some(t) = &collection {
+                    self.inferred
+                        .borrow_mut()
+                        .insert(self.site(row.line), Inferred::Collection(t.clone()));
+                }
+                let hint =
+                    ty.clone()
+                        .or(collection)
+                        .or_else(|| match (names.as_slice(), fallback) {
+                            ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
+                                if self.function.is_some_and(|f| f.aggregate && f.generic_item)
+                                    && matches!(value.ungrouped(), Expr::Name(n) if n == "first")
+                                    && self.hint(value) == Some("Option[T]")
+                                {
+                                    Some("T".into())
+                                } else {
+                                    self.decoded_type(value).map(str::to_owned)
+                                }
+                            }
+                            ([_], None) if !mutable => match self.hint(value) {
+                                // A call such as head([2]) has a concrete type. When
+                                // forwarding the caller's item instead, keep its T
+                                // until we know which encoder the caller supplied.
+                                Some("T") if matches!(value.ungrouped(), Expr::Call(..)) => {
+                                    Some(self.evidence(value).unwrap_or_else(|| "T".into()))
+                                }
+                                hint => hint.map(str::to_owned),
+                            },
+                            _ => None,
+                        });
                 let evidence = match (names.as_slice(), ty, fallback) {
                     ([Pattern::Bind(name)], None, None) => self
                         .dictionary_binding(value, *mutable, row.line, hint.is_some())
                         .map(|fact| (name, fact)),
-                    ([Pattern::Bind(name)], None, Some(recovery)) => {
-                        self.guard_index(value, recovery).map(|fact| (name, fact))
-                    }
+                    ([Pattern::Bind(name)], None, Some(_)) => guarded.map(|fact| (name, fact)),
                     _ => None,
                 };
                 for pat in names {
@@ -882,11 +1223,19 @@ impl Scope<'_> {
                 match place {
                     Expr::Index(row, column) if matches!(row.as_ref(), Expr::Index(..)) => {
                         self.place(row)?;
+                        if self.is_bytes(row) {
+                            return Err("edit.immutable Bytes".into());
+                        }
                         self.value(column)?;
                     }
                     _ => self.place(place)?,
                 }
                 self.value(value)?;
+                if let Expr::Index(base, index) = place {
+                    if self.evidence(index).as_deref() == Some("int") {
+                        self.expect_list_item(base, value)?;
+                    }
+                }
                 self.dictionary_write(place, value, row.line)?;
             }
             Stmt::Edit(place, key, yes, no) => {
@@ -1000,6 +1349,38 @@ mod tests {
                 ),
                 code,
             );
+        }
+    }
+
+    #[test]
+    fn known_scalar_errors_do_not_depend_on_execution_or_lowering() {
+        for (src, code) in [
+            (
+                "fn f() -> bool:\n\treturn true or 0 < 'x'",
+                "type.comparison int < str",
+            ),
+            (
+                "fn f() -> int:\n\tlet a = true + true\n\treturn 0",
+                "type.arithmetic bool + bool",
+            ),
+            (
+                "fn f(x: int) -> int where result == false:\n\treturn x",
+                "type.comparison int == bool",
+            ),
+            (
+                "fn f(x: int) -> bool:\n\treturn 0 < x < true",
+                "type.comparison int < bool",
+            ),
+            (
+                "fn f() -> str:\n\treturn (42 + 'abc') -> str",
+                "type.arithmetic int + str",
+            ),
+            (
+                "fn f() -> int:\n\treturn false -> int",
+                "type.cast bool -> int",
+            ),
+        ] {
+            rejected(src, code);
         }
     }
 

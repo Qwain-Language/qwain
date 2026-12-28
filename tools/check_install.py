@@ -32,6 +32,12 @@ const project = () => core.diskProject(dir, 'default', uri, [main]);
     assert.equal(report.schema, 'qwain.gaps.v1');
     assert.equal(report.questions[0].kind, 'property');
     assert.equal(report.questions[0].example, '(3, 7) => ?');
+    const args = ['vote', '(3, 7)', '1'];
+    const requirement = await core.request(binary, source, 'answer-gap', args);
+    assert.equal(requirement.status, 'fails');
+    assert.equal(requirement.actual, '0');
+    const { gapEdit } = require(path.join(path.dirname(file), 'gaps.cjs'));
+    assert.deepEqual(gapEdit(source, ...args, requirement), { line: 7, insert: '\t\t(3, 7) => 1\n' });
     const conflict = source.replace('\t\t(6, 6) => 0', '\t\t(3, 7) => 0');
     await assert.rejects(core.request(binary, conflict, 'inspect'), error => {
         assert.equal(error.conflict.property, 'symmetric(x, y)');

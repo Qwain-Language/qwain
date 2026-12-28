@@ -245,10 +245,16 @@ function previewFiles(first, second, comparing) {
   };
 }
 
+function answerLiteral(text) {
+  const value = text.trim();
+  return /^(true|false)$/.test(value) ? value : BigInt(value).toString();
+}
+
 function answerError(text) {
-  if (typeof text !== 'string' || !/^[+-]?\d{1,19}$/.test(text.trim())) return 'Enter a signed 64-bit integer.';
+  if (typeof text === 'string' && /^(true|false)$/.test(text.trim())) return;
+  if (typeof text !== 'string' || !/^[+-]?\d{1,19}$/.test(text.trim())) return 'Enter true, false or a signed 64-bit integer.';
   const n = BigInt(text.trim());
-  if (BigInt.asIntN(64, n) !== n) return 'Enter a signed 64-bit integer.';
+  if (BigInt.asIntN(64, n) !== n) return 'Enter true, false or a signed 64-bit integer.';
 }
 
 async function ask(pair, name, request) {
@@ -290,7 +296,7 @@ async function decide(question, text, request) {
   const error = answerError(text);
   if (error) throw new Error(error);
   const { name, example, left, right, first, second } = question;
-  const answer = BigInt(text.trim()).toString();
+  const answer = answerLiteral(text);
   const decision = await request(left.text, 'confirm', { name, example, answer, right: right.text, ...question.proposals });
   if (decision.example !== example.replace('?', answer)) throw new Error(core.stale);
   if (decision.selected === null && decision.source === null && decision.total === 0) {
@@ -344,7 +350,7 @@ async function narrow(state, round, text, request) {
     const error = answerError(text);
     if (error) throw new Error(error);
     if (!round.example) throw new Error(core.stale);
-    answers.push({ example: round.example, answer: BigInt(text.trim()).toString() });
+    answers.push({ example: round.example, answer: answerLiteral(text) });
   } else if (answers.length) throw new Error(core.stale);
   const fixes = checked.map(c => c.fix);
   const result = await request(state.source, 'narrow', { name, line, fixes, answers });

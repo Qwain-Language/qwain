@@ -47,7 +47,7 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.13.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.14.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -59,9 +59,11 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | --- | --- | --- |
 | Check a file without running its examples or entry point | `qwain check FILE` | Parses declarations and checks names and supported rules. |
 | Find conflicting requirements in one script | `qwain check FILE --json` | Checks [example properties](repair.md#can-two-passing-examples-contradict-each-other) without running code. |
+| Find counterexamples | `qwain audit .` | [Probe contracts and example properties](repair.md#find-a-counterexample-to-a-rule) in both interpreters. |
 | Run a program | `qwain run FILE` | Runs `main` in the source interpreter. |
 | Check examples | `qwain test FILE` | Runs the examples against their expected results in the source interpreter. |
 | Cross-check examples | `qwain test FILE --typed` | Compares both interpreters, including the receiver after a method call. |
+| Check an answer before changing code | `qwain gaps FILE FUNCTION --ask INPUT` | [Keep a new example](repair.md#keep-the-example-while-you-review-a-fix) with `--out NEW_DIR`. |
 | Find an input the examples missed | `qwain gaps FILE FUNCTION` | Probes one trusted function and [asks for the expected result](repair.md#which-examples-are-missing). |
 | Run the typed plan alone | `qwain run FILE --typed` | Checks reachable code and runs `main` once. An unsupported construct can stop the run before the first instruction. |
 
@@ -167,6 +169,45 @@ agg total(value: int) -> int:
 
 From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module.
 
+## Work with bytes
+
+The text `"Qé"` takes three bytes in UTF-8. What happens when you keep the first two?
+
+```qwain
+let data = "Qé".bytes()        # 51 c3 a9
+let prefix = data[0..2]
+let hex = prefix.to_hex()      # "51c3"
+let text = prefix.to_utf8()    # Err("Invalid UTF-8")
+```
+
+Try `qwain test examples/bytes.qw --typed` and `qwain run examples/bytes.qw`. The [example](../examples/bytes.qw) also reads a packet that contains both zero and 255.
+
+A `Bytes` value holds up to 65,536 immutable bytes. Its `.len()`, indices and ranges count bytes. Indexing and iteration yield integers from 0 through 255. Slices share storage with the original. Use `data.get(i)` or `data.get(start..end)` to receive `None` if an index or endpoint falls outside the buffer.
+
+`Bytes.from_hex("00FF")` and `Bytes.from_list([0, 255])` both return `Ok` with the same two bytes. Hex input takes pairs of digits in either case, without spaces or a prefix. Invalid digits, an odd digit count and out-of-range integers return `Err`. Exceeding the size limit stops execution with `limit.collection`. Choose `.to_hex()` for lowercase hex or `.to_utf8()` for checked text before using a value in a string or JSON.
+
+## Read and write a binary file
+
+The [packet example](../examples/packet.qw) writes a six-byte sample. Its first two bytes spell `QW`. The remaining four include a zero, an invalid UTF-8 byte and a CRLF line ending.
+
+Run these commands from the archive root with a fresh `demo` directory name and no existing `payload.bin`.
+
+```sh
+qwain test examples/packet.qw --typed
+qwain run examples/packet.qw --out demo
+qwain run examples/packet.qw --allow-read demo/packet.bin --allow-save payload.bin -- demo/packet.bin
+```
+
+The last command leaves `00 ff 0d 0a` in `payload.bin`. It reads the path after `--` as a program argument. The separate `--allow-read` grants permission to open that exact path. Omit the grant and the call returns `Err("effect.read_denied")`.
+
+| Call in `main` | Effect | Permission and timing |
+| --- | --- | --- |
+| `runtime.files.read_bytes(path)` | `files.read` | Requires `--allow-read PATH`. Returns `Result[Bytes, IoError]`. A file larger than 65,536 bytes stops execution with `limit.input`. |
+| `runtime.files.create_bytes(name, data)` | `files.create` | Creates a new file under `--out NEW_DIR` immediately. A later error leaves the checkpoint in place. |
+| `runtime.files.save_bytes(path, data)` | `files.save` | Publishes to `--allow-save PATH` after a successful run. Read an existing destination in full before saving. Qwain checks its bytes again before replacement. |
+
+Both writers take a `Bytes` value and return `Result[Unit, IoError]`. Text and binary writes share a limit of 128 files and 4 MiB per run, including at most one deferred save. Use a trusted directory. [Save one file](json.md#save-one-file) explains how concurrent changes and failed writes are handled.
+
 ## Read JSON
 
 The [picking list](json.md) checks an array of orders against the record types in the program. Try the same rules on a file with one order per line. When a quantity is out of range, Qwain reports the line, the item index and the field.
@@ -196,17 +237,25 @@ The CLI creates the directory on the first write and keeps it open until the run
 
 Each completed file survives a later error. Killing the process during a write can leave a temporary `.qwain-partial` file. To resume, grant read access to a completed checkpoint and choose a fresh `--out` directory.
 
-To [save a single file when the whole run succeeds](json.md#save-one-file), use `files.save` with `--allow-save PATH`. Updating an existing file also requires `--allow-read PATH` and a successful `read_text` of that exact path.
+To [save a single file when the whole run succeeds](json.md#save-one-file), use `files.save` with `--allow-save PATH`. Updating an existing file also requires `--allow-read PATH` and a successful `read_text` or `read_bytes` of that exact path.
 
 Across all folds, one run can attempt 128 opens and read up to 65,536 lines or 64 MiB, whichever comes first. Each line can hold 64 KiB of UTF-8 text. Line endings count towards the total. Qwain budgets up to 4 MiB for the carried value, including its nested values.
 
 Each row gets up to two million steps and 64 MiB of cumulative value charges. All rows together share a budget of one billion steps and 64 GiB of charges. These counters add up the sizes of values as Qwain evaluates them. Peak memory use can be much lower. Writes share a limit of 128 attempts and 4 MiB in total, with at most 1 MiB per string.
 
-A direct `text = text + part` can reuse the existing string buffer. See [what an append costs](benchmarks.md#what-does-an-append-cost) for the exact rule and a runnable example.
+Both `text = text + part` and `text = "{text}{part}"` can reuse the existing string buffer. See [what an append costs](benchmarks.md#what-does-an-append-cost) for the exact rule and a runnable example.
 
 ## Inspect a list update
 
 After `let before = m`, writes to `m` leave `before` unchanged, even if two rows started as copies of the same list. A direct assignment such as `m[y][x] = 8` checks both indices. Use `edit m[y] as row:` with an `else:` branch when the row might be missing. See [eight examples](../examples/list-values.qw) and [compare the cost of list operations](benchmarks.md).
+
+Use `n // 2` for integer division. When Qwain knows both operands are integers, `qwain check` flags `n / 2` before the program runs. For negative inputs, `-3 // 2` gives `-2` and `-3 % 2` gives `1`.
+
+`None` needs a type. Write `let missing: Option[int] = None` before using `(scores, missing)`, or give the whole tuple a type with `let pair: (List[int], Option[int]) = (scores, None)`. In `[None, Some(1)]`, the second item supplies the type. The two fields of a tuple can have different types, so one field cannot supply the type of the other.
+
+The common checker rejects list literals with conflicting known scalar types, such as `[1, "bad"]`. Older versions accepted this in source mode. For expressions whose types the common checker cannot establish, `--typed` can still catch more errors.
+
+A mutable copy keeps the element type Qwain can infer from its initializer. For example, if `scores` has type `List[Score]` and `Score` covers 0 through 9, `var copy = scores` keeps that range. The range also survives sorting, taking a slice and extracting a list from an `Option` or a `Result` with `else`. Writing 11 fails in both interpreters. For `var xs = [1, 2]`, even `qwain check` rejects `xs[1] = "bad"`. For `var xs = []`, a `push!` or `insert!` with a known item type can supply the missing type. Write `var xs: List[Score] = []` when you need that constraint from the start.
 
 Run `qwain run examples/total.qw --typed --budget` to see the program's answer on stdout and a JSON report on stderr. Put `--budget` before the first program argument or `--`. If execution fails, stderr can also contain a diagnostic.
 
@@ -215,9 +264,11 @@ Run `qwain run examples/total.qw --typed --budget` to see the program's answer o
 | `main_bytes` | Cumulative charges in the main interpreter, including its function calls |
 | `row_bytes`, `rows` | Cumulative charges in line reducers and the number of input rows encountered |
 | `steps` | Interpreter steps across the run |
-| `shared_read_bytes`, `shared_return_bytes` | Charges for shared numeric list and matrix references on reads and returns |
+| `shared_read_bytes`, `shared_return_bytes` | Shared numeric list and matrix reads and returns, plus direct reads of eligible record list arguments |
 | `list_bindings` | List parameters bound by ordinary functions, counted in bindings |
 | `detach_bytes` | Charges for copying shared numeric pages and page references on writes |
+
+When you pass a local list of records directly to a function, Qwain can share its pages if every field is an integer or boolean. The read pays for the snapshot and for checking the record names, field names and scalar references. Iteration still charges for the rows. If neither the data nor the calculation changes, computing the sum once before the loop saves that work too.
 
 The last three rows explain parts of the work already counted above. Adding their byte counts to the first two would count the same charges twice. A `limit.memory` failure can occur while the process has a small working set. Read the OS counters separately to measure peak RAM.
 
@@ -348,7 +399,7 @@ For a project with two entry points, open [the league example](projects.md). The
 
 Projects without a `[dependencies]` section need no new files. When you [pin a local library](dependencies.md#pin-your-own-package), keep `qwain.lock` and the package sources with `qwain.toml`. Qwain reserves `vendor/` for the installed copies in that project. Move any of your own modules out of that directory before adding the section.
 
-To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.13 CLI or **Qwain: Review Dependency Update…** in extension 0.13.0. The comparison runs local code. Review both libraries first.
+To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.14 CLI or **Qwain: Review Dependency Update…** in extension 0.14.0. The comparison runs local code. Review both libraries first.
 
 If you parse diagnostics, match the `save.access` or `save.replace` token. The message can now include the OS error number and a hint. Close readers before replacing a file on Windows and reopen it to read the new contents. [Check what was saved](json.md#save-one-file) before repeating a run.
 
@@ -359,6 +410,12 @@ Programs that only read files can keep their existing commands. To [update a fil
 An explicit method named `to_json` still takes precedence on a record. The built-in encoder visits nested records as data. Check [the supported types and nulls](json.md#write-json-from-a-value) before relying on a round trip.
 
 Reading or updating a single key in a local dictionary now charges for the search and the values involved. If a loop does many lookups, check `steps` as well as `main_bytes` in [the budget report](#find-the-operation-that-ran-out-of-budget). Dictionary order and earlier copies stay intact.
+
+At 32 keys a dictionary builds a tree index. Iteration and JSON output keep the original insertion order. Updating a key leaves its position unchanged. An indexed search spends steps based on the dictionary size and the byte length of the key. A new key also pays for index storage and insertion. These charges are deterministic estimates of work.
+
+When a local dictionary lookup runs, `--budget` includes `dict_lookups` (attempts) and `dict_steps` (paid steps for these searches and index maintenance). The latter is part of `steps`. A rejected step reservation adds `step_failure`, including the line, operation, requested steps and steps left. The label `dict_lookup` identifies an index operation. The report omits key text.
+
+In Rust, `Value::Dict` now holds `script::Entries`. Use `Value::Dict(pairs.into())` with a `Vec<(String, Value)>`. Reading the entries as a slice keeps the insertion order.
 
 ## Moving a program from preview.9
 
@@ -383,7 +440,23 @@ let evens: List[int]
 
 In a single-value binding such as `let price: int`, every path that reaches the next statement must supply a value. A final `if` needs an `else` branch. Either branch can use `return` to leave the function. A `break` inside a loop exits that loop. A completed list is charged to its `for` line.
 
+**What does the annotation cover?** In `var left, right: int = [1, 2]`, both names hold integers. This works in both interpreters. When you unpack a list, the rest keeps the list's element type.
+
+```qwain
+type Score = int in 0..=4
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let scores: List[Score] = [1, 2, 3]
+	var first, ..rest = scores
+	rest[0] = 4
+	return runtime.out.write(rest.to_json())
+```
+
+The program prints `[4,3]`. Change the 4 on the assignment line to 5. Both interpreters report `type.expected List[Score]` at that line. A row taken from a matrix or a tuple keeps its own list bounds too. A mutable copy of a `Dict[str, Score]` still checks every new score.
+
 **Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches. A tuple rest also produces a list, so the captured fields must share one item type in typed mode.
+
+If you also need a first element, write an explicit fallback such as `let first, ..items = input else return None`. A successful `Some([])` contains no failure to propagate. When the payload is a known list, `qwain check` reports `type.pattern_fallback` on this pattern with a bare `else return`. The same rule applies to `Ok([])`. For a `Result`, you can write `else return Err("empty list")` if the error type is `str`.
 
 **Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
 

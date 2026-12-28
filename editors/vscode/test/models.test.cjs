@@ -425,7 +425,8 @@ test('public feedback uses short checked diagnostics, never the text of a compil
   const { state, task } = await shipping();
   for (const [expr, hint] of [['total > 60', /line 4 still fails\. Expected 0, got 5/],
     ['total === 1', /did not parse/], ['missing > 3', /types and names/],
-    ['total + (total > 0) > 50', /numeric types/], ['missing(total) > 0', /Unknown function/]]) {
+    ['total + (total > 0) > 50', /numeric types/], ['total < true', /same type/],
+    ['total in 3', /collection or range/], ['missing(total) > 0', /Unknown function/]]) {
     const [row] = await models.collect(state, task, [stub('source', statement(expr))], signal);
     const next = await models.retryTask(cli, task, row, signal);
     assert.match(next.retry.hint, hint);

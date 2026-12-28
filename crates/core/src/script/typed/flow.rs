@@ -48,6 +48,15 @@ impl Lower<'_> {
     pub(super) fn expr_as(&mut self, expr: &Expr, ty: &Type) -> Result<TypedExpr> {
         let kind = match (expr, ty) {
             (Expr::Group(inner), _) => return self.expr_as(inner, ty),
+            (Expr::Tuple(fields), Type::Tuple(types)) if fields.len() == types.len() => {
+                Node::Tuple(
+                    fields
+                        .iter()
+                        .zip(types)
+                        .map(|(field, expected)| self.expr_as(field, expected))
+                        .collect::<Result<_>>()?,
+                )
+            }
             (
                 Expr::List(items),
                 Type::IntList | Type::IntMatrix | Type::RecordList(_) | Type::List(_),
@@ -60,11 +69,7 @@ impl Lower<'_> {
                         .collect::<Result<_>>()?,
                 )
             }
-            (Expr::Name(name), Type::Option(_))
-                if name == "None" && self.resolve(name).is_err() =>
-            {
-                Node::Absent
-            }
+            (Expr::Name(_), Type::Option(_)) if self.absent(expr) => Node::Absent,
             (Expr::Call(callee, args), Type::Option(inner)) if matches!(&**callee, Expr::Name(n) if n=="Some") =>
             {
                 let [Arg::Pos(v)] = args.as_slice() else {
@@ -72,7 +77,7 @@ impl Lower<'_> {
                 };
                 Node::Present(Box::new(self.expr_as(v, inner)?))
             }
-            (Expr::Dict, Type::Dict(_)) => Node::Constant(Value::Dict(vec![])),
+            (Expr::Dict, Type::Dict(_)) => Node::Constant(Value::Dict(Default::default())),
             (Expr::Call(callee, args), Type::Result(ok, err)) if matches!(&**callee,Expr::Name(n) if n=="Ok" || n=="Err") =>
             {
                 let [Arg::Pos(v)] = args.as_slice() else {
@@ -157,6 +162,20 @@ impl Lower<'_> {
             self.variable(base, true)?;
         }
         let receiver = self.expr(base)?;
+        let ty = match receiver.ty {
+            Type::Str => "str",
+            Type::Bytes => "Bytes",
+            _ => "",
+        };
+        if let Some(op) = crate::script::ByteOp::method(ty, method) {
+            if !args.is_empty() {
+                return Err("call.arity".into());
+            }
+            return Ok((
+                Type::declared(self.script, op.output())?,
+                Node::Bytes(op, Box::new(receiver)),
+            ));
+        }
         if let Node::Load(slot) = receiver.kind {
             if receiver.ty.element().is_ok() {
                 return self.list_method(slot, method, args);
@@ -220,6 +239,8 @@ impl Lower<'_> {
     pub(super) fn index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
         let key = self.expr(key)?;
         let item = match (base, &key.ty) {
+            (Type::Bytes, Type::Range) => Type::Bytes,
+            (Type::Bytes, Type::Int) => Type::Int,
             (Type::Dict(t), Type::Str) => *t.clone(),
             (Type::Dict(_), _) => return Err("typed.expected Str".into()),
             (_, Type::Range) => {
@@ -244,6 +265,9 @@ impl Lower<'_> {
             ));
         }
         let slot = self.variable(base, true)?;
+        if self.slots[slot].ty == Type::Bytes {
+            return Err("edit.immutable Bytes".into());
+        }
         let (key, ty) = self.index(&self.slots[slot].ty.clone(), key)?;
         Ok(Action::Write(slot, key, self.expr_as(value, &ty)?))
     }
@@ -261,7 +285,7 @@ impl Lower<'_> {
         let mut types = vec![];
         for source in &sources {
             match &source.ty {
-                Type::Range => types.push(Type::Int),
+                Type::Range | Type::Bytes => types.push(Type::Int),
                 Type::Dict(t) => types.extend([Type::Str, *t.clone()]),
                 t => types.push(t.element()?),
             }
@@ -284,16 +308,44 @@ impl Lower<'_> {
         Ok((slots, sources))
     }
 
+    // An unpack annotation applies per destination. In particular,
+    // a, b: str gives [] a List[str] context on both sides of a guard.
+    pub(super) fn binding_input(
+        &mut self,
+        bindings: Bindings<'_>,
+        value: &Expr,
+    ) -> Result<TypedExpr> {
+        if bindings.unpacks() {
+            if let Some(t) = bindings.annotation() {
+                let ty = match (bindings.rest, bindings.names.len()) {
+                    (None, _) => self.annotation(t)?.list()?,
+                    (Some(_), 1) => self.annotation(t)?,
+                    _ => return self.expr(value),
+                };
+                match value.ungrouped() {
+                    Expr::List(_) => return self.expr_as(value, &ty),
+                    Expr::Call(base, args)
+                        if matches!(base.as_ref(), Expr::Name(n) if n == "Some")
+                            && matches!(args.as_slice(), [Arg::Pos(v)] if matches!(v.ungrouped(), Expr::List(_))) =>
+                    {
+                        return self.expr_as(value, &Type::Option(Box::new(ty)));
+                    }
+                    _ => (),
+                }
+            }
+        }
+        self.expr(value)
+    }
+
     pub(super) fn guard(
         &mut self,
         line: usize,
         mutable: bool,
-        names: &[Pattern],
-        declared: Option<&str>,
+        bindings: Bindings<'_>,
         value: &Expr,
         fallback: &Fallback,
     ) -> Result<Action> {
-        let mut init = self.expr(value)?;
+        let mut init = self.binding_input(bindings, value)?;
         // Only a direct each with an else clause short-circuits on Err.
         if matches!(value, Expr::Each(..)) {
             if let (Type::List(item), Node::Each(_, _)) = (&init.ty, &init.kind) {
@@ -306,8 +358,7 @@ impl Lower<'_> {
                 }
             }
         }
-        let rest = names.iter().position(|p| matches!(p, Pattern::Rest(_)));
-        let unpack = names.len() != 1 || rest.is_some();
+        let unpack = bindings.unpacks();
         // Inside a generic body, T itself carries no Result contract.
         // Destructuring can still fail on length, but a single binding
         // has no such fallback. Do not silently assume T is a Result.
@@ -334,8 +385,8 @@ impl Lower<'_> {
                 // A sole ..rest accepts every list length, including zero.
                 // A tuple's fixed arity is checked by pattern_slots below.
                 // Other list patterns could fail *after* Some or Ok.
-                if names.len() != 1 && !matches!(ty, Type::Tuple(_)) {
-                    return Err("typed.propagation".into());
+                if bindings.names.len() > 1 && !matches!(ty, Type::Tuple(_)) {
+                    return Err(bindings::SHORT_LIST.into());
                 }
                 match (&init.ty, &self.result) {
                     (Type::Result(_, a), Type::Result(_, b)) if a == b => (),
@@ -347,20 +398,19 @@ impl Lower<'_> {
             Fallback::Return(Some(e)) => Recovery::Return(self.expr_as(e, &self.result.clone())?),
             Fallback::Value(e) => Recovery::Value(self.expr_as(e, ty)?),
         };
-        let slots = self.pattern_slots(names, ty, unpack, declared, mutable)?;
-        Ok(Action::Guard(slots, rest, init, recovery))
+        let slots = self.pattern_slots(bindings, ty, mutable)?;
+        Ok(Action::Guard(slots, bindings.rest, init, recovery))
     }
 
     pub(super) fn pattern_slots(
         &mut self,
-        names: &[Pattern],
+        bindings: Bindings<'_>,
         ty: &Type,
-        unpack: bool,
-        declared: Option<&str>,
         mutable: bool,
     ) -> Result<Vec<usize>> {
-        let items: Vec<Type> = match (unpack, ty) {
-            (true, Type::Tuple(fields)) => tuple_items(names, fields)?,
+        let names = bindings.names;
+        let items: Vec<Type> = match (bindings.unpacks(), ty) {
+            (true, Type::Tuple(fields)) => tuple_items(bindings, fields)?,
             (true, list) => {
                 let element = list.element()?;
                 names
@@ -374,7 +424,8 @@ impl Lower<'_> {
             (false, item) => vec![item.clone()],
         };
         let mut slots = Vec::with_capacity(names.len());
-        for (pat, item) in names.iter().zip(items) {
+        for (i, (pat, item)) in names.iter().zip(items).enumerate() {
+            let declared = bindings.constraint(i);
             let name = match pat {
                 Pattern::Rest(n) => n.as_str(),
                 _ => binding(pat)?,
@@ -390,21 +441,19 @@ impl Lower<'_> {
     }
 }
 
-fn tuple_items(names: &[Pattern], fields: &[Type]) -> Result<Vec<Type>> {
+fn tuple_items(bindings: Bindings<'_>, fields: &[Type]) -> Result<Vec<Type>> {
+    let names = bindings.names;
     let mut items = fields.to_vec();
-    if let Some(i) = names.iter().position(|p| matches!(p, Pattern::Rest(_))) {
-        let len = fields
-            .len()
-            .checked_sub(names.len() - 1)
-            .ok_or("pattern.arity")?;
-        let middle = &fields[i..i + len];
+    if let Some(i) = bindings.rest {
+        let span = bindings::rest_span(names.len(), i, fields.len()).ok_or("pattern.arity")?;
+        let middle = &fields[span.clone()];
         // Only the captured fields form a list and need a common type.
         // An empty rest uses the same default item type as [].
         let item = middle.first().cloned().unwrap_or(Type::Int);
         if middle.iter().any(|field| field != &item) {
             return Err("typed.rest_type (the captured tuple fields have different types)".into());
         }
-        items.splice(i..i + len, [item.list()?]);
+        items.splice(span, [item.list()?]);
     }
     if items.len() != names.len() {
         return Err("pattern.arity".into());

@@ -9,6 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import zipfile
 
+from check_install import BRIDGE as INSTALL_PROBE
 from package_cli import BUNDLE_FILES, ROOT, build, package, require_checkout, verify
 
 EDITOR = ROOT / "editors/vscode"
@@ -28,7 +29,7 @@ def check_vsix(package):
                     "extension/src/core.cjs", "extension/src/extension.cjs", "extension/src/why.cjs",
                     "extension/src/repair.cjs", "extension/src/ask.cjs", "extension/src/models.cjs",
                     "extension/src/providers.cjs", "extension/src/feedback.cjs",
-                    "extension/src/dependency.cjs"}
+                    "extension/src/dependency.cjs", "extension/src/gaps.cjs"}
         if sorted(members) != sorted(expected):
             raise ValueError(f"Unexpected VSIX contents: {members}")
         for path in members:
@@ -61,6 +62,8 @@ def main():
         require_checkout(args.commit)
     if not VSCE.is_file():
         parser.error("Run npm ci --ignore-scripts in tools/vsce and editors/vscode first")
+    # Catch syntax errors in the embedded clean-install check before compiling.
+    subprocess.run(["node", "--check"], input=INSTALL_PROBE.encode("utf-8"), check=True)
     host, cli_version, binary = build()
     digest = hashlib.sha256(binary.read_bytes()).digest()
     if cli_out:

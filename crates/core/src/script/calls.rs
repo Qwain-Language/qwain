@@ -3,6 +3,62 @@ use super::*;
 use execute::{truth, Flow};
 use std::io::Read;
 
+/// The checker, typed lowering and runtime must agree on both the capability
+/// and the exact payload. A byte payload never changes how a path is checked.
+pub(super) struct RuntimeMethod {
+    pub name: &'static str,
+    pub effect: &'static str,
+    pub params: &'static [&'static str],
+    pub output: &'static str,
+}
+
+pub(super) fn signature(name: &str) -> Option<&'static RuntimeMethod> {
+    const fn method(
+        name: &'static str,
+        effect: &'static str,
+        params: &'static [&'static str],
+        output: &'static str,
+    ) -> RuntimeMethod {
+        RuntimeMethod {
+            name,
+            effect,
+            params,
+            output,
+        }
+    }
+    const METHODS: &[RuntimeMethod] = &[
+        method("runtime.files.read_text", "files.read", &["str"], "str"),
+        method(
+            "runtime.files.read_lines",
+            "files.read",
+            &["str"],
+            "List[str]",
+        ),
+        method("runtime.files.read_bytes", "files.read", &["str"], "Bytes"),
+        method(
+            "runtime.files.create",
+            "files.create",
+            &["str", "str"],
+            "Unit",
+        ),
+        method(
+            "runtime.files.create_bytes",
+            "files.create",
+            &["str", "Bytes"],
+            "Unit",
+        ),
+        method("runtime.files.save", "files.save", &["str", "str"], "Unit"),
+        method(
+            "runtime.files.save_bytes",
+            "files.save",
+            &["str", "Bytes"],
+            "Unit",
+        ),
+        method("runtime.out.write", "console.write", &["str"], "Unit"),
+    ];
+    METHODS.iter().find(|spec| spec.name == name)
+}
+
 /// Values established by an example before invoking the function under test.
 #[derive(PartialEq, Eq)]
 pub(super) struct Expectation {
@@ -45,9 +101,38 @@ impl<'a> Vm<'a> {
         }
     }
 
+    pub(super) fn invoke_pure(
+        &mut self,
+        root: &Script,
+        name: &str,
+        args: Vec<Value>,
+    ) -> Result<Value> {
+        for value in &args {
+            self.charge(value)?;
+        }
+        self.call(name, args.into_iter().map(|v| (None, v)).collect(), None)
+            .map_err(|e| format!("{} {e}", self.location(root)))
+    }
+
     #[inline]
     pub(super) fn tick(&mut self) -> Result<()> {
-        self.steps = self.steps.checked_sub(1).ok_or("limit.steps")?;
+        self.spend_steps(1, "execution")
+    }
+
+    #[inline]
+    pub(super) fn spend_steps(&mut self, n: usize, operation: &'static str) -> Result<()> {
+        let Some(left) = self.steps.checked_sub(n) else {
+            self.usage.step_failure.get_or_insert(StepFailure {
+                scope: "main",
+                operation,
+                line: self.line,
+                input_line: None,
+                requested_steps: n,
+                remaining_steps: self.steps,
+            });
+            return Err("limit.steps".into());
+        };
+        self.steps = left;
         Ok(())
     }
 
@@ -119,23 +204,21 @@ impl<'a> Vm<'a> {
             return Err("effect.runtime_scope".into());
         }
         let main = self.program.functions.get("main").ok_or("name.no_main")?;
-        let required = match name {
-            "runtime.args" => None,
-            "runtime.files.read_text" | "runtime.files.read_lines" => Some("files.read"),
-            "runtime.files.create" => Some("files.create"),
-            "runtime.files.save" => Some("files.save"),
-            "runtime.out.write" => Some("console.write"),
-            _ => return Err(format!("effect.denied {name}")),
-        };
-        if let Some(action) = required {
-            if !main.effects.iter().any(|e| e == action) {
-                return Err(format!("effect.denied {action}"));
+        if name != "runtime.args" {
+            let method = signature(name).ok_or_else(|| format!("effect.denied {name}"))?;
+            if !main.effects.iter().any(|e| e == method.effect) {
+                return Err(format!("effect.denied {}", method.effect));
             }
-            if args
-                .iter()
-                .any(|(_, value)| !matches!(value, Value::Str(_)))
-            {
-                return Err("type.expected str".into());
+            if args.len() != method.params.len() {
+                return Err("call.arity".into());
+            }
+            for ((_, value), &ty) in args.iter().zip(method.params) {
+                if !matches!(
+                    (ty, value),
+                    ("str", Value::Str(_)) | ("Bytes", Value::Bytes(_))
+                ) {
+                    return Err(format!("type.expected {ty}"));
+                }
             }
         }
         match (name, args.as_slice()) {
@@ -143,22 +226,41 @@ impl<'a> Vm<'a> {
                 self.args.iter().cloned().map(Value::Str).collect(),
             )),
             (
-                "runtime.files.read_lines" | "runtime.files.read_text",
+                "runtime.files.read_lines" | "runtime.files.read_text" | "runtime.files.read_bytes",
                 [(None, Value::Str(path))],
             ) => {
-                let input = match self.host.as_mut().ok_or("effect.files.read")?.open(path) {
+                let binary = name == "runtime.files.read_bytes";
+                let host = self.host.as_mut().ok_or("effect.files.read")?;
+                let opened = if binary {
+                    host.open_bytes(path)
+                } else {
+                    host.open(path)
+                };
+                let input = match opened {
                     Ok(input) => input,
                     Err(message) => return Ok(stream::io_error(&message)),
                 };
                 // Check the byte cap before decoding. The lookahead byte can be
                 // the first byte of a valid multibyte character.
-                const INPUT_BYTES: usize = eval::MAX_TEXT;
+                let limit = if binary {
+                    eval::MAX_ITEMS
+                } else {
+                    eval::MAX_TEXT
+                };
                 let mut bytes = Vec::new();
-                if let Err(e) = input.take((INPUT_BYTES + 1) as u64).read_to_end(&mut bytes) {
+                if let Err(e) = input.take((limit + 1) as u64).read_to_end(&mut bytes) {
                     return Ok(stream::io_error(&e.to_string()));
                 }
-                if bytes.len() > INPUT_BYTES {
+                if bytes.len() > limit {
                     return Err("limit.input".into());
+                }
+                if binary {
+                    let bytes = Bytes::new(bytes)?;
+                    self.host
+                        .as_mut()
+                        .ok_or("effect.files.read")?
+                        .observed_bytes(path, bytes.as_slice());
+                    return Ok(eval::success(Value::Bytes(bytes)));
                 }
                 let text = match String::from_utf8(bytes) {
                     Ok(text) => text,
@@ -184,27 +286,49 @@ impl<'a> Vm<'a> {
                 let rows = text.lines().map(|s| Value::Str(s.into())).collect();
                 Ok(Value::Variant("Ok".into(), vec![Value::List(rows)]))
             }
-            ("runtime.files.save", [(None, Value::Str(path)), (None, Value::Str(text))]) => {
+            (
+                "runtime.files.save" | "runtime.files.save_bytes",
+                [(None, Value::Str(path)), (None, data)],
+            ) => {
                 if self.pending_save.is_some() {
                     return Err("limit.save".into());
                 }
-                self.streams.reserve_output(text.len())?;
+                let len = match data {
+                    Value::Str(s) => s.len(),
+                    Value::Bytes(b) => b.as_slice().len(),
+                    _ => return Err("call.arity".into()),
+                };
+                self.streams.reserve_output(len)?;
                 let host = self.host.as_mut().ok_or("effect.files.save")?;
                 if let Err(message) = host.check_save(path) {
                     return Ok(stream::io_error(&message));
                 }
-                self.take_bytes(path.len() + text.len(), Charge::Materialize, || "save")?;
-                self.pending_save = Some((path.clone(), text.clone()));
+                self.take_bytes(path.len() + len, Charge::Materialize, || "save")?;
+                let payload = match data {
+                    Value::Str(s) => PendingSave::Text(s.clone()),
+                    Value::Bytes(b) => PendingSave::Binary(b.clone()),
+                    _ => return Err("call.arity".into()),
+                };
+                self.pending_save = Some((path.clone(), payload));
                 Ok(eval::success(Value::Unit))
             }
-            ("runtime.files.create", [(None, Value::Str(name)), (None, Value::Str(text))]) => {
-                self.streams.reserve_output(text.len())?;
-                match self
-                    .host
-                    .as_mut()
-                    .ok_or("effect.files.create")?
-                    .create(name, text)
-                {
+            (
+                "runtime.files.create" | "runtime.files.create_bytes",
+                [(None, Value::Str(name)), (None, data)],
+            ) => {
+                let host = self.host.as_mut().ok_or("effect.files.create")?;
+                let created = match data {
+                    Value::Str(s) => {
+                        self.streams.reserve_output(s.len())?;
+                        host.create(name, s)
+                    }
+                    Value::Bytes(b) => {
+                        self.streams.reserve_output(b.as_slice().len())?;
+                        host.create_bytes(name, b.as_slice())
+                    }
+                    _ => return Err("call.arity".into()),
+                };
+                match created {
                     Ok(()) => Ok(eval::success(Value::Unit)),
                     Err(e) => Ok(stream::io_error(&e)),
                 }

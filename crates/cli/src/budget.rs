@@ -9,7 +9,7 @@ pub(super) fn json(
     failure: Option<MemoryFailure>,
     profile: Option<&MemoryProfile>,
 ) -> String {
-    let detail = failure
+    let mut detail = failure
         .map(|f| {
             let library = f
                 .standard_call
@@ -34,6 +34,20 @@ pub(super) fn json(
             )
         })
         .unwrap_or_default();
+    if u.dict_lookups != 0 {
+        detail.push_str(&format!(
+            r#","dict_lookups":{},"dict_steps":{}"#,
+            u.dict_lookups, u.dict_steps
+        ));
+    }
+    if let Some(f) = u.step_failure {
+        detail.push_str(&format!(
+            r#","step_failure":{{"scope":{},"operation":{},"line":{},"input_line":{},"requested_steps":{},"remaining_steps":{}}}"#,
+            quoted(f.scope), quoted(f.operation), f.line,
+            f.input_line.map_or_else(||"null".into(),|n|n.to_string()),
+            f.requested_steps,f.remaining_steps
+        ));
+    }
     let profile = profile
         .map(|p| {
             format!(

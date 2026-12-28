@@ -64,6 +64,9 @@ pub(super) fn inspect(
                             | "typed.match_missing"
                             | "typed.predicate_result"
                             | "typed.propagation"
+                            | "type.pattern_fallback"
+                            | "type.option_annotation"
+                            | "operator.unsupported"
                             | "typed.missing_field"
                             | "typed.spread_field"
                             | "call.field_exists"
@@ -196,6 +199,7 @@ fn fixes(script: &Script) -> Result<String> {
 
 fn query_lines(mode: &str) -> usize {
     match mode {
+        "answer-gap" => 3,
         "compare" => 2,
         "views" | "call" | "replace" | "gaps" => 1,
         _ => 0,
@@ -265,7 +269,15 @@ fn respond(
         [cmd]
             if matches!(
                 cmd.as_str(),
-                "inspect" | "call" | "views" | "compare" | "gaps" | "fixes" | "test" | "verify"
+                "inspect"
+                    | "call"
+                    | "views"
+                    | "compare"
+                    | "gaps"
+                    | "answer-gap"
+                    | "fixes"
+                    | "test"
+                    | "verify"
             ) =>
         {
             (cmd.as_str(), None)
@@ -289,6 +301,13 @@ fn respond(
             *correction = field_fix(source, error);
         }
     })?;
+    if mode == "answer-gap" {
+        return super::gaps::ide_answer(
+            query,
+            |name, args| script.ask_example(name, args),
+            conflict,
+        );
+    }
     execute(&script, mode, line, query)
 }
 

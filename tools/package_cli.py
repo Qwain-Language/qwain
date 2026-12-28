@@ -21,7 +21,8 @@ BUNDLE_FILES = (
     "docs/projects.md", "docs/benchmarks.md", "docs/repair.md", "examples/README.md",
     "examples/packing/order.qw", "examples/packing/packing.qw", "examples/packing/qwain.toml",
     "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
-    "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/gaps.qw",
+    "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/freight.qw",
+    "examples/shop/gaps.qw",
     "examples/shop/properties.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
     "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw",
@@ -31,7 +32,7 @@ BUNDLE_FILES = (
     "examples/postage/packages/higher/price.qwain", "examples/postage/packages/higher/rates.qw",
     "examples/postage/packages/strict/price.qwain", "examples/postage/packages/strict/rates.qw",
     "examples/postage/packages/capped/price.qwain", "examples/postage/packages/capped/rates.qw",
-    "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
+    "examples/bytes.qw", "examples/packet.qw", "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
     "examples/bracket.qw", "examples/warehouse.qw", "examples/records.qw",
     "examples/total.qw", "examples/stream.qw", "examples/amounts.txt",
     "examples/orders/before.qw", "examples/orders/after.qw",
@@ -69,10 +70,21 @@ def build():
     ]
     if host.endswith("msvc"):
         flags.append("-Clink-arg=/PDBALTPATH:%_PDB%")
+    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
+    # Exercise the exact Core and compiler flags that will go into the kit.
+    # A failed run writes its reduced pair outside the package and exits nonzero.
+    audit_args = []
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        audit_args = ["--out", str(ROOT / "target" / "generated")]
+    subprocess.run(
+        ["cargo", "run", "--frozen", "--release", "--target", host, "-p", "qwain-core",
+         "--example", "audit_programs", "--", "--seed", "14", "--cases", "100000", *audit_args],
+        cwd=ROOT, env=env, check=True,
+    )
     messages = subprocess.check_output(
         ["cargo", "build", "--frozen", "--release", "--target", host, "-p", "qwain",
          "--bin", "qwain", "--message-format=json-render-diagnostics"],
-        cwd=ROOT, env=dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags)),
+        cwd=ROOT, env=env,
     )
     for msg in map(json.loads, messages.splitlines()):
         if (msg["reason"] == "compiler-artifact" and msg["package_id"] == cli["id"]
@@ -235,12 +247,17 @@ def verify(binary, version):
     run("test", "examples/why-xor/xor.qw", "--typed", expected="8/8 examples passed")
     run("why", "examples/why-xor/xor.qw", "predict(1,1,1,-2,0)", "--view", "layers",
         expected="score = -1")
+    run("test", "examples/packet.qw", "--typed", expected="4/4 examples passed")
+    run("test", "examples/bytes.qw", "--typed", expected="8/8 examples passed")
+    run("run", "examples/bytes.qw", expected="ff41 (2 bytes, sum 320)")
     run("test", "examples/podium.qw", "--typed", expected="11/11 examples passed")
     run("test", "examples/countdown.qw", "--typed", expected="12/12 examples passed")
     shop = binary.parent / "examples/shop"
     run("check", "properties.qw", "--json", cwd=shop, expected="qwain.check.v1")
     run("test", "properties.qw", "--typed", cwd=shop, expected="5/5 examples passed")
     run("gaps", "properties.qw", "vote", cwd=shop, expected="(3, 7) => ?")
+    run("gaps", "freight.qw", "freight", "--ask", "(5, 9)", cwd=shop, data=b"11\n",
+        expected="The current code returns 10.")
     run("gaps", "cart.qw", "shipping", cwd=shop, expected="50 => ?")
     run("gaps", "gaps.qw", "discount", cwd=shop, expected="(69, true) => ?")
     run("gaps", "gaps.qw", "vote", cwd=shop, expected="(3, 7) => ?")

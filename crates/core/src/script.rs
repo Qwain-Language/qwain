@@ -4,7 +4,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 mod behavior;
+mod bindings;
 mod block;
+mod bytes;
+pub use bytes::{ByteOp, Bytes};
 mod calls;
 mod check;
 mod choices;
@@ -32,11 +35,13 @@ pub mod typed;
 mod types;
 mod why;
 pub use behavior::{
-    BehaviorDecision, BehaviorQuestion, BehaviorSide, Gap, GapReport, ProjectQuestion,
-    RepairSelection, MAX_REPAIRS,
+    AuditReport, AuditedFunction, BehaviorAnswer, BehaviorDecision, BehaviorQuestion, BehaviorSide,
+    ExampleQuestion, Finding, Gap, GapReport, ObservedCall, ProjectQuestion, RepairSelection,
+    Requirement, MAX_REPAIRS,
 };
 pub use choices::{Alternative, ComparisonChoices, Probe};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
+pub use dictionary::Entries;
 use expr::expr;
 pub use modules::MAX_MODULE_FILES;
 pub use predicate::{ComparisonSite, Observation, Predicate};
@@ -64,9 +69,10 @@ pub enum Value {
     Int(i64),
     Bool(bool),
     Str(String),
+    Bytes(Bytes),
     List(Items),
     Tuple(Vec<Value>),
-    Dict(Fields),
+    Dict(Entries),
     Record(String, Fields),
     Variant(String, Vec<Value>),
     Range(i64, Option<i64>, bool),
@@ -221,7 +227,12 @@ struct Env {
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
-pub use stream::{FileHost, MemoryFailure, Usage};
+pub use stream::{FileHost, MemoryFailure, StepFailure, Usage};
+
+enum PendingSave {
+    Text(String),
+    Binary(Bytes),
+}
 
 struct Vm<'a> {
     program: &'a Script,
@@ -233,7 +244,7 @@ struct Vm<'a> {
     standard_call: Option<(&'static str, usize)>,
     args: &'a [String],
     output: String,
-    pending_save: Option<(String, String)>,
+    pending_save: Option<(String, PendingSave)>,
     host: Option<&'a mut dyn FileHost>,
     streams: stream::Budget,
     usage: Usage,
@@ -309,7 +320,7 @@ pub struct Script {
     generic_result_sites: std::collections::BTreeSet<usize>,
     generic_guards: BTreeMap<usize, check::GuardSites>,
     // Keyed by the declaration in this module, never by the local's spelling.
-    inferred_dicts: BTreeMap<usize, check::DictType>,
+    inferred: bindings::Inferences,
     // Checked once per module, shared by every row and both interpreters.
     json: json::Schemas,
 }
@@ -536,11 +547,7 @@ impl Script {
         with_stack(|| {
             work(&|args| {
                 let mut vm = Vm::new(self, &[], None);
-                for value in &args {
-                    vm.charge(value)?;
-                }
-                vm.call(name, args.into_iter().map(|v| (None, v)).collect(), None)
-                    .map_err(|e| format!("{} {e}", vm.location(self)))
+                vm.invoke_pure(self, name, args)
             })
         })
     }
@@ -571,11 +578,13 @@ impl Vm<'_> {
         self.report_usage();
         let value = result.map_err(|e| format!("{} {e}", self.location(root)))?;
         let output = finish_main(value, self.output)?;
-        if let Some((path, text)) = self.pending_save {
-            self.host
-                .ok_or("effect.save_denied")?
-                .save(&path, &text)
-                .map_err(|e| format!("main.error {}", e.escape_debug()))?;
+        if let Some((path, payload)) = self.pending_save {
+            let host = self.host.ok_or("effect.save_denied")?;
+            match payload {
+                PendingSave::Text(text) => host.save(&path, &text),
+                PendingSave::Binary(bytes) => host.save_bytes(&path, bytes.as_slice()),
+            }
+            .map_err(|e| format!("main.error {}", e.escape_debug()))?;
         }
         Ok(output)
     }

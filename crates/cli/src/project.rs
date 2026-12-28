@@ -238,7 +238,10 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
                 if options == ["--sources"] {
                     return project.workspace(name);
                 }
-                if options.iter().any(|s| s == "--module") {
+                if options
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "--module" | "--module-root"))
+                {
                     return Err("manifest.closed_modules".into());
                 }
                 return report(&parse(&project.sources(name)?)?, options, json);
@@ -313,6 +316,17 @@ pub(super) fn ide(args: &[String]) -> Result<bool> {
             }
             let (query, data) = ide::split_query(&input, op)?;
             let project = snapshot(data, None)?;
+            if let [cmd, path] = args {
+                if cmd == "answer-gap" {
+                    let reply = super::gaps::ide_answer(
+                        query,
+                        |name, input| project.ask_example(path, name, input),
+                        &mut None,
+                    )?;
+                    println!("{reply}");
+                    return Ok(true);
+                }
+            }
             if args == ["verify"] {
                 tests(&project, true, true)?;
                 return Ok(true);

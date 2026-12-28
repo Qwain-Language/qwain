@@ -1,0 +1,21 @@
+## A two-byte marker followed by an opaque payload.
+fn payload(packet: Bytes) -> Result[Bytes, str]:
+	examples:
+		"QW".bytes() => Ok("".bytes())
+		"QWhello".bytes() => Ok("hello".bytes())
+		"Q".bytes() => Err("Missing header")
+		"XY".bytes() => Err("Wrong marker")
+
+	let marker = packet.get(0..2) else return Err("Missing header")
+	if marker != "QW".bytes():
+		return Err("Wrong marker")
+	return Ok(packet[2..])
+
+fn main() -> Result[Unit, IoError] uses [files.read, files.create, files.save]:
+	let path = runtime.args.get(0) else ""
+	if path == "":
+		let sample = Bytes.from_hex("515700ff0d0a") else return
+		return runtime.files.create_bytes("packet.bin", sample)
+	let packet = runtime.files.read_bytes(path) else return
+	let data = payload(packet) else return
+	return runtime.files.save_bytes("payload.bin", data)

@@ -9,6 +9,33 @@ total = total + xs[i + 1]
 
 Try one line at a time, with `j = i + 1`. The preview.6 CLI exhausted its cumulative memory budget on both versions. Preview.7 shares the list storage on reads. Saving a copy still gives you a value you can rely on, even if the original changes later.
 
+## Replay a generated pair
+
+Does sorting a list change which values you can put in it? In a reduced test case, `xs` has type `List[Score]` and `Score` covers 0 through 4. Try the two declarations separately. Both should leave you with a list that rejects 5.
+
+```qwain
+var row = xs.sort()
+var row: List[Score] = xs.sort()
+```
+
+To see the original, larger values, run case 28 from a source checkout. The command prints both programs, their expected outcome and the result of the check. It uses Rust and Cargo.
+
+```sh
+cargo run --frozen --release -p qwain-core --example audit_programs -- --seed 14 --case 28
+```
+
+On preview.13 both interpreters accepted the out-of-range write when the annotation was missing. A separate calculation in the generator caught the mistake. To run the same sample as the archive builder, choose a new output directory.
+
+```sh
+cargo run --frozen --release -p qwain-core --example audit_programs -- --seed 14 --cases 100000 --out target/my-audit
+```
+
+One case is a pair of source files. Each pair gets an expected output, a runtime error or a rejection before execution. Both programs go through the common checker. For runnable programs the harness compares the two interpreters' results, simulated file operations, steps, cumulative memory charges and line profiles. Only pairs with a specific cost rule compare budgets across different spellings. The Why cases also check the answer and the inputs that contributed to it.
+
+The sample covers 16 families, including list updates, dictionary copies, short-circuit evaluation, integer overflow and cancellation after a staged save. File operations use an in-memory host. A passing run covers these generated cases only.
+
+`summary.txt` gives the counts. A failure exits nonzero and keeps the first example for each family, side and failure category. Look in `case-N` for the two original files, a smaller pair and `failure.txt`. The reducer tries simpler inputs and expressions while preserving that category. It can stop before it finds the shortest possible program. Use the same checkout, `--seed` and zero-based `--case N` to replay the original. For a slice of the run, use `--start N --cases COUNT`.
+
 ## Compare two releases
 
 Download the [preview.6](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.6) and [preview.8](https://github.com/Qwain-Language/qwain/releases/tag/v0.1.0-preview.8) archives for your system. Extract them into separate directories called `v6` and `v8` in the source checkout. Run this command from the checkout root with Python 3.11 or later. The script uses only the standard library.
@@ -101,7 +128,7 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 
 The program prints `changed`. Line 5 charges three value headers per iteration and the four bytes of `part` twice, once to read them and once to append them. The prefix already lives in `text`. Doubling the number of additions doubles that line's charge. Line 6 makes an independent copy and pays for the full 80,000 bytes plus a header.
 
-This rule covers an unannotated or explicitly `str` local assigned its own value plus a string local or plain literal. Parentheses are fine. In `text = text + text`, the suffix still costs its full length. Calls, interpolated suffixes and longer expressions use ordinary evaluation. Each string still has a 1 MiB limit. Earlier builds charged both the read and the result for the entire prefix and can stop with `limit.memory` on this example.
+Replace line 5 with `text = "{text}{part}"`. You should see the same charges. Both forms can reuse an unannotated or explicitly `str` local. With `+`, the right operand must be a string local or a plain literal. With interpolation, the first placeholder must be the destination itself, with no text before it. Every subsequent field still reads its full value, including a second `{text}`. So `text = "{text}{text}"` pays for one full copy of the old text. Each string still has a 1 MiB limit. Earlier builds charged both the read and the result for the entire prefix and can stop with `limit.memory` on this example.
 
 ## Counting elements
 

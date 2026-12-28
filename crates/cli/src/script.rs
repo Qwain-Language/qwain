@@ -22,13 +22,20 @@ pub(super) fn publish_new(path: &Path, text: &str) -> Result<()> {
 // Only explicit paths or named manifest members enter this snapshot. No directory traversal
 // or import-directed file probing. Program input permissions remain separate.
 pub(super) fn load<'a>(file: &str, options: &'a [String]) -> Result<(Script, &'a [String])> {
-    let (files, options) = if let Some(root) = manifest::root(file) {
+    let manifest = manifest::root(file);
+    let (files, options) = if let Some(root) = manifest {
         let (name, remaining) = manifest::select(options)?;
-        if remaining.first().is_some_and(|s| s == "--module") {
+        if remaining
+            .first()
+            .is_some_and(|s| matches!(s.as_str(), "--module" | "--module-root"))
+        {
             return Err("manifest.closed_modules".into());
         }
         (manifest::Project::open(root)?.sources(name)?, remaining)
-    } else if options.first().is_some_and(|s| s == "--module") {
+    } else if options
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "--module" | "--module-root"))
+    {
         sources(file, options)?
     } else {
         let program =
@@ -39,8 +46,16 @@ pub(super) fn load<'a>(file: &str, options: &'a [String]) -> Result<(Script, &'a
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
-    let program =
-        Script::parse_project(snapshot[0].0, &snapshot).map_err(|e| format!("{file}:{e}"))?;
+    let program = Script::parse_project(snapshot[0].0, &snapshot).map_err(|e| {
+        if e.contains(" import.unknown ") && manifest.is_none() {
+            let names = files.iter().skip(1)
+                .filter_map(|(path, _)| path.rsplit_once('.').map(|(name, _)| name.replace('/', ".")))
+                .collect::<Vec<_>>().join(", ");
+            format!("{file}:{e}. Explicit modules [{names}]. Use --module-root DIR before --module to name them from DIR.")
+        } else {
+            format!("{file}:{e}")
+        }
+    })?;
     Ok((program, options))
 }
 
@@ -49,6 +64,20 @@ pub(super) fn sources<'a>(
     file: &str,
     mut options: &'a [String],
 ) -> Result<(Sources, &'a [String])> {
+    // This directory names explicit sources only. It never adds a file.
+    let entry = Path::new(file).canonicalize()?;
+    let root = match options {
+        [flag, dir, rest @ ..] if flag == "--module-root" && !dir.starts_with("--") => {
+            options = rest;
+            let root = Path::new(dir).canonicalize().map_err(|_| "module.root")?;
+            if !root.is_dir() {
+                return Err("module.root".into());
+            }
+            root
+        }
+        [flag, ..] if flag == "--module-root" => return Err("module.root".into()),
+        _ => entry.parent().ok_or("module.root")?.to_owned(),
+    };
     let mut paths = vec![file];
     while let [flag, rest @ ..] = options {
         if flag != "--module" {
@@ -63,15 +92,13 @@ pub(super) fn sources<'a>(
         paths.push(path);
         options = rest;
     }
-    let entry = Path::new(file).canonicalize()?;
-    let root = entry.parent().ok_or("module.root")?;
     let mut files = Vec::new();
     for path in paths {
         let full = Path::new(path)
             .canonicalize()
             .map_err(|e| format!("{path}: {e}"))?;
         let relative = full
-            .strip_prefix(root)
+            .strip_prefix(&root)
             .map_err(|_| format!("module.outside_root {path}"))?;
         if !full.is_file()
             || !matches!(
@@ -217,6 +244,7 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
                     && host.out.is_none()
                     && host.save.is_none()
                 {
+                    host.legacy_input = true;
                     host.permits.push(flag);
                 }
                 break;
@@ -256,6 +284,7 @@ struct Files<'a> {
     profile: Option<MemoryProfile>,
     modules: Vec<&'a str>,
     permits: Vec<&'a String>,
+    legacy_input: bool,
     save: Option<save::Target<'a>>,
     out: Option<&'a Path>,
     output_dir: Option<File>,
@@ -272,6 +301,13 @@ impl FileHost for Files<'_> {
         } else if let Some(profile) = &self.profile {
             budget::show(u, profile, &self.modules);
         }
+    }
+
+    fn open_bytes(&mut self, requested: &str) -> std::result::Result<Box<dyn BufRead>, String> {
+        if self.legacy_input {
+            return Err("effect.read_denied".into());
+        }
+        self.open(requested)
     }
 
     fn open(&mut self, requested: &str) -> std::result::Result<Box<dyn BufRead>, String> {
@@ -299,6 +335,12 @@ impl FileHost for Files<'_> {
         }
     }
 
+    fn observed_bytes(&mut self, path: &str, bytes: &[u8]) {
+        if let Some(target) = self.save.as_mut().filter(|s| s.path == path) {
+            target.observe(bytes);
+        }
+    }
+
     fn check_save(&mut self, path: &str) -> std::result::Result<(), String> {
         self.save
             .as_ref()
@@ -308,26 +350,34 @@ impl FileHost for Files<'_> {
     }
 
     fn save(&mut self, path: &str, text: &str) -> std::result::Result<(), String> {
+        self.save_bytes(path, text.as_bytes())
+    }
+
+    fn save_bytes(&mut self, path: &str, data: &[u8]) -> std::result::Result<(), String> {
         self.save
             .as_ref()
             .ok_or("effect.save_denied")?
-            .publish(path, text)?;
+            .publish(path, data)?;
         Ok(())
     }
 
     fn create(&mut self, name: &str, text: &str) -> std::result::Result<(), String> {
+        self.create_bytes(name, text.as_bytes())
+    }
+
+    fn create_bytes(&mut self, name: &str, data: &[u8]) -> std::result::Result<(), String> {
         let dir = self.out.ok_or("effect.create_denied")?;
         if !output_name(name) {
             return Err("output.name".into());
         }
         if let Some(held) = &self.output_dir {
-            return publish(dir, held, name, text);
+            return publish(dir, held, name, data);
         }
         fs::create_dir(dir).map_err(|e| e.to_string())?;
         let result = open_output_dir(dir)
             .map_err(|e| e.to_string())
             .and_then(|held| {
-                publish(dir, &held, name, text)?;
+                publish(dir, &held, name, data)?;
                 self.output_dir = Some(held);
                 Ok(())
             });
@@ -383,13 +433,13 @@ fn is_original_output_dir(dir: &Path, held: &File) -> std::io::Result<bool> {
 
 // Link only after a successful sync. A stopped process can leave a staging
 // file but never a partial checkpoint.
-fn publish(dir: &Path, held: &File, name: &str, text: &str) -> std::result::Result<(), String> {
+fn publish(dir: &Path, held: &File, name: &str, data: &[u8]) -> std::result::Result<(), String> {
     if !is_original_output_dir(dir, held).map_err(|e| e.to_string())? {
         return Err("output.directory".into());
     }
     let temp = dir.join(".qwain-partial");
     let mut f = File::create_new(&temp).map_err(|e| e.to_string())?;
-    let result = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+    let result = f.write_all(data).and_then(|_| f.sync_all());
     drop(f);
     let result = result.map_err(|e| e.to_string()).and_then(|_| {
         fs::hard_link(&temp, dir.join(name)).map_err(|e| {

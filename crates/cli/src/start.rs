@@ -14,12 +14,15 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
   qwain check FILE --json              Include conflicting example rows and their property.
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
+  qwain audit [FILE|DIR] [--entry NAME] [--json]  Look for violations of declared rules.
   qwain gaps FILE FUNCTION [--json]    Find missing examples with one implementation.
-  qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
+  qwain gaps FILE FUNCTION --ask INPUT --prediction VALUE --json
+  qwain gaps FILE FUNCTION --ask INPUT [--expect REV --answer VALUE] [--out NEW_DIR] [--json]
+  qwain why [FILE] 'FUNCTION(ARGS)' [--module-root DIR] [--module PATH]... [--json]
   qwain why FILE '@LINE' [--view summary|layers|trace] [--json]
   qwain why DIR '@PATH:LINE' [--entry NAME] [--view summary|layers|trace] [--json]
   qwain why [DIR] 'FUNCTION(ARGS)' [--entry NAME] [--graph] [--json]
-  qwain why [FILE] 'CALL' [vs 'CALL'] [--graph | --view summary|layers|trace] [--focus NAME] [--module PATH]... [--json]
+  qwain why [FILE] 'CALL' [vs 'CALL'] [--graph | --view summary|layers|trace] [--focus NAME] [--module-root DIR] [--module PATH]... [--json]
   qwain why [FILE] 'FUNCTION(ARGS)' --review NEW_DIR
   qwain why FILE --rank [--probe] [--out NEW_DIR] [--json]
 
@@ -36,21 +39,21 @@ Execution
   qwain project [DIR] --list [--json]  Show declared entries, modules and agent access.
   qwain project [DIR] --agent         Export only the sources listed in agent.read.
   qwain project [DIR] [--entry NAME] --sources   Read local editor sources, including private modules.
-  qwain project FILE [--module PATH]... [--impact MODULE.FUNCTION [--default PARAM]] [--json]
-  qwain project FILE [--module PATH]... --test [--json]
-  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH|gaps PATH]   Read a project from stdin.
-  qwain ide inspect|test [LINE]|why LINE|call|views|compare|gaps|fixes   Read one editor snapshot from stdin.
+  qwain project FILE [--module-root DIR] [--module PATH]... [--impact MODULE.FUNCTION [--default PARAM]] [--json]
+  qwain project FILE [--module-root DIR] [--module PATH]... --test [--json]
+  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH|gaps PATH|answer-gap PATH]   Read a project from stdin.
+  qwain ide inspect|test [LINE]|why LINE|call|views|compare|gaps|answer-gap|fixes   Read one editor snapshot from stdin.
   qwain ide repair LINE [--sites|--explain|--replace ID] | verify
   qwain ide distinguish | confirm   Compare two length-prefixed buffers from stdin.
   qwain ide project distinguish|confirm PATH LINE   Compare two repairs in one project snapshot.
   qwain ide narrow LINE | ide project narrow PATH LINE   Compare 2-8 repairs and replay answers from stdin.
   qwain ide project repair PATH LINE [--sites|--explain|--replace PATH:ID] | verify
-  qwain run FILE [--typed] [--module PATH]... [--profile] [--budget] [--allow-read PATH]... [--allow-save PATH] [--out NEW_DIR] [--] [ARGS...]
+  qwain run FILE [--typed] [--module-root DIR] [--module PATH]... [--profile] [--budget] [--allow-read PATH]... [--allow-save PATH] [--out NEW_DIR] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
-  qwain check FILE [--module PATH]...
-  qwain test FILE [--typed] [--module PATH]... [FUNCTION]
+  qwain check FILE [--module-root DIR] [--module PATH]...
+  qwain test FILE [--typed] [--module-root DIR] [--module PATH]... [FUNCTION]
   qwain test [FILE] [--typed] --json
-  qwain ir FILE FUNCTION [--module PATH]...
+  qwain ir FILE FUNCTION [--module-root DIR] [--module PATH]...
   qwain fmt FILE [--comparisons FUNCTION]
 
 Edits and examples
@@ -61,7 +64,7 @@ Edits and examples
   qwain targets FILE [--out NEW_DIR] [--json]
   qwain replace FILE ID EXPRESSION --snapshot SNAPSHOT_DIR --out NEW_DIR [--json]
   qwain distinguish LEFT RIGHT FUNCTION --out NEW_DIR [--json]
-  qwain confirm LEFT RIGHT QUESTION_DIR INT --out NEW_DIR [--json]
+  qwain confirm LEFT RIGHT QUESTION_DIR INT|true|false --out NEW_DIR [--json]
   qwain diagnose FILE [--json]
   qwain diagnose FILE --targets --json
   qwain choices FILE FUNCTION [--json]
@@ -87,25 +90,41 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
         if !found {
             return Err(format!("Unknown command {name:?}. Try qwain --help.").into());
         }
+        if matches!(name, "check" | "test" | "run" | "why" | "ir" | "project") {
+            println!("\nModule names start at the entry file's directory. Use --module-root DIR to change that base.\n\
+                List every source explicitly. For example, qwain check sim/total.qw --module-root . --module sim/price.qw");
+        }
         if name == "run" {
             println!(
                 "\nUse -- before program arguments to pass them without granting file access.\n\
                  --allow-read PATH grants one input. Repeat for each file.\n\
                  --allow-save PATH publishes one file after main succeeds. To update an existing file,\n\
-                 grant --allow-read for the same path and read it with runtime.files.read_text first.\n\
-                 --out NEW_DIR lets files.create write new files. The filesystem must support hard links.\n\
+                 grant --allow-read for that path and call read_text or read_bytes first.\n\
+                 --out NEW_DIR permits create and create_bytes. The filesystem must support hard links.\n\
                  --profile shows the lines that spent the most memory budget on stderr.\n\
                  --budget writes JSON counters to stderr. Add --profile to include per-line costs.\n\
                  Byte charges accumulate during execution. Measure peak RAM separately.\n\
                  --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
             );
         }
+        if name == "audit" {
+            println!("\nUse trusted code only. Check examples where and function contracts in both interpreters.\n\
+                Choose a pure function with 1 to 32 required int or bool inputs and an int or bool result.\n\
+                A project includes only the selected entry and reachable imports. No files are changed.\n\
+                Up to 256 calls per function, 4096 per audit. Only small domains can be exhaustive.\n\
+                Exit 0 means no counterexample found, 1 means a violation, 2 means incomplete or no rules.\n\
+                Try qwain audit examples/shop/properties.qw");
+        }
         if name == "gaps" {
             println!(
                 "\nRun only trusted code. Choose a pure function with 1 to 64 passing examples.\n\
-                 Use int or bool parameters without defaults and an int or bool result.\n\
+                 Use int, bool or flat records of those types as inputs, with no parameter defaults.\n\
+                 Return int or bool. For a record input, try --ask \"Bill(6)\".\n\
                  The search tries at most 256 new inputs. An empty list cannot prove coverage.\n\
-                 Replace ? with the result you expect before adding a row to examples."
+                 Use --ask \"(3, 7)\" to answer one input. Enter a number, true or false. A blank line cancels.\n\
+                 With --json, read the question first. Repeat --ask with --expect REV --answer VALUE.\n\
+                 A --prediction can screen a question in JSON mode. It never writes files.\n\
+                 Use --out NEW_DIR with an answer to save requirements.qw even if the new row fails."
             );
         }
         if name == "deps" {

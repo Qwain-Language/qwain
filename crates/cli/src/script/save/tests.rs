@@ -135,3 +135,19 @@ fn publish_errors_retain_the_os_number_without_copying_arbitrary_error_text() {
     let local = std::io::Error::other("private file name and data");
     assert_eq!(super::publication_error(code, local), code);
 }
+
+#[test]
+fn binary_replacement_requires_the_exact_observed_bytes() {
+    let dir = common::temp_dir("binary-changed");
+    let path = dir.join("state.bin");
+    let name = path.to_str().unwrap();
+    fs::write(&path, [0, 255, 1]).unwrap();
+    let mut target = Target::grant(name).unwrap();
+    target.observe([0, 255, 1]);
+    fs::write(&path, [0, 254, 1]).unwrap();
+    assert_eq!(target.publish(name, [42]), Err("save.changed".into()));
+    assert_eq!(fs::read(&path).unwrap(), [0, 254, 1]);
+    drop(target);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}

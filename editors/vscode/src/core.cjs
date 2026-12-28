@@ -46,7 +46,7 @@ function comparisonFrame(mode, left, { right, name, answer, example, fixes, answ
     Buffer.from(s).toString('utf8') === s;
   if (!valid(name) || /[\r\n\0]/.test(name) || Buffer.byteLength(name) > 4096) throw new Error(stale);
   const confirm = mode === 'confirm';
-  if (confirm && (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,20}$/.test(answer))) {
+  if (confirm && (!valid(example) || typeof answer !== 'string' || !/^(?:true|false|-?\d{1,20})$/.test(answer))) {
     throw new Error('behavior.expected_integer');
   }
   if (project || mode === 'narrow') {
@@ -58,7 +58,7 @@ function comparisonFrame(mode, left, { right, name, answer, example, fixes, answ
     if (mode === 'narrow') {
       if (!Array.isArray(answers) || answers.length >= fixes.length) throw new Error(stale);
       const history = answers.map(({ example, answer }) => {
-        if (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,19}$/.test(answer)) throw new Error(stale);
+        if (!valid(example) || typeof answer !== 'string' || !/^(?:true|false|-?\d{1,19})$/.test(answer)) throw new Error(stale);
         return answer + ' ' + Buffer.byteLength(example) + '\n' + example;
       }).join('');
       return name + '\n' + fixes.length + ' ' + answers.length + '\n' + proposals + history + left;
@@ -93,14 +93,14 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--impact', argument.id);
         if (argument.param) args.push('--default', argument.param);
       } else if (mode !== 'inspect') {
-        if (!['test', 'why', 'call', 'views', 'compare', 'gaps', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
+        if (!['test', 'why', 'call', 'views', 'compare', 'gaps', 'answer-gap', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
           throw new Error('Use single-file mode for this command.');
         }
         args.push(mode);
         if (mode !== 'verify') args.push(project.path);
       }
     } else args.push(mode);
-    if (['repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
+    if (['answer-gap', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode) && Buffer.from(source).toString('utf8') !== source) {
       throw new Error('The buffer contains invalid Unicode. Repair it before continuing.');
     }
     if (['distinguish', 'confirm', 'narrow'].includes(mode)) {
@@ -126,9 +126,10 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--replace', proposalAddress(project, path, target, replacement));
         source = replacement + '\n' + source;
       } else if (sites) args.push('--sites');
-    } else if (['call', 'views', 'compare', 'gaps'].includes(mode)) {
-      const queries = mode === 'compare' ? argument : [argument];
-      if (!Array.isArray(queries) || queries.length !== (mode === 'compare' ? 2 : 1)) throw new Error('why.query');
+    } else if (['call', 'views', 'compare', 'gaps', 'answer-gap'].includes(mode)) {
+      const count = mode === 'answer-gap' ? 3 : mode === 'compare' ? 2 : 1;
+      const queries = count > 1 ? argument : [argument];
+      if (!Array.isArray(queries) || queries.length !== count) throw new Error('why.query');
       for (const q of queries) {
         if (typeof q !== 'string' || !q || /[\r\n\0]/.test(q) || Buffer.byteLength(q) > 4096) throw new Error('why.query');
       }
@@ -160,6 +161,7 @@ function request(file, source, mode, argument, signal, project) {
         mode === 'confirm' ? 'qwain.ide.decision.v1' :
         mode === 'narrow' ? 'qwain.ide.selection.v1' :
         mode === 'repair' ? 'qwain.repair.v1' :
+        mode === 'answer-gap' ? 'qwain.requirement.v1' :
         mode === 'gaps' ? 'qwain.gaps.v1' :
         mode === 'views' ? 'qwain.why.views.v1' :
         mode === 'compare' ? 'qwain.why.views.compare.v1' :
@@ -168,7 +170,7 @@ function request(file, source, mode, argument, signal, project) {
         if (['distinguish', 'confirm', 'narrow'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
           return reject(new Error('This CLI cannot compare repairs in the editor. Choose the matching CLI with Qwain: Select CLI…'));
         }
-        if (['repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
+        if (['answer-gap', 'repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
           return reject(new Error('This CLI does not support example repairs. Use Qwain: Select CLI… to choose the executable from the same build as the extension.'));
         }
         return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix, conflict: reply.conflict }));
@@ -663,13 +665,19 @@ function typeAt(index, line, text, start, word) {
   if (/(?:^|[^\w.])runtime\.files\.$/.test(before) && /^\s*\(/.test(text.slice(start + word.length))) {
     if (word === 'fold_lines') return 'runtime.files.fold_lines(path, initial, step)\n' +
       'Calls step(state, line) for each UTF-8 line. Stops at the first Err. Requires files.read in main.';
+    if (word === 'read_bytes') return 'runtime.files.read_bytes(path: str) -> Result[Bytes, IoError]\n' +
+      'Reads up to 65,536 bytes exactly. Requires files.read in main and --allow-read PATH.';
+    if (word === 'create_bytes') return 'runtime.files.create_bytes(name: str, data: Bytes) -> Result[Unit, IoError]\n' +
+      'Creates a new binary file under --out. Requires files.create in main.';
+    if (word === 'save_bytes') return 'runtime.files.save_bytes(path: str, data: Bytes) -> Result[Unit, IoError]\n' +
+      'Saves after main succeeds. Requires files.save and --allow-save PATH. Read an existing file first with --allow-read PATH.';
     if (word === 'create') return 'runtime.files.create(name: str, text: str) -> Result[Unit, IoError]\n' +
       'Creates a new file under --out. Requires files.create in main.';
     if (word === 'read_text') return 'runtime.files.read_text(path: str) -> Result[str, IoError]\n' +
       'Reads up to 1 MiB of UTF-8, preserving line endings. Requires files.read in main.';
     if (word === 'save') return 'runtime.files.save(path: str, text: str) -> Result[Unit, IoError]\n' +
       'Stages one file for publication after main succeeds. Requires files.save and --allow-save PATH. ' +
-      'To update a file, also grant --allow-read PATH and call read_text first.';
+      'To update a file, also grant --allow-read PATH and call read_text or read_bytes first.';
   }
   if (before.endsWith('.')) return;
   if (/(?:^|[(,])\s*\+\s*$/.test(before) && /^\s*:/.test(text.slice(start + word.length))) return;
@@ -703,7 +711,16 @@ function explainError(message) {
   const [key, ...details] = message.split(' ');
   const field = details.join(' ');
   switch (key) {
+    case 'type.arithmetic':
+    case 'type.comparison': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
+    case 'type.membership': return field || 'Expected a collection for membership testing.';
+    case 'type.cast':
+      if (field === 'Bytes -> str') return 'Cannot convert Bytes -> str directly. Use .to_hex() for hex or .to_utf8() for checked text.';
+      return field ? 'Cannot convert ' + field : 'Invalid conversion.';
+    case 'type.option_annotation':
+    case 'type.pattern_fallback':
     case 'example.conflict': return field;
+    case 'operator.unsupported': return 'Unsupported operator ' + field;
     case 'example.property_syntax': return 'Use symmetric(x, y), nondecreasing(x) or nonincreasing(x).';
     case 'example.property_pair': return 'Choose two different parameters with the same type.';
     case 'example.property_parameter': return 'Use a parameter name from this function.';
@@ -725,8 +742,10 @@ function explainError(message) {
       return problem ? 'Dictionary keys must be strings. This key for ' + problem[1] + ' has type ' + problem[2] + '.' : message;
     }
     case 'typed.dict_annotation': return 'Give the empty dictionary a value type, for example var prices: Dict[str, int] = {}.';
-    case 'edit.immutable': return (field ? field + ' is read-only.' : 'This value is read-only.') +
-      ' Use var for a local copy you want to change.';
+    case 'edit.immutable':
+      if (field === 'Bytes') return 'Bytes are immutable. Edit a List[int] first and pass it to Bytes.from_list().';
+      return (field ? field + ' is read-only.' : 'This value is read-only.') +
+        ' Use var for a local copy you want to change.';
     case 'stream.reducer': return 'Pass the function name as the third argument to fold_lines, for example add.';
     case 'stream.signature': return 'Use a pure function such as ' + field +
       '(state: int, line: str) -> Result[int, IoError]. The input and result state types must match.';
@@ -745,7 +764,9 @@ function explainError(message) {
     case 'syntax.bracket': return 'Check the opening and closing brackets.';
     case 'syntax.string': return 'Close the string on this line.';
     case 'json.ambiguous_null': return 'Some(None) and None would both become null. Choose one level of absence or use a record with an explicit flag.';
-    case 'json.unsupported_type': return 'Choose a JSON value such as a record, a list or a dictionary with string keys. Handle a Result before encoding it.';
+    case 'json.unsupported_type':
+      if (field === 'Bytes') return 'Choose a text encoding for Bytes before writing JSON. Use .to_hex() or check the result of .to_utf8().';
+      return 'Choose a JSON value such as a record, a list or a dictionary with string keys. Handle a Result before encoding it.';
     case 'json.duplicate': return 'Two dictionary entries would have the same JSON key.';
     case 'limit.json_depth': return 'A JSON value is nested more than 40 levels deep. Check its lists, fields and options.';
     case 'limit.save': return 'A run can save one file. Combine the changes before calling runtime.files.save.';
@@ -776,8 +797,8 @@ function explainError(message) {
     case 'behavior.no_witness': return 'No difference found within the search limit. The fixes may still disagree. Try another function or add an example.';
     case 'behavior.ambiguous': return 'Several results differ at once. Add an explicit example for the expected result and fields.';
     case 'behavior.unsupported': case 'behavior.unsupported_type': case 'behavior.width':
-      return 'Choose a supported pure function or method with examples and scalar inputs. Qwain needs one integer result or changed field to compare.';
-    case 'behavior.expected_integer': return 'Enter a signed 64-bit integer.';
+      return 'Choose a supported pure function or method with examples and scalar inputs. Qwain needs one int or bool result or changed field to compare.';
+    case 'behavior.expected_integer': return 'Enter true, false or a signed 64-bit integer.';
     case 'behavior.group_size': return 'Compare two to eight fixes before answering.';
     case 'behavior.duplicate_repair': return 'This fix is already in the comparison.';
     case 'question.stale_revision': return stale;

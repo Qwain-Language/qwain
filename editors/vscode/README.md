@@ -27,7 +27,13 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 Remove the `50 => 0` row from the example above. Run **Qwain: Find Missing Examples…** and choose `shipping`. The remaining orders pass, but the fee changes between 50 and 51. What should the shop charge at 50?
 
-Select `50 => ?` to copy the row, replace `?` with your answer and add it to `examples:`. Escape dismisses the list. This command runs the selected function's examples and tries up to 256 additional inputs against the current buffer. Run it only on trusted code. It makes no edits and sends nothing to a model.
+Select `50 => ?` and enter the fee. Qwain checks your answer against the other examples and shows what the code does. Choose **Add Example** to insert just that row in the current buffer. Undo removes it. If the example fails, use **Qwain: Explain Fixes…** to review possible changes. You can keep the example even if you reject every fix.
+
+Use **Enter another input…** to check your own case, or **Copy a question…** to take it elsewhere. Pinned dependencies and full blocks of 64 examples allow copying only. Escape cancels. An edit during review invalidates the answer.
+
+You can answer a question about a flat record such as `Bill(6, true)`. Supply every field in declaration order. If a function returns `bool`, enter `true` or `false` when you compare two fixes.
+
+Run this on trusted code. The search runs the selected function's examples and tries up to 256 additional inputs. Checking an answer runs the examples again in both interpreters. Nothing goes to a model.
 
 ## When two examples disagree
 
@@ -43,7 +49,7 @@ Choose a passing row to check the expression again and open its diff. Closing th
 
 ## Ask models for a fix
 
-Use extension 0.13.0 with the preview.13 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
+Use extension 0.14.0 with the preview.14 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
 
 Undo the change above, save the file, and run the examples. Click **Ask models…** above the failing order or run **Qwain: Ask Models for Fixes…**. Pick `e1`, the expression `total > 50`.
 
@@ -147,7 +153,9 @@ In `update`, compare `update(1)` with `update(2)`. The first call finds a row to
 
 Open `examples/stream.qw`. Run the two examples in `add`. The line `"2"` brings the total to 42. The line `"two"` returns an error. Neither example reads a file.
 
-In `main`, put the cursor on `add` inside `runtime.files.fold_lines` and use **Go to Definition**. Hover over `fold_lines` and `create` to see which effects they require. To read the sample amounts and create `sum.txt`, follow [Read one line at a time](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.13/docs/quickstart.md#read-one-line-at-a-time) in the terminal.
+Open `examples/packet.qw` and hover over `read_bytes`, `create_bytes` or `save_bytes` to see the file grants. [Run the example in a terminal](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.14/docs/quickstart.md#read-and-write-a-binary-file) to extract a binary payload.
+
+In `main`, put the cursor on `add` inside `runtime.files.fold_lines` and use **Go to Definition**. Hover over `fold_lines` and `create` to see which effects they require. To read the sample amounts and create `sum.txt`, follow [Read one line at a time](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.14/docs/quickstart.md#read-one-line-at-a-time) in the terminal.
 
 ## Follow a field
 
@@ -211,7 +219,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.13.0.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.14.0.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -219,7 +227,7 @@ The extension ignores workspace overrides for the executable. It sends the curre
 
 The preview accepts up to 32 UTF-8 documents of 64 KiB each in project mode. Single-file mode supports built-in standard modules. Type hints cover function signatures and unambiguous local names where Core can lower the function. Repair accepts up to 256 examples and 64 contributing targets. Search tries up to 24 edits. A failed search leaves the document alone.
 
-Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.13/docs/why.md#why-did-recording-stop) per call. The editor accepts up to 4 MiB for one recording or 8 MiB for a comparison. If a call exceeds a limit, run its example separately and try inspecting a helper function.
+Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.14/docs/why.md#why-did-recording-stop) per call. The editor accepts up to 4 MiB for one recording or 8 MiB for a comparison. If a call exceeds a limit, run its example separately and try inspecting a helper function.
 
 `limit.memory` means the cumulative cost of values reached the execution budget. Repeated copies can use up this budget even if the program holds little data at once. For a program with `main`, use `qwain run FILE --budget` in the terminal to see the counters.
 
@@ -240,7 +248,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.13.0.vsix
+npm run package -- --out qwain-vscode-0.14.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

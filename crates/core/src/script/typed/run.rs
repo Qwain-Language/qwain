@@ -3,8 +3,9 @@ use super::{
     Action, CastTerm, Instruction, Loop, Node, Plan, Recovery, Type, TypedExpr, TypedFunction,
 };
 use crate::script::{
-    aggregate_first, eval, execute::truth, option_value, with_stack, Fields, Result, Script, Value,
-    Vm, MAX_CALL_DEPTH,
+    aggregate_first, eval,
+    execute::{truth, Guarded},
+    option_value, with_stack, Fields, Result, Script, Value, Vm, MAX_CALL_DEPTH,
 };
 use crate::Logic;
 use std::ops::ControlFlow;
@@ -380,34 +381,71 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         Ok(None)
     }
 
+    fn interpolate(&mut self, parts: &[TypedExpr]) -> Result<Value> {
+        let mut out = String::new();
+        for part in parts {
+            // A template's literal spans are part of the parent string.
+            // Explicit casts still evaluate every summand, including literals.
+            if let Node::Constant(Value::Str(text)) = &part.kind {
+                eval::append(&mut out, text)?;
+                continue;
+            }
+            if let Node::Load(slot) = part.kind {
+                self.budget.expression_step()?;
+                let value = self.slots[slot].as_ref().ok_or("typed.uninitialized")?;
+                self.budget.charge_read(value)?;
+                eval::append_scalar(&mut out, value)?;
+            } else {
+                eval::append_scalar(&mut out, &self.eval(part)?)?;
+            }
+        }
+        Ok(Value::Str(out))
+    }
+
     fn append_assignment(&mut self, slot: usize, expr: &TypedExpr) -> Result<bool> {
         use crate::script::Charge;
-        let Node::Add(left, right) = &expr.kind else {
-            return Ok(false);
-        };
-        if !matches!(left.kind, Node::Load(n) if n == slot)
-            || !matches!(self.layout[slot].declared.as_deref(), None | Some("str"))
-        {
+        if !matches!(self.layout[slot].declared.as_deref(), None | Some("str")) {
             return Ok(false);
         }
-        let (suffix, operation) = match &right.kind {
-            Node::Constant(Value::Str(s)) => (s, Charge::Value),
-            Node::Load(n) => {
-                let Some(Value::Str(s)) = &self.slots[*n] else {
-                    return Ok(false);
-                };
-                (s, Charge::Read)
-            }
-            _ => return Ok(false),
-        };
         let Some(Value::Str(prefix)) = &self.slots[slot] else {
             return Ok(false);
         };
-        let part = self.budget.append_suffix(prefix, suffix, operation)?;
+        let part = match &expr.kind {
+            Node::Text(parts) if matches!(parts.first().map(|p| &p.kind), Some(Node::Load(n)) if *n == slot) =>
+            {
+                self.budget.expression_step()?;
+                self.budget.eval_depth += 1;
+                let value = self
+                    .budget
+                    .template_prefix()
+                    .and_then(|_| self.interpolate(&parts[1..]));
+                self.budget.eval_depth -= 1;
+                let value = value?;
+                self.budget.charge(&value)?;
+                let Value::Str(part) = value else {
+                    unreachable!()
+                };
+                part
+            }
+            Node::Add(left, right) if matches!(left.kind, Node::Load(n) if n == slot) => {
+                let (suffix, operation) = match &right.kind {
+                    Node::Constant(Value::Str(s)) => (s, Charge::Value),
+                    Node::Load(n) => {
+                        let Some(Value::Str(s)) = &self.slots[*n] else {
+                            return Ok(false);
+                        };
+                        (s, Charge::Read)
+                    }
+                    _ => return Ok(false),
+                };
+                self.budget.append_suffix(prefix, suffix, operation)?
+            }
+            _ => return Ok(false),
+        };
         let Some(Value::Str(text)) = &mut self.slots[slot] else {
             unreachable!()
         };
-        text.push_str(&part);
+        eval::append(text, &part)?;
         Ok(true)
     }
 
@@ -553,30 +591,19 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
                 Action::Guard(slots, rest, init, recovery) => {
                     let raw = self.eval(init)?;
-                    let values = match raw {
-                        Value::Variant(tag, mut fields)
-                            if matches!(tag.as_str(), "Ok" | "Some") =>
-                        {
-                            self.budget.separate(
-                                slots.len(),
-                                *rest,
-                                fields.pop().ok_or("type.expected_result")?,
-                            )?
-                        }
-                        failure @ Value::Variant(_, _) => {
-                            if matches!(recovery, Recovery::Propagate) {
-                                return Ok(Some(Exit::Return(failure)));
-                            }
-                            None
-                        }
-                        value => self.budget.separate(slots.len(), *rest, value)?,
-                    };
-                    let values = match (values, recovery) {
-                        (Some(v), _) => v,
-                        (None, Recovery::Return(e)) => {
+                    let result = self.budget.guard_values(
+                        slots.len(),
+                        *rest,
+                        raw,
+                        matches!(recovery, Recovery::Propagate),
+                    )?;
+                    let values = match (result, recovery) {
+                        (Guarded::Bound(v), _) => v,
+                        (Guarded::Propagate(value), _) => return Ok(Some(Exit::Return(value))),
+                        (Guarded::Recover, Recovery::Return(e)) => {
                             return self.eval(e).map(Exit::Return).map(Some)
                         }
-                        (None, Recovery::Value(e)) => {
+                        (Guarded::Recover, Recovery::Value(e)) => {
                             let alternative = self.eval(e)?;
                             self.budget
                                 .separate(slots.len(), *rest, alternative)?
@@ -795,7 +822,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
     ) -> Result<Vec<Option<Value>>> {
         let mut values = Vec::with_capacity(target.slots.len());
         values.resize_with(target.result_slot, || None);
-        self.fill_arguments(&mut values, args)?;
+        let direct = target.receiver.is_none() && target.first_slot.is_none();
+        self.fill_arguments(&mut values, args, direct)?;
         Ok(values)
     }
 
@@ -803,10 +831,23 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         &mut self,
         values: &mut [Option<Value>],
         args: &[(usize, TypedExpr)],
+        direct: bool,
     ) -> Result<()> {
         for (index, expr) in args {
             let slot = values.get_mut(*index).ok_or("call.arity")?;
-            if slot.replace(self.eval_operand(expr)?).is_some() {
+            let value = match expr.kind {
+                Node::Load(index) if direct => {
+                    let parent = self.budget.line;
+                    self.budget.line = expr.line.unwrap_or(parent);
+                    self.budget.expression_step()?;
+                    let value = self.slots[index].as_ref().ok_or("typed.uninitialized")?;
+                    self.budget.charge_argument(value)?;
+                    self.budget.line = parent;
+                    value.clone()
+                }
+                _ => self.eval_operand(expr)?,
+            };
+            if slot.replace(value).is_some() {
                 return Err("call.duplicate_argument".into());
             }
         }
@@ -851,7 +892,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
             }
         }
-        self.fill_arguments(&mut values, args)?;
+        self.fill_arguments(&mut values, args, false)?;
         self.constructor()?;
         if values.iter().any(Option::is_none) {
             let defaults = self.plan.constructors.get(name).ok_or("call.arity")?;
@@ -1043,6 +1084,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         let value = value?;
         if returned {
             self.budget.charge_return(&value)?;
+        } else if matches!(expr.kind, Node::Get(..)) {
+            self.budget.charge_lookup(&value)?;
         } else if matches!(
             expr.kind,
             Node::Index(..)
@@ -1083,26 +1126,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 self.budget.runtime(name, args)
             }
             Node::StrSum(parts) => eval::str_sum(parts.iter().map(|part| self.cast_term(part))),
-            Node::Text(parts) => {
-                let mut out = String::new();
-                for part in parts {
-                    // A template's literal spans are part of the parent string.
-                    // Explicit casts still evaluate every summand, including literals.
-                    if let Node::Constant(Value::Str(text)) = &part.kind {
-                        eval::append(&mut out, text)?;
-                        continue;
-                    }
-                    if let Node::Load(slot) = part.kind {
-                        self.budget.expression_step()?;
-                        let value = self.slots[slot].as_ref().ok_or("typed.uninitialized")?;
-                        self.budget.charge_read(value)?;
-                        eval::append_scalar(&mut out, value)?;
-                    } else {
-                        eval::append_scalar(&mut out, &self.eval(part)?)?;
-                    }
-                }
-                Ok(Value::Str(out))
-            }
+            Node::Text(parts) => self.interpolate(parts),
             Node::Push(slot, arg) => {
                 self.budget.expression_step()?;
                 let item = self.eval(arg)?;
@@ -1180,6 +1204,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 ))
             }
             Node::Variant(name, args) => self.construct(name, args, true, None),
+            Node::Bytes(op, input) => {
+                let input = self.eval(input)?;
+                self.budget.byte_operation(*op, input)
+            }
             Node::FromJson(name, raw) => {
                 let raw = self.eval(raw)?;
                 self.budget.decode_json(name, raw)
@@ -1208,8 +1236,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         ));
                     }
                 }
+                let right = self.eval(b)?;
                 Ok(Value::Bool(
-                    eval::compare(&key, "in", &self.eval(b)?)? != *negate,
+                    self.budget.compare_values(&key, "in", &right)? != *negate,
                 ))
             }
             Node::LocalGet(slot, index) => {
@@ -1247,7 +1276,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         entries.push((k, value));
                     }
                 }
-                Ok(Value::Dict(entries))
+                Ok(Value::Dict(crate::script::Entries::indexed(
+                    entries, indices,
+                )))
             }
             Node::Each(name, source) | Node::TryEach(name, source) => {
                 let target = self.target(name)?;
@@ -1368,7 +1399,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 let mut left = self.eval(first)?;
                 for (op, other) in rest {
                     let right = self.eval(other)?;
-                    if !eval::compare(&left, op.spelling(), &right)? {
+                    if !self.budget.compare_values(&left, op.spelling(), &right)? {
                         return Ok(Value::Bool(false));
                     }
                     left = right;

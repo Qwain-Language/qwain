@@ -65,8 +65,18 @@ fn a_long_unsuccessful_search_still_spends_the_shared_step_budget() {
             return Err("unexpected")
     return runtime.out.write("done")"#;
     let (result, usage) = both(source);
+    assert_eq!(result.unwrap(), "done");
+    assert_eq!(usage.dict_lookups, 41000);
+    assert!(usage.dict_steps > 0 && usage.steps < 1_000_000);
+    assert!(usage.step_failure.is_none());
+    let (result, usage) = both(&source.replace("none", &"m".repeat(96)));
     assert!(result.unwrap_err().ends_with("limit.steps"), "{usage:?}");
     assert!(usage.main_bytes < 16 << 20);
+    let failure = usage.step_failure.unwrap();
+    assert_eq!(failure.operation, "dict_lookup");
+    assert_eq!(failure.line, 6);
+    assert!(failure.requested_steps > failure.remaining_steps);
+    assert_eq!(usage.steps + failure.remaining_steps as u64, 2_000_000);
 }
 
 #[test]

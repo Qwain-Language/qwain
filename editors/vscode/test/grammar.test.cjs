@@ -36,6 +36,7 @@ function expectToken(line, text, scope, state = textmate.INITIAL) {
 }
 
 test('both suffixes share the same grammar, snippets and indentation rules', () => {
+  expectToken('let packet: Bytes = text.bytes()', 'Bytes', 'support.type');
   expectToken('examples where symmetric(x, y):', 'examples', 'keyword.control.examples');
   const [language] = manifest.contributes.languages;
   assert.deepEqual(language.extensions, ['.qw', '.qwain']);
@@ -118,7 +119,7 @@ test('list edits and runtime files have distinct tokens without a CLI', () => {
   for (const effect of ['files.read', 'files.create', 'files.save', 'console.write']) {
     expectToken(header, effect, 'support.constant.effect');
   }
-  for (const method of ['fold_lines', 'read_lines', 'read_text', 'create', 'save']) {
+  for (const method of ['fold_lines', 'read_lines', 'read_text', 'read_bytes', 'create_bytes', 'save_bytes', 'create', 'save']) {
     expectToken('runtime.files.' + method + '(', method, 'support.function');
     expectToken('store.files.' + method + '(', method, 'entity.name.function.call');
   }

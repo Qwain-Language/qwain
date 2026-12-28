@@ -79,7 +79,7 @@ fn typed_json_compares_both_engines_and_reports_lowering_errors() {
     }
 
     fs::write(file,
-        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif n == 1:\n\t\treturn 1\n\treturn true -> int\n"
+        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif n == 1:\n\t\treturn 1\n\treturn [true] -> int\n"
     ).unwrap();
     assert!(run(&["test", "--json"]).status.success());
     let err = run(&["test", "--typed", "--json"]);
@@ -310,7 +310,7 @@ fn installer_is_idempotent_and_refuses_to_replace_other_files() {
             .unwrap()
     };
     // A similarly named VSIX in the current folder cannot be installed.
-    fs::write(root.join("qwain-vscode-0.13.0.vsix"), b"other").unwrap();
+    fs::write(root.join("qwain-vscode-0.14.0.vsix"), b"other").unwrap();
     for invalid in [&["--vscode"], &["--no-path"], &["--force"]] {
         assert!(!run(invalid).status.success());
         assert!(!profile.exists());
@@ -328,4 +328,47 @@ fn installer_is_idempotent_and_refuses_to_replace_other_files() {
     fs::write(&file, b"local edit").unwrap();
     assert!(!run(&[]).status.success());
     assert_eq!(fs::read(&file).unwrap(), b"local edit");
+}
+
+#[test]
+fn audit_only_visits_the_selected_entry_and_never_runs_main() {
+    let Scratch(ref root) = Scratch::new();
+    fs::write(
+        root.join("qwain.toml"),
+        "[project]\nentry = \"app.qw\"\nmodules = [\"math.qw\"]\n[entries]\nother = \"other.qw\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("app.qw"), "import math.score\nfn main() -> Result[Unit, IoError] uses [console.write]:\n\treturn runtime.out.write(\"should not print\")").unwrap();
+    let math = "pub fn score(n: int in 0..=1) -> int where result >= 0:\n\treturn n\n";
+    fs::write(root.join("math.qw"), math).unwrap();
+    fs::write(
+        root.join("other.qw"),
+        "fn bad(n: int) -> int where result > 0:\n\treturn n",
+    )
+    .unwrap();
+    let output = invoke(root, &["audit", ".", "--json"], "", 0);
+    assert_eq!(output, invoke(root, &["audit", "--json"], "", 0));
+    assert_eq!(output.lines().count(), 1);
+    assert!(
+        output.contains(r#""status":"no_counterexample","probes":2"#),
+        "{output}"
+    );
+    assert!(output.contains(r#""path":"math.qw","function":"score""#));
+    assert!(!output.contains("should not print") && !output.contains("other.qw"));
+    let other = invoke(root, &["audit", ".", "--entry", "other", "--json"], "", 1);
+    assert!(
+        other.contains(r#""code":"contract.failed","call":"bad(0)""#),
+        "{other}"
+    );
+    assert!(!other.contains("math.qw"));
+    assert_eq!(fs::read_to_string(root.join("math.qw")).unwrap(), math);
+    assert!(
+        invoke(root, &["audit", "math.qw", "--entry", "other"], "", 2)
+            .contains("audit.manifest_required")
+    );
+    assert!(
+        invoke(root, &["audit", ".", "--allow-read", "math.qw"], "", 2).contains("audit.options")
+    );
+    fs::write(root.join("plain.qw"), "fn f(n: int) -> int:\n\treturn n").unwrap();
+    assert!(invoke(root, &["audit", "plain.qw"], "", 2).contains("audit.no_rules"));
 }

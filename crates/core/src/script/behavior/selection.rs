@@ -1,4 +1,4 @@
-//! Ask about one observable number at a time. Every request starts with the
+//! Ask about one observable value at a time. Every request starts with the
 //! original failing snapshot and replays the questions the user actually saw.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +26,16 @@ impl Script {
     ) -> Result<RepairSelection> {
         with_stack(|| Base::Single(self).select("", line, name, proposals, answers))
     }
+
+    pub fn narrow_with_answers(
+        &self,
+        line: usize,
+        name: &str,
+        proposals: &[RepairMode<'_>],
+        answers: &[(&str, BehaviorAnswer)],
+    ) -> Result<RepairSelection> {
+        with_stack(|| Base::Single(self).select("", line, name, proposals, answers))
+    }
 }
 
 impl Snapshot {
@@ -36,6 +46,17 @@ impl Snapshot {
         name: &str,
         proposals: &[RepairMode<'_>],
         answers: &[(&str, i64)],
+    ) -> Result<RepairSelection> {
+        with_stack(|| Base::Project(self).select(path, line, name, proposals, answers))
+    }
+
+    pub fn narrow_with_answers(
+        &self,
+        path: &str,
+        line: usize,
+        name: &str,
+        proposals: &[RepairMode<'_>],
+        answers: &[(&str, BehaviorAnswer)],
     ) -> Result<RepairSelection> {
         with_stack(|| Base::Project(self).select(path, line, name, proposals, answers))
     }
@@ -80,7 +101,7 @@ impl Base<'_> {
         line: usize,
         name: &str,
         proposals: &[RepairMode<'_>],
-        answers: &[(&str, i64)],
+        answers: &[(&str, impl Copy + Into<BehaviorAnswer>)],
     ) -> Result<RepairSelection> {
         if !(2..=MAX_REPAIRS).contains(&proposals.len()) || answers.len() >= proposals.len() {
             return Err("behavior.group_size".into());
@@ -163,6 +184,7 @@ impl Base<'_> {
             if question != shown {
                 return Err("question.stale_revision".into());
             }
+            let answer = answer.into();
             callers[0].ensure_answer(name, split.field.as_deref(), answer)?;
             state
                 .examples
@@ -247,7 +269,7 @@ struct Split<'a> {
     input: &'a Input,
     first: &'a Observation,
     field: Option<String>,
-    votes: Vec<i64>,
+    votes: Vec<BehaviorAnswer>,
     cost: (usize, usize),
 }
 

@@ -24,14 +24,49 @@ pub struct GapReport {
     pub probes: usize,
     pub skipped: usize,
     pub limited: bool,
+    pub no_strategy: bool,
     pub questions: Vec<Gap>,
 }
 
 impl Script {
-    fn gap_function(&self, name: &str) -> Result<&Function> {
+    pub(super) fn gap_function(&self, name: &str) -> Result<&Function> {
         let f = self.local_function(name)?;
-        if !properties::supported(self, f) {
+        // Property rules still require scalar parameters. Gap search can also
+        // change a single scalar field, keeping the rest of the example intact.
+        if f.aggregate
+            || f.name.contains('.')
+            || f.name == "main"
+            || !f.effects.is_empty()
+            || !properties::scalar(self, &f.result)
+            || f.params.is_empty()
+        {
             return Err("gaps.unsupported".into());
+        }
+        let mut width = 0;
+        for param in &f.params {
+            let unsupported = || format!("gaps.unsupported {} {}", param.name, param.ty);
+            if param.default.is_some() {
+                return Err(unsupported());
+            }
+            if properties::scalar(self, &param.ty) {
+                width += 1;
+            } else {
+                let fields = self
+                    .records
+                    .get(self.resolve_alias(&param.ty))
+                    .ok_or_else(unsupported)?;
+                if fields.is_empty()
+                    || fields
+                        .iter()
+                        .any(|field| !properties::scalar(self, &field.ty))
+                {
+                    return Err(unsupported());
+                }
+                width += fields.len();
+            }
+            if width > properties::MAX_PARAMS {
+                return Err("gaps.width".into());
+            }
         }
         match f.examples.len() {
             0 => Err("example.none".into()),
@@ -45,15 +80,21 @@ impl Script {
         self.gap_function(name).is_ok()
     }
 
-    pub fn gaps(&self, name: &str) -> Result<GapReport> {
-        let f = self.gap_function(name)?;
+    pub(super) fn passing_examples(&self, name: &str) -> Result<Vec<ExampleResult>> {
         let rows = self.test_typed(name)?;
         if let Some(row) = rows.iter().find(|r| !r.passed()) {
             return Err(format!("{} gaps.failing_example", row.line));
         }
+        Ok(rows)
+    }
+
+    pub fn gaps(&self, name: &str) -> Result<GapReport> {
+        let f = self.gap_function(name)?;
+        let rows = self.passing_examples(name)?;
         with_stack(|| {
             let mut rules = Rules::default();
-            rules.block(f, &f.body);
+            let inputs = Inputs { f, script: self };
+            rules.block(&inputs, &f.body);
             let mut search = Search {
                 f,
                 seeds: &rows,
@@ -65,6 +106,7 @@ impl Script {
                 report: GapReport {
                     examples: rows.len(),
                     limited: rules.limited,
+                    no_strategy: rules.items.is_empty() && f.example_where.is_none(),
                     ..GapReport::default()
                 },
             };
@@ -97,28 +139,87 @@ impl Script {
 enum Pivot {
     Flag,
     Constant(i64),
-    Parameter(usize),
+    Parameter(Slot),
+    Quotient { offset: i64, divisor: i64 },
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Slot {
+    index: usize,
+    field: Option<usize>,
+}
+
+impl Slot {
+    fn get(self, seed: &[Value]) -> &Value {
+        match (&seed[self.index], self.field) {
+            (Value::Record(_, fields), Some(i)) => &fields[i].1,
+            (v, _) => v,
+        }
+    }
+
+    fn set(self, args: &mut [Value], value: &Value) {
+        let target = &mut args[self.index];
+        if let (Value::Record(_, fields), Some(i)) = (&mut *target, self.field) {
+            fields[i].1 = value.clone();
+        } else {
+            *target = value.clone();
+        }
+    }
+
+    fn label(self, f: &Function, seed: &[Value]) -> String {
+        let name = &f.params[self.index].name;
+        match (&seed[self.index], self.field) {
+            (Value::Record(_, fields), Some(i)) => format!("{name}.{}", fields[i].0),
+            _ => name.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
 struct Axis {
-    index: usize,
+    slot: Slot,
     pivot: Pivot,
     step: i64,
 }
 
 impl Axis {
-    fn points(self, seed: &[Value]) -> Option<[Value; 2]> {
+    fn points(self, seed: &[Value], inputs: &Inputs<'_>) -> Option<[Value; 2]> {
         let n = match self.pivot {
             Pivot::Flag => {
-                return matches!(seed[self.index], Value::Bool(_))
+                return matches!(self.slot.get(seed), Value::Bool(_))
                     .then_some([Value::Bool(true), Value::Bool(false)]);
             }
             Pivot::Constant(n) => n,
-            Pivot::Parameter(i) => match seed[i] {
-                Value::Int(n) => n,
+            Pivot::Parameter(slot) => match slot.get(seed) {
+                Value::Int(n) => *n,
                 _ => return None,
             },
+            Pivot::Quotient { offset, divisor } => {
+                let Value::Int(x) = self.slot.get(seed) else {
+                    return None;
+                };
+                // For d > 0 Euclidean division jumps between k*d-1 and k*d,
+                // including below zero. Keep both the input and numerator in i64.
+                let y = i128::from(x.checked_add(offset)?);
+                let d = i128::from(divisor);
+                let lower = y - y.rem_euclid(d);
+                let upper = lower + d;
+                let mut edges = [lower, upper];
+                if upper - y < y - lower {
+                    edges.reverse();
+                }
+                let script = inputs.script;
+                let ty = inputs.ty(self.slot);
+                return edges.into_iter().find_map(|edge| {
+                    let point = |v: i128| {
+                        i64::try_from(v).ok()?;
+                        let input = Value::Int(i64::try_from(v - i128::from(offset)).ok()?);
+                        script.ensure(ty, &input).ok()?;
+                        Some(input)
+                    };
+                    Some([point(edge - 1)?, point(edge)?])
+                });
+            }
         };
         Some([Value::Int(n), Value::Int(n.checked_add(self.step)?)])
     }
@@ -137,7 +238,7 @@ struct Rules {
 }
 
 impl Rules {
-    fn block(&mut self, f: &Function, block: &Block) {
+    fn block(&mut self, f: &Inputs, block: &Block) {
         for s in block {
             let line = s.line;
             match &s.kind {
@@ -162,7 +263,7 @@ impl Rules {
         }
     }
 
-    fn expression(&mut self, f: &Function, line: usize, value: &Expr) {
+    fn expression(&mut self, f: &Inputs, line: usize, value: &Expr) {
         if let Expr::If(test, yes, no) = value.ungrouped() {
             self.guard(f, line, test);
             self.expression(f, line, yes);
@@ -172,7 +273,7 @@ impl Rules {
         }
     }
 
-    fn guard(&mut self, f: &Function, line: usize, test: &Expr) {
+    fn guard(&mut self, f: &Inputs, line: usize, test: &Expr) {
         let mut rule = Rule {
             line,
             axes: Vec::new(),
@@ -192,30 +293,79 @@ impl Rules {
     }
 }
 
-fn parameter(f: &Function, e: &Expr) -> Option<usize> {
-    let Expr::Name(name) = e.ungrouped() else {
-        return None;
-    };
-    f.params.iter().position(|p| p.name == *name)
+struct Inputs<'a> {
+    f: &'a Function,
+    script: &'a Script,
+}
+
+impl Inputs<'_> {
+    fn ty(&self, slot: Slot) -> &str {
+        let ty = self.script.resolve_alias(&self.f.params[slot.index].ty);
+        match slot.field {
+            None => ty,
+            Some(i) => self.script.resolve_alias(&self.script.records[ty][i].ty),
+        }
+    }
+
+    fn slot(&self, expr: &Expr) -> Option<Slot> {
+        let (base, field) = match expr.ungrouped() {
+            Expr::Field(base, key) => (base.ungrouped(), Some(key)),
+            e => (e, None),
+        };
+        let Expr::Name(name) = base else { return None };
+        let index = self.f.params.iter().position(|p| p.name == *name)?;
+        let ty = self.script.resolve_alias(&self.f.params[index].ty);
+        let field = match (self.script.records.get(ty), field) {
+            (Some(fields), Some(key)) => Some(fields.iter().position(|p| p.name == *key)?),
+            (None, None) => None,
+            _ => return None,
+        };
+        Some(Slot { index, field })
+    }
 }
 
 impl Rule {
-    fn axis(&mut self, index: usize, pivot: Pivot, step: i64) {
-        let axis = Axis { index, pivot, step };
+    fn axis(&mut self, slot: Slot, pivot: Pivot, step: i64) {
+        let axis = Axis { slot, pivot, step };
         if self.axes.len() <= MAX_RULES && !self.axes.contains(&axis) {
             self.axes.push(axis);
         }
     }
 
-    fn collect(&mut self, f: &Function, test: &Expr) {
+    fn collect(&mut self, f: &Inputs, test: &Expr) {
         match test.ungrouped() {
             Expr::Binary(a, op, b) if matches!(op.as_str(), "and" | "or") => {
                 self.collect(f, a);
                 self.collect(f, b);
             }
             Expr::Unary(op, a) if op == "not" => self.collect(f, a),
-            Expr::Name(_) => {
-                if let Some(i) = parameter(f, test) {
+            Expr::Binary(a, op, b) if op == "//" => {
+                let Expr::Int(divisor) = b.ungrouped() else {
+                    return;
+                };
+                if *divisor <= 0 {
+                    return;
+                }
+                let (input, offset) = match a.ungrouped() {
+                    Expr::Binary(x, op, c) if op == "+" => {
+                        let Expr::Int(c) = c.ungrouped() else { return };
+                        (x.as_ref(), *c)
+                    }
+                    x => (x, 0),
+                };
+                if let Some(slot) = f.slot(input) {
+                    self.axis(
+                        slot,
+                        Pivot::Quotient {
+                            offset,
+                            divisor: *divisor,
+                        },
+                        0,
+                    );
+                }
+            }
+            Expr::Name(_) | Expr::Field(..) => {
+                if let Some(i) = f.slot(test).filter(|s| f.ty(*s) == "bool") {
                     self.axis(i, Pivot::Flag, 0);
                 }
             }
@@ -230,9 +380,9 @@ impl Rule {
         }
     }
 
-    fn comparison(&mut self, f: &Function, a: &Expr, op: &str, b: &Expr) {
+    fn comparison(&mut self, f: &Inputs, a: &Expr, op: &str, b: &Expr) {
         for (lhs, rhs, direction) in [(a, b, 1), (b, a, -1)] {
-            let Some(i) = parameter(f, lhs) else {
+            let Some(i) = f.slot(lhs) else {
                 continue;
             };
             let pivot = match rhs.ungrouped() {
@@ -250,7 +400,7 @@ impl Rule {
                     }
                     continue;
                 }
-                _ => match parameter(f, rhs) {
+                _ => match f.slot(rhs) {
                     Some(j) if i != j => Pivot::Parameter(j),
                     _ => continue,
                 },
@@ -265,6 +415,33 @@ impl Rule {
                 _ => {}
             }
         }
+    }
+}
+
+// Audit and gaps inspect the same parsed conditions and division steps.
+// The auditor compares complete observed calls against explicit properties.
+pub(super) fn boundary_inputs<'a>(
+    script: &'a Script,
+    f: &'a Function,
+) -> impl Fn(&[Value]) -> Vec<Vec<Value>> + 'a {
+    let inputs = Inputs { f, script };
+    let mut rules = Rules::default();
+    rules.block(&inputs, &f.body);
+    for contract in &f.contracts {
+        rules.guard(&inputs, f.line, contract);
+    }
+    move |seed| {
+        let mut out = vec![];
+        for axis in rules.items.iter().flat_map(|r| &r.axes) {
+            if let Some(points) = axis.points(seed, &inputs) {
+                for point in points {
+                    let mut args = seed.to_vec();
+                    axis.slot.set(&mut args, &point);
+                    out.push(args);
+                }
+            }
+        }
+        out
     }
 }
 
@@ -338,13 +515,7 @@ impl Search<'_> {
             self.report.limited = true;
             return;
         }
-        let example = match args.as_slice() {
-            [one] => format!("{} => ?", literal(one)),
-            _ => {
-                let values = args.iter().map(literal).collect::<Vec<_>>();
-                format!("({}) => ?", values.join(", "))
-            }
-        };
+        let example = requirement::question_text(&args);
         self.report.questions.push(Gap {
             kind,
             line,
@@ -391,7 +562,7 @@ impl Search<'_> {
     }
 
     fn reversals(&mut self, rule: &Rule) -> Result<()> {
-        let uses = |i| rule.axes.iter().any(|a| a.index == i);
+        let uses = |i| rule.axes.iter().any(|a| a.slot.index == i);
         if self.f.params.len() != 2 || !uses(0) || !uses(1) {
             return Ok(());
         }
@@ -416,38 +587,42 @@ impl Search<'_> {
     }
 
     fn around(&mut self, rule: &Rule, seed: &[Value]) -> Result<()> {
+        let inputs = Inputs {
+            f: self.f,
+            script: self.source.script,
+        };
         for (i, &axis) in rule.axes.iter().enumerate() {
-            let Some(points) = axis.points(seed) else {
+            let Some(points) = axis.points(seed, &inputs) else {
                 continue;
             };
             for &other in &rule.axes[..i] {
-                if axis.index == other.index
+                if axis.slot == other.slot
                     || matches!(axis.pivot, Pivot::Parameter(_))
                     || matches!(other.pivot, Pivot::Parameter(_))
                 {
                     continue;
                 }
-                if let Some(second) = other.points(seed) {
+                if let Some(second) = other.points(seed, &inputs) {
                     self.combination(rule.line, seed, (axis, &points), (other, &second))?;
                 }
             }
             let mut args = seed.to_vec();
-            args[axis.index] = points[0].clone();
+            axis.slot.set(&mut args, &points[0]);
             let Some(at) = self.probe(&args)? else {
                 continue;
             };
             let mut neighbor = args.clone();
-            neighbor[axis.index] = points[1].clone();
+            axis.slot.set(&mut neighbor, &points[1]);
             let Some(next) = self.probe(&neighbor)? else {
                 continue;
             };
             if at == next {
                 continue;
             }
-            let name = &self.f.params[axis.index].name;
+            let name = axis.slot.label(self.f, seed);
             let (kind, reason) = match axis.pivot {
                 Pivot::Parameter(j) => {
-                    let other = &self.f.params[j].name;
+                    let other = j.label(self.f, seed);
                     let message = format!(
                         "The result changes between {name} = {other} and {name} = {}.",
                         literal(&points[1])
@@ -480,8 +655,8 @@ impl Search<'_> {
         for a in xs {
             for b in ys {
                 let mut args = seed.to_vec();
-                args[x.index] = a.clone();
-                args[y.index] = b.clone();
+                x.slot.set(&mut args, a);
+                y.slot.set(&mut args, b);
                 let Some(v) = self.probe(&args)? else {
                     return Ok(());
                 };
@@ -489,8 +664,8 @@ impl Search<'_> {
             }
         }
         let same = |a: usize, b: usize| cells[a].1 == cells[b].1;
-        let a = &self.f.params[x.index].name;
-        let b = &self.f.params[y.index].name;
+        let a = &x.slot.label(self.f, seed);
+        let b = &y.slot.label(self.f, seed);
         let reason = if same(0, 2) != same(1, 3) {
             interaction(a, b, ys, same(0, 2))
         } else if same(0, 1) != same(2, 3) {

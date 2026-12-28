@@ -1,0 +1,37 @@
+## A byte range can end halfway through a UTF-8 character.
+fn prefix(text: str, size: int) -> Result[str, str]:
+	examples:
+		("Qé", 1) => Ok("Q")
+		("Qé", 2) => Err("Invalid UTF-8")
+		("Qé", 3) => Ok("Qé")
+		("Qé", 4) => Err("Past the end")
+
+	let data = text.bytes()
+	let part = data.get(0..size) else return Err("Past the end")
+	return part.to_utf8()
+
+## Zero and 255 survive a round trip even though 255 is invalid UTF-8.
+fn unpack(hex: str) -> Result[Bytes, str]:
+	examples:
+		"00Ff" => Bytes.from_list([0, 255])
+		"" => Bytes.from_list([])
+		"0" => Err("Expected pairs of hexadecimal digits")
+
+	return Bytes.from_hex(hex)
+
+fn total(data: Bytes) -> int:
+	examples:
+		"ABC".bytes() => 198
+
+	var sum = 0
+	for octet in data:
+		sum = sum + octet
+	return sum
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let packet = unpack("00ff41") else return
+	let payload = packet[1..]
+	let hex = payload.to_hex()
+	let size = payload.len()
+	let sum = total(payload)
+	return runtime.out.write("{hex} ({size} bytes, sum {sum})\n")

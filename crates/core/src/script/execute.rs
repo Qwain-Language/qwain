@@ -29,6 +29,7 @@ impl Iterator for Row<'_> {
         } else {
             match self.sources.next()? {
                 Value::List(items) => items[self.index].clone(),
+                Value::Bytes(bytes) => Value::Int(i64::from(bytes.as_slice()[self.index])),
                 Value::Dict(fields) => {
                     let (key, value) = &fields[self.index];
                     self.pending = Some(value);
@@ -146,13 +147,41 @@ impl Env {
     }
 }
 
+pub(super) enum Guarded {
+    Bound(Vec<Value>),
+    Recover,
+    Propagate(Value),
+}
+
 impl Vm<'_> {
-    fn unpack(&mut self, patterns: &[Pattern], value: Value) -> Result<Option<Vec<Value>>> {
-        self.separate(
-            patterns.len(),
-            patterns.iter().position(|p| matches!(p, Pattern::Rest(_))),
-            value,
-        )
+    // Drop the input before a fallback can mutate an aliased list. Only
+    // Err and None can propagate. A short successful payload has no error
+    // to return, even if the source interpreter never lowered this function.
+    pub(super) fn guard_values(
+        &mut self,
+        size: usize,
+        rest: Option<usize>,
+        raw: Value,
+        propagate: bool,
+    ) -> Result<Guarded> {
+        let value = match raw {
+            Value::Variant(tag, mut args) if matches!(tag.as_str(), "Ok" | "Some") => {
+                args.pop().ok_or("type.expected_result")?
+            }
+            Value::Variant(tag, args) if matches!(tag.as_str(), "Err" | "None") => {
+                return Ok(if propagate {
+                    Guarded::Propagate(Value::Variant(tag, args))
+                } else {
+                    Guarded::Recover
+                });
+            }
+            value => value,
+        };
+        match self.separate(size, rest, value)? {
+            Some(parts) => Ok(Guarded::Bound(parts)),
+            None if propagate => Err("pattern.arity".into()),
+            None => Ok(Guarded::Recover),
+        }
     }
 
     pub(super) fn separate(
@@ -179,10 +208,10 @@ impl Vm<'_> {
             _ => return Ok(None),
         };
         if let Some(i) = rest {
-            let Some(n) = parts.len().checked_sub(size - 1) else {
+            let Some(span) = bindings::rest_span(size, i, parts.len()) else {
                 return Ok(None);
             };
-            let rest = parts.drain(i..i + n).collect();
+            let rest = parts.drain(span).collect();
             parts.insert(i, Value::List(rest));
         }
         Ok((size == parts.len()).then_some(parts))
@@ -208,7 +237,10 @@ impl Vm<'_> {
         for e in sources {
             let item = self.eval(e, env)?;
             // Report the first bad source before evaluating a later one.
-            if !matches!(item, Value::List(_) | Value::Dict(_) | Value::Range(..)) {
+            if !matches!(
+                item,
+                Value::List(_) | Value::Dict(_) | Value::Range(..) | Value::Bytes(_)
+            ) {
                 return Err("type.iterable".into());
             }
             items.push(item);
@@ -226,6 +258,7 @@ impl Vm<'_> {
         let mut largest_start = 0;
         for item in items {
             let n = match item {
+                Value::Bytes(bytes) => bytes.as_slice().len() as i128,
                 Value::List(xs) => xs.len() as i128,
                 Value::Dict(xs) => xs.len() as i128,
                 Value::Range(start, Some(end), incl) => {
@@ -418,16 +451,6 @@ impl Vm<'_> {
     }
 
     fn append_assignment(&mut self, env: &mut Env, name: &str, rhs: &Expr) -> Result<bool> {
-        let Expr::Binary(left, op, right) = rhs.ungrouped() else {
-            return Ok(false);
-        };
-        let right = right.ungrouped();
-        if op != "+"
-            || !matches!(right, Expr::Name(_) | Expr::Str(_))
-            || !matches!(left.ungrouped(), Expr::Name(n) if n == name)
-        {
-            return Ok(false);
-        }
         let Some(Value::Str(prefix)) = env.vars.get(name) else {
             return Ok(false);
         };
@@ -436,25 +459,54 @@ impl Vm<'_> {
         {
             return Ok(false);
         }
-        let (suffix, operation) = match right {
-            Expr::Str(s) if !s.contains(['{', '}']) => (s, Charge::Value),
-            Expr::Name(n) => {
-                let Some(Value::Str(s)) = env.vars.get(n) else {
+        let part = match rhs.ungrouped() {
+            Expr::Str(template) => {
+                let Some((head, tail)) = template.strip_prefix('{').and_then(|s| s.split_once('}'))
+                else {
                     return Ok(false);
                 };
-                (s, Charge::Read)
+                if head.trim() != name {
+                    return Ok(false);
+                }
+                self.expression_step()?;
+                let value = self.expression_frame(false, |vm| {
+                    vm.template_prefix()?;
+                    vm.trace_local(env, name);
+                    vm.interpolate(tail, env)
+                })?;
+                self.charge(&value)?;
+                let Value::Str(part) = value else {
+                    unreachable!()
+                };
+                part
+            }
+            Expr::Binary(left, op, right)
+                if op == "+" && matches!(left.ungrouped(), Expr::Name(n) if n == name) =>
+            {
+                let right = right.ungrouped();
+                let (suffix, operation) = match right {
+                    Expr::Str(s) if !s.contains(['{', '}']) => (s, Charge::Value),
+                    Expr::Name(n) => {
+                        let Some(Value::Str(s)) = env.vars.get(n) else {
+                            return Ok(false);
+                        };
+                        (s, Charge::Read)
+                    }
+                    _ => return Ok(false),
+                };
+                let part = self.append_suffix(prefix, suffix, operation)?;
+                self.trace_local(env, name);
+                if let Expr::Name(n) = right {
+                    self.trace_local(env, n);
+                }
+                part
             }
             _ => return Ok(false),
         };
-        let part = self.append_suffix(prefix, suffix, operation)?;
-        self.trace_local(env, name);
-        if let Expr::Name(n) = right {
-            self.trace_local(env, n);
-        }
         let Some(Value::Str(text)) = env.vars.get_mut(name) else {
             unreachable!()
         };
-        text.push_str(&part);
+        eval::append(text, &part)?;
         if self.trace.is_some() {
             self.observe_root(|| WhyAction::Assign(name.into()), rhs, &env.vars[name]);
             self.remember(env, name);
@@ -653,8 +705,12 @@ impl Vm<'_> {
                 value,
                 fallback,
             } => {
-                let ty = self.program.binding_type(self.line, value, ty.as_deref());
-                let mut raw = match (value, fallback) {
+                let plan = self.program.bindings(
+                    (self.standard_call.map(|(module, _)| module), self.line),
+                    names,
+                    ty.as_deref(),
+                );
+                let raw = match (value, fallback) {
                     (Expr::Each(name, source), Some(_)) => {
                         self.expression_step()?;
                         let value =
@@ -668,31 +724,27 @@ impl Vm<'_> {
                 if let ([Pattern::Bind(k)], None) = (names.as_slice(), fallback) {
                     self.observe_root(|| WhyAction::Bind(k.clone()), value, &raw);
                 }
-                let separated = match (&raw, fallback) {
-                    (Value::Variant(tag, args), Some(_))
-                        if matches!(tag.as_str(), "Ok" | "Some") && args.len() == 1 =>
-                    {
-                        self.unpack(names, args[0].clone())?
-                    }
-                    (Value::Variant(tag, _), Some(_)) if matches!(tag.as_str(), "Err" | "None") => {
-                        None
-                    }
-                    (_, Some(Fallback::Return(None))) => self.unpack(names, raw.clone())?,
-                    _ => self.unpack(names, std::mem::replace(&mut raw, Value::Unit))?,
-                };
-                let bindings = match separated {
-                    Some(v) => v,
-                    // The discarded payload can alias a mutable list. A
-                    // fallback may change that list, so release the payload
-                    // before evaluating it. Bare propagation needs it intact.
-                    None => match fallback {
-                        Some(Fallback::Return(ret)) => {
-                            let returned = match ret {
-                                Some(e) => {
-                                    drop(raw);
+                let parts = if let Some(recovery) = fallback {
+                    let result = self.guard_values(
+                        names.len(),
+                        plan.rest,
+                        raw,
+                        matches!(recovery, Fallback::Return(None)),
+                    )?;
+                    match (result, recovery) {
+                        (Guarded::Bound(parts), _) => parts,
+                        (Guarded::Recover, Fallback::Value(e)) => {
+                            let alternative = self.eval(e, env)?;
+                            self.separate(names.len(), plan.rest, alternative)?
+                                .ok_or("pattern.arity")?
+                        }
+                        (result, recovery) => {
+                            let returned = match (result, recovery) {
+                                (Guarded::Propagate(v), _) => v,
+                                (Guarded::Recover, Fallback::Return(Some(e))) => {
                                     self.eval(e, env)?
                                 }
-                                None => raw,
+                                _ => return Err("pattern.arity".into()),
                             };
                             if self.graph().is_some() {
                                 self.observe(|| WhyAction::Return, &returned, None);
@@ -700,22 +752,20 @@ impl Vm<'_> {
                             }
                             return Ok(Flow::Return(returned, vec![]));
                         }
-                        Some(Fallback::Value(e)) => {
-                            drop(raw);
-                            let alternative = self.eval(e, env)?;
-                            self.unpack(names, alternative)?.ok_or("pattern.arity")?
-                        }
-                        None => return Err("pattern.arity".into()),
-                    },
+                    }
+                } else {
+                    self.separate(names.len(), plan.rest, raw)?
+                        .ok_or("pattern.arity")?
                 };
                 let source = self.graph().map(|g| g.current());
-                for (name, v) in names.iter().zip(bindings) {
+                for (i, (name, v)) in names.iter().zip(parts).enumerate() {
+                    let ty = plan.constraint(i);
                     if let Some(t) = ty {
                         self.program.ensure(t, &v)?;
                     }
                     match name {
                         Pattern::Bind(k) | Pattern::Rest(k) => {
-                            if self.graph().is_some() && (fallback.is_some() || names.len() != 1) {
+                            if self.graph().is_some() && (fallback.is_some() || plan.unpacks()) {
                                 if let (Some(g), Some(src)) = (self.graph(), &source) {
                                     g.replace(src.clone());
                                 }

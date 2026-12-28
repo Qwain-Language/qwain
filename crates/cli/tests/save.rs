@@ -349,3 +349,115 @@ fn shared_readers_can_block_the_open_or_the_rename_without_losing_the_original()
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+const PACKET: &str = include_str!("../../../examples/packet.qw");
+
+#[test]
+fn binary_io_needs_explicit_independent_grants_and_preserves_every_octet() {
+    for typed in [false, true] {
+        let dir = common::temp_dir("binary-grants");
+        let input = dir.join("packet.bin");
+        let output = dir.join("payload.bin");
+        let raw: Vec<u8> = (0..=255).cycle().take(65534).collect();
+        fs::write(&input, [b"QW".as_slice(), &raw].concat()).unwrap();
+        for flags in [
+            &["packet.bin"][..],
+            &["--", "packet.bin"],
+            &["--allow-read", "other", "--", "packet.bin"],
+            &["--allow-save", "payload.bin", "--", "packet.bin"],
+        ] {
+            reject(run(&dir, typed, PACKET, flags), 1, "effect.read_denied");
+        }
+        reject(
+            run(
+                &dir,
+                typed,
+                PACKET,
+                &["--allow-read", "packet.bin", "--", "packet.bin"],
+            ),
+            1,
+            "effect.save_denied",
+        );
+        assert!(!output.exists());
+        let flags = &[
+            "--allow-read",
+            "packet.bin",
+            "--allow-save",
+            "payload.bin",
+            "--",
+            "packet.bin",
+        ];
+        let result = run(&dir, typed, PACKET, flags);
+        assert!(
+            result.status.success() && result.stdout.is_empty(),
+            "{result:?}"
+        );
+        assert_eq!(fs::read(&output).unwrap(), raw);
+        reject(run(&dir, typed, PACKET, flags), 1, "save.read_required");
+        fs::write(&input, vec![255; 65537]).unwrap();
+        reject(run(&dir, typed, PACKET, flags), 2, "limit.input");
+        assert_eq!(fs::read(&output).unwrap(), raw);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn checkpoint_and_deferred_save_have_distinct_commit_points() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [files.read, files.create, files.save]:
+    let data = runtime.files.read_bytes("state.json") else return
+    let staged = runtime.files.save_bytes("state.json", data[1..]) else return
+    let done = runtime.files.create_bytes("part.bin", data) else return
+    return Err("cancelled")"#;
+    for typed in [false, true] {
+        let dir = common::temp_dir("binary-commit");
+        let path = dir.join("state.json");
+        let raw = b"\x80\xff\0\r\n";
+        fs::write(&path, raw).unwrap();
+        let flags = &[
+            "--allow-read",
+            "state.json",
+            "--allow-save",
+            "state.json",
+            "--out",
+            "fresh",
+        ];
+        reject(run(&dir, typed, source, flags), 1, "cancelled");
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        assert_eq!(fs::read(dir.join("fresh/part.bin")).unwrap(), raw);
+        let twice = source.replace(
+            "runtime.files.create_bytes(\"part.bin\", data)",
+            "runtime.files.save(\"state.json\", \"second\")",
+        );
+        reject(run(&dir, typed, &twice, GRANTS), 2, "limit.save");
+        assert_eq!(fs::read(&path).unwrap(), raw);
+        let ok = source.split("    let done").next().unwrap().to_owned() + "    return Ok(())";
+        let result = run(&dir, typed, &ok, GRANTS);
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(fs::read(&path).unwrap(), &raw[1..]);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn binary_checkpoints_reuse_name_checks_and_empty_files_round_trip() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [files.read, files.create]:
+    let data = runtime.files.read_bytes("empty.bin") else return
+    return runtime.files.create_bytes("copy.bin", data)"#;
+    for typed in [false, true] {
+        let dir = common::temp_dir("binary-empty");
+        fs::write(dir.join("empty.bin"), []).unwrap();
+        let flags = &["--allow-read", "empty.bin", "--out", "files"];
+        reject(
+            run(&dir, typed, &source.replace("copy.bin", "../other"), flags),
+            1,
+            "output.name",
+        );
+        assert!(!dir.join("files").exists());
+        let out = run(&dir, typed, source, flags);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(dir.join("files/copy.bin")).unwrap(), b"");
+        reject(run(&dir, typed, source, flags), 2, "output.exists");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

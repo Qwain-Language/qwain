@@ -303,7 +303,7 @@ impl Decoder<'_, '_, '_> {
             }
         }
         let Some(indices) = schema else {
-            return Ok(Value::Dict(fields));
+            return Ok(Value::Dict(fields.into()));
         };
         if fields.len() != indices.len() {
             for field in &program.records[ty] {

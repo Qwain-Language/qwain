@@ -84,6 +84,7 @@ impl Script {
                         | "str"
                         | "bool"
                         | "IoError"
+                        | "Bytes"
                         | "T"
                         | "Some"
                         | "None"

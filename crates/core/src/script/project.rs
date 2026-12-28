@@ -86,15 +86,18 @@ impl Snapshot {
         map.replace_with(
             id,
             text,
-            |source| {
-                let files: Vec<_> = self
-                    .files()
-                    .map(|(p, script)| (p, if p == path { source } else { script.source() }))
-                    .collect();
-                Self::refresh(Some(self), self.entry(), &files)
-            },
+            |source| self.with_source(path, source),
             |snapshot| snapshot.file(path),
         )
+    }
+
+    pub(super) fn with_source(&self, path: &str, source: &str) -> Result<Self> {
+        self.file(path)?;
+        let files: Vec<_> = self
+            .files()
+            .map(|(p, s)| (p, if p == path { source } else { s.source() }))
+            .collect();
+        Self::refresh(Some(self), self.entry(), &files)
     }
 
     pub fn index(&self) -> Index<'_> {

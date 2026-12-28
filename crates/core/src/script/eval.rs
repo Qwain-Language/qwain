@@ -181,6 +181,7 @@ pub(super) fn numeric(a: i64, op: &str, b: i64) -> Result<Value> {
         "-" => a.checked_sub(b),
         "*" => a.checked_mul(b),
         "//" | "%" if b == 0 => return Err("runtime.division_by_zero".into()),
+        "/" => return Err(super::check::INTEGER_DIVISION.into()),
         "//" => a.checked_div_euclid(b),
         "%" if b == -1 => Some(0),
         "%" => a.checked_rem_euclid(b),
@@ -197,7 +198,10 @@ pub(super) fn compare(a: &Value, op: &str, b: &Value) -> Result<bool> {
                 (Int(x), Range(start, end, inclusive)) => {
                     x >= start && end.is_none_or(|stop| *x < stop || (*inclusive && *x == stop))
                 }
-                (Str(key), Dict(entries)) => entries.iter().any(|(k, _)| k == key),
+                (Int(n), Bytes(bytes)) => {
+                    u8::try_from(*n).is_ok_and(|v| bytes.as_slice().contains(&v))
+                }
+                (Str(key), Dict(entries)) => entries.position(key).is_some(),
                 (_, List(items)) => items.iter().any(|item| item == a),
                 _ => return Err("type.membership".into()),
             };
@@ -236,10 +240,16 @@ pub(super) fn lookup(collection: &Value, key: &Value) -> Result<Option<Value>> {
         (Value::List(items), Value::Range(from, to, inclusive)) => Ok(items
             .slice_range(*from, *to, *inclusive)
             .map(|range| Value::List(range.map(|i| items[i].clone()).collect()))),
-        (Value::Dict(entries), Value::Str(key)) => Ok(entries
-            .iter()
-            .find(|(k, _)| k == key)
-            .map(|(_, v)| v.clone())),
+        (Value::Bytes(bytes), Value::Int(i)) => Ok(usize::try_from(*i)
+            .ok()
+            .and_then(|i| bytes.as_slice().get(i))
+            .map(|&v| Value::Int(i64::from(v)))),
+        (Value::Bytes(bytes), Value::Range(from, to, inclusive)) => {
+            Ok(bytes.slice(*from, *to, *inclusive).map(Value::Bytes))
+        }
+        (Value::Dict(entries), Value::Str(key)) => {
+            Ok(entries.position(key).map(|i| entries[i].1.clone()))
+        }
         _ => Err("type.index".into()),
     }
 }
@@ -424,11 +434,23 @@ impl Vm<'_> {
         }
     }
 
+    // get(range) wraps the same shared view as indexing in an Option.
+    pub(super) fn charge_lookup(&mut self, value: &Value) -> Result<()> {
+        if let Value::Variant(name, fields) = value {
+            if let [v @ Value::Bytes(_)] = fields.as_slice() {
+                self.take_bytes(size_of_val(value) + name.len(), Charge::Value, || "variant")?;
+                return self.charge_read(v);
+            }
+        }
+        self.charge(value)
+    }
+
     fn charge_at(&mut self, value: &Value, depth: usize, operation: Charge) -> Result<()> {
         if depth >= 64 {
             return Err("limit.value_depth".into());
         }
         let text = match value {
+            Value::Bytes(bytes) => bytes.as_slice().len(),
             Value::Str(s) | Value::Record(s, _) | Value::Variant(s, _) => s.len(),
             _ => 0,
         };
@@ -440,6 +462,7 @@ impl Vm<'_> {
             Value::Int(_) => "int",
             Value::Bool(_) => "bool",
             Value::Str(_) => "str",
+            Value::Bytes(_) => "bytes",
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
             Value::Variant(..) => "variant",
@@ -493,7 +516,12 @@ impl Vm<'_> {
                     self.charge_at(item, depth + 1, operation)?;
                 }
             }
-            Value::Record(_, fields) | Value::Dict(fields) => {
+            Value::Record(..) | Value::Dict(_) => {
+                let (fields, indexed): (&[(String, Value)], bool) = match value {
+                    Value::Record(_, fields) => (fields, false),
+                    Value::Dict(entries) => (entries, entries.has_index()),
+                    _ => unreachable!(),
+                };
                 if fields.len() > MAX_ITEMS {
                     return Err("limit.collection".into());
                 }
@@ -502,6 +530,9 @@ impl Vm<'_> {
                         return Err("limit.text".into());
                     }
                     self.take_bytes(size_of_val(key) + key.len(), operation, || "key")?;
+                    if indexed {
+                        self.charge_index_key(key, operation)?;
+                    }
                     self.charge_at(item, depth + 1, operation)?;
                 }
             }
@@ -616,7 +647,7 @@ impl Vm<'_> {
                     Value::Tuple(values)
                 })
             }
-            Dict => Ok(Value::Dict(vec![])),
+            Dict => Ok(Value::Dict(Default::default())),
             Field(base, field) => {
                 if e.is_runtime_args() {
                     return self.runtime("runtime.args", vec![]);
@@ -645,8 +676,10 @@ impl Vm<'_> {
                 // Read the local first, then evaluate the key exactly once.
                 // When the key cannot mutate the collection, only copy the result.
                 if let Some(name) = local_name(base) {
-                    if matches!(env.vars.get(name), Some(Value::List(_) | Value::Dict(_)))
-                        && stable_argument(key)
+                    if matches!(
+                        env.vars.get(name),
+                        Some(Value::List(_) | Value::Dict(_) | Value::Bytes(_))
+                    ) && stable_argument(key)
                     {
                         self.expression_step()?;
                         self.trace_local(env, name);
@@ -715,7 +748,7 @@ impl Vm<'_> {
                 }
                 for (op, other) in rest {
                     let right = self.eval(other, env)?;
-                    let result = compare(&left, op, &right)?;
+                    let result = self.compare_values(&left, op, &right)?;
                     self.observe(
                         || WhyAction::Compute,
                         &Value::Bool(result),
@@ -782,7 +815,14 @@ impl Vm<'_> {
         }
     }
 
-    fn interpolate(&mut self, text: &str, env: &mut Env) -> Result<Value> {
+    // The first placeholder in s = "{s}..." borrows the destination.
+    // All remaining fields, including another {s}, are ordinary reads.
+    pub(super) fn template_prefix(&mut self) -> Result<()> {
+        self.expression_step()?;
+        self.take_bytes(size_of::<Value>(), Charge::Read, || "str")
+    }
+
+    pub(super) fn interpolate(&mut self, text: &str, env: &mut Env) -> Result<Value> {
         // A short template usually has about as many bytes as its result.
         // Bound the initial reservation for long or mostly empty fields.
         let mut out = String::with_capacity(text.len().min(256));
@@ -814,14 +854,37 @@ impl Vm<'_> {
         target: Option<&str>,
         env: &mut Env,
     ) -> Result<Args> {
+        let argument = |vm: &mut Self, expr: &Expr, env: &mut Env| -> Result<Value> {
+            if let (Some(target), Expr::Name(name)) = (target, expr.ungrouped()) {
+                if let Some(value @ Value::List(items)) = env.vars.get(name) {
+                    if matches!(items.first(), Some(Value::Record(..)))
+                        && vm
+                            .program
+                            .owner(target)
+                            .functions
+                            .get(target)
+                            .is_some_and(|f| !f.aggregate)
+                    {
+                        vm.expression_step()?;
+                        vm.charge_argument(value)?;
+                        vm.trace_local(env, name);
+                        return Ok(value.clone());
+                    }
+                }
+            }
+            vm.eval(expr, env)
+        };
         let mut out = Args::new();
         for (i, arg) in args.iter().enumerate() {
             match arg {
-                Arg::Pos(e) => out.push((None, self.eval(e, env)?)),
+                Arg::Pos(e) => out.push((None, argument(self, e, env)?)),
                 Arg::Named {
                     key, value, line, ..
                 } => {
-                    let v = self.eval_at(line.unwrap_or(self.line), value, env)?;
+                    let parent = self.line;
+                    self.line = line.unwrap_or(parent);
+                    let v = argument(self, value, env)?;
+                    self.line = parent;
                     out.push((Some(key.clone()), v))
                 }
                 Arg::Spread(e) => {
@@ -873,6 +936,15 @@ impl Vm<'_> {
         let Expr::Field(base, method) = callee else {
             return Err("type.callee".into());
         };
+        if let Some(op) = ByteOp::constructor(base, method, |n| env.vars.contains_key(n)) {
+            let [Arg::Pos(input)] = args else {
+                return Err("call.arity".into());
+            };
+            let input = self.eval(input, env)?;
+            let result = self.byte_operation(op, input)?;
+            self.charge(&result)?;
+            return Ok(result);
+        }
         if let Some(name) = base.json_receiver(method, |n| env.vars.contains_key(n)) {
             let [Arg::Pos(raw)] = args else {
                 return Err("call.arity".into());
@@ -936,6 +1008,19 @@ impl Vm<'_> {
             }
         }
         let mut value = self.eval(base, env)?;
+        let owner_type = match &value {
+            Value::Bytes(_) => "Bytes",
+            Value::Str(_) => "str",
+            _ => "",
+        };
+        if let Some(op) = ByteOp::method(owner_type, method) {
+            if !args.is_empty() {
+                return Err("call.arity".into());
+            }
+            let result = self.byte_operation(op, value)?;
+            self.charge(&result)?;
+            return Ok(result);
+        }
         if method == "to_json"
             && args.is_empty()
             && !matches!(&value, Value::Record(name, _) if self.program.custom_to_json(name))
@@ -949,7 +1034,7 @@ impl Vm<'_> {
         }
         let args = self.arguments(args, None, env)?;
         let result = match &mut value {
-            Value::List(_) | Value::Dict(_) if method == "get" => {
+            Value::List(_) | Value::Dict(_) | Value::Bytes(_) if method == "get" => {
                 let args = positional(args)?;
                 let [key] = args.as_slice() else {
                     return Err("call.arity".into());
@@ -984,6 +1069,8 @@ impl Vm<'_> {
         }
         if record {
             self.charge_return(&result)?;
+        } else if method == "get" {
+            self.charge_lookup(&result)?;
         } else {
             self.charge(&result)?;
         }
@@ -1058,7 +1145,7 @@ impl Vm<'_> {
                 entries.push((k, v));
             }
         }
-        Ok(Value::Dict(entries))
+        Ok(Value::Dict(Entries::indexed(entries, indices)))
     }
 }
 
@@ -1159,7 +1246,7 @@ mod tests {
         let values = evaluate("{for n, k in 1.., ['b', 'a', 'b']: last k => n}", &mut env).unwrap();
         assert_eq!(
             values,
-            Dict(vec![("b".into(), Int(3)), ("a".into(), Int(2))])
+            Dict(vec![("b".into(), Int(3)), ("a".into(), Int(2))].into())
         );
         assert_eq!(env.vars["k"], Int(-1));
         assert!(!env.vars.contains_key("n"));

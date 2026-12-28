@@ -52,17 +52,20 @@ fn scalars_controls_and_unicode_survive_both_directions() {
 #[test]
 fn a_dictionary_keeps_key_order_and_never_uses_an_unescaped_key() {
     let script = codec("type Names = Dict[str, Option[str]]", "Names");
-    round_trip(&script, Dict(vec![]), "{}");
+    round_trip(&script, Dict(vec![].into()), "{}");
     round_trip(
         &script,
-        Dict(vec![
-            ("é\"\n".into(), Variant("None".into(), vec![])),
-            ("a".into(), Variant("Some".into(), vec![Str("a\\b".into())])),
-        ]),
+        Dict(
+            vec![
+                ("é\"\n".into(), Variant("None".into(), vec![])),
+                ("a".into(), Variant("Some".into(), vec![Str("a\\b".into())])),
+            ]
+            .into(),
+        ),
         r#"{"é\"\n":null,"a":"a\\b"}"#,
     );
     let entry = ("secret".into(), Variant("None".into(), vec![]));
-    let err = run(&script, "write", Dict(vec![entry.clone(), entry])).unwrap_err();
+    let err = run(&script, "write", Dict(vec![entry.clone(), entry].into())).unwrap_err();
     assert!(
         err.ends_with("json.duplicate") && !err.contains("secret"),
         "{err}"

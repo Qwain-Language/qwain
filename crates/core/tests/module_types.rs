@@ -281,7 +281,9 @@ fn a_type_parameter_is_not_a_wildcard_for_concrete_operations() {
 \treturn n
 fn count_one(x: int) -> int:
 \treturn size([x])";
-    for invalid in ["size(7)", "size([1, 'a'])", "size(true)"] {
+    let mixed = src.replace("size([x])", "size([1, 'a'])");
+    assert_eq!(Script::parse(&mixed).unwrap_err(), "7 type.expected int");
+    for invalid in ["size(7)", "size([1, ['a'][0]])", "size(true)"] {
         let s = Script::parse(&src.replace("size([x])", invalid)).unwrap();
         assert!(s.typed("count_one").is_err());
     }

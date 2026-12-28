@@ -22,11 +22,20 @@ pub trait FileHost {
         self.report_usage(usage);
     }
     fn open(&mut self, path: &str) -> Result<Box<dyn BufRead>>;
+    /// Raw input is opt-in. A host that only offers text may normalize it.
+    fn open_bytes(&mut self, _path: &str) -> Result<Box<dyn BufRead>> {
+        Err("effect.read_denied".into())
+    }
     fn create(&mut self, _name: &str, _text: &str) -> Result<()> {
         Err("effect.create_denied".into())
     }
 
-    /// Only a complete, validated read_text can supply a prior version.
+    fn create_bytes(&mut self, _name: &str, _bytes: &[u8]) -> Result<()> {
+        Err("effect.create_denied".into())
+    }
+
+    /// Only a complete read_text or read_bytes can supply a prior version.
+    fn observed_bytes(&mut self, _path: &str, _bytes: &[u8]) {}
     fn observed_text(&mut self, _path: &str, _text: &str) {}
 
     /// Validate permission and the requested path. Do not write anything.
@@ -36,6 +45,10 @@ pub trait FileHost {
 
     /// Publish once, after main and its contracts succeed. Recheck the
     /// destination and reject a changed snapshot before replacing any file.
+    fn save_bytes(&mut self, _path: &str, _bytes: &[u8]) -> Result<()> {
+        Err("effect.save_denied".into())
+    }
+
     fn save(&mut self, _path: &str, _text: &str) -> Result<()> {
         Err("effect.save_denied".into())
     }
@@ -64,10 +77,25 @@ pub struct Usage {
     pub row_bytes: u64,
     pub rows: usize,
     pub steps: u64,
+    pub dict_lookups: u64,
+    pub dict_steps: u64,
+    pub step_failure: Option<StepFailure>,
     pub shared_read_bytes: u64,
     pub shared_return_bytes: u64,
     pub list_bindings: u64,
     pub detach_bytes: u64,
+}
+
+/// First failed step reservation. No keys, paths or source text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[non_exhaustive]
+pub struct StepFailure {
+    pub scope: &'static str,
+    pub operation: &'static str,
+    pub line: usize,
+    pub input_line: Option<usize>,
+    pub requested_steps: usize,
+    pub remaining_steps: usize,
 }
 
 /// The first unpaid charge, in bytes of interpreter work. Labels are fixed by
@@ -301,6 +329,13 @@ impl<'a> Vm<'a> {
             self.usage.shared_return_bytes += row.usage.shared_return_bytes;
             self.usage.list_bindings += row.usage.list_bindings;
             self.usage.detach_bytes += row.usage.detach_bytes;
+            self.usage.dict_lookups += row.usage.dict_lookups;
+            self.usage.dict_steps += row.usage.dict_steps;
+            if let Some(mut failure) = row.usage.step_failure {
+                failure.input_line = Some(number);
+                failure.scope = if steps < VM_STEPS { "stream" } else { "row" };
+                self.usage.step_failure = Some(failure);
+            }
             if let Some(mut failure) = row.memory_failure {
                 failure.input_line = Some(number);
                 failure.scope = if bytes < VM_BYTES { "stream" } else { "row" };
@@ -389,7 +424,7 @@ mod tests {
     fn a_nested_key_keeps_the_outer_operation_and_never_its_text() {
         let program = Script::default();
         let mut vm = Vm::new(&program, &[], None);
-        let dict = Value::Dict(vec![("sensitive".into(), Value::Int(42))]);
+        let dict = Value::Dict(vec![("sensitive".into(), Value::Int(42))].into());
         vm.bytes_left = size_of::<Value>() + 3;
         assert_eq!(vm.charge_read(&dict).unwrap_err(), "limit.memory");
         let failure = vm.memory_failure.unwrap();

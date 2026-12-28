@@ -73,6 +73,166 @@ impl Trial {
     }
 }
 
+#[test]
+fn a_prediction_can_prioritize_a_question_but_never_becomes_an_answer() {
+    let dir = Trial::new(FREIGHT);
+    let at = ["gaps", "app.qw", "freight", "--ask", "(5, 9)"];
+    let screen = |flags: &[&str], code| dir.run(&[&at[..], flags, &["--json"]].concat(), code);
+    let q = screen(&[], 0);
+    assert_eq!(screen(&["--prediction", "11"], 0), q);
+    assert!(screen(&["--prediction", "10"], 2).contains("example.conflict"));
+    screen(&["--prediction", "11", "--out", "guess"], 2);
+    screen(
+        &[
+            "--prediction",
+            "11",
+            "--expect",
+            revision(&q),
+            "--answer",
+            "11",
+        ],
+        2,
+    );
+    assert!(!dir.0.join("guess").exists());
+    dir.write("app.qw", &FREIGHT.replace(" where symmetric(x, y)", ""));
+    assert_eq!(
+        screen(&["--prediction", "11"], 0),
+        screen(&["--prediction", "12"], 0)
+    );
+    let agree = screen(&["--prediction", "10"], 0);
+    assert!(agree.contains(r#""status":"agrees""#));
+    assert_eq!(
+        agree,
+        screen(&[], 0).replace(r#""status":"question""#, r#""status":"agrees""#)
+    );
+    assert!(!agree.contains("actual"));
+}
+
+const FREIGHT: &str = include_str!("../../../examples/shop/freight.qw");
+
+#[test]
+fn one_requirement_survives_a_rejected_fix_and_a_verified_alternative() {
+    let dir = Trial::new(FREIGHT);
+    let at = ["gaps", "app.qw", "freight", "--ask", "(5, 9)"];
+    let question = dir.run(&[&at[..], &["--json"]].concat(), 0);
+    assert!(question.contains(r#""example":"(5, 9) => ?""#));
+    assert!(!question.contains("actual") && !question.contains("replacement"));
+    let rev = revision(&question);
+    let answer = |input: &[&str], value, code| {
+        dir.run(
+            &[
+                input,
+                &[
+                    "--expect", rev, "--answer", value, "--out", "choice", "--json",
+                ],
+            ]
+            .concat(),
+            code,
+        )
+    };
+    let conflict = answer(&at, "10", 2);
+    assert!(conflict.contains("example.conflict") && conflict.contains(r#""lines":[4,8]"#));
+    let mut other = at;
+    other[4] = "5, 6";
+    assert!(answer(&other, "11", 2).contains("question.stale_revision"));
+    other[2] = "other";
+    other[4] = at[4];
+    assert!(answer(&other, "11", 2).contains("question.stale_revision"));
+    dir.write("app.qw", "no longer valid source");
+    assert!(answer(&at, "11", 2).contains("question.stale_revision"));
+    dir.write("app.qw", FREIGHT);
+    assert!(!dir.0.join("choice").exists());
+    let accepted = answer(&at, "11", 0);
+    assert!(
+        accepted.contains(r#""status":"fails","line":8,"example":"(5, 9) => 11","actual":"10""#)
+    );
+    assert!(accepted.contains(r#""exported":true"#));
+    answer(&at, "11", 2);
+    assert_eq!(fs::read_dir(dir.0.join("choice")).unwrap().count(), 1);
+    let path = "choice/requirements.qw";
+    let confirmed = dir.read(path);
+    assert_eq!(
+        confirmed,
+        FREIGHT.replace(
+            "\treturn",
+            &format!(
+                "\t\t(5, 9) => 11{}\treturn",
+                if FREIGHT.contains("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                }
+            )
+        )
+    );
+    let report = dir.repair(&[path, "8", "--sites"], 0);
+    let trial = [
+        path,
+        "8",
+        "--explain",
+        "--expect",
+        revision(&report),
+        "--replace",
+        "e1",
+        "11",
+        "--replace",
+        "e1",
+        "if x >= y: x + y // 2 else: y + x // 2",
+    ];
+    let checked = dir.repair(&trial, 0);
+    assert!(checked.contains(r#""status":"rejected","fixed":1,"regressed":3"#));
+    assert!(checked.contains(r#""status":"verified","fixed":1,"regressed":0"#));
+    assert_eq!(dir.read(path), confirmed);
+    dir.write(path, &confirmed.replace("=> 11", "=> 12"));
+    assert!(dir.repair(&trial, 2).contains("edit.stale_revision"));
+    assert_eq!(dir.read("app.qw"), FREIGHT);
+}
+
+#[test]
+fn a_prompt_ignores_the_pipe_bom_and_rechecks_after_the_user_answers() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let dir = Trial::new(FREIGHT);
+    for (reply, changed, status) in [
+        ("", false, 0),
+        ("\r\n", false, 0),
+        ("cancel\n", false, 0),
+        ("11 + 0\n", false, 2),
+        ("11\n", true, 2),
+        ("\u{feff}11\r\n", false, 0),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_qwain"))
+            .current_dir(&dir.0)
+            .args(["gaps", "app.qw", "freight", "--ask", "5,9", "--out", "out"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut prompt = String::new();
+        let mut stream = BufReader::new(child.stdout.take().unwrap());
+        stream.read_line(&mut prompt).unwrap();
+        assert_eq!(prompt.trim_end(), "freight · (5, 9) => ?");
+        if changed {
+            dir.write("app.qw", &format!("{FREIGHT}\n"));
+        }
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(reply.as_bytes())
+            .unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert_eq!(result.status.code(), Some(status), "{result:?}");
+        if changed {
+            assert!(String::from_utf8_lossy(&result.stderr).contains("question.stale_revision"));
+            dir.write("app.qw", FREIGHT);
+        }
+        assert_eq!(dir.0.join("out").exists(), reply.starts_with('\u{feff}'));
+    }
+    assert!(dir.read("out/requirements.qw").contains("(5, 9) => 11"));
+}
+
 impl Drop for Trial {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();

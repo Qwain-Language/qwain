@@ -343,11 +343,7 @@ impl ProbeQuestion<'_> {
 
     fn verify(&self, side: usize, source: &str, answer: &Value) -> Result<ProbeVerdict> {
         let original = self.sides[side];
-        let files: Vec<_> = original
-            .files()
-            .map(|(p, s)| (p, if p == self.path() { source } else { s.source() }))
-            .collect();
-        let revised = Snapshot::refresh(Some(original), original.entry(), &files)?;
+        let revised = original.with_source(self.path(), source)?;
         let function = self.function();
         let cases = &revised.file(self.path())?.functions[function].examples;
         if cases.len()

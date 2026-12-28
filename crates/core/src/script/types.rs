@@ -150,8 +150,10 @@ impl Script {
             }
             return Ok(());
         }
-        if matches!(ty, "Unit" | "int" | "str" | "bool" | "IoError" | "T")
-            || self.records.contains_key(ty)
+        if matches!(
+            ty,
+            "Unit" | "int" | "str" | "bool" | "Bytes" | "IoError" | "T"
+        ) || self.records.contains_key(ty)
             || self.variants.values().any(|(tag, _)| tag == ty)
         {
             return Ok(());
@@ -375,6 +377,7 @@ impl Script {
         match (ty, value) {
             ("T", _)
             | ("Unit", Value::Unit)
+            | ("Bytes", Value::Bytes(_))
             | ("str" | "IoError", Value::Str(_))
             | ("int", Value::Int(_))
             | ("bool", Value::Bool(_)) => true,

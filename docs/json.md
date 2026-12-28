@@ -2,7 +2,7 @@
 
 The first order is paid. The second is still waiting for payment. The third has a quantity of zero. Should a program print the subtotal before reporting the error?
 
-Run the [picking list](../examples/orders/pick.qw) from the root of the repository or the unpacked preview.13 archive.
+Run the [picking list](../examples/orders/pick.qw) from the root of the repository or the unpacked preview.14 archive.
 
 ```sh
 qwain test examples/orders/pick.qw --typed
@@ -134,7 +134,7 @@ The program compares item lists in order. A different sequence or a switch from 
 
 Declare `files.save` in `main` and grant `--allow-save PATH` on the command line. The path passed to `runtime.files.save(path, text)` must match that argument exactly. A positional argument, an import, `--out` or a read grant alone can never authorize a save. With `--allow-save`, grant every input explicitly.
 
-For a new file, Qwain checks that the name is still free when it publishes. For an existing file, also grant `--allow-read PATH` and call `runtime.files.read_text(path)` before saving. Qwain compares the first successfully read text byte for byte with the file at publication. A second read cannot refresh that snapshot. If the file changed or disappeared, expect `save.changed`. Read it again in a new run before deciding what to keep.
+For a new file, Qwain checks that the name is still free when it publishes. For an existing file, also grant `--allow-read PATH` and call `runtime.files.read_text(path)` or [`runtime.files.read_bytes(path)`](quickstart.md#read-and-write-a-binary-file) before saving. Qwain compares the first successful read byte for byte with the file at publication. A second read cannot refresh that snapshot. If the file changed or disappeared, expect `save.changed`. Read it again in a new run before deciding what to keep.
 
 `save` stages the text in memory. An `Ok` from the call means the request was accepted. The CLI writes only after `main` and its contracts succeed. A second save after an accepted request stops the run with `limit.save` and discards both. Until the run finishes, reads still see the file on disk. A failure during publication makes the command fail and withholds stdout. [Checkpoints](quickstart.md#read-one-line-at-a-time) written earlier with `create` survive independently.
 

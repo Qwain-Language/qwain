@@ -192,9 +192,15 @@ fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
     groups["b"] = ["a"]
     groups["a"] = xs[1..3]
     return groups["a"][1]"#;
-    let script = Script::parse(src).unwrap();
+    assert_eq!(Script::parse(src).unwrap_err(), "2 type.expected int");
+    // The common checker cannot see through every expression. The slice
+    // must not acquire an int constraint from a discarded dynamic value.
+    let dynamic = src.replace("[0,", "[[0][0],");
+    let script = Script::parse(&dynamic).unwrap();
     assert_eq!(script.call("pick", vec![]).unwrap(), Str("b".into()));
     assert!(script.typed("pick").is_err());
+    let homogeneous = src.replace("[0,", r#"["zero","#);
+    same(&homogeneous, "pick", vec![], Str("b".into()));
 }
 
 #[test]
@@ -394,7 +400,7 @@ fn every_embedded_example_uses_both_engines() {
 
     // The example skips a bad conversion. Lowering still checks both branches.
     let unsupported = Script::parse(
-        "fn bad(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tif x == 1:\n\t\treturn 2\n\treturn true -> int",
+        "fn bad(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tif x == 1:\n\t\treturn 2\n\treturn [true] -> int",
     )
     .unwrap();
     assert!(unsupported.test().unwrap()[0].passed());
@@ -489,9 +495,14 @@ fn a_dictionary_keeps_first_key_order_and_last_value() {
         CUP,
         "positions",
         vec![List(vec![row("B"), row("A"), row("B")].into())],
-        Dict(vec![("B".into(), Int(3)), ("A".into(), Int(2))]),
+        Dict(vec![("B".into(), Int(3)), ("A".into(), Int(2))].into()),
     );
-    same(CUP, "positions", vec![List(vec![].into())], Dict(vec![]));
+    same(
+        CUP,
+        "positions",
+        vec![List(vec![].into())],
+        Dict(vec![].into()),
+    );
 }
 
 #[test]

@@ -85,35 +85,35 @@ impl Lower<'_> {
         let Expr::Field(_, service) = base else {
             return Err("effect.runtime_scope".into());
         };
-        let (name, output) = match (service.as_str(), method, args) {
-            (
-                "files",
-                "fold_lines",
-                [Arg::Pos(path), Arg::Pos(seed), Arg::Pos(Expr::Name(step))],
-            ) => {
-                let f = self.script.reducer(step)?;
-                let state = Type::declared(self.script, &f.params[0].ty)?;
-                let path = self.checked(path, Type::Str)?;
-                let seed = self.checked(seed, state)?;
-                self.dependency(step, &f.params, 0..2);
-                return Ok((
-                    Type::declared(self.script, &f.result)?,
-                    Node::FoldLines(path, seed, step.clone()),
-                ));
-            }
-            ("files", "read_lines", [_]) => ("runtime.files.read_lines", Type::Str.list()?),
-            ("files", "read_text", [_]) => ("runtime.files.read_text", Type::Str),
-            ("files", "create", [_, _]) => ("runtime.files.create", Type::Unit),
-            ("files", "save", [_, _]) => ("runtime.files.save", Type::Unit),
-            ("out", "write", [_]) => ("runtime.out.write", Type::Unit),
-            _ => return Err("effect.runtime_scope".into()),
-        };
+        if let (
+            "files",
+            "fold_lines",
+            [Arg::Pos(path), Arg::Pos(seed), Arg::Pos(Expr::Name(step))],
+        ) = (service.as_str(), method, args)
+        {
+            let f = self.script.reducer(step)?;
+            let state = Type::declared(self.script, &f.params[0].ty)?;
+            let path = self.checked(path, Type::Str)?;
+            let seed = self.checked(seed, state)?;
+            self.dependency(step, &f.params, 0..2);
+            return Ok((
+                Type::declared(self.script, &f.result)?,
+                Node::FoldLines(path, seed, step.clone()),
+            ));
+        }
+        let spec = crate::script::calls::signature(&format!("runtime.{service}.{method}"))
+            .ok_or("effect.runtime_scope")?;
+        if args.len() != spec.params.len() {
+            return Err("call.arity".into());
+        }
+        let output = Type::declared(self.script, spec.output)?;
         Ok((
             Type::Result(Box::new(output), Box::new(Type::Str)),
             Node::Runtime(
-                name,
+                spec.name,
                 args.iter()
-                    .map(|arg| self.expr_as(arg.value(), &Type::Str))
+                    .zip(spec.params)
+                    .map(|(arg, ty)| self.expr_as(arg.value(), &Type::declared(self.script, ty)?))
                     .collect::<Result<_>>()?,
             ),
         ))

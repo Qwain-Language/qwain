@@ -1,5 +1,5 @@
 //! Distinguish two implementations which already pass the same examples.
-//! Ask for one number, without exposing either candidate's vote.
+//! Ask for one scalar, without exposing either candidate's vote.
 use super::{
     project::Snapshot, with_stack, Block, ExampleResult, Expr, Function, Param, RepairMode, Result,
     Script, Stmt, Value, Vm,
@@ -8,6 +8,34 @@ use super::{
 use super::question::{scalar_literal as literal, MAX_PROBE_PAIRS as PROBE_LIMIT};
 
 const WIDTH_LIMIT: usize = 32;
+
+/// Only literals can become the missing value in a confirmed example.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum BehaviorAnswer {
+    Int(i64),
+    Bool(bool),
+}
+
+impl From<i64> for BehaviorAnswer {
+    fn from(n: i64) -> Self {
+        Self::Int(n)
+    }
+}
+
+impl From<bool> for BehaviorAnswer {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl std::fmt::Display for BehaviorAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(n) => n.fmt(f),
+            Self::Bool(b) => b.fmt(f),
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Input {
@@ -21,7 +49,7 @@ pub struct BehaviorQuestion {
     input: Input,
     field: Option<String>,
     example: String,
-    votes: [i64; 2],
+    votes: [BehaviorAnswer; 2],
 }
 
 // Formatting the question for a client must not leak votes or source text.
@@ -83,9 +111,13 @@ pub struct ProjectQuestion {
     total: usize,
 }
 
+mod audit;
+pub use audit::{AuditReport, AuditedFunction, Finding, ObservedCall};
 mod gaps;
+mod requirement;
 mod selection;
 pub use gaps::{Gap, GapReport};
+pub use requirement::{ExampleQuestion, Requirement};
 pub use selection::{RepairSelection, MAX_REPAIRS};
 
 impl Snapshot {
@@ -95,11 +127,7 @@ impl Snapshot {
         source: &str,
         expected: usize,
     ) -> Result<Vec<ExampleResult>> {
-        let files: Vec<_> = self
-            .files()
-            .map(|(p, s)| (p, if p == path { source } else { s.source() }))
-            .collect();
-        let revised = Snapshot::refresh(Some(self), self.entry(), &files)?;
+        let revised = self.with_source(path, source)?;
         let mut caller = Vec::new();
         let mut total = 0;
         for (file, script) in revised.files() {
@@ -177,7 +205,7 @@ impl ProjectQuestion {
 
     /// The returned sources are the caller only. The side identifies the
     /// already checked expression to apply, possibly in a different module.
-    pub fn confirm(&self, answer: i64) -> Result<(BehaviorDecision, usize)> {
+    pub fn confirm(&self, answer: impl Into<BehaviorAnswer>) -> Result<(BehaviorDecision, usize)> {
         let [left, right] = &self.sides;
         let path = self.path.as_str();
         let check = |side, source: &str| {
@@ -187,9 +215,12 @@ impl ProjectQuestion {
             };
             base.check_caller(path, source, self.total + 1)
         };
-        let decision =
-            left.file(path)?
-                .confirm_with(right.file(path)?, &self.question, answer, check)?;
+        let decision = left.file(path)?.confirm_with(
+            right.file(path)?,
+            &self.question,
+            answer.into(),
+            check,
+        )?;
         Ok((decision, self.total + 1))
     }
 }
@@ -314,9 +345,9 @@ impl Script {
         &self,
         other: &Self,
         question: &BehaviorQuestion,
-        answer: i64,
+        answer: impl Into<BehaviorAnswer>,
     ) -> Result<BehaviorDecision> {
-        self.confirm_with(other, question, answer, |_, source| {
+        self.confirm_with(other, question, answer.into(), |_, source| {
             Script::parse(source)?.test()
         })
     }
@@ -325,7 +356,7 @@ impl Script {
         &self,
         other: &Self,
         question: &BehaviorQuestion,
-        answer: i64,
+        answer: BehaviorAnswer,
         check: impl Fn(BehaviorSide, &str) -> Result<Vec<ExampleResult>>,
     ) -> Result<BehaviorDecision> {
         if self.source != question.snapshots[0] || other.source != question.snapshots[1] {
@@ -369,7 +400,7 @@ impl Script {
         })
     }
 
-    fn ensure_answer(&self, name: &str, field: Option<&str>, answer: i64) -> Result<()> {
+    fn ensure_answer(&self, name: &str, field: Option<&str>, answer: BehaviorAnswer) -> Result<()> {
         let ty = match field {
             None => &self.functions[name].result,
             Some(field) => {
@@ -381,7 +412,11 @@ impl Script {
                     .ty
             }
         };
-        self.ensure(ty, &Value::Int(answer))
+        let value = match answer {
+            BehaviorAnswer::Int(n) => Value::Int(n),
+            BehaviorAnswer::Bool(b) => Value::Bool(b),
+        };
+        self.ensure(ty, &value)
     }
 
     // A single passing candidate has no opponent. Suggest one missing
@@ -432,7 +467,6 @@ impl Script {
         let scalar = |ty: &str| matches!(ty, "int" | "bool") || ty.starts_with("int in ");
         let result = self.resolve_alias(&f.result);
         if !scalar(result)
-            || (fields.is_empty() && result == "bool")
             || f.params
                 .iter()
                 .chain(fields)
@@ -494,17 +528,26 @@ impl<'a> Budget<'a> {
     }
 }
 
-fn single_difference(a: &Observation, b: &Observation) -> Option<(Option<String>, [i64; 2])> {
+fn single_difference(
+    a: &Observation,
+    b: &Observation,
+) -> Option<(Option<String>, [BehaviorAnswer; 2])> {
     let mut diff = None;
     let mut update = |name: Option<&str>, x: &Value, y: &Value| {
         if x != y {
-            let (Value::Int(x), Value::Int(y)) = (x, y) else {
-                return None;
+            let votes = match (x, y) {
+                (Value::Int(a), Value::Int(b)) => {
+                    [BehaviorAnswer::Int(*a), BehaviorAnswer::Int(*b)]
+                }
+                (Value::Bool(a), Value::Bool(b)) => {
+                    [BehaviorAnswer::Bool(*a), BehaviorAnswer::Bool(*b)]
+                }
+                _ => return None,
             };
             if diff.is_some() {
                 return None;
             }
-            diff = Some((name.map(str::to_owned), [*x, *y]));
+            diff = Some((name.map(str::to_owned), votes));
         }
         Some(())
     };
