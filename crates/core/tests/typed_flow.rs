@@ -13,6 +13,123 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn empty_literals_use_the_declared_context_at_their_own_binding() {
+    let source = r#"type Labels = Dict[str, List[str]]
+
+fn take(items: List[str]) -> List[str]:
+    return items
+
+fn labels(flag: bool) -> Labels:
+    let data = ({})
+    if flag:
+        let data = []
+        let words = take(data)
+        let names: List[str] = data
+    return data
+
+fn words() -> List[str]:
+    let empty = []
+    return (empty)"#;
+    for flag in [true, false] {
+        same(source, "labels", vec![Bool(flag)], Dict(Default::default()));
+    }
+    same(source, "words", vec![], List(Default::default()));
+    let program = Script::parse(source).unwrap();
+    let plan = program.typed("labels").unwrap();
+    let slots: Vec<_> = plan
+        .slots()
+        .iter()
+        .filter(|s| s.name == "data")
+        .map(|s| s.ty.to_string())
+        .collect();
+    assert_eq!(slots, ["Dict[str, List[str]]", "List[str]"]);
+}
+
+#[test]
+fn ambiguous_empty_dictionaries_never_pick_a_branch_or_hide_a_plan_error() {
+    let src = r#"fn f(flag: bool) -> int:
+    examples:
+        true => 1
+        false => 1
+    let d = {}
+    if flag:
+        let yes: Dict[str, int] = d
+    else:
+        let no: Dict[str, str] = d
+    let again: Dict[str, int] = d
+    return 1"#;
+    for src in [
+        src.to_owned(),
+        src.replace("int] = d", "swap] = d")
+            .replace("str] = d", "int] = d")
+            .replace("swap] = d", "str] = d"),
+    ] {
+        let p = Script::parse(&src).unwrap();
+        assert!(p.test().unwrap().iter().all(|e| e.passed()));
+        assert_eq!(p.test_typed_all().unwrap_err(), "5 typed.dict_annotation");
+    }
+}
+
+#[test]
+fn nested_literals_take_context_from_a_signature_but_never_a_sibling() {
+    let source = r#"fn labels() -> (List[Dict[str, int]], List[str]):
+    let refs = {}
+    let names = []
+    return ([refs], names)"#;
+    same(
+        source,
+        "labels",
+        vec![],
+        Tuple(vec![
+            List(vec![Dict(Default::default())].into()),
+            List(Default::default()),
+        ]),
+    );
+    for (expr, expected) in [
+        ("([{}], [false])", "str"),
+        ("([true], [])", "Dict[str, int]"),
+    ] {
+        let bad = source.replace("([refs], names)", expr);
+        assert_eq!(
+            Script::parse(&bad).unwrap_err(),
+            format!("4 type.expected {expected}")
+        );
+    }
+}
+
+#[test]
+fn check_conversions_and_templates_before_selecting_a_branch() {
+    for (expr, code) in [
+        ("v -> str", "type.expected_scalar"),
+        ("v -> int", "type.cast"),
+        ("1 + v -> str", "type.expected_scalar"),
+        ("[] -> int", "type.cast"),
+        ("None -> int", "type.cast"),
+        ("[1] - 1 -> str", "type.expected int"),
+        ("1 - [1] -> str", "type.expected int"),
+        ("{} -> str", "type.expected_scalar"),
+        ("(1, true) -> int", "type.cast"),
+        ("1 -> str -> int", "type.cast"),
+        ("1 -> other", "type.cast"),
+        (r#""{v}""#, "type.expected_scalar"),
+        (r#""{row.values}""#, "type.expected_scalar"),
+        (r#""{row.missing}""#, "name.unknown_field missing"),
+        (r#""{v[0]}""#, "syntax.interpolation"),
+    ] {
+        let src = format!("type Row:\n    values: List[int]\nfn f(v: List[int], row: Row) -> int:\n    if false:\n        let x = {expr}\n    return 0");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("5 {code}"),
+            "{expr}"
+        );
+    }
+    let source = r#"fn f(v: int) -> str:
+    let text = true + v + (v + 1) -> str
+    return "{{v}} = {v} / {text}""#;
+    same(source, "f", vec![Int(2)], Str("{v} = 2 / true23".into()));
+}
+
+#[test]
 fn dictionaries_collect_evidence_from_both_paths_before_execution() {
     let src = r#"fn price(flag: bool, n: int) -> int:
     var prices = {}
@@ -398,16 +515,9 @@ fn every_embedded_example_uses_both_engines() {
     assert!(increment.test().unwrap()[0].passed());
     assert!(increment.test_typed_all().unwrap()[0].passed());
 
-    // The example skips a bad conversion. Lowering still checks both branches.
-    let unsupported = Script::parse(
-        "fn bad(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tif x == 1:\n\t\treturn 2\n\treturn [true] -> int",
-    )
-    .unwrap();
-    assert!(unsupported.test().unwrap()[0].passed());
-    assert!(unsupported
-        .test_typed_all()
-        .unwrap_err()
-        .contains("type.cast"));
+    // Even examples that skip the conversion see the same error.
+    let bad = "fn bad(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tif x == 1:\n\t\treturn 2\n\treturn [true] -> int";
+    assert_eq!(Script::parse(bad).unwrap_err(), "6 type.cast");
 }
 
 #[test]

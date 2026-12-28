@@ -7,6 +7,8 @@ use super::{types, BTreeMap, BTreeSet, ByteOp, Expr, Fallback, RefCell, Result, 
 pub(super) enum Evidence {
     Empty(Site),
     EmptyList(Site),
+    // An immutable empty literal has no writes. Its uses can supply a type.
+    Literal(Site, &'static str),
     PartialTuple(Vec<Option<String>>),
     Value(String),
     Range,
@@ -163,6 +165,16 @@ impl Scope<'_> {
         line: usize,
         known: bool,
     ) -> Option<Evidence> {
+        if !mutable && !known {
+            let kind = match value.ungrouped() {
+                Expr::Dict => Some("Dict["),
+                Expr::List(xs) if xs.is_empty() => Some("List["),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                return Some(Evidence::Literal(self.site(line), kind));
+            }
+        }
         if mutable && matches!(value.ungrouped(), Expr::Dict) {
             return Some(Evidence::Empty(self.site(line)));
         }
@@ -188,6 +200,33 @@ impl Scope<'_> {
             None if !mutable => self.partial_tuple(value).map(Evidence::PartialTuple),
             _ => None,
         }
+    }
+
+    // Record a requirement at the declaration, including uses in nested
+    // scopes. Never feed a partial answer back into evidence(): all paths
+    // must have a chance to contribute before either engine sees it.
+    pub(super) fn contextual_literal(&self, name: &str, ty: &str) {
+        let Some(&Evidence::Literal(site, prefix)) = self.dictionaries.locals.get(name) else {
+            return;
+        };
+        if ty.starts_with(prefix) {
+            self.inferred
+                .borrow_mut()
+                .entry(site)
+                .and_modify(|previous| {
+                    if matches!(previous, Inferred::Collection(t) if t != ty) {
+                        *previous = Inferred::Ambiguous;
+                    }
+                })
+                .or_insert_with(|| Inferred::Collection(ty.to_owned()));
+        }
+    }
+
+    pub(super) fn empty_collection(&self, name: &str) -> bool {
+        matches!(
+            self.dictionaries.locals.get(name),
+            Some(Evidence::Literal(..))
+        )
     }
 
     // One unknown field (e.g. []) must not erase a sibling's domain.

@@ -67,7 +67,9 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | Find an input the examples missed | `qwain gaps FILE FUNCTION` | Probes one trusted function and [asks for the expected result](repair.md#which-examples-are-missing). |
 | Run the typed plan alone | `qwain run FILE --typed` | Checks reachable code and runs `main` once. An unsupported construct can stop the run before the first instruction. |
 
-The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
+Both modes check conversions and string templates before running your code. For example, `[true] -> int` now fails at `qwain check`, even in a branch that no example visits. The same check runs before `main` can open a file.
+
+The typed interpreter also builds a plan for every reachable function. It can still reject a script that runs in source mode. For example, an unused `let data = {}` leaves the value type unknown. Remove the unused binding or give it a type. A `typed.disagreement` means the two interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
 Upgrading? Check the changes since [preview.11](#moving-a-program-from-preview11), [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
@@ -512,6 +514,16 @@ fn price(drink: str) -> int:
 ```
 
 Both writes tell Qwain that `prices` holds integers under string keys. Change `90` on line 7 to `"90"`. Both modes report `type.dict_conflict` on line 7 and point back to the integer on line 6. Writes in separate branches must agree, even when the examples take only one branch. A nested declaration with the same name starts a separate dictionary.
+
+An immutable empty dictionary can take its type from the function that returns it.
+
+```qwain
+fn labels() -> Dict[str, List[str]]:
+	let data = {}
+	return data
+```
+
+The same rule works for `let data = []` in a function returning `List[str]`. A parameter or a local with a declared type can also supply the missing type. If two uses require different types, give each one its own binding.
 
 Use `var prices: Dict[str, int] = {}` when no write establishes the value type. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
 

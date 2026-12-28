@@ -14,6 +14,8 @@ pub(super) type Inferences = BTreeMap<Site, Inferred>;
 #[derive(Debug)]
 pub(super) enum Inferred {
     Collection(String),
+    // Conflicting contexts cannot fix an empty literal's element type.
+    Ambiguous,
     Unpack(Vec<Option<String>>),
     // A generic encoder can only be resolved at specialization time.
     Encoded,

@@ -45,6 +45,8 @@ jobs:
           retention-days: 7
       - name: Restore packages and check the boundary question against both versions
         run: python -B tools/check_dependencies.py target/release/qwain
+      - name: Compare example results, diagnostics and line profiles
+        run: python -B tools/check_engines.py target/release/qwain
       - name: Check list isolation, memory budgets, checkpoints and Why
         run: python -B tools/check_workloads.py target/release/qwain
       - name: Check benchmark answers without timing thresholds

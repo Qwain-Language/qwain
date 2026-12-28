@@ -166,9 +166,9 @@ fn loop_lowering_checks_even_unvisited_bodies_and_iteration_shapes() {
         "fn f(n: int) -> int:\n\tfor i in 0..n:\n\t\treturn i",
         "typed.missing_return",
     );
-    reject(
-        "fn f() -> int:\n\tfor i in 0..0:\n\t\treturn [i]\n\treturn 0",
-        "typed.expected Int",
+    assert_eq!(
+        Script::parse("fn f() -> int:\n\tfor i in 0..0:\n\t\treturn [i]\n\treturn 0").unwrap_err(),
+        "3 type.expected int",
     );
     reject(
         "fn f() -> int:\n\tfor i in 0..:\n\t\treturn i\n\treturn 0",

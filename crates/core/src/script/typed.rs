@@ -1175,7 +1175,7 @@ impl<'a> Lower<'a> {
             Expr::Name(n) if self.script.variants.contains_key(n) && self.resolve(n).is_err() => {
                 self.call(n, &[], None)?
             }
-            Expr::Cast(raw, t) if matches!(t.as_str(), "int" | "str") => self.cast(raw, t)?,
+            Expr::Cast(raw, t) => self.cast(raw, t)?,
             Expr::DictFor(names, sources, key, value) => {
                 let (slots, sources) = self.iteration(names, sources)?;
                 let key = self.checked(key, Str)?;
@@ -1396,7 +1396,7 @@ impl<'a> Lower<'a> {
                 return TypedExpr::conditional(test, yes, no);
             }
             Expr::Dict => return Err("typed.dict_annotation".into()),
-            Expr::Cast(..) | Expr::Unary(..) => return Err("typed.expression".into()),
+            Expr::Unary(..) => return Err("typed.expression".into()),
         };
         Ok(TypedExpr {
             ty,
@@ -1429,11 +1429,11 @@ mod tests {
 
     #[test]
     fn rejects_inconsistent_types_even_on_unvisited_paths() {
+        assert_eq!(
+            Script::parse("fn f() -> bool:\n\treturn false and [0] < [1]").unwrap_err(),
+            "2 type.comparison"
+        );
         for (src, reason) in [
-            (
-                "fn f() -> bool:\n\treturn false and [0] < [1]",
-                "2 typed.comparison",
-            ),
             (
                 "fn f() -> int:\n\tvar n = 0\n\tif false:\n\t\tn = 'x'\n\treturn n",
                 "4 typed.expected Int",
@@ -1524,10 +1524,6 @@ mod tests {
         reject(
             "fn f(xs: Dict[int, str]) -> int:\n\treturn 0",
             "typed.unsupported_type",
-        );
-        reject(
-            "fn f(x: List[int]) -> str:\n\treturn x -> str",
-            "type.expected_scalar",
         );
         reject(
             "fn f(x: int) -> int:\n\treturn f(x) + [false]",

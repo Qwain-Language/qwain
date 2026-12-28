@@ -473,6 +473,49 @@ impl Scope<'_> {
             _ => {}
         }
         let expected = self.canonical(ty);
+        // A declared collection constrains each literal element, including
+        // nested empty locals. An opaque T carries no such information.
+        match e {
+            Expr::Name(name) => self.contextual_literal(name, expected),
+            Expr::List(items) => {
+                if let Some(("List", fields)) = types::components(expected) {
+                    if let [item] = fields.as_slice() {
+                        for value in items {
+                            self.expected(value, item)?;
+                        }
+                    }
+                }
+            }
+            Expr::Tuple(items) => {
+                if let Some(("Tuple", fields)) = types::components(expected) {
+                    if items.len() == fields.len() {
+                        for (value, field) in items.iter().zip(fields) {
+                            self.expected(value, field)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if matches!(expected, "int" | "str" | "bool" | "Bytes")
+            && matches!(
+                e,
+                Expr::List(_) | Expr::Tuple(_) | Expr::Dict | Expr::DictFor(..) | Expr::Range(..)
+            )
+        {
+            return Err(format!("type.expected {ty}"));
+        }
+        self.check_known_scalar(e, ty)
+    }
+
+    // A neighbouring scalar in an unannotated list is weaker evidence
+    // than a declared item type. It only rules out a different scalar.
+    fn check_known_scalar(&self, e: &Expr, ty: &str) -> Result<()> {
+        if let Expr::If(_, yes, no) = e.ungrouped() {
+            self.check_known_scalar(yes, ty)?;
+            return self.check_known_scalar(no, ty);
+        }
+        let expected = self.canonical(ty);
         let actual = self.hint(e);
         if matches!(actual, Some("int" | "str" | "bool" | "Bytes"))
             && expected != "T"
@@ -684,35 +727,59 @@ impl Scope<'_> {
         }
     }
 
-    fn interpolation(&self, mut text: &str) -> Result<()> {
-        while let Some(i) = text.find(['{', '}']) {
-            text = &text[i..];
-            if text.starts_with("{{") || text.starts_with("}}") {
-                text = &text[2..];
-                continue;
-            }
-            let (field, rest) = text
-                .strip_prefix('{')
-                .and_then(|s| s.split_once('}'))
-                .ok_or("syntax.interpolation")?;
-            let field = expr(field, self.function.map_or(0, |f| f.line))?;
-            let mut base = &field;
-            while let Expr::Field(inner, _) = base {
-                base = inner;
-            }
-            let Expr::Name(name) = base else {
-                return Err("syntax.interpolation".into());
+    fn interpolation(&self, text: &str) -> Result<()> {
+        eval::template(text, self.function.map_or(0, |f| f.line), |part| {
+            let require_local = |name: &str| {
+                if self.locals.contains_key(name) {
+                    Ok(())
+                } else {
+                    Err(format!("name.unknown_variable {name}"))
+                }
             };
-            if !self.locals.contains_key(name) {
-                return Err(format!("name.unknown_variable {name}"));
+            let field = match part {
+                eval::Fragment::Text(_) => return Ok(()),
+                eval::Fragment::Local(name) => {
+                    require_local(name)?;
+                    Expr::Name(name.to_owned())
+                }
+                eval::Fragment::Field(name, path) => {
+                    require_local(&name)?;
+                    self.value(&path)?;
+                    path
+                }
+            };
+            if let Some(input) = self.scalar_input(&field) {
+                input.text()?;
             }
-            self.value(&field)?;
-            if self.is_bytes(&field) {
-                return Err("type.expected_scalar".into());
+            Ok(())
+        })
+    }
+
+    // A literal collection is never a scalar, even when it is empty or
+    // its element type is unknown. An opaque generic item may be a scalar.
+    fn scalar_input(&self, value: &Expr) -> Option<eval::ScalarInput> {
+        use eval::ScalarInput::*;
+        match value.ungrouped() {
+            Expr::List(_)
+            | Expr::Tuple(_)
+            | Expr::Dict
+            | Expr::DictFor(..)
+            | Expr::Each(..)
+            | Expr::Range(..) => return Some(Other),
+            Expr::Name(name) if self.empty_collection(name) || self.untyped_absence(value) => {
+                return Some(Other);
             }
-            text = rest;
+            e if e.is_runtime_args() => return Some(Other),
+            _ => {}
         }
-        Ok(())
+        Some(match self.canonical(&self.evidence(value)?) {
+            "int" => Int,
+            "str" => Str,
+            "bool" => Bool,
+            "Bytes" => Bytes,
+            "T" => return None,
+            _ => Other,
+        })
     }
 
     fn iteration(&self, names: &[String], sources: &[Expr]) -> Result<Self> {
@@ -746,13 +813,7 @@ impl Scope<'_> {
     // Only check operators when their operand types are known independently
     // of execution. A constrained int is still an integer for this decision.
     fn scalar(&self, e: &Expr) -> Option<&'static str> {
-        match self.canonical(&self.evidence(e)?) {
-            "int" => Some("int"),
-            "bool" => Some("bool"),
-            "str" => Some("str"),
-            "Bytes" => Some("Bytes"),
-            _ => None,
-        }
+        self.scalar_input(e)?.name()
     }
 
     fn arithmetic(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
@@ -767,12 +828,20 @@ impl Scope<'_> {
     }
 
     fn comparison(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
-        let Some(right) = self.scalar(b) else {
+        let side = |operand| match self.scalar_input(operand) {
+            Some(eval::ScalarInput::Other) if matches!(op, "<" | "<=" | ">" | ">=") => {
+                Err("type.comparison".to_owned())
+            }
+            input => Ok(input.and_then(eval::ScalarInput::name)),
+        };
+        let right = side(b)?;
+        let left = side(a)?;
+        let Some(right) = right else {
             return Ok(());
         };
         if matches!(op, "in" | "not in") {
             if right == "Bytes" {
-                if self.scalar(a).is_some_and(|ty| ty != "int") {
+                if left.is_some_and(|ty| ty != "int") {
                     return Err("type.expected int".into());
                 }
                 return Ok(());
@@ -781,7 +850,7 @@ impl Scope<'_> {
                 "type.membership expected a collection after {op}, got {right}"
             ));
         }
-        let Some(left) = self.scalar(a) else {
+        let Some(left) = left else {
             return Ok(());
         };
         if left != right || (matches!(left, "bool" | "Bytes") && !matches!(op, "==" | "!=")) {
@@ -811,17 +880,14 @@ impl Scope<'_> {
                 self.value(e)?;
                 self.expected(e, if op == "not" { "bool" } else { "int" })?;
             }
-            Cast(e, target) if matches!(target.as_str(), "int" | "str") => {
+            Cast(e, target) => {
                 // In x + y -> str the cast applies to each term. In
                 // (x + y) -> str the addition must type-check on its own.
-                for (head, subtract) in eval::cast_terms(e) {
+                for (head, subtract) in eval::cast_terms(e, target)? {
                     self.value(head)?;
                     if subtract.is_empty() {
-                        if self.is_bytes(head) {
-                            return Err(format!("type.cast Bytes -> {target}"));
-                        }
-                        if target == "int" && self.scalar(head) == Some("bool") {
-                            return Err("type.cast bool -> int".into());
+                        if let Some(input) = self.scalar_input(head) {
+                            input.cast(target)?;
                         }
                     } else {
                         self.expected(head, "int")?;
@@ -832,11 +898,7 @@ impl Scope<'_> {
                     }
                 }
             }
-            Cast(e, target) if self.is_bytes(e) || self.canonical(target) == "Bytes" => {
-                self.value(e)?;
-                return Err("type.cast".into());
-            }
-            Cast(e, _) | Group(e) => self.value(e)?,
+            Group(e) => self.value(e)?,
             Binary(a, op, b) if matches!(op.as_str(), "and" | "or") => {
                 for operand in [a, b] {
                     self.value(operand)?;
@@ -882,7 +944,7 @@ impl Scope<'_> {
                     self.value(e)?;
                     if matches!(value, List(_)) {
                         if let Some(ty) = scalar {
-                            self.expected(e, ty)?;
+                            self.check_known_scalar(e, ty)?;
                         } else if let Some(ty @ ("int" | "str" | "bool")) = self.hint(e) {
                             scalar = Some(ty);
                         }

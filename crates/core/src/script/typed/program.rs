@@ -1,16 +1,25 @@
 //! Program-level lowering. Runtime calls stay separate from ordinary functions.
 use super::*;
-use crate::script::eval::{self, Fragment};
+use crate::script::eval::{self, Fragment, ScalarInput};
+
+impl Type {
+    fn scalar_input(&self) -> ScalarInput {
+        match self {
+            Self::Int => ScalarInput::Int,
+            Self::Str => ScalarInput::Str,
+            Self::Bool => ScalarInput::Bool,
+            Self::Bytes => ScalarInput::Bytes,
+            _ => ScalarInput::Other,
+        }
+    }
+}
 
 impl Lower<'_> {
     // Qwain converts each summand separately. Subtraction stays numeric
     // inside its summand, and a group ends the outer chain.
     pub(super) fn cast(&mut self, first: &Expr, target: &str) -> Result<(Type, Node)> {
-        if matches!(first, Expr::Cast(..)) {
-            return Err("type.cast".into());
-        }
         let mut parts = vec![];
-        for (head, subtract) in eval::cast_terms(first) {
+        for (head, subtract) in eval::cast_terms(first, target)? {
             let mut head = self.expr(head)?;
             let mut operands = Vec::with_capacity(subtract.len());
             if !subtract.is_empty() {
@@ -19,12 +28,7 @@ impl Lower<'_> {
             for right in subtract {
                 operands.push(self.expr_as(right, &Type::Int)?);
             }
-            if target == "int" && !matches!(head.ty, Type::Int | Type::Str) {
-                return Err("type.cast".into());
-            }
-            if !matches!(head.ty, Type::Str | Type::Bool | Type::Int) {
-                return Err("type.expected_scalar".into());
-            }
+            head.ty.scalar_input().cast(target)?;
             parts.push(CastTerm {
                 head,
                 subtract: operands,
@@ -67,9 +71,7 @@ impl Lower<'_> {
                     self.expr(&path)?
                 }
             };
-            if !matches!(value.ty, Type::Str | Type::Bool | Type::Int) {
-                return Err("type.expected_scalar".into());
-            }
+            value.ty.scalar_input().text()?;
             parts.push(value);
             Ok(())
         })?;
