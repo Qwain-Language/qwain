@@ -10,6 +10,26 @@ use std::path::{Path, PathBuf};
 mod tests;
 
 type Result<T> = std::result::Result<T, &'static str>;
+type PublishResult = std::result::Result<(), String>;
+
+// Keep the stable diagnostic first. A platform code helps distinguish a
+// failed open from a failed replacement without exposing a path or file data.
+fn publication_error(code: &str, error: std::io::Error) -> String {
+    let Some(number) = error.raw_os_error() else {
+        return code.to_owned();
+    };
+    let detail = format!("{code} os_error={number} kind={:?}", error.kind());
+    #[cfg(windows)]
+    if matches!(number, 5 | 32 | 33) {
+        let hint = if code == "save.replace" {
+            "Check permissions and close open readers. FileShare.Delete may help on NTFS."
+        } else {
+            "Check write permissions and whether other open handles allow writes."
+        };
+        return format!("{detail}  {hint}");
+    }
+    detail
+}
 
 pub(super) struct Target<'a> {
     pub(super) path: &'a str,
@@ -135,16 +155,16 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn compare(&self, before: &str) -> Result<()> {
+    fn compare(&self, before: &str) -> PublishResult {
         // Reopening with write permission also checks the destination's
         // access rules. Never truncate or write through its existing inode.
         let current = File::options()
             .read(true)
             .write(true)
             .open(self.path)
-            .map_err(|_| "save.access")?;
+            .map_err(|e| publication_error("save.access", e))?;
         if !regular(&current.metadata().map_err(|_| "save.inspect")?) {
-            return Err("save.not_file");
+            return Err("save.not_file".into());
         }
         let mut bytes = Vec::new();
         current
@@ -152,12 +172,55 @@ impl<'a> Target<'a> {
             .read_to_end(&mut bytes)
             .map_err(|_| "save.read")?;
         if bytes != before.as_bytes() {
-            return Err("save.changed");
+            return Err("save.changed".into());
         }
         Ok(())
     }
 
-    pub(super) fn publish(&self, requested: &str, text: &str) -> Result<()> {
+    pub(super) fn publish(&self, requested: &str, text: &str) -> PublishResult {
+        self.stage(requested, text, |_| Err("save.publish"))
+    }
+
+    pub(super) fn publish_package(&self, text: &str) -> PublishResult {
+        if !matches!(self.original, Original::Missing) {
+            return Err("save.exists".into());
+        }
+        self.stage(self.path, text, |_error| {
+            // Windows exFAT cannot link the staged file. Keep the reservation
+            // while writing a new, exclusively opened name. Program saves
+            // still require atomic publication and never take this path.
+            #[cfg(windows)]
+            {
+                self.package_link_error(_error, text)
+            }
+            #[cfg(not(windows))]
+            Err("save.publish")
+        })
+    }
+
+    #[cfg(windows)]
+    fn package_link_error(&self, error: std::io::Error, text: &str) -> Result<()> {
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        if !matches!(
+            error.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+        ) {
+            return Err("save.publish");
+        }
+        self.check_input()?;
+        let mut file = exclusive_new(self.path)?;
+        file.write_all(text.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "deps.incomplete_write")
+    }
+
+    fn stage(
+        &self,
+        requested: &str,
+        text: &str,
+        link_error: impl FnOnce(std::io::Error) -> Result<()>,
+    ) -> PublishResult {
         self.check(requested)?;
         self.directory()?;
         let mut options = File::options();
@@ -184,18 +247,34 @@ impl<'a> Target<'a> {
         self.check_input()?;
         if let Original::Read(before) = &self.original {
             self.compare(before)?;
-            fs::rename(&self.temp, self.path).map_err(|_| "save.replace")?;
+            fs::rename(&self.temp, self.path).map_err(|e| publication_error("save.replace", e))?;
             // Another writer may already own the staging name.
             pending.moved = true;
         } else {
             // A new name never overwrites a file that arrived meanwhile.
-            fs::hard_link(&self.temp, self.path).map_err(|e| match e.kind() {
-                ErrorKind::AlreadyExists => "save.changed",
-                _ => "save.publish",
-            })?;
+            if let Err(e) = fs::hard_link(&self.temp, self.path) {
+                if e.kind() == ErrorKind::AlreadyExists {
+                    return Err("save.changed".into());
+                }
+                return link_error(e).map_err(str::to_owned);
+            }
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn exclusive_new(path: &str) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => "save.changed",
+            _ => "save.publish",
+        })
 }
 
 struct Pending<'a> {

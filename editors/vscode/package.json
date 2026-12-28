@@ -2,7 +2,7 @@
   "name": "qwain",
   "displayName": "Qwain",
   "description": "Test inline examples, trace a result with Why and review edits checked by Qwain Core.",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "main": "./src/extension.cjs",
   "activationEvents": ["onLanguage:qwain", "workspaceContains:qwain.toml"],
   "capabilities": {
@@ -43,6 +43,7 @@
       { "command": "qwain.closeProject", "category": "Qwain", "title": "Return to Single Files" },
       { "command": "qwain.impact", "category": "Qwain", "title": "Show Project Impact" },
       { "command": "qwain.testProject", "category": "Qwain", "title": "Run Project Examples" },
+      { "command": "qwain.reviewDependency", "category": "Qwain", "title": "Review Dependency Update…" },
       { "command": "qwain.test", "category": "Qwain", "title": "Run Examples" },
       { "command": "qwain.why", "category": "Qwain", "title": "Why?" },
       { "command": "qwain.compare", "category": "Qwain", "title": "Compare Two Calls…" },
@@ -128,7 +129,7 @@
     }
   },
   "scripts": {
-    "test": "node --test test/grammar.test.cjs test/ide.test.cjs test/repair.test.cjs test/models.test.cjs",
+    "test": "node --test test/grammar.test.cjs test/ide.test.cjs test/repair.test.cjs test/models.test.cjs test/dependency.test.cjs",
     "package": "vsce package --pre-release --no-dependencies"
   },
   "devDependencies": {

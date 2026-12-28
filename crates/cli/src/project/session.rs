@@ -4,7 +4,7 @@ use super::{
     failure, io, join, manifest, quoted, snapshot, unit_json, Read, Result, Snapshot,
     MAX_MODULE_FILES, MAX_SOURCE,
 };
-use qwain_core::script::project::TestSession;
+use qwain_core::script::project::{FileTests, TestSession};
 use std::collections::BTreeMap;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
@@ -90,16 +90,30 @@ impl IndexCache {
 
 fn check(tests: &mut TestSession, current: &Snapshot, json: bool) -> Result<(bool, String)> {
     let report = tests.check(current)?;
+    if report
+        .iter()
+        .all(|r| r.passed.is_empty() && r.failures.is_empty())
+    {
+        return Err("example.none".into());
+    }
+    if !json {
+        for r in &report {
+            for fail in &r.failures {
+                super::mismatch(&r.path, fail);
+            }
+        }
+    }
+    Ok(test_summary(&report, current.entry(), json))
+}
+
+pub(crate) fn test_summary(report: &[FileTests], entry: &str, json: bool) -> (bool, String) {
     let passed: usize = report.iter().map(|r| r.passed.len()).sum();
     let reused: usize = report.iter().map(|r| r.reused.len()).sum();
     let total = passed + report.iter().map(|r| r.failures.len()).sum::<usize>();
-    if total == 0 {
-        return Err("example.none".into());
-    }
     let executed = total - reused;
     let summary = if json {
         let numbers = |v: &[usize]| join(v, usize::to_string);
-        let files = join(&report, |r| {
+        let files = join(report, |r| {
             format!(
                 r#"{{"path":{},"passed":[{}],"failures":[{}],"executed":[{}],"reused":[{}],"checked":[{}]}}"#,
                 quoted(&r.path),
@@ -112,17 +126,12 @@ fn check(tests: &mut TestSession, current: &Snapshot, json: bool) -> Result<(boo
         });
         format!(
             r#"{{"schema":"qwain.project.tests.v1","entry":{},"passed":{passed},"total":{total},"files":[{files}],"executed":{executed},"reused":{reused}}}"#,
-            quoted(current.entry())
+            quoted(entry)
         )
     } else {
-        for r in &report {
-            for fail in &r.failures {
-                super::mismatch(&r.path, fail);
-            }
-        }
         format!("{passed}/{total} examples passed ({executed} executed, {reused} reused)")
     };
-    Ok((passed == total, summary))
+    (total > 0 && passed == total, summary)
 }
 
 fn error(e: &dyn std::fmt::Display) -> String {

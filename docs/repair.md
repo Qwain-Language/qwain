@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the preview.11 CLI and VS Code extension 0.11.0. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the preview.12 CLI and VS Code extension 0.12.0. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 

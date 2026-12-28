@@ -25,7 +25,7 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 ## Ask models for a fix
 
-Use extension 0.11.0 with the preview.11 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
+Use extension 0.12.0 with the preview.12 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
 
 Undo the change above, save the file, and run the examples. Click **Ask models…** above the failing order or run **Qwain: Ask Models for Fixes…**. Pick `e1`, the expression `total > 50`.
 
@@ -156,7 +156,18 @@ Open the editor kit’s `examples/league` directory as a trusted workspace folde
 3. On `qualifies` run **Qwain: Show Project Impact**. Choose **Change default for passing**. The previous round passes its own threshold, so it drops out of the list.
 4. In `rules.qw` change 70 to 75 in the signature. Leave the file unsaved. Run the first example in `invitation` and use **Why?** to follow the failing condition into `rules.qw`. Undo the change and run it again.
 
-Choose **Qwain: Select Project Entry…** to switch between `default` and `history`. The local CLI reads the selected entry and all declared modules. Unsaved source buffers take precedence until you close them. Save changes to the manifest to reload the file list. Changes to closed modules also refresh the index. The extension uses the full local project, including files outside `agent.read`.
+Choose **Qwain: Select Project Entry…** to switch between `default` and `history`. The local CLI reads the selected entry and all declared modules. Unsaved application buffers take precedence until you close them. Save changes to the manifest to reload the file list. Changes to closed modules also refresh the index. The extension uses the full local project, including files outside `agent.read`.
+
+For a project with `[dependencies]`, run `qwain deps restore` in the project folder. The CLI verifies the installed modules against `qwain.lock`. If you move a package out of `vendor`, the editor reports the missing dependency. Put it back or run `qwain deps restore` to resume analysis. A changed file or an unsaved edit in a pinned module blocks analysis until it matches the locked version. The extension never restores packages on its own.
+
+To compare two versions, open `examples/postage` as a trusted folder with the matching CLI and extension. Run `qwain deps restore` in that folder first. Save the project files and the proposed library before you begin.
+
+1. Choose **Qwain: Review Dependency Update…**. Select `packages/capped`, enter `0.3.0` and try `checkout(0..121)`.
+2. Read the list of changed files and possible callers. **Run Comparison** runs the examples and then calls the shop in both versions. Continue only if you trust both.
+3. At `checkout(100) => ?` enter the text you want on a $100 receipt, without quotes. The editor shows the new example and both test counts.
+4. Choose **Save Review Copy…** and name a new private folder. **Open Example** opens the matching copy. If neither version passes, use **Copy Example** to keep the requirement instead.
+
+The original files stay in place. If a saved input changes while you decide, start the comparison again. An unanswered question, a partial search or agreement throughout the range leaves the project untouched.
 
 Choose **Qwain: Return to Single Files** to leave project mode. To work without a manifest, open the relevant files and choose **Qwain: Use Active File as Project Entry** on the entry file. This manual mode uses only open buffers under its directory. Closing an imported file removes it from the next analysis.
 
@@ -178,7 +189,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.11.0.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.12.0.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -207,7 +218,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.11.0.vsix
+npm run package -- --out qwain-vscode-0.12.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

@@ -79,6 +79,7 @@ function activate(context) {
       if (state.controller.signal.aborted) return;
       if (e.core || e.message === 'limit.source') {
         state.problems = [e.message];
+        if (e.core && e.message.startsWith('deps.missing ')) state.group?.checkRestore?.(e.message);
         if (e.core && e.fieldFix) {
           try { state.addition = core.fieldEdit(state.source, e.fieldFix); } catch { /* diagnostic only */ }
         }
@@ -128,6 +129,23 @@ function activate(context) {
       next = core.diskProject(folder.uri.fsPath, selections.get(id),
         path => Uri.joinPath(folder.uri, path).toString(), buffers(overlays));
       next.session = previous?.session || core.projectSession();
+      // The first restore can finish before the editor starts delivering
+      // file events. Recheck a missing package once per snapshot, shared by
+      // all open documents. Only the CLI gets to read the project.
+      next.checkRestore = problem => {
+        delete next.checkRestore;
+        const signal = next.controller.signal;
+        const timer = setTimeout(async () => {
+          if (signal.aborted || !tracked(folder)) return;
+          try {
+            await core.request(cli(), '', 'workspace', { dir: folder.uri.fsPath, name: selections.get(id) }, signal);
+          } catch (e) {
+            if (!e.core || e.message === problem) return;
+          }
+          if (!signal.aborted && folders.get(id) === next) rebuild(folder);
+        }, 1200);
+        signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+      };
       folders.set(id, next);
     } else previous?.session.dispose();
     for (const doc of docs) schedule(doc, next);
@@ -185,11 +203,31 @@ function activate(context) {
     if (!folder) return;
     const active = folders.get(key(folder));
     if (uri.toString() === Uri.joinPath(folder.uri, 'qwain.toml').toString() ||
+        uri.toString() === Uri.joinPath(folder.uri, 'qwain.lock').toString() ||
         active && (active.members.has(uri.toString()) || !active.entries && inFolder(folder, uri))) {
       rebuild(folder);
     }
   }
-  const watcher = workspace.createFileSystemWatcher('**/{qwain.toml,*.qw,*.qwain}');
+  // A directory move or deletion may report just the directory. A missing
+  // project has no member list yet, so watch for its restoration as well.
+  function packageTree(uri) {
+    if (!workspace.isTrusted || !core.validPath(cli())) return;
+    for (const folder of workspace.workspaceFolders || []) {
+      const active = folders.get(key(folder));
+      if (!active) continue;
+      const root = Uri.joinPath(folder.uri, 'vendor').toString();
+      const target = uri.toString();
+      if (target !== root && !target.startsWith(root + '/')) continue;
+      const suffix = target.slice(root.length);
+      if (!/^(?:\/[A-Za-z_]\w*)*$/.test(suffix)) continue;
+      if (!active.entries || [...active.pinned].some(p => p.startsWith('vendor' + suffix + '/'))) rebuild(folder);
+    }
+  }
+  for (const pattern of ['**/vendor', '**/vendor/**']) {
+    const tree = workspace.createFileSystemWatcher(pattern, false, true, false);
+    subs.push(tree, tree.onDidCreate(packageTree), tree.onDidDelete(packageTree));
+  }
+  const watcher = workspace.createFileSystemWatcher('**/{qwain.toml,qwain.lock,*.qw,*.qwain}');
   subs.push(watcher, watcher.onDidCreate(changed), watcher.onDidDelete(changed), watcher.onDidChange(changed),
     workspace.onDidChangeWorkspaceFolders(() => restart()),
     workspace.onDidOpenTextDocument(doc => { if (eligible(doc)) refresh(doc, true); }),
@@ -680,6 +718,10 @@ function activate(context) {
     }
     // A watcher can lag behind a disk write. Avoid opening an outdated import
     // at all, then check again once both editor buffers are ready.
+    const pinned = state.index?.project?.pinned;
+    if (pinned?.has(edit.path) || (edit.caller && pinned?.has(edit.caller.path))) {
+      throw new Error('This change would edit a pinned module. Use qwain deps preview.');
+    }
     if (!states.has(edit.uri) && state.index?.project?.confirmDisk) {
       await state.index.project.confirmDisk(binary, state.controller.signal);
       sameEditor(item);
@@ -895,10 +937,24 @@ function activate(context) {
     entry = undefined;
     restart();
   });
-  register('selectEntry', async () => {
+  async function pickFolder() {
     const local = workspace.workspaceFolders?.filter(f => f.uri.scheme === 'file') || [];
-    const folder = (window.activeTextEditor && folderFor(window.activeTextEditor.document.uri)) ||
+    return (window.activeTextEditor && folderFor(window.activeTextEditor.document.uri)) ||
       (local.length === 1 ? local[0] : await window.showWorkspaceFolderPick());
+  }
+  register('reviewDependency', async () => {
+    const folder = await pickFolder();
+    if (!folder || folder.uri.scheme !== 'file' || !workspace.isTrusted) return;
+    if (!core.validPath(cli())) throw new Error(core.setup);
+    if (!tracked(folder)) throw new Error('Open a folder with a saved qwain.toml and select a project entry.');
+    // Arguments from command URIs never select a version, approve execution
+    // or supply an answer or output path.
+    return require('./dependency.cjs').review(vscode, folder, {
+      cli, progress, entry: () => tracked(folder) ? (selections.get(key(folder)) ?? 'default') : undefined
+    });
+  });
+  register('selectEntry', async () => {
+    const folder = await pickFolder();
     if (!folder || folder.uri.scheme !== 'file') return;
     const active = folders.get(key(folder));
     const entries = active?.entries || (await core.request(cli(), '', 'workspace', { dir: folder.uri.fsPath, list: true })).entries;

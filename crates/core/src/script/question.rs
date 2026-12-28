@@ -1,6 +1,34 @@
 //! Turn an answer about behavior into an executable example. The caller
 //! receives new snapshots and decides which (if any) to adopt.
-use super::{Alternative, ComparisonChoices, Result, Script};
+use super::{Alternative, ComparisonChoices, Result, Script, Value};
+
+/// Shared bound for distinguishing edits and comparing library versions.
+pub const MAX_PROBE_PAIRS: usize = 256;
+
+/// Format a checked scalar as Qwain source. Interpolation delimiters must
+/// remain literal when the new example is parsed and evaluated again.
+pub(super) fn scalar_literal(v: &Value) -> String {
+    match v {
+        Value::Int(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::Str(text) => {
+            let mut s = String::from("\"");
+            for c in text.chars() {
+                match c {
+                    '{' => s.push_str("{{"),
+                    '}' => s.push_str("}}"),
+                    '\\' => s.push_str("\\\\"),
+                    '"' => s.push_str("\\\""),
+                    '\t' => s.push_str("\\t"),
+                    _ => s.push(c),
+                }
+            }
+            s.push('"');
+            s
+        }
+        _ => unreachable!("checked scalar signature"),
+    }
+}
 
 #[derive(Debug)]
 pub struct ComparisonQuestion {
@@ -101,8 +129,33 @@ impl Script {
     /// method inputs and field expectations. Match the file's indentation.
     pub(super) fn insert_example(&self, name: &str, example: &str) -> Result<String> {
         let f = self.functions.get(name).ok_or("question.function")?;
-        let first = f.examples.first().ok_or("example.none")?.line;
         let body = f.body.first().ok_or("question.body")?.line;
+        // A caller can have no examples yet even when its dependencies do.
+        // Match the first statement's indentation and the preceding newline.
+        let Some(first) = f.examples.first().map(|case| case.line) else {
+            let offset = self
+                .source
+                .split_inclusive('\n')
+                .take(body - 1)
+                .map(str::len)
+                .sum::<usize>();
+            let unit = if self.source[offset..].starts_with(' ') {
+                "    "
+            } else {
+                "\t"
+            };
+            let eol = if self.source[..offset].ends_with("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let mut source = self.source.clone();
+            source.insert_str(
+                offset,
+                &format!("{unit}examples:{eol}{unit}{unit}{example}{eol}{eol}"),
+            );
+            return Ok(source);
+        };
         let mut lines = self.source.split_inclusive('\n');
         let mut offset = 0;
         let mut unit = "\t";

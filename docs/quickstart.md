@@ -47,7 +47,7 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.11.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.12.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -65,7 +65,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
-Upgrading from an older CLI? Check the changes since [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
+Upgrading? Check the changes since [preview.11](#moving-a-program-from-preview11), [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
 ## Who pays for shipping?
 
@@ -107,6 +107,8 @@ qwain why review/candidate.qw 'shipping(50)'
 Look for `50 >= 50 => true` in the trace. That comparison takes the branch that returns zero.
 
 Try `qwain demo` without `--out` to explore other answers in memory. Enter `5` and the proposed rule wins. Enter `3` and both rules fail. In that case the command exits with status 1. If you requested an output directory, it contains `requirements.qw` with the failing example. Enter `q` to cancel without writing anything.
+
+What if the shipping rule lives in a library? In the [shop project](dependencies.md#what-if-both-versions-pass), both versions pass four examples. Ask Qwain to compare orders up to $120 and decide which library to keep in a separate copy.
 
 ## What can the search miss?
 
@@ -339,6 +341,14 @@ At the repository root, run `qwain run examples/bracket.qw --typed`. Expect `3`.
 `qwain new demo --project` creates `main.qw` and `qwain.toml`. Inside `demo`, run `qwain check`, `qwain test` and `qwain run`. The manifest starts with an empty agent export.
 
 For a project with two entry points, open [the league example](projects.md). The current round takes the default passing score. Last year's archive still uses 70. Predict which functions need review, then run all seven examples with one command.
+
+## Moving a program from preview.11
+
+Projects without a `[dependencies]` section need no new files. When you [pin a local library](dependencies.md#pin-your-own-package), keep `qwain.lock` and the package sources with `qwain.toml`. Qwain reserves `vendor/` for the installed copies in that project. Move any of your own modules out of that directory before adding the section.
+
+To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.12 CLI or **Qwain: Review Dependency Update…** in extension 0.12.0. The comparison runs local code. Review both libraries first.
+
+If you parse diagnostics, match the `save.access` or `save.replace` token. The message can now include the OS error number and a hint. Close readers before replacing a file on Windows and reopen it to read the new contents. [Check what was saved](json.md#save-one-file) before repeating a run.
 
 ## Moving a program from preview.10
 

@@ -32,6 +32,7 @@ function match(state, files) {
 
 function resolve(state, fix) {
   const project = state.index?.project;
+  if (project?.pinned?.has(fix.path)) throw new Error('Use qwain deps preview to change a pinned module.');
   const member = project ? [...project.members.values()].find(m => m.path === fix.path) :
     fix.path === '' && { uri: state.doc.uri.toString(), text: state.source };
   if (!member || typeof fix.target !== 'string' || !/^e[1-9]\d{0,6}$/.test(fix.target) ||
@@ -56,8 +57,9 @@ function candidates(state, report, line, allowSites = false) {
   const options = report.sites.filter(site => site.replacement !== undefined);
   if (allowSites && !options.length && report.status === 'inspected') return [];
   if (report.status !== (options.length ? 'verified' : 'no_match')) throw new Error(core.stale);
-  for (const fix of options) resolve(state, fix);
-  return options;
+  const editable = options.filter(fix => !state.index?.project?.pinned?.has(fix.path));
+  for (const fix of editable) resolve(state, fix);
+  return editable;
 }
 
 // A model supplies just an address and an expression. All source ranges

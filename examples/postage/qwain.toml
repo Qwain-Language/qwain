@@ -1,0 +1,9 @@
+[project]
+entry = "main.qw"
+modules = ["offer.qw"]
+
+[dependencies]
+postage = ["price.qwain", "rates.qw"]
+
+[agent]
+read = ["offer.qw"]

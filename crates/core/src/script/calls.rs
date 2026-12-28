@@ -3,6 +3,15 @@ use super::*;
 use execute::{truth, Flow};
 use std::io::Read;
 
+/// Values established by an example before invoking the function under test.
+#[derive(PartialEq, Eq)]
+pub(super) struct Expectation {
+    inputs: Vec<Value>,
+    receiver: Option<Value>,
+    expected: Value,
+    expected_receiver: Option<Value>,
+}
+
 impl<'a> Vm<'a> {
     pub(super) fn new(
         program: &'a Script,
@@ -520,30 +529,45 @@ impl<'a> Vm<'a> {
         })
     }
 
-    pub(super) fn example(&mut self, f: &Function, ex: &Example) -> Result<ExampleResult> {
-        // Setup and expected values are requirements, not part of the call's graph.
-        let trace = self.trace.take();
+    pub(super) fn expectation(&mut self, ex: &Example) -> Result<Expectation> {
         let mut env = Env::default();
-        let mut receiver = ex
+        let receiver = ex
             .receiver
             .as_ref()
             .map(|e| self.eval(e, &mut env))
             .transpose()?;
-        let before = receiver.clone();
         let mut expected_receiver = receiver.clone();
-        let params = self.example_inputs(ex, &mut env)?;
-        let args = params.iter().cloned().map(|v| (None, v)).collect();
+        let inputs = self.example_inputs(ex, &mut env)?;
         let expected = self.eval(&ex.expected, &mut env)?;
         if let Some(before) = &mut expected_receiver {
             let fields = self.eval_fields(&ex.changes, &mut env)?;
             self.patch_fields(before, fields)?;
         }
+        Ok(Expectation {
+            inputs,
+            receiver,
+            expected,
+            expected_receiver,
+        })
+    }
+
+    pub(super) fn example(&mut self, f: &Function, ex: &Example) -> Result<ExampleResult> {
+        // Setup and expected values are requirements, not part of the call's graph.
+        let trace = self.trace.take();
+        let Expectation {
+            inputs,
+            mut receiver,
+            expected,
+            expected_receiver,
+        } = self.expectation(ex)?;
+        let before = receiver.clone();
+        let args = inputs.iter().cloned().map(|v| (None, v)).collect();
         self.trace = trace;
         let actual = self.call(&f.name, args, receiver.as_mut())?;
         Ok(ExampleResult {
             line: ex.line,
             function: f.name.clone(),
-            inputs: params,
+            inputs,
             receiver: before,
             expected,
             actual,

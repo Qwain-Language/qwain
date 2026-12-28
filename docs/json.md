@@ -2,7 +2,7 @@
 
 The first order is paid. The second is still waiting for payment. The third has a quantity of zero. Should a program print the subtotal before reporting the error?
 
-Run the [picking list](../examples/orders/pick.qw) from the root of the repository or the unpacked preview.11 archive.
+Run the [picking list](../examples/orders/pick.qw) from the root of the repository or the unpacked preview.12 archive.
 
 ```sh
 qwain test examples/orders/pick.qw --typed
@@ -145,6 +145,20 @@ Use an existing, trusted directory on a local filesystem. Choose a regular file 
 Qwain reserves a sibling named `.qwain-<name>.pending`, writes and syncs it, then links it to a new name or replaces the old file by rename. New files require hard link support. If the process stops mid-write, a pending file can remain. On `save.busy`, check for another writer and inspect any leftover file before removing it. Qwain will never reuse that file.
 
 The sibling coordinates Qwain writers. Keep other programs from changing the directory or file between the comparison and rename. This is a new file on disk, with private creation permissions on Unix and directory inheritance on Windows. Do not rely on preservation of the old file's metadata or links, or on recovery after power loss.
+
+### When an open reader blocks a save
+
+On Windows, a process can allow reads and writes while preventing a file from being replaced. The CLI keeps the operation name and reports the OS error number and kind when available.
+
+| Diagnostic | Which step failed? |
+| --- | --- |
+| `save.read_only` | The destination is marked read-only. Qwain rejects the save before running the program. |
+| `save.access os_error=32 kind=Uncategorized` | Qwain could not reopen the file for comparison with read and write access. Check write permissions and sharing settings. |
+| `save.replace os_error=5 kind=PermissionDenied` | The contents matched, but Windows refused the rename. Check directory permissions and open readers. |
+
+These are examples. The number and kind depend on the OS and filesystem. Error 5 alone cannot identify the cause. Close all readers before saving. If a reader must stay open, test this on the drive you use. On our Windows NTFS volume, a .NET reader opened with `FileShare.ReadWrite | FileShare.Delete` could keep reading the old bytes while Qwain replaced the file. On our exFAT volume the same reader still blocked replacement. Reopen the path to see the new version.
+
+Qwain does not delete the destination first or retry a failed replacement. Before starting a new run, check for other writers and inspect the current file. A new run must read the state again. If a program trains a model or processes orders, make sure repeating the run will not apply the same work twice.
 
 ## Read a diagnostic
 

@@ -108,6 +108,15 @@ What if the agent only sees one module? [Let the shop choose between two packing
 
 ## Explore Qwain
 
+Now the shipping rule lives in a library. An update passes all four examples. [Which order gets a different price?](docs/dependencies.md#what-if-both-versions-pass) From `examples/postage`, try both versions locally.
+
+```sh
+qwain deps restore
+qwain deps preview postage 0.3.0 packages/capped --probe 'checkout(0..121)'
+```
+
+Answer with the text you want on the receipt. Qwain tests your answer against both versions. Add `--out decision` to keep the one that passes in a new project with your example.
+
 Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/why.md) or [follow a prediction through an XOR network](docs/why.md#how-much-of-the-run-do-i-need). For [VS Code](editors/vscode/README.md) or the [language server](editors/lsp/README.md), download the editor kit and open `examples/league`. The [league walkthrough](docs/projects.md#check-only-what-changed) shows why raising this season’s passing score reruns four of seven examples. Both `.qw` and `.qwain` are Qwain source files.
 
 What if the warehouse receives the same order twice? [Save a shipment and replay the batch](docs/json.md#ship-an-order-once). Change the quantity on a paid order and Qwain reports a conflict. The saved order stays intact.

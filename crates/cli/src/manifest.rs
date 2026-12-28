@@ -36,7 +36,7 @@ pub(super) fn select(args: &[String]) -> Result<(Option<&str>, &[String])> {
     }
 }
 
-fn linked(meta: &fs::Metadata) -> bool {
+pub(super) fn linked(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -49,14 +49,28 @@ fn linked(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn read(root: &Path, relative: &str) -> Result<String> {
+pub(super) fn read(root: &Path, relative: &str) -> Result<String> {
+    optional(root, relative)?.ok_or_else(|| format!("{relative}: file not found").into())
+}
+
+pub(super) fn optional(root: &Path, relative: &str) -> Result<Option<String>> {
+    bytes(root, relative)?
+        .map(|data| {
+            String::from_utf8(data).map_err(|_| format!("{relative}: invalid UTF-8").into())
+        })
+        .transpose()
+}
+
+pub(super) fn bytes(root: &Path, relative: &str) -> Result<Option<Vec<u8>>> {
     let mut path = root.to_path_buf();
-    // Only the literal manifest name or paths validated by Core reach here.
+    // Only literal metadata names or paths validated by Core reach here.
     for segment in relative.split('/') {
         path.push(segment);
-        let meta = path
-            .symlink_metadata()
-            .map_err(|e| format!("{relative}: {e}"))?;
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("{relative}: {e}").into()),
+        };
         if linked(&meta) {
             return Err(format!("manifest.link {relative}").into());
         }
@@ -73,44 +87,83 @@ fn read(root: &Path, relative: &str) -> Result<String> {
     if meta.len() > MAX_SOURCE as u64 {
         return Err(format!("{relative}:limit.source").into());
     }
-    let mut text = String::new();
+    let mut text = Vec::new();
     input
         .take(MAX_SOURCE as u64 + 1)
-        .read_to_string(&mut text)
+        .read_to_end(&mut text)
         .map_err(|e| format!("{relative}: {e}"))?;
     if text.len() > MAX_SOURCE {
         return Err(format!("{relative}:limit.source").into());
     }
-    Ok(text)
+    Ok(Some(text))
 }
 
 pub(super) struct Project {
-    root: PathBuf,
-    manifest: Manifest,
+    pub(super) root: PathBuf,
+    pub(super) manifest: Manifest,
+    pub(super) config: String,
 }
 
 impl Project {
     pub(super) fn open(root: &Path) -> Result<Self> {
         let root = root.canonicalize()?;
-        let manifest = Manifest::parse(&read(&root, NAME)?)?;
-        Ok(Self { root, manifest })
+        let config = read(&root, NAME)?;
+        let manifest = Manifest::parse(&config)?;
+        Ok(Self {
+            root,
+            manifest,
+            config,
+        })
     }
 
-    fn collect<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Result<Sources> {
+    fn pinned(&self, path: &str) -> bool {
+        !self.manifest.dependencies().is_empty() && path.starts_with("vendor/")
+    }
+
+    fn collect<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a str>,
+        locked: Option<&super::deps::Lock>,
+    ) -> Result<Sources> {
         paths
-            .map(|path| Ok((path.into(), read(&self.root, path)?)))
+            .map(|path| {
+                let source = if self.pinned(path) {
+                    locked.ok_or("deps.unpinned")?.installed(self, path)?
+                } else {
+                    read(&self.root, path)?
+                };
+                Ok((path.into(), source))
+            })
             .collect()
     }
 
     pub(super) fn sources(&self, name: Option<&str>) -> Result<Sources> {
+        self.locked_sources(name, &super::deps::Lock::read(self)?)
+    }
+
+    pub(super) fn locked_sources(
+        &self,
+        name: Option<&str>,
+        lock: &super::deps::Lock,
+    ) -> Result<Sources> {
         let entry = self.manifest.entry(name)?;
-        self.collect(std::iter::once(entry).chain(self.manifest.modules()))
+        self.collect(
+            std::iter::once(entry).chain(self.manifest.modules()),
+            Some(lock),
+        )
     }
 
     // Only this explicit export is intended for an agent. Never resolve
     // imports or load other files first and then try to redact the graph.
     pub(super) fn agent(&self) -> Result<bool> {
-        let files = self.collect(self.manifest.agent_files())?;
+        // An agent view with no package files never opens even the lock.
+        let lock = self
+            .manifest
+            .agent_files()
+            .any(|path| self.pinned(path))
+            .then(|| super::deps::Lock::read(self))
+            .transpose()?;
+        let files = self.collect(self.manifest.agent_files(), lock.as_ref())?;
         println!(
             r#"{{"schema":"qwain.agent.v1","files":[{}]}}"#,
             source_json(&files)
@@ -151,10 +204,24 @@ impl Project {
     }
 
     pub(super) fn workspace(&self, name: Option<&str>) -> Result<bool> {
-        let files = self.sources(name)?;
+        let lock = super::deps::Lock::read(self)?;
+        let files = self.locked_sources(name, &lock)?;
+        let pins = if self.manifest.dependencies().is_empty() {
+            String::new()
+        } else {
+            let names = self
+                .manifest
+                .modules()
+                .filter(|path| path.starts_with("vendor/"));
+            format!(
+                r#","lock":{},"pinned":[{}]"#,
+                quoted(&lock.fingerprint()),
+                join(names, quoted)
+            )
+        };
         let entries = self.entries();
         println!(
-            r#"{{"schema":"qwain.workspace.v1","entry":{},"entries":[{entries}],"files":[{}]}}"#,
+            r#"{{"schema":"qwain.workspace.v1","entry":{},"entries":[{entries}],"files":[{}]{pins}}}"#,
             quoted(&files[0].0),
             source_json(&files)
         );

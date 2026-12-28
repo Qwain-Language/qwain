@@ -1,0 +1,16 @@
+import vendor.postage.price.shipping
+import vendor.postage.price.archived
+
+pub fn quote(total: int) -> str:
+	examples:
+		49 => "Fee 5"
+		50 => "Fee 0"
+
+	let fee = shipping(total)
+	return "Fee {fee}"
+
+pub fn earlier(total: int) -> bool:
+	examples:
+		50 => true
+
+	return archived(total)

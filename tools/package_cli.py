@@ -24,6 +24,12 @@ BUNDLE_FILES = (
     "examples/shop/edit.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
     "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw",
+    "docs/dependencies.md", "examples/postage/main.qw", "examples/postage/offer.qw",
+    "examples/postage/qwain.toml", "examples/postage/qwain.lock",
+    "examples/postage/packages/original/price.qwain", "examples/postage/packages/original/rates.qw",
+    "examples/postage/packages/higher/price.qwain", "examples/postage/packages/higher/rates.qw",
+    "examples/postage/packages/strict/price.qwain", "examples/postage/packages/strict/rates.qw",
+    "examples/postage/packages/capped/price.qwain", "examples/postage/packages/capped/rates.qw",
     "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
     "examples/bracket.qw", "examples/warehouse.qw", "examples/records.qw",
     "examples/total.qw", "examples/stream.qw", "examples/amounts.txt",
@@ -199,10 +205,13 @@ def verify(binary, version):
         key, name = (("LOCALAPPDATA", "Qwain/bin/qwain.exe") if os.name == "nt"
                      else ("HOME", ".local/bin/qwain"))
         env = dict(os.environ, PATH="", **{key: folder})
-        subprocess.run([binary, "install", "--no-path"], env=env, cwd=home, timeout=30, check=True)
-        if (home / name).read_bytes() != binary.read_bytes():
-            raise SystemExit("Installed CLI differs from the archive")
+        for _ in range(2):
+            subprocess.run([binary, "install", "--no-path"], env=env, cwd=home, timeout=30, check=True)
+            if (home / name).read_bytes() != binary.read_bytes():
+                raise SystemExit("Installed CLI differs from the archive")
         subprocess.run([home / name, "--version"], env=env, cwd=home, timeout=30, check=True)
+        subprocess.run([sys.executable, "-B", ROOT / "tools/check_dependencies.py", home / name,
+                        "--project", binary.parent / "examples/postage"], check=True)
     run("test", "examples/bracket.qw", "--typed", expected="9/9 examples passed")
     run("test", "examples/orders/pick.qw", "--typed", expected="6/6 examples passed")
     run("test", "examples/orders/ship.qw", "--typed", expected="8/8 examples passed")
