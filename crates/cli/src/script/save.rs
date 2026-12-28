@@ -51,6 +51,16 @@ fn exists(path: &str) -> Result<bool> {
 impl<'a> Target<'a> {
     pub(super) fn grant(path: &'a str) -> Result<Self> {
         let target = Path::new(path);
+        // Windows treats "C:name" as relative to the per-drive current
+        // directory. Never resolve a grant against that hidden state.
+        #[cfg(windows)]
+        if matches!(
+            target.components().next(),
+            Some(std::path::Component::Prefix(_))
+        ) && !target.is_absolute()
+        {
+            return Err("save.name");
+        }
         let name = target
             .file_name()
             .and_then(|n| n.to_str())

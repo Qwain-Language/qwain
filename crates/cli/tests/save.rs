@@ -125,6 +125,8 @@ fn grants_reject_bad_names_and_duplicate_flags_without_writing() {
         "aux",
         "LPT¹",
         "a:stream",
+        "C:state.json",
+        "state.json:stream",
         "dir/",
         "COM2 .txt",
     ] {
