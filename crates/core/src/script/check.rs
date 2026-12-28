@@ -814,14 +814,21 @@ impl Scope<'_> {
                 }
                 let hint = ty.clone().or_else(|| match (names.as_slice(), fallback) {
                     ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
-                        self.decoded_type(value).map(str::to_owned)
+                        if self.function.is_some_and(|f| f.aggregate && f.generic_item)
+                            && matches!(value.ungrouped(), Expr::Name(n) if n == "first")
+                            && self.hint(value) == Some("Option[T]")
+                        {
+                            Some("T".into())
+                        } else {
+                            self.decoded_type(value).map(str::to_owned)
+                        }
                     }
                     ([_], None) if !mutable => match self.hint(value) {
-                        // A forwarded aggregate item has the caller's type.
-                        // Carry that fact through a local just as we do for
-                        // a direct call in a dictionary write.
+                        // A call such as head([2]) has a concrete type. When
+                        // forwarding the caller's item instead, keep its T
+                        // until we know which encoder the caller supplied.
                         Some("T") if matches!(value.ungrouped(), Expr::Call(..)) => {
-                            self.evidence(value)
+                            Some(self.evidence(value).unwrap_or_else(|| "T".into()))
                         }
                         hint => hint.map(str::to_owned),
                     },

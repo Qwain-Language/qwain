@@ -233,6 +233,60 @@ fn read(raw: str) -> Result[N, str] where result == N.from_json(raw):
     assert!(case.passed());
     assert_eq!(script.why_example(case.line).unwrap().actual, case.expected);
 }
+
+#[test]
+fn forwarding_an_opaque_item_keeps_the_callers_encoder_in_dictionary_writes() {
+    let source = r#"type Row:
+    n: int
+
+fn Row.to_json() -> int:
+    return self.n
+
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let x = first else empty[0]
+    return x
+
+agg save[T](item: T) -> str:
+    let p = first else return "empty"
+    let x = head([p])
+    var d = {}
+    d["n"] = x.to_json()
+    return d["n"]
+
+agg mixed[T](item: T) -> str:
+    let p = first else return "empty"
+    let x = head([p])
+    let another = x
+    var dynamic = {}
+    dynamic["n"] = another.to_json()
+    var scalar = {}
+    scalar["n"] = head([2]).to_json()
+    var direct = {}
+    direct["n"] = p.to_json()
+    return dynamic.to_json() + "/" + scalar.to_json() + "/" + direct.to_json()
+
+fn show(n: int) -> str:
+    examples:
+        2 => "2"
+    return save([n])
+
+fn record(n: int) -> str:
+    return mixed([Row(n)])
+
+fn number(n: int) -> str:
+    return mixed([n])"#;
+    let script = Script::parse(source).unwrap();
+    assert!(script.test_typed_all().unwrap()[0].passed());
+    assert_eq!(
+        run(&script, "record", Int(3)).unwrap(),
+        Str(r#"{"n":3}/{"n":"2"}/{"n":3}"#.into())
+    );
+    assert_eq!(
+        run(&script, "number", Int(3)).unwrap(),
+        Str(r#"{"n":"3"}/{"n":"2"}/{"n":"3"}"#.into())
+    );
+}
 #[test]
 fn forwarding_a_value_through_a_local_keeps_its_encoder_and_dictionary_type() {
     let source = r#"type Row:

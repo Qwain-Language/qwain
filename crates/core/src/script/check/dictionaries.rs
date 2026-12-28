@@ -377,21 +377,20 @@ impl Scope<'_> {
             }
         }
         let item = match value.ungrouped() {
-            // The caller might supply a record whose method returns a
-            // different type. Leave that choice to the concrete typed plan.
-            Expr::Call(callee, args)
-                if args.is_empty()
-                    && self.function.is_some_and(|f| f.generic_item)
-                    && matches!(callee.as_ref(), Expr::Field(base, method)
-                    if method == "to_json" && self.hint(base) == Some("T")) =>
-            {
-                Item::Encoded
-            }
             Expr::List(xs) if xs.is_empty() => Item::Needs("List"),
             Expr::Dict => Item::Needs("Dict"),
             Expr::Name(n) if n == "None" && !self.locals.contains_key(n) => Item::Needs("Option"),
             _ => match self.evidence(value) {
                 Some(ty) => Item::Known(ty),
+                // A proven receiver type wins, even inside a generic
+                // aggregate. Only defer an actual call on an opaque T.
+                None if self.function.is_some_and(|f| f.generic_item)
+                    && matches!(value.ungrouped(), Expr::Call(callee, args)
+                        if args.is_empty() && matches!(callee.as_ref(), Expr::Field(base, method)
+                            if method == "to_json" && self.hint(base) == Some("T"))) =>
+                {
+                    Item::Encoded
+                }
                 None => return Ok(()),
             },
         };
