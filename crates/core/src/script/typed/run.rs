@@ -599,9 +599,13 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                     )?;
                     let values = match (result, recovery) {
                         (Guarded::Bound(v), _) => v,
-                        (Guarded::Propagate(value), _) => return Ok(Some(Exit::Return(value))),
+                        (Guarded::Propagate(value), _) => {
+                            self.budget.note_return(instruction.line);
+                            return Ok(Some(Exit::Return(value)));
+                        }
                         (Guarded::Recover, Recovery::Return(e)) => {
-                            return self.eval(e).map(Exit::Return).map(Some)
+                            self.budget.note_return(instruction.line);
+                            return self.eval(e).map(Exit::Return).map(Some);
                         }
                         (Guarded::Recover, Recovery::Value(e)) => {
                             let alternative = self.eval(e)?;
@@ -703,7 +707,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         }
                     }
                 }
-                Action::Return(expr) => return self.eval(expr).map(Exit::Return).map(Some),
+                Action::Return(expr) => {
+                    self.budget.note_return(instruction.line);
+                    return self.eval(expr).map(Exit::Return).map(Some);
+                }
                 Action::If(test, yes, no) => {
                     let flag = match crate::script::fold::condition(self.budget, instruction, |k| {
                         self.slots[*k].as_ref()

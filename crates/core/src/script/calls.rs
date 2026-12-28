@@ -97,6 +97,7 @@ impl<'a> Vm<'a> {
             output: String::new(),
             pending_save: None,
             in_main: false,
+            main_return_line: None,
             trace: None,
             dependencies: None,
             guards: BTreeMap::new(),

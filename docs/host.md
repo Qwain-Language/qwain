@@ -30,9 +30,45 @@ The parent chooses the trusted public key, context, code and peer. Keep its priv
 | `runtime.channel.send(data)` | `channel.write` | `send(data, signal)` | `Result[Unit, IoError]` |
 | `runtime.crypto.verify_ml_dsa_65(data, signature)` | `crypto.verify` | `verifier` from `mlDsa65` | `Result[bool, IoError]` |
 
-Only `main` can use these calls. Ordinary `qwain run` denies them. Neither a project manifest nor a test, editor request or audit grants access. The parent starts `qwain host FILE` with a separate flag for each supplied callback. This command accepts one self-contained source file. File and console effects are unavailable. The adapter requires absolute paths to the CLI and the program.
+Only `main` can use these calls. Ordinary `qwain run` denies them. The parent starts `qwain host FILE` for a standalone source or `qwain host DIR --entry NAME` for a project. It grants each callback separately. File and console effects stay unavailable. The adapter requires absolute paths to the CLI and the program.
 
 A successful check gives `Ok(true)` or `Ok(false)`. A wrong signature size gives `Err("crypto.signature_length")` before calling the verifier. A provider failure gives `Err("crypto.provider")` and the Node adapter rejects the run. The adapter reports a closed or truncated channel separately from a length error. A broken exchange closes the bridge. No automatic retry occurs.
+
+## Give each role its own permissions
+
+The parent chooses the role before the first read. Put the two `main` functions in separate files. Both can import pure functions from `shared.qw`. For example, a sender can forward frames while only the receiver checks signatures.
+
+```toml
+[project]
+entry = "sender.qw"
+modules = ["shared.qw"]
+
+[entries]
+receiver = "receiver.qw"
+```
+
+These are the commands the trusted parent starts on private pipes.
+
+```sh
+qwain host . --entry default --channel-read --channel-write
+qwain host . --entry receiver --channel-read --channel-write --verify-ml-dsa-65
+```
+
+Put `--entry` immediately after the project directory or `qwain.toml`. Use `default` for the file under `[project]`. In the Node adapter, set `source` to the project directory and pass `entry: 'default'` or `entry: 'receiver'` to `run` or `compare`.
+
+Each process checks every effect declared by its selected `main`. A missing grant stops it with exit code 2 before it reads any frame. Choosing a branch inside a single `main` still requires all its declared grants. The manifest selects source files and grants no callbacks.
+
+## Locate a refusal
+
+When `main` returns `Err`, the child exits with code 1 and keeps the error text private. Add `--refusal-line` to get one JSON record on the parent's stderr pipe. With `--budget` the counters appear first, on their own line.
+
+```json
+{"schema":"qwain.host.refusal.v1","line":8}
+```
+
+The line counts from 1 in the selected entry file. It points to the `return` or propagating `else return` in `main`. If two failures leave through the same statement they share a line. Success and execution traps produce no refusal record. The diagnostic uses no channel operation.
+
+Pass `refusalLine: true` to `run` or `compare` to read `result.refusalLine` on refusal. With that option, `compare` also checks that the two runs declined at the same line. Keep the line local to the trusted parent. It can reveal a branch and can move between revisions.
 
 ## Run once or compare
 

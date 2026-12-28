@@ -661,6 +661,7 @@ impl Vm<'_> {
             }
             Stmt::Return(e, changes) => {
                 let value = self.eval(e, env)?;
+                self.note_return(stmt.line);
                 self.observe_root(|| WhyAction::Return, e, &value);
                 self.returned();
                 if self.graph().is_some() && !changes.is_empty() {
@@ -750,6 +751,7 @@ impl Vm<'_> {
                                 self.observe(|| WhyAction::Return, &returned, None);
                                 self.returned();
                             }
+                            self.note_return(stmt.line);
                             return Ok(Flow::Return(returned, vec![]));
                         }
                     }

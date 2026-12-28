@@ -33,6 +33,11 @@ pub trait FileHost {
         None
     }
 
+    /// Called after report_run only when main returned Err. The line
+    /// identifies the return or propagating guard in the entry file.
+    /// No error payload or host input crosses this boundary.
+    fn report_refusal(&mut self, _line: usize) {}
+
     fn report_usage(&mut self, _usage: Usage) {}
     /// Called once at the end of execution. Existing hosts still receive usage
     /// on both success and failure without having to implement this method.
