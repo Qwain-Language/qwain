@@ -108,7 +108,11 @@ pub(super) fn inspect(
         let comparison = if decl.examples.is_empty() {
             String::new()
         } else {
-            format!(r#","canDistinguish":{}"#, script.can_distinguish(decl.name))
+            format!(
+                r#","canDistinguish":{},"canFindGaps":{}"#,
+                script.can_distinguish(decl.name),
+                script.can_find_gaps(decl.name)
+            )
         };
         format!(
             r#"{{"name":{},"line":{},"params":[{}],"result":{},"slots":[{}],"examples":[{}]{aggregate}{comparison}{links}}}"#,
@@ -193,7 +197,7 @@ fn fixes(script: &Script) -> Result<String> {
 fn query_lines(mode: &str) -> usize {
     match mode {
         "compare" => 2,
-        "views" | "call" | "replace" => 1,
+        "views" | "call" | "replace" | "gaps" => 1,
         _ => 0,
     }
 }
@@ -257,7 +261,7 @@ fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String>
         [cmd]
             if matches!(
                 cmd.as_str(),
-                "inspect" | "call" | "views" | "compare" | "fixes" | "test" | "verify"
+                "inspect" | "call" | "views" | "compare" | "gaps" | "fixes" | "test" | "verify"
             ) =>
         {
             (cmd.as_str(), None)
@@ -307,6 +311,7 @@ pub(super) fn execute(
             )
         }
         "why" => return graph_json(&script.why_example(line.ok_or(USAGE)?)?, None),
+        "gaps" => return Ok(super::gaps::json_report(query, &script.gaps(query)?)),
         "views" => return views_json(&script.why_selection(query)?, None, "trace"),
         "compare" => {
             let (left, right) = query.split_once('\n').ok_or("why.query")?;

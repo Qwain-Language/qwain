@@ -23,6 +23,12 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 **Qwain: Why?** in the Command Palette follows the example under the cursor. Elsewhere you can choose an example or type a call such as `shipping(51)`. A call without an example shows what happened without declaring the result correct.
 
+## Find a missing example
+
+With matching builds from `next`, remove the `50 => 0` row from the example above. Run **Qwain: Find Missing Examples…** and choose `shipping`. The remaining orders pass, but the fee changes between 50 and 51. What should the shop charge at 50?
+
+Select `50 => ?` to copy the row, replace `?` with your answer and add it to `examples:`. Escape dismisses the list. This command runs the selected function's examples and tries up to 256 additional inputs against the current buffer. Run it only on trusted code. It makes no edits and sends nothing to a model.
+
 ## Which other orders change?
 
 With the CLI and extension built from the same commit on `next`, choose **Explain fixes…** above the failed example. Each row describes an independent edit. Changing the final fee from 5 to 4 would charge the $35 customer less and still overcharge the $50 customer. Select that row to see both orders.

@@ -13,6 +13,7 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain run [FILE|DIR] [--entry NAME] [--typed] [--profile] [--budget]
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
+  qwain gaps FILE FUNCTION [--json]    Find missing examples with one implementation.
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
   qwain why FILE '@LINE' [--view summary|layers|trace] [--json]
   qwain why DIR '@PATH:LINE' [--entry NAME] [--view summary|layers|trace] [--json]
@@ -36,8 +37,8 @@ Execution
   qwain project [DIR] [--entry NAME] --sources   Read local editor sources, including private modules.
   qwain project FILE [--module PATH]... [--impact MODULE.FUNCTION [--default PARAM]] [--json]
   qwain project FILE [--module PATH]... --test [--json]
-  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH]   Read a project from stdin.
-  qwain ide inspect|test [LINE]|why LINE|call|views|compare|fixes   Read one editor snapshot from stdin.
+  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH|gaps PATH]   Read a project from stdin.
+  qwain ide inspect|test [LINE]|why LINE|call|views|compare|gaps|fixes   Read one editor snapshot from stdin.
   qwain ide repair LINE [--sites|--explain|--replace ID] | verify
   qwain ide distinguish | confirm   Compare two length-prefixed buffers from stdin.
   qwain ide project distinguish|confirm PATH LINE   Compare two repairs in one project snapshot.
@@ -96,6 +97,14 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                  --budget writes JSON counters to stderr. Add --profile to include per-line costs.\n\
                  Byte charges accumulate during execution. Measure peak RAM separately.\n\
                  --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
+            );
+        }
+        if name == "gaps" {
+            println!(
+                "\nRun only trusted code. Choose a pure function with 1 to 64 passing examples.\n\
+                 Use int or bool parameters without defaults and an int or bool result.\n\
+                 The search tries at most 256 new inputs. An empty list cannot prove coverage.\n\
+                 Replace ? with the result you expect before adding a row to examples."
             );
         }
         if name == "deps" {

@@ -45,6 +45,7 @@
       { "command": "qwain.testProject", "category": "Qwain", "title": "Run Project Examples" },
       { "command": "qwain.reviewDependency", "category": "Qwain", "title": "Review Dependency Update…" },
       { "command": "qwain.test", "category": "Qwain", "title": "Run Examples" },
+      { "command": "qwain.gaps", "category": "Qwain", "title": "Find Missing Examples…" },
       { "command": "qwain.why", "category": "Qwain", "title": "Why?" },
       { "command": "qwain.compare", "category": "Qwain", "title": "Compare Two Calls…" },
       { "command": "qwain.explainFixes", "category": "Qwain", "title": "Explain Fixes…" },

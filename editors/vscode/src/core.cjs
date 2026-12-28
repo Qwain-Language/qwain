@@ -93,7 +93,7 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--impact', argument.id);
         if (argument.param) args.push('--default', argument.param);
       } else if (mode !== 'inspect') {
-        if (!['test', 'why', 'call', 'views', 'compare', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
+        if (!['test', 'why', 'call', 'views', 'compare', 'gaps', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
           throw new Error('Use single-file mode for this command.');
         }
         args.push(mode);
@@ -126,7 +126,7 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--replace', proposalAddress(project, path, target, replacement));
         source = replacement + '\n' + source;
       } else if (sites) args.push('--sites');
-    } else if (['call', 'views', 'compare'].includes(mode)) {
+    } else if (['call', 'views', 'compare', 'gaps'].includes(mode)) {
       const queries = mode === 'compare' ? argument : [argument];
       if (!Array.isArray(queries) || queries.length !== (mode === 'compare' ? 2 : 1)) throw new Error('why.query');
       for (const q of queries) {
@@ -160,6 +160,7 @@ function request(file, source, mode, argument, signal, project) {
         mode === 'confirm' ? 'qwain.ide.decision.v1' :
         mode === 'narrow' ? 'qwain.ide.selection.v1' :
         mode === 'repair' ? 'qwain.repair.v1' :
+        mode === 'gaps' ? 'qwain.gaps.v1' :
         mode === 'views' ? 'qwain.why.views.v1' :
         mode === 'compare' ? 'qwain.why.views.compare.v1' :
         ['why', 'call'].includes(mode) ? 'qwain.why.graph.v1' : 'qwain.ide.v1';

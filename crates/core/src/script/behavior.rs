@@ -83,7 +83,9 @@ pub struct ProjectQuestion {
     total: usize,
 }
 
+mod gaps;
 mod selection;
+pub use gaps::{Gap, GapReport};
 pub use selection::{RepairSelection, MAX_REPAIRS};
 
 impl Snapshot {

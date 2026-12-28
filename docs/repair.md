@@ -123,6 +123,31 @@ The editor accepts a single JSON object with the selected target and a one-line 
 
 If a model returns `return x + 1` for the whole expression in `return x`, the proposal tab shows the supplied text and the expression `x + 1` that Qwain will check. This adjustment only applies to a whole returned expression. A condition, an index or a manually pasted proposal keeps its usual rules. Reviewing a proposal never applies it.
 
+## Which examples are missing?
+
+You have one implementation and all its examples pass. A $35 order pays for shipping. An $80 order ships free. Who pays at $50?
+
+```sh
+qwain gaps examples/shop/cart.qw shipping
+```
+
+With a build from `next`, the first question is `50 => ?`. Core compared orders of $49 and $50. The fee changed, and neither order had an example. If the shop promises free shipping **from** $50, add `50 => 0` to `examples:`. Ask again and you'll see `49 => ?`. Once both rows are covered, the question disappears. The command never writes to the file.
+
+Try a rule with two inputs in [gaps.qw](../examples/shop/gaps.qw).
+
+```sh
+qwain gaps examples/shop/gaps.qw discount
+qwain gaps examples/shop/gaps.qw vote --json
+```
+
+The discount examples change the order total and the membership card together. Core holds one input fixed, changes the other, then repeats the experiment on the other side of the threshold. A card matters at $70 and makes no difference at $69. What discount should a member get at $69? The first missing row is `(69, true) => ?`.
+
+Run this only on trusted code. Choose a local, pure function with 1–64 passing examples, 1–32 required parameters and no defaults. The parameters and result must be `int` (including ranges) or `bool`. Both interpreters must support the function. An existing failure stops the search. Other functions' examples do not run.
+
+The JSON report `qwain.gaps.v1` counts `examples`, new inputs tried (`probes`) and invalid calls among them (`skipped`). Each question gives the input, a row with `?`, the line that suggested the probe and a reason. The four kinds are `boundary`, `combination`, `equality` and `argument_order`. The two interpreters must agree on every result used as evidence. Only you supply the expected value.
+
+The search examines direct comparisons and flags, including pairs in the same condition. It can miss a threshold computed in a helper or a rule missing from the code entirely. It considers up to 32 pairs of points, 4,096 lookups including repeats and 256 distinct new inputs. It returns up to six questions. `limited` tells you if a bound cut the search short. Even an empty list with `limited: false` leaves coverage open.
+
 ## What if the inputs trade places?
 
 Both scores must reach 3, and at least one must reach 7. This proposed fix passes all four examples.
@@ -137,7 +162,7 @@ fn vote(x: int, y: int) -> int:
 	return if x >= 7 and y >= 3 and (x >= 7 or y >= 7): 1 else: 0
 ```
 
-What should `vote(3, 7)` return? The expression gives 0. The rule requires 1. Adding `(3, 7) => 1` catches the mistake.
+The first question from `qwain gaps examples/shop/gaps.qw vote` is `(3, 7) => ?`. What should `vote(3, 7)` return? The expression gives 0. The rule requires 1. Adding `(3, 7) => 1` catches the mistake.
 
 A passing repair can suggest `(3, 7) => ?` in its trace as `missing_swap`. The hint uses two distinct integer arguments from an example when both values occur in conditions and the reverse order is missing. It runs no extra code. You supply the answer. Many functions depend on argument order.
 

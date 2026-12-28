@@ -7,6 +7,7 @@ mod deps;
 mod diagnose;
 mod digest;
 mod examples;
+mod gaps;
 mod ide;
 mod install;
 mod manifest;
@@ -62,6 +63,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "ide" => return ide::run(rest),
         "project" => return project::run(rest),
         "deps" => return deps::run(rest),
+        "gaps" => return gaps::run(rest),
         "compare" => return compare::files(rest),
         "session" => return session::run(rest),
         _ => {}

@@ -31,7 +31,8 @@ pub mod typed;
 mod types;
 mod why;
 pub use behavior::{
-    BehaviorDecision, BehaviorQuestion, BehaviorSide, ProjectQuestion, RepairSelection, MAX_REPAIRS,
+    BehaviorDecision, BehaviorQuestion, BehaviorSide, Gap, GapReport, ProjectQuestion,
+    RepairSelection, MAX_REPAIRS,
 };
 pub use choices::{Alternative, ComparisonChoices, Probe};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};

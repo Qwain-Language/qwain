@@ -61,6 +61,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | Run a program | `qwain run FILE` | Runs `main` in the source interpreter. |
 | Check examples | `qwain test FILE` | Runs the examples against their expected results in the source interpreter. |
 | Cross-check examples | `qwain test FILE --typed` | Compares both interpreters, including the receiver after a method call. |
+| Find an input the examples missed | `qwain gaps FILE FUNCTION` | On `next`, probes one trusted function and [asks for the expected result](repair.md#which-examples-are-missing). |
 | Run the typed plan alone | `qwain run FILE --typed` | Checks reachable code and runs `main` once. An unsupported construct can stop the run before the first instruction. |
 
 The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.

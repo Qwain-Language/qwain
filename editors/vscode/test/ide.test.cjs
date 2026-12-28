@@ -7,6 +7,34 @@ const why = require('../src/why.cjs');
 const cli = process.env.QWAIN_BIN;
 const boundary = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/boundary.qw'), 'utf8');
 
+test('gaps asks the same unanswered question in the CLI and both editor modes', { skip: !cli }, async () => {
+  const { spawnSync } = require('node:child_process');
+  const cart = path.resolve(__dirname, '../../../examples/shop/cart.qw');
+  const text = fs.readFileSync(cart, 'utf8');
+  const uri = 'file:///demo/cart.qw';
+  const inspect = await core.request(cli, text, 'inspect');
+  assert.equal(inspect.functions[0].canFindGaps, true);
+  const report = await core.request(cli, text, 'gaps', 'shipping');
+  assert.equal(report.schema, 'qwain.gaps.v1');
+  assert.equal(report.function, 'shipping');
+  assert.deepEqual(report.questions.map(q => q.example), ['50 => ?']);
+  assert.deepEqual(Object.keys(report.questions[0]).sort(), ['example', 'inputs', 'kind', 'line', 'reason']);
+  const group = core.openProject(uri, [{ uri, text }]);
+  const index = await core.inspectProject(cli, group, uri);
+  assert.equal(index.functions[0].canFindGaps, true);
+  assert.deepEqual(await core.projectRun(cli, index, 'gaps', 'shipping'), report);
+  const command = (...args) => spawnSync(cli, ['gaps', ...args], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(command(cart, 'shipping', '--json').stdout), report);
+  assert.match(command(cart, 'shipping').stdout, /50 => \?/);
+  assert.equal(command(cart, 'shipping', '--out', 'other').status, 2);
+  assert.equal(fs.readFileSync(cart, 'utf8'), text);
+  const failure = command(path.join(path.dirname(cart), 'boundary.qw'), 'shipping', '--json');
+  assert.equal(failure.status, 2);
+  assert.match(JSON.parse(failure.stdout).error, /gaps\.failing_example/);
+  await assert.rejects(core.request(cli, boundary, 'gaps', 'shipping'), /gaps\.failing_example/);
+  await assert.rejects(core.request(cli, text, 'gaps', 'shipping\nother'));
+});
+
 test('one recording serves all Why views and keeps the selected path distinct', { skip: !cli }, async () => {
   const source = 'fn f(x: int) -> int:\n\tlet unused = x + 1\n\tif x > 2:\n\t\treturn x\n\treturn 0';
   const report = await core.request(cli, source, 'views', 'f(3)');
