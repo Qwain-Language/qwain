@@ -286,6 +286,7 @@ impl Lower<'_> {
 
     pub(super) fn guard(
         &mut self,
+        line: usize,
         mutable: bool,
         names: &[Pattern],
         declared: Option<&str>,
@@ -307,6 +308,22 @@ impl Lower<'_> {
         }
         let rest = names.iter().position(|p| matches!(p, Pattern::Rest(_)));
         let unpack = names.len() != 1 || rest.is_some();
+        // Inside a generic body, T itself carries no Result contract.
+        // Destructuring can still fail on length, but a single binding
+        // has no such fallback. Do not silently assume T is a Result.
+        if !unpack
+            && matches!(value, Expr::Each(..))
+            && matches!(&init.ty, Type::List(t) if **t == Type::Parameter)
+        {
+            if let Some(mode) = self
+                .generic_guards
+                .as_mut()
+                .and_then(|sites| sites.get_mut(&line))
+            {
+                *mode = EachMode::Infer;
+            }
+            return Err("type.each_source".into());
+        }
         let ty = match &init.ty {
             Type::Result(ok, _) | Type::Option(ok) => &**ok,
             ty if unpack => ty,

@@ -816,7 +816,15 @@ impl Scope<'_> {
                     ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
                         self.decoded_type(value).map(str::to_owned)
                     }
-                    ([_], None) if !mutable => self.hint(value).map(str::to_owned),
+                    ([_], None) if !mutable => match self.hint(value) {
+                        // A forwarded aggregate item has the caller's type.
+                        // Carry that fact through a local just as we do for
+                        // a direct call in a dictionary write.
+                        Some("T") if matches!(value.ungrouped(), Expr::Call(..)) => {
+                            self.evidence(value)
+                        }
+                        hint => hint.map(str::to_owned),
+                    },
                     _ => None,
                 });
                 let evidence = match (names.as_slice(), ty, fallback) {

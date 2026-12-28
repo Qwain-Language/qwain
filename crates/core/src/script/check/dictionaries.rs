@@ -234,7 +234,7 @@ impl Scope<'_> {
 
     // Only use facts independent of evaluation order. A bare [], None or
     // {} can consume context from another write but cannot supply it.
-    fn evidence(&self, value: &Expr) -> Option<String> {
+    pub(super) fn evidence(&self, value: &Expr) -> Option<String> {
         if let Expr::Call(callee, args) = value.ungrouped() {
             if let Expr::Field(base, method) = callee.as_ref() {
                 if let Some(ty) = base.json_receiver(method, |n| self.locals.contains_key(n)) {

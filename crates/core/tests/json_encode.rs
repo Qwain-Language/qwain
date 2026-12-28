@@ -234,6 +234,39 @@ fn read(raw: str) -> Result[N, str] where result == N.from_json(raw):
     assert_eq!(script.why_example(case.line).unwrap().actual, case.expected);
 }
 #[test]
+fn forwarding_a_value_through_a_local_keeps_its_encoder_and_dictionary_type() {
+    let source = r#"type Row:
+    n: int
+
+fn Row.to_json() -> int:
+    return self.n
+
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+fn lookup(n: int) -> str:
+    examples:
+        2 => "2"
+    let x = head([n])
+    var d = {}
+    d["n"] = x.to_json()
+    return d["n"]
+
+fn custom(n: int) -> int:
+    examples:
+        2 => 2
+    let x = head([Row(n)])
+    var d = {}
+    d["n"] = x.to_json()
+    return d["n"]"#;
+    let script = Script::parse(source).unwrap();
+    let cases = script.test_typed_all().unwrap();
+    assert_eq!(cases.len(), 2);
+    assert!(cases.iter().all(|case| case.passed()), "{cases:?}");
+}
+#[test]
 fn binding_a_method_result_changes_the_guard_only_in_its_own_frame() {
     let source = r#"type Row:
     n: int

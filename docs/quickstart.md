@@ -381,7 +381,9 @@ In a single-value binding such as `let price: int`, every path that reaches the 
 | `let values = each head in rows else return` | Collect integers. On the first `Err`, return it from the function and skip the remaining rows. |
 | `let a, b = (each head in rows) else return 0` | Keep each result. Return zero if the list has fewer or more than two items. |
 
-The caller's item type decides what the direct `each … else` handles, even for an empty outer list. If Qwain reports `type.each_source`, declare the source list's type.
+Look at the item type where you write `each`. With `List[List[Result[int, str]]]`, a direct `each head in rows else …` handles the first error, even if you also unpack the list into `a, b`. The type determines this behavior before the first iteration.
+
+Inside `agg pair[T](item: T)`, a list declared as `List[List[T]]` keeps `T` opaque. Here `let a, b = each head in rows else return []` checks the list length and keeps both items intact. This holds even when a caller passes `Err("bad")` as data. For a single binding, `let values = each head in rows else …` has no length check. If Qwain reports `type.each_source`, give the items a concrete `Result` type to handle errors, or omit `else` to collect the values.
 
 **Which declaration owns a name?** A record, variant and function or aggregate can no longer compete for the same constructor name. This check also covers built-in tags such as `Ok` and declarations the program never calls. Rename one of the declarations. In a module that defines or imports an aggregate with `[T]`, use a different name for a concrete type or alias called `T`.
 
