@@ -1,4 +1,4 @@
-use qwain_core::script::{project::Snapshot, RepairMode, Script, Value, WhyAction};
+use qwain_core::script::{project::Snapshot, RepairMode, RepairProposal, Script, Value, WhyAction};
 use RepairMode::{Inspect, Probe};
 
 #[test]
@@ -156,6 +156,8 @@ fn whole_probe_rounds_and_complete_suites_have_separate_limits() {
     let report = script.repair(3, Probe).unwrap();
     assert!(report.limited);
     assert_eq!(report.probes, 0);
+    let explanation = script.repair(3, RepairMode::Explain(&[])).unwrap();
+    assert!(explanation.limited && explanation.trials.is_empty());
     assert_eq!(
         script.repair(3, check("", "e1", "x + 74")).unwrap().probes,
         1
@@ -395,7 +397,11 @@ fn Counter.set!(n: int) -> int:
         let rows = Script::parse(&edited).unwrap().test_typed_all().unwrap();
         assert_eq!(rows.len(), 2);
         assert!(rows.iter().all(|row| row.passed()), "{other}");
+        let trial = script
+            .repair(3, RepairMode::Explain(&[proposal("e1", "n + 1")]))
+            .unwrap();
         let error = script.repair(3, check("", "e1", "n + 1")).unwrap_err();
+        assert_eq!(trial.trials[0].outcome.as_ref().unwrap_err(), &error);
         assert_eq!(
             error,
             format!("{} repair.changed_example", rows[1].line),
@@ -433,6 +439,22 @@ fn Meter.tick!(delta: int) -> int:
     assert_ne!(row.actual_receiver, row.expected_receiver);
     assert_eq!(report.sites.len(), 1);
     let site = &report.sites[0];
+    let change = script
+        .repair(10, RepairMode::Explain(&[proposal("e2", "4")]))
+        .unwrap();
+    let impact = change.trials[0].outcome.as_ref().unwrap();
+    assert_eq!(
+        (impact.fixed, impact.regressed, impact.remaining),
+        (1, 1, 0)
+    );
+    let regression = impact.regression.as_ref().unwrap();
+    assert_eq!(regression.field.as_deref(), Some("count"));
+    assert_eq!(regression.after, Some(Value::Int(4)));
+    assert_eq!(regression.expected, Some(Value::Int(3)));
+    assert_eq!(
+        impact.selected.as_ref().unwrap().field.as_deref(),
+        Some("count")
+    );
     assert_eq!(site.action, WhyAction::Write("count".into()));
     assert_eq!(site.value, Some(Value::Int(3)));
     assert_eq!(site.replacement.as_deref(), Some("self.count"));
@@ -591,4 +613,145 @@ fn nested_calls_and_examples_with_matching_locations_keep_their_own_paths() {
         broken.repair("main.qw", 6, edit).unwrap_err(),
         "second.qw:6 repair.example_failed"
     );
+}
+
+fn proposal<'a>(target: &'a str, replacement: &'a str) -> RepairProposal<'a> {
+    RepairProposal {
+        path: "",
+        target,
+        replacement,
+    }
+}
+
+#[test]
+fn explanations_replay_every_guess_against_the_same_unmodified_original() {
+    let source = include_str!("../../../examples/shop/boundary.qw");
+    let script = Script::parse(source).unwrap();
+    let inputs = [
+        proposal("e1", "total >= 50"),
+        proposal("e3", "0"),
+        proposal("e1", "total > 51"),
+        proposal("e1", "1"),
+        proposal("e1", "total > 50"),
+        proposal("e1", "total > 49"),
+    ];
+    let report = script.repair(4, RepairMode::Explain(&inputs)).unwrap();
+    assert_eq!(report.probes, inputs.len());
+    assert!(report.sites.iter().all(|s| s.replacement.is_none()));
+    let outcomes = &report.trials;
+    assert!(outcomes[0].outcome.as_ref().unwrap().verified());
+    let partial = outcomes[1].outcome.as_ref().unwrap();
+    assert!(!partial.verified());
+    assert_eq!(
+        (partial.fixed, partial.regressed, partial.remaining),
+        (1, 1, 0)
+    );
+    let fixed = partial.selected.as_ref().unwrap();
+    assert_eq!(
+        (fixed.line, &fixed.before, &fixed.after),
+        (4, &Some(Value::Int(5)), &Some(Value::Int(0)))
+    );
+    let broken = partial.regression.as_ref().unwrap();
+    assert_eq!(broken.line, 3);
+    assert_eq!(broken.inputs, Some(vec![Value::Int(35)]));
+    assert_eq!(broken.expected, Some(Value::Int(5)));
+    assert_eq!(outcomes[2].outcome.as_ref().unwrap().remaining, 1);
+    assert!(outcomes[3].outcome.is_err());
+    assert_eq!(outcomes[4].outcome.as_ref().unwrap_err(), "edit.unchanged");
+    assert!(outcomes[5].outcome.as_ref().unwrap().verified());
+    assert_eq!(script.source(), source);
+    assert!(!script.test_example(4).unwrap().passed());
+    for (p, error) in [
+        (proposal("e2", "3"), "repair.outside_slice"),
+        (proposal("e1", "x\nreturn true"), "edit.invalid_expression"),
+    ] {
+        assert_eq!(
+            script
+                .repair(4, RepairMode::Explain(&[inputs[0], p]))
+                .unwrap_err(),
+            error
+        );
+    }
+    assert_eq!(
+        script
+            .repair(4, RepairMode::Explain(&[inputs[0]; 9]))
+            .unwrap_err(),
+        "repair.proposal_limit"
+    );
+}
+
+#[test]
+fn automatic_trials_keep_nested_errors_and_the_observed_boundary() {
+    let script = Script::parse(include_str!("../../../examples/shop/distance.qw")).unwrap();
+    let report = script.repair(9, RepairMode::Explain(&[])).unwrap();
+    let site = report
+        .sites
+        .iter()
+        .find(|s| s.original == "km <= 0")
+        .unwrap();
+    let op = site.operation.as_ref().unwrap();
+    assert_eq!(
+        (op.operator.as_str(), &op.left, &op.right),
+        ("<=", &Some(Value::Int(0)), &Some(Value::Int(0)))
+    );
+    let passed: Vec<_> = report
+        .trials
+        .iter()
+        .filter(|t| t.outcome.as_ref().is_ok_and(|e| e.verified()))
+        .collect();
+    assert_eq!(passed.len(), 1);
+    assert_eq!(passed[0].replacement, "km < 0");
+    let selected = passed[0]
+        .outcome
+        .as_ref()
+        .unwrap()
+        .selected
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        selected.before,
+        Some(Value::Variant(
+            "Err".into(),
+            vec![Value::Variant("NegativeDistance".into(), vec![])]
+        ))
+    );
+    assert_eq!(
+        selected.after,
+        Some(Value::Variant("Ok".into(), vec![Value::Int(0)]))
+    );
+}
+
+#[test]
+fn unchanged_failure_in_another_module_prevents_verification() {
+    let snapshot = project(3);
+    let p = RepairProposal {
+        path: "second.qw",
+        target: "e1",
+        replacement: "n + 8",
+    };
+    let report = snapshot
+        .repair("main.qw", 6, RepairMode::Explain(&[p]))
+        .unwrap();
+    let impact = report.trials[0].outcome.as_ref().unwrap();
+    assert_eq!(
+        (impact.fixed, impact.regressed, impact.remaining),
+        (1, 0, 1)
+    );
+    assert_eq!(impact.selected.as_ref().unwrap().path, "main.qw");
+    assert_eq!(impact.unresolved.as_ref().unwrap().path, "second.qw");
+    assert!(!impact.verified());
+}
+
+#[test]
+fn an_error_on_a_later_input_never_leaves_partial_success_counts() {
+    let source = "fn price(n: int) -> int:\n\texamples:\n\t\t1 => 2\n\t\t0 => 0\n\treturn n\n";
+    let script = Script::parse(source).unwrap();
+    let report = script
+        .repair(
+            3,
+            RepairMode::Explain(&[proposal("e1", "2 // n"), proposal("e1", "2 * n")]),
+        )
+        .unwrap();
+    assert!(report.trials[0].outcome.is_err());
+    assert!(report.trials[1].outcome.as_ref().unwrap().verified());
 }

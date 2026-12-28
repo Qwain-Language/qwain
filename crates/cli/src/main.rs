@@ -5,6 +5,7 @@ mod budget;
 mod compare;
 mod deps;
 mod diagnose;
+mod digest;
 mod examples;
 mod ide;
 mod install;

@@ -23,6 +23,12 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 **Qwain: Why?** in the Command Palette follows the example under the cursor. Elsewhere you can choose an example or type a call such as `shipping(51)`. A call without an example shows what happened without declaring the result correct.
 
+## Which other orders change?
+
+With the CLI and extension built from the same commit on `next`, choose **Explain fixes…** above the failed example. Each row describes an independent edit. Changing the final fee from 5 to 4 would charge the $35 customer less and still overcharge the $50 customer. Select that row to see both orders.
+
+Choose a passing row to check the expression again and open its diff. Closing the list leaves your buffer untouched. This command runs local examples and proposed expressions. It sends nothing to a model.
+
 ## Ask models for a fix
 
 Use extension 0.12.0 with the preview.12 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.

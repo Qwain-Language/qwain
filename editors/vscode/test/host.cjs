@@ -66,12 +66,19 @@ exports.run = async function () {
     await commands.executeCommand('qwain.compare', doc.uri, doc.version, ['@4', 'shipping(51)']);
     await until(() => tabs().some(t => t.label.includes('Why? · Compare · shipping')), 'comparison');
     log('Comparison of an unsaved example and a call OK');
-    await commands.executeCommand(fix.command.command, ...fix.command.arguments);
-    const diff = await until(() => tabs().find(t => t.input instanceof vscode.TabInputTextDiff), 'diff');
+    const explain = (await lenses()).find(b => b.command.command === 'qwain.explainFixes');
+    assert.equal(explain.command.arguments[2], 4);
+    const explained = commands.executeCommand(explain.command.command, ...explain.command.arguments);
+    const diff = await until(async () => {
+      const shown = tabs().find(t => t.input instanceof vscode.TabInputTextDiff);
+      if (shown) return shown;
+      await commands.executeCommand('workbench.action.acceptSelectedQuickOpenItem');
+    }, 'checked diff from the first passing explanation');
+    await explained;
     const proposed = await workspace.openTextDocument(diff.input.modified);
     assert.equal(proposed.getText(), doc.getText().replace('> 50', '>= 50'));
     assert.equal(doc.getText(), input);
-    log('Read-only preview OK');
+    log('Explain fixes opened a checked, read-only preview OK');
     await commands.executeCommand('qwain.discardFix', diff.input.modified);
     assert.equal(doc.getText(), input);
     await commands.executeCommand('qwain.fix', doc.uri, doc.version);

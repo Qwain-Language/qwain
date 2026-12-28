@@ -110,10 +110,13 @@ function request(file, source, mode, argument, signal, project) {
       }
       source = comparisonFrame(mode, source, argument, project);
     } else if (mode === 'repair') {
-      const { line, sites, target, replacement, path = '' } = argument || {};
+      const { line, sites, explain, target, replacement, path = '' } = argument || {};
       if (!Number.isSafeInteger(line) || line < 1) throw new Error('example.unknown');
       args.push(String(line));
-      if (target !== undefined || replacement !== undefined) {
+      if (explain) {
+        if (sites || target !== undefined || replacement !== undefined) throw new Error('repair.outside_slice');
+        args.push('--explain');
+      } else if (target !== undefined || replacement !== undefined) {
         if (sites) throw new Error('repair.outside_slice');
         args.push('--replace', proposalAddress(project, path, target, replacement));
         source = replacement + '\n' + source;

@@ -352,6 +352,7 @@ function activate(context) {
           add(line, 'Why?', 'why', line);
           if (failed) {
             add(line, 'Preview fix…', 'fix', line);
+            add(line, 'Explain fixes…', 'explainFixes', line);
             add(line, 'Ask models…', 'askModels', line);
           }
         }
@@ -425,6 +426,28 @@ function activate(context) {
   }
   function canCompare(state) {
     return state.index.functions.some(f => f.canDistinguish);
+  }
+  async function explainFixes(state, run, line) {
+    line ??= await failedLine(state, run);
+    if (line === undefined) return;
+    const binary = cli();
+    const report = await run('repair', { line, explain: true });
+    const choices = repair.explanations(state, report, line);
+    const limit = report.limited ? ' · Search limit reached' : '';
+    if (!choices.length) return window.showInformationMessage('No alternatives checked.' + limit);
+    const chosen = await window.showQuickPick(choices, {
+      title: 'Qwain · ' + report.failure.function + ' L' + line + ' · ' + choices.length + ' trials' + limit,
+      placeHolder: 'Choose a passing change for a checked diff, or inspect a failure',
+      matchOnDetail: true, matchOnDescription: true
+    });
+    if (!chosen) return;
+    sameEditor({ state, binary });
+    if (!chosen.fix) return window.showInformationMessage(chosen.description, { modal: true, detail: chosen.detail });
+    await state.index.project?.confirmDisk?.(binary, state.controller.signal);
+    sameEditor({ state, binary });
+    const result = await repair.replay(state, line, chosen.fix, run);
+    sameEditor({ state, binary });
+    return checkedDiff(state, result.fix, result.report);
   }
   async function preview(state, run, arg, saved, answer) {
     let report, fixes, line, sites;
@@ -1048,14 +1071,14 @@ function activate(context) {
       await checkedDiff(state, selected.fix, selected.report, selected.origin);
     }
   });
-  for (const name of ['test', 'why', 'compare', 'fix', 'reviewRepair', 'askModels']) {
+  for (const name of ['test', 'why', 'compare', 'fix', 'explainFixes', 'reviewRepair', 'askModels']) {
     register(name, async (uri, version, line, answer) => {
       const doc = uri ? workspace.textDocuments.find(d => key(d) === uri.toString()) : window.activeTextEditor?.document;
       if (!eligible(doc)) throw new Error('Open a .qw or .qwain document first.');
       if (!core.validPath(cli())) throw new Error(core.setup);
       const state = states.get(key(doc));
       if (!state || version !== undefined && state.version !== version) throw new Error(core.stale);
-      const reviewing = name === 'fix' || name === 'reviewRepair' || name === 'askModels';
+      const reviewing = name === 'fix' || name === 'explainFixes' || name === 'reviewRepair' || name === 'askModels';
       if (state.group || reviewing) {
         await analyze(state);
         assertCurrent(state);
@@ -1078,6 +1101,7 @@ function activate(context) {
           if (failure !== undefined) await ask(state, failure, run, action.controller.signal);
           return;
         }
+        if (name === 'explainFixes') return await explainFixes(state, run, line);
         if (reviewing) return await preview(state, run, line, name === 'reviewRepair', answer);
         if (name === 'why' || name === 'compare') {
           return await explain(state, line, run, name === 'compare', action.controller);

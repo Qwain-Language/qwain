@@ -47,6 +47,7 @@
       { "command": "qwain.test", "category": "Qwain", "title": "Run Examples" },
       { "command": "qwain.why", "category": "Qwain", "title": "Why?" },
       { "command": "qwain.compare", "category": "Qwain", "title": "Compare Two Calls…" },
+      { "command": "qwain.explainFixes", "category": "Qwain", "title": "Explain Fixes…" },
       { "command": "qwain.fix", "category": "Qwain", "title": "Preview Fix" },
       { "command": "qwain.askModels", "category": "Qwain", "title": "Ask Models for Fixes…" },
       { "command": "qwain.sendModels", "category": "Qwain", "title": "Send to Models…", "icon": "$(send)" },

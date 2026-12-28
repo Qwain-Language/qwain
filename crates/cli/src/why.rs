@@ -40,6 +40,17 @@ pub(super) fn preview(key: &str, value: &Option<Value>) -> String {
         .map_or_else(String::new, |v| format!(r#","{key}":{}"#, json(v)))
 }
 
+pub(super) fn operation(value: &Option<qwain_core::script::WhyOperation>) -> String {
+    value.as_ref().map_or_else(String::new, |op| {
+        format!(
+            r#","operation":{{"operator":{}{}{}}}"#,
+            quoted(&op.operator),
+            preview("left", &op.left),
+            preview("right", &op.right)
+        )
+    })
+}
+
 fn step_json(step: &WhyStep) -> String {
     let (kind, name) = label(&step.action);
     let name = match step.action {
@@ -49,14 +60,7 @@ fn step_json(step: &WhyStep) -> String {
     let site = step.site.as_ref().map_or_else(String::new, |(id, expr)| {
         format!(r#","target":{},"expression":{}"#, quoted(id), quoted(expr))
     });
-    let op = step.operation.as_ref().map_or_else(String::new, |op| {
-        format!(
-            r#","operation":{{"operator":{}{}{}}}"#,
-            quoted(&op.operator),
-            preview("left", &op.left),
-            preview("right", &op.right)
-        )
-    });
+    let op = operation(&step.operation);
     let node = step.node.as_ref().map_or_else(String::new, |node| {
         format!(
             r#","id":{},"call":{},"data":[{}],"control":[{}]"#,
@@ -127,7 +131,7 @@ fn report_json(report: &Explanation) -> String {
     )
 }
 
-fn short(text: &str) -> String {
+pub(super) fn short(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars().take(140) {
         if ch.is_control() {

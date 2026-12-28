@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the preview.12 CLI and VS Code extension 0.12.0. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+For **Explain fixes…** and `--explain`, build the CLI and extension from the same commit on `next`. The preview.12 downloads support the other walkthroughs. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -26,6 +26,51 @@ There are three numbers to keep straight. Line **4** records the promise. Event 
 The search tries `total >= 50`. Both interpreters now agree on all three orders. Replacing `5` with `0` would fix this order too, but the $35 order would fail. You can run `qwain test shipping-review/candidate.qw --typed` to check the copy.
 
 In VS Code, open the original `boundary.qw`. Click **Why?** above `50 => 0`, then **Preview fix…**. Inspect the diff and choose **Apply Fix**. The editor changes the buffer and checks all three examples again. Undo restores the original condition. Closing the diff discards the suggestion.
+
+## Which example would break?
+
+Changing the last `return 5` to `return 0` fixes the $50 order. What happens to the customer who spent $35?
+
+```sh
+qwain repair examples/shop/boundary.qw 4 --explain
+```
+
+Qwain shows the observed comparison, `50 > 50 => false`, then tries small edits on separate copies. Two conditions pass all three examples, `total >= 50` and `total > 49`. They describe the same threshold for integers. A pass alone cannot tell you whether two expressions agree on every input.
+
+To compare your own proposals, read the current revision and the two target IDs first. The following PowerShell session keeps the review in memory.
+
+```powershell
+$file = 'examples/shop/boundary.qw'
+$info = qwain repair $file 4 --sites --json | ConvertFrom-Json
+$info.sites | Select-Object target, original, type
+qwain repair $file 4 --explain --expect $info.revision --replace e3 '0' --replace e1 'total >= 50'
+```
+
+```text
+  e3  0  [rejected]  1 fixed, 1 regressed, 0 still failing
+    Fixed  4  shipping(50)  5 -> 0  (expected 0)
+    Regression  3  shipping(35)  5 -> 0  (expected 5)
+  e1  total >= 50  [verified]  1 fixed, 0 regressed, 0 still failing
+    Fixed  4  shipping(50)  5 -> 0  (expected 0)
+```
+
+In VS Code, choose **Explain fixes…** above a failed example. The list shows the built-in trials. Choose a rejected edit to inspect its evidence. Choosing a passing edit runs it again against the current buffers and opens a diff. The source stays untouched until **Apply Fix**.
+
+Try [a distance of zero](../examples/shop/distance.qw) for a failure inside a `Result`.
+
+```sh
+qwain repair examples/shop/distance.qw 9 --explain
+```
+
+Here `km <= 0` sends `"0 км"` down the error branch. With `km < 0`, the result changes from `Err(NegativeDistance)` to `Ok(0)`. Negative distances still fail.
+
+### Read the trials from a tool
+
+- Start with `--sites --json` to run the original examples or `--explain --json` to try the built-in alternatives too. Both CLI reports include `revision`. It binds the command's version, example path and line, entry and loaded source bytes. Even a comment in a helper changes it. Read a fresh report after `edit.stale_revision`.
+- Use `--explain --expect REV` followed by one to eight `--replace ID EXPR` pairs. Each expression is checked independently at a contributing target. Use `module.qw:e1` for a project. No trial sees the edits from another. The CLI rejects `--out` in this mode.
+- `trials[]` holds the outcome for each proposal in request order. A `verified` trial passed every example. For a `rejected` trial, `fixed` and `remaining` split the original failures. `regressed` counts previous passes that now fail. An `error` trial carries a diagnostic instead of partial counts. A type error in one trial leaves the others available. A stale revision or an address outside the failure path rejects the request.
+- `selected` shows the chosen example. `regression` shows the first lost pass and `unresolved` the first other failure that remains, when present. Each observation identifies the file and line, with small previews of the inputs, original value, new value and expectation. If `field` is present the values describe that receiver field. Large values may be absent. Verified trials include the [path comparison](#could-a-constant-pass) when recording fits.
+- Keep the report local. It can contain private caller examples, arguments and results, even for an edit to a shared module. Review proposals before running them. Qwain has no sandbox. Only export information you have permission to share.
 
 ## Ask models from VS Code
 
@@ -216,6 +261,7 @@ Add `--json` last. For a named project entry put `--entry NAME` immediately afte
 | `qwain.repair.v1` status | Exit | Meaning |
 | --- | ---: | --- |
 | `inspected` | 0 | `--sites` returned the expressions connected to the failing result or changed fields. No speculative edits ran. |
+| `explained` | 0 or 1 | At least one trial passed (0), or none passed (1). See each trial for details. |
 | `verified` | 0 | Each site with a `replacement` passed the full check independently. Choose one. |
 | `no_match` | 1 | The bounded search found no passing edit. Read `sites` and `limited` before proposing a change. |
 | `error` | 2 | The request failed. Examples include a passing row, unsupported typed code, stale input and a rejected proposal. |

@@ -4,6 +4,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const core = require('./core.cjs');
+const { value } = require('./why.cjs');
 
 function snapshot(state, edit) {
   const project = state.index?.project;
@@ -47,13 +48,17 @@ function resolve(state, fix) {
   return { ...edit, uri: member.uri, path: fix.path, before: member.text };
 }
 
-function candidates(state, report, line, allowSites = false) {
+function validateReport(state, report, line) {
   if (report?.schema !== 'qwain.repair.v1' || report.path !== (state.index?.project?.path || '') ||
       !Number.isSafeInteger(line) || line < 1 || report.failure?.line !== line ||
       !Array.isArray(report.sites) || report.sites.length > 64 ||
       !Number.isSafeInteger(report.total) || report.total < 1 || report.total > 256) throw new Error(core.stale);
   if (report.sites.some(s => !s || typeof s.original !== 'string' || typeof s.path !== 'string' ||
       typeof s.target !== 'string')) throw new Error(core.stale);
+}
+
+function candidates(state, report, line, allowSites = false) {
+  validateReport(state, report, line);
   const options = report.sites.filter(site => site.replacement !== undefined);
   if (allowSites && !options.length && report.status === 'inspected') return [];
   if (report.status !== (options.length ? 'verified' : 'no_match')) throw new Error(core.stale);
@@ -76,6 +81,59 @@ function proposal(state, sites, text) {
   const fix = { ...found[0], replacement: answer.replace };
   resolve(state, fix);
   return fix;
+}
+
+// Keep untrusted code and sample values out of the QuickPick icon syntax.
+function plain(text) {
+  return text.replace(/[\x00-\x1f\x7f\u0085\u2028-\u202e\u2066-\u2069]/g, ' ').replaceAll('$(', '\\$(');
+}
+
+function observation(row) {
+  const args = row.inputs ? row.inputs.map(value).join(', ') : '…';
+  const where = (row.path ? row.path + ':' : 'L') + row.line;
+  const field = row.field ? ' after.' + row.field : '';
+  return where + ' ' + row.function + '(' + args + ')' + field + '  ' +
+    value(row.before) + ' → ' + value(row.after) + ' (expected ' + value(row.expected) + ')';
+}
+
+// Rows are explanatory only. The caller must replay the chosen expression
+// against the current editor snapshot before showing an applicable diff.
+function explanations(state, report, line) {
+  validateReport(state, report, line);
+  if (report.status !== 'explained' || !Array.isArray(report.trials) ||
+      report.trials.length !== report.probes || report.probes > 24 ||
+      report.sites.some(s => s.replacement !== undefined)) throw new Error(core.stale);
+  const rows = report.trials.map(t => {
+    const found = report.sites.filter(s => s.path === t.path && s.target === t.target);
+    if (found.length !== 1 || typeof t.replacement !== 'string') throw new Error(core.stale);
+    const [site] = found;
+    const prefix = (site.path ? site.path + ':' : 'L') + site.line + ' · ' + site.target;
+    const label = plain(site.original + ' → ' + t.replacement);
+    if (t.status === 'error' && typeof t.error === 'string') {
+      return { label, description: prefix + ' · Error', detail: plain(core.commandError(t.error)) };
+    }
+    const passed = t.status === 'verified';
+    if (!['verified', 'rejected'].includes(t.status) || !t.selected || t.selected.path !== report.path ||
+        t.selected.line !== line || ![t.fixed, t.regressed, t.remaining].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        t.fixed + t.remaining !== report.failures || t.regressed > report.total - report.failures ||
+        !!t.regression !== (t.regressed > 0) || passed !== (!t.regressed && !t.remaining && t.selected.passed === true)) {
+      throw new Error(core.stale);
+    }
+    const result = passed ? report.total + '/' + report.total + ' passed' :
+      t.fixed + ' fixed · ' + t.regressed + ' regressed · ' + t.remaining + ' still failing';
+    const evidence = [observation(t.selected)];
+    if (t.regression) evidence.push('Regression ' + observation(t.regression));
+    if (t.unresolved) evidence.push('Still failing ' + observation(t.unresolved));
+    const pinned = state.index?.project?.pinned?.has(site.path);
+    if (pinned) evidence.push('Use qwain deps preview for a pinned module.');
+    const row = { label, description: prefix + ' · ' + result, detail: plain(evidence.join(' · ')) };
+    if (passed && !pinned) {
+      row.fix = { ...site, replacement: t.replacement };
+      resolve(state, row.fix);
+    }
+    return row;
+  });
+  return rows.sort((a, b) => Number(!!b.fix) - Number(!!a.fix));
 }
 
 async function read(file, limit) {
@@ -307,5 +365,5 @@ async function narrow(state, round, text, request) {
   return { ...round, remaining, answers, examples, example: question };
 }
 
-module.exports = { snapshot, match, resolve, candidates, proposal, saved, replay, replaySaved, traceHint,
+module.exports = { snapshot, match, resolve, candidates, explanations, proposal, saved, replay, replaySaved, traceHint,
   pair, previewFiles, ask, questionText, answerError, decide, group, comparisons, narrow };
