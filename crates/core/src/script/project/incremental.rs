@@ -1,6 +1,6 @@
 //! Memory-only reuse. No persisted values, fingerprints or externally supplied verdicts.
 use super::{Arc, BTreeMap, BTreeSet, Result, Script, Snapshot};
-use crate::script::{typed::TypedFunction, with_stack, ExampleResult};
+use crate::script::{typed::TypedFunction, with_stack, Example, ExampleResult, LocatedExpr};
 
 /// One root of a static impact query, not a claim that any value changed.
 #[derive(Debug, PartialEq, Eq)]
@@ -64,11 +64,13 @@ impl Snapshot {
     /// Example edits do not change the call graph. Report them separately so
     /// changing or deleting an assertion cannot look like the same passing test.
     pub fn changed_examples(&self, old: &Self) -> Vec<String> {
-        fn cases(snapshot: &Snapshot) -> BTreeMap<String, &[crate::script::Example]> {
+        type Cases<'a> = (Option<&'a LocatedExpr>, &'a [Example]);
+        fn cases(snapshot: &Snapshot) -> BTreeMap<String, Cases<'_>> {
             let mut cases = BTreeMap::new();
             for (module, (_, script)) in &snapshot.modules {
                 for f in script.local_functions().filter(|f| !f.examples.is_empty()) {
-                    cases.insert(format!("{module}.{}", f.name), f.examples.as_slice());
+                    let rows = (f.example_where.as_deref(), f.examples.as_slice());
+                    cases.insert(format!("{module}.{}", f.name), rows);
                 }
             }
             cases
@@ -244,6 +246,7 @@ impl TestSession {
                                     .is_some_and(|set| deps.calls.is_disjoint(set)))
                             && old
                                 .and_then(|s| s.functions.get(&f.name))
+                                .filter(|prior| prior.example_where == f.example_where)
                                 .and_then(|prior| prior.examples.get(i))
                                 == Some(case)
                     });

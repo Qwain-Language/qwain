@@ -83,7 +83,9 @@ pub struct ProjectQuestion {
     total: usize,
 }
 
+mod gaps;
 mod selection;
+pub use gaps::{Gap, GapReport};
 pub use selection::{RepairSelection, MAX_REPAIRS};
 
 impl Snapshot {
@@ -198,9 +200,14 @@ impl Script {
         self.behavior_function(name).is_ok()
     }
 
-    /// Search near the existing examples, varying one argument or field.
+    /// Search near examples, including pairs in the opposite argument order.
     pub fn distinguish(&self, other: &Self, name: &str) -> Result<BehaviorQuestion> {
         self.distinguish_with(other, name, Vec::new())
+    }
+
+    fn example_properties(&self) -> impl Iterator<Item = (&str, &Expr)> {
+        self.local_functions()
+            .filter_map(|f| Some((f.name.as_str(), &f.example_where.as_ref()?.expr)))
     }
 
     fn distinguish_with(
@@ -233,6 +240,9 @@ impl Script {
         if signature(self, f) != signature(other, g) {
             return Err("behavior.signature".into());
         }
+        if self.example_properties().ne(other.example_properties()) {
+            return Err("behavior.examples_changed".into());
+        }
         let rows = self.test()?;
         let right = other.test()?;
         if rows.len() != right.len()
@@ -259,14 +269,10 @@ impl Script {
             let mut right = Budget::new(other);
             let mut ambiguous = false;
             let mut seen = Vec::new();
-            // Exhaust the original local search first. Literal probes share
-            // the same limit and VM budgets, even for long sequences of tests.
+            // All probes share the same limit and VM budgets.
             guard_literals(&f.body, &mut guards);
             guard_literals(&g.body, &mut guards);
-            let probes = std::iter::once(None)
-                .chain(guards.into_iter().map(Some))
-                .flat_map(|boundary| seeds.iter().flat_map(move |seed| seed.neighbors(boundary)));
-            for input in probes.take(PROBE_LIMIT) {
+            for input in probe_inputs(&seeds, &guards) {
                 if seeds.contains(&input) || seen.contains(&input) {
                     continue;
                 }
@@ -376,6 +382,35 @@ impl Script {
             }
         };
         self.ensure(ty, &Value::Int(answer))
+    }
+
+    // A single passing candidate has no opponent. Suggest one missing
+    // example at two known thresholds, without calling the edited code
+    // or assuming that swapping parameters preserves its result.
+    pub(super) fn missing_swap<'a>(
+        &self,
+        name: &str,
+        rows: impl Iterator<Item = &'a ExampleResult>,
+    ) -> Option<String> {
+        let f = self.behavior_function(name).ok()?;
+        if name.contains('.')
+            || f.params.len() != 2
+            || f.params.iter().any(|p| self.resolve_alias(&p.ty) != "int")
+        {
+            return None;
+        }
+        let mut guards = Vec::new();
+        guard_literals(&f.body, &mut guards);
+        let pairs: Vec<_> = rows
+            .filter(|r| r.function == name)
+            .filter_map(|r| int_pair(&r.inputs))
+            .collect();
+        for &(a, b) in &pairs {
+            if at_boundaries(a, b, &guards) && !pairs.contains(&(b, a)) {
+                return Some(format!("({b}, {a}) => ?"));
+            }
+        }
+        None
     }
 
     fn behavior_function(&self, name: &str) -> Result<&Function> {
@@ -536,6 +571,43 @@ fn guard_literals(block: &Block, out: &mut Vec<i64>) {
             _ => {}
         }
     }
+}
+
+fn int_pair(args: &[Value]) -> Option<(i64, i64)> {
+    match args {
+        [Value::Int(a), Value::Int(b)] if a != b => Some((*a, *b)),
+        _ => None,
+    }
+}
+
+fn at_boundaries(a: i64, b: i64, guards: &[i64]) -> bool {
+    guards.contains(&a) && guards.contains(&b)
+}
+
+// Prioritize a reversed pair at two guard literals. Try other reversals
+// after local neighbors. Never exchange arguments with receiver fields.
+// Budget::run checks each parameter's range and any contracts on both sides.
+fn probe_inputs<'a>(seeds: &'a [Input], guards: &'a [i64]) -> impl Iterator<Item = Input> + 'a {
+    let swaps = move |boundary: bool| {
+        seeds.iter().filter_map(move |seed| {
+            let (a, b) = int_pair(&seed.args)?;
+            if at_boundaries(a, b, guards) != boundary {
+                return None;
+            }
+            let mut next = seed.clone();
+            next.args.swap(0, 1);
+            Some(next)
+        })
+    };
+    swaps(true)
+        .chain(seeds.iter().flat_map(|seed| seed.neighbors(None)))
+        .chain(swaps(false))
+        .chain(
+            guards
+                .iter()
+                .flat_map(move |&n| seeds.iter().flat_map(move |seed| seed.neighbors(Some(n)))),
+        )
+        .take(PROBE_LIMIT)
 }
 
 impl Input {

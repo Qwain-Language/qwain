@@ -457,3 +457,105 @@ fn a_project_review_binds_the_entry_the_selected_path_and_every_module() {
     stale(&[".", "lib/math.qwain:4"]);
     assert!(dir.repair(&[".", "4"], 2).contains("repair.example_path"));
 }
+
+fn revision(report: &str) -> &str {
+    let (_, tail) = report.split_once(r#""revision":""#).unwrap();
+    let rev = tail.split('"').next().unwrap();
+    assert!(rev.len() == 64 && rev.bytes().all(|b| b.is_ascii_hexdigit()));
+    rev
+}
+
+#[test]
+fn compare_proposals_without_exporting_a_snapshot_or_mistaking_a_regression_for_a_fix() {
+    let source = include_str!("../../../examples/shop/boundary.qw");
+    let dir = Trial::new(source);
+    let at = ["app.qw", "4", "--explain"];
+    let automated = dir.repair(&at, 0);
+    assert!(automated.contains(r#""status":"explained""#));
+    assert!(automated.contains(r#""operation":{"operator":">","left":50,"right":50}"#));
+    let sites = dir.repair(&["app.qw", "4", "--sites"], 0);
+    let rev = revision(&sites);
+    assert_eq!(rev, revision(&automated));
+    let args = [
+        "app.qw",
+        "4",
+        "--explain",
+        "--expect",
+        rev,
+        "--replace",
+        "e3",
+        "0",
+    ];
+    let bad = dir.run(
+        &[
+            "repair",
+            "app.qw",
+            "4",
+            "--explain",
+            "--expect",
+            rev,
+            "--replace",
+            "e1",
+            "1",
+            "--json",
+        ],
+        1,
+    );
+    assert!(bad.contains(r#""status":"error","error":"#) && !bad.contains(r#""fixed":"#));
+    let one = dir.repair(&args, 1);
+    assert!(
+        one.contains(r#""status":"rejected","fixed":1,"regressed":1,"remaining":0"#),
+        "{one}"
+    );
+    assert!(one.contains(r#""line":3,"function":"shipping","passed":false,"inputs":[35],"before":5,"after":0,"expected":5"#),"{one}");
+    let both = dir.repair(
+        &[&args[..], &["--replace", "e1", "total >= 50"]].concat(),
+        0,
+    );
+    assert!(both.contains(r#""status":"verified","fixed":1,"regressed":0,"remaining":0"#));
+    assert_eq!(both.matches(r#""replacement":"#).count(), 2);
+    assert_eq!(dir.read("app.qw"), source);
+    for extras in [
+        &["--out", "result"][..],
+        &["--replace", "e1"],
+        &["--replace", "e2", "3"],
+    ] {
+        dir.repair(&[&args[..], extras].concat(), 2);
+    }
+    dir.repair(&["app.qw", "4", "--explain", "--replace", "e1", "true"], 2);
+    dir.write("app.qw", &format!("{source}# changed\n"));
+    assert!(dir.repair(&args, 2).contains("edit.stale_revision"));
+    dir.write("app.qw", "this version does not parse");
+    assert!(dir.repair(&args, 2).contains("edit.stale_revision"));
+    assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
+}
+
+#[test]
+fn explanation_is_bound_to_the_entry_caller_and_exact_module_bytes() {
+    let dir = project();
+    let sites = dir.repair(&[".", "app.qw:4", "--sites"], 0);
+    let rev = revision(&sites);
+    let trial = [
+        "--explain",
+        "--expect",
+        rev,
+        "--replace",
+        "lib/math.qwain:e1",
+        "n * 60",
+    ];
+    let run = |at: &[&str], code| dir.repair(&[at, &trial].concat(), code);
+    let at = [".", "app.qw:4"];
+    let ok = run(&at, 0);
+    assert!(ok.contains(r#""status":"verified","fixed":3"#), "{ok}");
+    assert!(run(&[".", "--entry", "other", "other.qw:4"], 2).contains("edit.stale_revision"));
+    assert!(run(&[".", "app.qw:3"], 2).contains("edit.stale_revision"));
+    for (name, original) in [
+        ("lib/math.qwain", MATH),
+        ("lib/bridge.qw", BRIDGE),
+        ("app.qw", ENTRY),
+    ] {
+        dir.write(name, &format!("{original}\n# comment"));
+        assert!(run(&at, 2).contains("edit.stale_revision"));
+        dir.write(name, original);
+    }
+}

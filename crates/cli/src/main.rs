@@ -5,7 +5,9 @@ mod budget;
 mod compare;
 mod deps;
 mod diagnose;
+mod digest;
 mod examples;
+mod gaps;
 mod ide;
 mod install;
 mod manifest;
@@ -61,6 +63,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "ide" => return ide::run(rest),
         "project" => return project::run(rest),
         "deps" => return deps::run(rest),
+        "gaps" => return gaps::run(rest),
         "compare" => return compare::files(rest),
         "session" => return session::run(rest),
         _ => {}
@@ -107,6 +110,9 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         if let Some(root) = manifest::root(file) {
             return project::check(root, cmd, options);
         }
+    }
+    if cmd == "check" && options == ["--json"] {
+        return examples::check(file);
     }
     if json_test(options) {
         return examples::run(file, options[0] == "--typed");

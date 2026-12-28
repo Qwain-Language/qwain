@@ -412,6 +412,13 @@ test('a saved project edit names its module and binds every source, including un
     assert.throws(() => repair.proposal(local, sites, JSON.stringify({ ...answer, target: fixes[0].target })),
       /outside_slice/);
     const run = (mode, arg) => core.projectRun(cli, local.index, mode, arg);
+    const alternatives = await run('repair', { line, explain: true });
+    const suggestions = repair.explanations(local, alternatives, line);
+    assert.ok(suggestions.some(row => row.fix?.path === rules && row.fix.replacement === fixes[0].replacement));
+    const pinned = { index: { project: { ...project, pinned: new Set([rules]) } } };
+    const locked = repair.explanations(pinned, alternatives, line);
+    assert.ok(locked.some(row => row.detail.includes('qwain deps preview')));
+    assert.ok(locked.every(row => row.fix?.path !== rules));
     const { fix, report } = await repair.replay(local, line, fixes[0], run);
     assert.equal(report.files, 3);
     assert.equal(report.failures, 5);
@@ -485,4 +492,39 @@ test('a post-edit check requires the full frame and each source exactly once', (
   for (const files of [[a], [b, a], [a, a], [a, { ...b, source: ' ' }], [a, b, b]]) {
     assert.throws(() => repair.match(local, files), /changed/);
   }
+});
+
+test('explain fixes shows the counterexample, then rechecks a selected fix on the current text', { skip: !cli }, async () => {
+  const local = state(boundary);
+  const run = (mode, arg) => request(local.source, mode, arg);
+  const report = await run('repair', { line: 4, explain: true });
+  assert.equal(report.status, 'explained');
+  assert.throws(() => repair.candidates(local, report, 4), /changed/);
+  const choices = repair.explanations(local, report, 4);
+  assert.deepEqual(choices.filter(x => x.fix).map(x => x.fix.replacement), ['total >= 50', 'total > 49']);
+  const rejected = choices.find(x => x.label === '5 → 4');
+  assert.equal(rejected.fix, undefined);
+  assert.match(rejected.detail, /shipping\(35\)  5 → 4 \(expected 5\)/);
+  assert.match(rejected.description, /1 regressed/);
+  const { fix } = await repair.replay(local, 4, choices[0].fix, run);
+  assert.equal(repair.resolve(local, fix).text, boundary.replace('total >', 'total >='));
+  assert.equal(local.source, boundary);
+  for (const extra of [{ sites: true }, { target: 'e1', replacement: 'true' }]) {
+    await assert.rejects(run('repair', { line: 4, explain: true, ...extra }), /outside_slice/);
+  }
+  assert.throws(() => repair.explanations(local, { ...report, probes: 0 }, 4), /changed/);
+  const bad = structuredClone(report);
+  bad.trials.find(t => t.status === 'rejected').status = 'verified';
+  assert.throws(() => repair.explanations(local, bad, 4), /changed/);
+  local.source = '# elsewhere\n' + boundary;
+  assert.throws(() => repair.explanations(local, report, 4), /changed/);
+});
+
+test('explain fixes shows the Result error and a successful edit for zero kilometres', { skip: !cli }, async () => {
+  const text = fs.readFileSync(path.join(examples, 'shop/distance.qw'), 'utf8');
+  const report = await request(text, 'repair', { line: 9, explain: true });
+  const choices = repair.explanations(state(text), report, 9);
+  assert.equal(choices[0].fix.replacement, 'km < 0');
+  assert.match(choices[0].detail, /parse_km\("0 км"\)  Err\(NegativeDistance\) → Ok\(0\)/);
+  assert.equal(choices.filter(x => x.fix).length, 1);
 });

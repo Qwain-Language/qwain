@@ -232,12 +232,14 @@ The [VS Code extension](https://github.com/Qwain-Language/qwain/blob/main/editor
 | `qwain ide compare` | Send two selectors on separate lines, then the source. Returns both full traces and the comparison. |
 | `qwain ide fixes` | Original expression, byte offset and replacement for each candidate that passes every example in both engines. |
 | `qwain ide repair LINE [--sites]` | [A repair report](repair.md#read-a-repair-report) for that failing example. Use `--sites` to skip the search. |
+| `qwain ide repair LINE --explain` | [Compare built-in edits](repair.md#which-example-would-break) against every reachable example. The report contains observations only. |
+| `qwain ide repair LINE --explain --replace ID` | Explain one proposal against the single source on stdin. Send the expression, LF and the unchanged source. The response has one observation trial and grants no permission to apply the edit. |
 | `qwain ide repair LINE --replace ID` | Check one proposal. Send a single expression and LF before the unchanged source. |
 | `qwain ide verify` | Run every local example in both interpreters on the supplied buffer. |
 
 For a project, use `qwain ide project views PATH` or `qwain ide project compare PATH`. Put the same selector lines before the project frames. A selector fits in 4,096 bytes. An example line selects its own expectation, even if a different example has identical inputs.
 
-You can also use `qwain ide project repair PATH LINE [--sites]` and `qwain ide project repair PATH LINE --replace MODULE:ID`. The example's path and the edited module can differ. For `--replace`, send one expression followed by LF before the unchanged frames. These commands return `qwain.repair.v1` and exit 0 for a complete report, including `no_match`. Compare the chosen edit with a fresh reply before enabling Apply. After the edit, pass all current frames to `qwain ide project verify`. It returns `qwain.project.tests.v1` and runs all reachable examples in both interpreters without reusing passes.
+You can also use `qwain ide project repair PATH LINE [--sites|--explain]` and `qwain ide project repair PATH LINE --replace MODULE:ID`. The example's path and the edited module can differ. For `--replace`, send one expression followed by LF before the unchanged frames. These commands return `qwain.repair.v1` and exit 0 for a complete report, including `no_match`. Compare the chosen edit with a fresh reply before enabling Apply. After the edit, pass all current frames to `qwain ide project verify`. It returns `qwain.project.tests.v1` and runs all reachable examples in both interpreters without reusing passes.
 
 The `why` and `call` requests use `qwain.why.graph.v1`. The `views` and `compare` requests use the views schemas above. Inspection, tests and fixes use `qwain.ide.v1`. A completed report exits 0 even when it contains failed examples. A single-file request error exits 2 with an `error` field in `qwain.ide.v1`. Clients must keep the original snapshot, invalidate pending results on edits and ask before applying a replacement.
 

@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the preview.12 CLI and VS Code extension 0.12.0. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the preview.13 CLI with version 0.13.0 of the VS Code extension. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -27,6 +27,51 @@ The search tries `total >= 50`. Both interpreters now agree on all three orders.
 
 In VS Code, open the original `boundary.qw`. Click **Why?** above `50 => 0`, then **Preview fix…**. Inspect the diff and choose **Apply Fix**. The editor changes the buffer and checks all three examples again. Undo restores the original condition. Closing the diff discards the suggestion.
 
+## Which example would break?
+
+Changing the last `return 5` to `return 0` fixes the $50 order. What happens to the customer who spent $35?
+
+```sh
+qwain repair examples/shop/boundary.qw 4 --explain
+```
+
+Qwain shows the observed comparison, `50 > 50 => false`, then tries small edits on separate copies. Two conditions pass all three examples, `total >= 50` and `total > 49`. They describe the same threshold for integers. A pass alone cannot tell you whether two expressions agree on every input.
+
+To compare your own proposals, read the current revision and the two target IDs first. The following PowerShell session keeps the review in memory.
+
+```powershell
+$file = 'examples/shop/boundary.qw'
+$info = qwain repair $file 4 --sites --json | ConvertFrom-Json
+$info.sites | Select-Object target, original, type
+qwain repair $file 4 --explain --expect $info.revision --replace e3 '0' --replace e1 'total >= 50'
+```
+
+```text
+  e3  0  [rejected]  1 fixed, 1 regressed, 0 still failing
+    Fixed  4  shipping(50)  5 -> 0  (expected 0)
+    Regression  3  shipping(35)  5 -> 0  (expected 5)
+  e1  total >= 50  [verified]  1 fixed, 0 regressed, 0 still failing
+    Fixed  4  shipping(50)  5 -> 0  (expected 0)
+```
+
+In VS Code, choose **Explain fixes…** above a failed example. The list shows the built-in trials. Choose a rejected edit to inspect its evidence. Choosing a passing edit runs it again against the current buffers and opens a diff. The source stays untouched until **Apply Fix**.
+
+Try [a distance of zero](../examples/shop/distance.qw) for a failure inside a `Result`.
+
+```sh
+qwain repair examples/shop/distance.qw 9 --explain
+```
+
+Here `km <= 0` sends `"0 км"` down the error branch. With `km < 0`, the result changes from `Err(NegativeDistance)` to `Ok(0)`. Negative distances still fail.
+
+### Read the trials from a tool
+
+- Start with `--sites --json` to run the original examples or `--explain --json` to try the built-in alternatives too. Both CLI reports include `revision`. It binds the command's version, example path and line, entry and loaded source bytes. Even a comment in a helper changes it. Read a fresh report after `edit.stale_revision`.
+- Use `--explain --expect REV` followed by one to eight `--replace ID EXPR` pairs. Each expression is checked independently at a contributing target. Use `module.qw:e1` for a project. No trial sees the edits from another. The CLI rejects `--out` in this mode.
+- `trials[]` holds the outcome for each proposal in request order. A `verified` trial passed every example. For a `rejected` trial, `fixed` and `remaining` split the original failures. `regressed` counts previous passes that now fail. An `error` trial carries a diagnostic instead of partial counts. A type error in one trial leaves the others available. A stale revision or an address outside the failure path rejects the request.
+- `selected` shows the chosen example. `regression` shows the first lost pass and `unresolved` the first other failure that remains, when present. Each observation identifies the file and line, with small previews of the inputs, original value, new value and expectation. If `field` is present the values describe that receiver field. Large values may be absent. Verified trials include the [path comparison](#could-a-constant-pass) when recording fits.
+- Keep the report local. It can contain private caller examples, arguments and results, even for an edit to a shared module. Review proposals before running them. Qwain has no sandbox. Only export information you have permission to share.
+
 ## Ask models from VS Code
 
 Open the folder `examples/packing` in a trusted VS Code window. Open `order.qw` and run the examples. The order on line 9 needs two boxes. Qwain traces the undercharge to `count // capacity` in `packing.qw`.
@@ -48,6 +93,16 @@ All three examples in `packing.qw` pass. An order for `9223372036854775807` item
 
 Choose **Retry with feedback** for the rejected formula. This runs the shared file on its own. Qwain checks its examples and tries a fixed boundary input. Here the original division works, but the proposed addition overflows on `boxes(9223372036854775807, 5)`. The new message includes that generated call, the shared source and the model's own formula. The order, price and other models' replies stay local.
 
+When the failing example is in the shared file, Qwain can explain how the last proposal changed the results. Suppose a function returns the sign of a number. The proposal `if x == 0: 0 else: 1` fixes zero but breaks negative inputs. The retry can include these two observations.
+
+```text
+1 fixed, 1 regressed, 0 still failing.
+The example on line 4 now passes. Expected 0, got 0 (was 1). Inputs [0].
+The example on line 3 now fails. Expected -1, got 1 (was -1). Inputs [-4].
+```
+
+The editor sends counts and line numbers, with numeric evidence only for safe integers. A third observation can show another example that still fails. The full Why trace stays local. Review the exact message before sending it.
+
 If a model writes `elif` inside a one-line expression, the parser can reject it before any example runs. When Qwain recognizes this pattern, the retry shows how to nest the second condition.
 
 ```qwain
@@ -64,7 +119,92 @@ The boundary check covers eligible functions with one or two integer parameters.
 
 Qwain checks the export again before sending. Save the selected module first. If you changed the manifest, reopen the request. A manual project made from open buffers has no export list. Open the manifest folder to use this command. A standalone file outside a manifest project can be sent in full, including a new untitled buffer.
 
-The editor accepts a single JSON object with the selected target and a one-line `replace` string. It groups identical proposals, ignores malformed replies and stops waiting after 90 seconds per model. Closing a request or canceling a pending comparison cannot recall a message already sent. [Model selection and local Ollama setup](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.9/editors/vscode/README.md#ask-models-for-a-fix).
+The editor accepts a single JSON object with the selected target and a one-line `replace` string. It groups identical proposals, ignores malformed replies and stops waiting after 90 seconds per model. Closing a request or canceling a pending comparison cannot recall a message already sent. [Model selection and local Ollama setup](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.13/editors/vscode/README.md#ask-models-for-a-fix).
+
+If a model returns `return x + 1` for the whole expression in `return x`, the proposal tab shows the supplied text and the expression `x + 1` that Qwain will check. This adjustment only applies to a whole returned expression. A condition, an index or a manually pasted proposal keeps its usual rules. Reviewing a proposal never applies it.
+
+## Which examples are missing?
+
+You have one implementation and all its examples pass. A $35 order pays for shipping. An $80 order ships free. Who pays at $50?
+
+```sh
+qwain gaps examples/shop/cart.qw shipping
+```
+
+The first question is `50 => ?`. Core compared orders of $49 and $50. The fee changed, and neither order had an example. If the shop promises free shipping **from** $50, add `50 => 0` to `examples:`. Ask again and you'll see `49 => ?`. Once both rows are covered, the question disappears. The command never writes to the file.
+
+Try a rule with two inputs in [gaps.qw](../examples/shop/gaps.qw).
+
+```sh
+qwain gaps examples/shop/gaps.qw discount
+qwain gaps examples/shop/gaps.qw vote --json
+```
+
+The discount examples change the order total and the membership card together. Core holds one input fixed, changes the other, then repeats the experiment on the other side of the threshold. A card matters at $70 and makes no difference at $69. What discount should a member get at $69? The first missing row is `(69, true) => ?`.
+
+Run this only on trusted code. Choose a local, pure function with 1–64 passing examples, 1–32 required parameters and no defaults. The parameters and result must be `int` (including ranges) or `bool`. Both interpreters must support the function. An existing failure stops the search. Other functions' examples do not run.
+
+The JSON report `qwain.gaps.v1` counts `examples`, new inputs tried (`probes`) and invalid calls among them (`skipped`). Each question gives the input, a row with `?`, the line that suggested the probe and a reason. The kinds are `boundary`, `combination`, `equality`, `argument_order` and `property`. The two interpreters must agree on every result used as evidence. Only you supply the expected value.
+
+The search examines direct comparisons and flags, including pairs in the same condition. It can miss a threshold computed in a helper or a rule missing from the code entirely. It considers up to 32 pairs of points, 4,096 lookups including repeats and 256 distinct new inputs. It returns up to six questions. `limited` tells you if a bound cut the search short. Even an empty list with `limited: false` leaves coverage open.
+
+## Can two passing examples contradict each other?
+
+Either player can supply the higher score. Should swapping players change the decision?
+
+```qwain
+fn vote(x: int, y: int) -> int:
+	examples where symmetric(x, y):
+		(7, 3) => 1
+		(3, 7) => 0
+	return if x >= 7 and y >= 3: 1 else: 0
+```
+
+With a plain `examples:` block, both rows pass. With `symmetric(x, y)`, the two expected answers contradict each other. Save this as `vote.qw` and run `qwain check vote.qw --json`. Core reports `example.conflict` on line 4 and points back to the row on line 3 and the property on line 2. It reaches that conclusion without executing the program.
+
+If the rule is right, change the second answer to 1. Now `check` succeeds and `qwain test vote.qw --typed` exposes the bug in the code. If the players have different roles, reconsider the symmetry requirement instead. Qwain never chooses which requirement to drop.
+
+With just one of the two rows, there is no contradiction in the examples. Try [properties.qw](../examples/shop/properties.qw) on a trusted machine.
+
+```sh
+qwain check examples/shop/properties.qw --json
+qwain test examples/shop/properties.qw --typed
+qwain gaps examples/shop/properties.qw vote
+```
+
+All five rows pass. The first question is `(3, 7) => ?`. A `property` question means the implementation disagreed with a written row under the declared rule. For symmetry, `gaps` swaps the two named arguments. For ordering, it tries adjacent integers. These probes count against the same search budget.
+
+| Property | What the examples must agree on |
+| --- | --- |
+| `symmetric(x, y)` | Exchanging two distinct parameters of the same type preserves the result. |
+| `nondecreasing(score)` | A higher score cannot lower the result. |
+| `nonincreasing(total)` | A larger order cannot raise the fee. |
+
+All other arguments must match. In `fee`, an express order can cost more than a smaller standard order. Equal results are fine. To require more than one rule, write `examples where (nondecreasing(quantity), nonincreasing(coupons)):`. A repeated input with different answers conflicts under any of these headers.
+
+The static check compares every written pair against each property independently and reports the first conflict. It makes no claim about unseen inputs or combinations of properties. Use up to eight properties, 64 rows and 32 required parameters on a pure function. Write literal `int` or `bool` inputs and results. Ordering requires integers for the named input and result. Ranges and aliases work. Ordinary `examples:` still allows expressions. Function-level `where` continues to check individual calls.
+
+Single-file `check --json` (`qwain.check.v1`), `test --json`, `gaps --json` and `ide inspect` include a `conflict` object on this error (exit 2). It gives the function, property, one-based `propertyLine`, both `lines`, the corresponding `examples` and a reason. A changed property counts as a requirement change when comparing implementations.
+
+## What if the inputs trade places?
+
+Both scores must reach 3, and at least one must reach 7. This proposed fix passes all four examples.
+
+```qwain
+fn vote(x: int, y: int) -> int:
+	examples:
+		(2, 8) => 0
+		(7, 3) => 1
+		(6, 6) => 0
+		(9, 1) => 0
+	return if x >= 7 and y >= 3 and (x >= 7 or y >= 7): 1 else: 0
+```
+
+The first question from `qwain gaps examples/shop/gaps.qw vote` is `(3, 7) => ?`. What should `vote(3, 7)` return? The expression gives 0. The rule requires 1. Adding `(3, 7) => 1` catches the mistake.
+
+A passing repair can suggest `(3, 7) => ?` in its trace as `missing_swap`. The hint uses two distinct integer arguments from an example when both values occur in conditions and the reverse order is missing. It runs no extra code. You supply the answer. Many functions depend on argument order.
+
+When comparing versions, `distinguish` and the editor's group review try these reversals first, then local neighbors, other reversed integer pairs and guard literals. All share the 256-probe limit. A question requires an actual difference on a valid input. The original receiver stays in place.
 
 ## What if two fixes pass?
 
@@ -216,6 +356,7 @@ Add `--json` last. For a named project entry put `--entry NAME` immediately afte
 | `qwain.repair.v1` status | Exit | Meaning |
 | --- | ---: | --- |
 | `inspected` | 0 | `--sites` returned the expressions connected to the failing result or changed fields. No speculative edits ran. |
+| `explained` | 0 or 1 | At least one trial passed (0), or none passed (1). See each trial for details. |
 | `verified` | 0 | Each site with a `replacement` passed the full check independently. Choose one. |
 | `no_match` | 1 | The bounded search found no passing edit. Read `sites` and `limited` before proposing a change. |
 | `error` | 2 | The request failed. Examples include a passing row, unsupported typed code, stale input and a rejected proposal. |

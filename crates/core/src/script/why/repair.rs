@@ -4,6 +4,9 @@ use super::*;
 use project::Snapshot;
 use std::collections::BTreeSet;
 
+mod effects;
+pub use effects::{RepairImpact, RepairObservation, RepairProposal, RepairTrial};
+
 const MAX_EXAMPLES: usize = 256;
 const MAX_SITES: usize = 64;
 
@@ -13,6 +16,8 @@ pub enum RepairMode<'a> {
     Inspect,
     /// A bounded search using the same single-token alternatives as Why ranking.
     Probe,
+    /// Compare proposals independently. An empty list explores built-in alternatives.
+    Explain(&'a [RepairProposal<'a>]),
     /// A file-local target from this snapshot. Standalone files use the empty path.
     Check {
         path: &'a str,
@@ -30,6 +35,8 @@ pub struct Repair {
     pub probes: usize,
     pub limited: bool,
     pub sites: Vec<RepairSite>,
+    /// Explanations are read-only, including alternatives that pass every example.
+    pub trials: Vec<RepairTrial>,
 }
 
 #[derive(Debug)]
@@ -47,6 +54,7 @@ pub struct RepairSite {
     pub event: usize,
     pub action: WhyAction,
     pub value: Option<Value>,
+    pub operation: Option<WhyOperation>,
     pub hits: usize,
     pub tried: usize,
     /// Present only after every example passed with its original requirements.
@@ -63,6 +71,8 @@ pub struct RepairTrace {
     pub after_events: usize,
     pub removed_inputs: Vec<String>,
     pub added_inputs: Vec<String>,
+    /// An unanswered example to review locally. This is never executed here.
+    pub missing_swap: Option<String>,
 }
 
 fn inputs<'a>(slice: &[&'a WhyStep]) -> BTreeSet<&'a str> {
@@ -140,7 +150,11 @@ impl<'a> Scope<'a> {
 
     // Keep the original requirements only. Compare trial results as they arrive.
     // One extra VM budget bounds the values retained across the whole request.
-    fn tests(self, baseline: Option<&Suite>) -> Result<Suite> {
+    fn tests(
+        self,
+        baseline: Option<&Suite>,
+        mut observe: Option<(&str, usize, &mut RepairImpact)>,
+    ) -> Result<Suite> {
         let files = self.files();
         let total: usize = files
             .iter()
@@ -161,10 +175,18 @@ impl<'a> Scope<'a> {
                     .visit_typed_examples(|row| {
                         let key = (path.to_owned(), row.line);
                         if let Some(before) = baseline {
-                            if !before.get(&key).is_some_and(|old| same_example(old, &row)) {
-                                return Err(format!("{} repair.changed_example", row.line));
-                            }
-                            if !row.passed() {
+                            let old = before
+                                .get(&key)
+                                .filter(|old| same_example(old, &row))
+                                .ok_or_else(|| format!("{} repair.changed_example", row.line))?;
+                            if let Some((owner, line, impact)) = observe.as_mut() {
+                                impact.observe(
+                                    path,
+                                    path == *owner && *line == row.line,
+                                    old,
+                                    &row,
+                                );
+                            } else if !row.passed() {
                                 return Err(format!("{} repair.example_failed", row.line));
                             }
                         } else {
@@ -203,7 +225,7 @@ impl<'a> Scope<'a> {
         let before_events = slice.len();
         let old_inputs = inputs(&slice);
         let mut order = rank::ProbeOrder::default();
-        if matches!(mode, RepairMode::Probe) {
+        if matches!(mode, RepairMode::Probe | RepairMode::Explain([])) {
             for step in &slice {
                 order.observe(step);
             }
@@ -243,6 +265,9 @@ impl<'a> Scope<'a> {
                     event: step.node.as_ref().ok_or("why.graph_required")?.id,
                     action: step.action.clone(),
                     value: (target.id == root.id).then(|| step.value.clone()).flatten(),
+                    operation: (target.id == root.id)
+                        .then(|| step.operation.clone())
+                        .flatten(),
                     hits: 1,
                     tried: 0,
                     replacement: None,
@@ -250,7 +275,7 @@ impl<'a> Scope<'a> {
                 });
             }
         }
-        let before = self.tests(None)?;
+        let before = self.tests(None, None)?;
         let original = before
             .get(&(path.to_owned(), line))
             .ok_or("example.unknown")?;
@@ -260,18 +285,20 @@ impl<'a> Scope<'a> {
         {
             return Err("repair.trace_mismatch".into());
         }
+        let failures = before.values().filter(|row| !row.passed()).count();
         let mut report = Repair {
             failure,
             files: files.len(),
             total: before.len(),
-            failures: before.values().filter(|row| !row.passed()).count(),
+            failures,
             probes: 0,
             limited: false,
             sites,
+            trials: vec![],
         };
-        let check = |site: &RepairSite, replacement: &str| -> Result<Option<RepairTrace>> {
+        let check = |site: &RepairSite, replacement: &str| -> Result<RepairImpact> {
             let map = &maps[site.path.as_str()];
-            let verify = |trial: Scope<'_>| -> Result<Option<RepairTrace>> {
+            let verify = |trial: Scope<'_>| -> Result<RepairImpact> {
                 // Discard a failed guess before running the rest of a large project.
                 if matches!(mode, RepairMode::Probe)
                     && before.len() > 8
@@ -279,10 +306,21 @@ impl<'a> Scope<'a> {
                 {
                     return Err("repair.example_failed".into());
                 }
-                trial.tests(Some(&before))?;
+                let mut impact = RepairImpact::default();
+                if matches!(mode, RepairMode::Explain(_)) {
+                    trial.tests(Some(&before), Some((path, line, &mut impact)))?;
+                    if impact.selected.is_none() || impact.fixed + impact.remaining != failures {
+                        return Err("repair.changed_example".into());
+                    }
+                    if !impact.verified() {
+                        return Ok(impact);
+                    }
+                } else {
+                    trial.tests(Some(&before), None)?;
+                }
                 let (checked, recording) = match trial.file(path)?.trace_line(line) {
                     Ok(result) => result,
-                    Err(e) if e == "why.incomplete_trace" => return Ok(None),
+                    Err(e) if e == "why.incomplete_trace" => return Ok(impact),
                     Err(e) => return Err(located(path, &e)),
                 };
                 if !checked.passed() || !same_example(original, &checked) {
@@ -295,12 +333,19 @@ impl<'a> Scope<'a> {
                 let difference = |a: &BTreeSet<&str>, b: &BTreeSet<&str>| {
                     a.difference(b).map(|name| (*name).to_owned()).collect()
                 };
-                Ok(Some(RepairTrace {
+                let rows = before
+                    .iter()
+                    .filter(|((file, _), _)| file == path)
+                    .map(|(_, row)| row);
+                let missing_swap = trial.file(path)?.missing_swap(&original.function, rows);
+                impact.trace = Some(RepairTrace {
+                    missing_swap,
                     before_events,
                     after_events: after.len(),
                     removed_inputs: difference(&old_inputs, &new_inputs),
                     added_inputs: difference(&new_inputs, &old_inputs),
-                }))
+                });
+                Ok(impact)
             };
             match self {
                 Self::Single(_) => verify(Scope::Single(
@@ -326,12 +371,33 @@ impl<'a> Scope<'a> {
                     .iter_mut()
                     .find(|s| s.path == path && s.target == target)
                     .ok_or("repair.outside_slice")?;
-                site.trace = check(site, replacement)?;
+                site.trace = check(site, replacement)?.trace;
                 site.replacement = Some(replacement.into());
                 site.tried = 1;
                 report.probes = 1;
             }
-            RepairMode::Probe => report.search(
+            RepairMode::Explain(proposals) if !proposals.is_empty() => {
+                if proposals.len() > MAX_REPAIRS {
+                    return Err("repair.proposal_limit".into());
+                }
+                // Validate every address and frame before executing the first trial.
+                let mut plan = vec![];
+                for p in proposals {
+                    let i = report
+                        .sites
+                        .iter()
+                        .position(|s| s.path == p.path && s.target == p.target)
+                        .ok_or("repair.outside_slice")?;
+                    targets::validate_replacement(p.replacement)?;
+                    plan.push((i, p.replacement));
+                }
+                for (i, text) in plan {
+                    report.explain(i, text, check);
+                }
+                report.probes = report.trials.len();
+            }
+            RepairMode::Probe | RepairMode::Explain(_) => report.search(
+                matches!(mode, RepairMode::Explain(_)),
                 |site| {
                     let module = maps[site.path.as_str()].script.module_name();
                     order.alternatives(module, &site.original, site.line)
@@ -352,10 +418,27 @@ fn located(path: &str, error: &str) -> String {
 }
 
 impl Repair {
+    fn explain(
+        &mut self,
+        i: usize,
+        text: &str,
+        check: impl Fn(&RepairSite, &str) -> Result<RepairImpact>,
+    ) {
+        let site = &mut self.sites[i];
+        site.tried += 1;
+        self.trials.push(RepairTrial {
+            path: site.path.clone(),
+            target: site.target.clone(),
+            replacement: text.into(),
+            outcome: check(site, text),
+        });
+    }
+
     fn search(
         &mut self,
+        explain: bool,
         alternatives: impl Fn(&RepairSite) -> Vec<String>,
-        check: impl Fn(&RepairSite, &str) -> Result<Option<RepairTrace>>,
+        check: impl Fn(&RepairSite, &str) -> Result<RepairImpact>,
     ) {
         let probes = self
             .sites
@@ -366,12 +449,17 @@ impl Repair {
             .map(|(i, site)| (i, alternatives(site)))
             .collect();
         (self.probes, self.limited) = rank::search(probes, |i, text| {
+            if explain {
+                self.explain(i, text, &check);
+                // Keep searching this site even after its first passing alternative.
+                return false;
+            }
             let site = &mut self.sites[i];
             site.tried += 1;
-            let Ok(trace) = check(site, text) else {
+            let Ok(impact) = check(site, text) else {
                 return false;
             };
-            site.trace = trace;
+            site.trace = impact.trace;
             site.replacement = Some(text.to_owned());
             true
         });

@@ -320,7 +320,9 @@ pub(super) fn ide(args: &[String]) -> Result<bool> {
             let (mode, path, line) = match args {
                 [] => return report(&project, args, true),
                 [flag, ..] if flag == "--impact" => return report(&project, args, true),
-                [cmd, path] if matches!(cmd.as_str(), "test" | "call" | "views" | "compare") => {
+                [cmd, path]
+                    if matches!(cmd.as_str(), "test" | "call" | "views" | "compare" | "gaps") =>
+                {
                     (cmd, path, None)
                 }
                 [cmd, path, n] if matches!(cmd.as_str(), "test" | "why") => {

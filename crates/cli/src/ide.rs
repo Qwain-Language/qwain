@@ -10,7 +10,7 @@ use super::{
 use qwain_core::{
     script::{
         editor::{field_fix, FieldFix},
-        Script,
+        ExampleConflict, Script,
     },
     MAX_SOURCE,
 };
@@ -108,7 +108,11 @@ pub(super) fn inspect(
         let comparison = if decl.examples.is_empty() {
             String::new()
         } else {
-            format!(r#","canDistinguish":{}"#, script.can_distinguish(decl.name))
+            format!(
+                r#","canDistinguish":{},"canFindGaps":{}"#,
+                script.can_distinguish(decl.name),
+                script.can_find_gaps(decl.name)
+            )
         };
         format!(
             r#"{{"name":{},"line":{},"params":[{}],"result":{},"slots":[{}],"examples":[{}]{aggregate}{comparison}{links}}}"#,
@@ -193,7 +197,7 @@ fn fixes(script: &Script) -> Result<String> {
 fn query_lines(mode: &str) -> usize {
     match mode {
         "compare" => 2,
-        "views" | "call" | "replace" => 1,
+        "views" | "call" | "replace" | "gaps" => 1,
         _ => 0,
     }
 }
@@ -237,7 +241,11 @@ fn selector_limit_counts_bytes_without_the_line_ending() {
     }
 }
 
-fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String> {
+fn respond(
+    args: &[String],
+    correction: &mut Option<FieldFix>,
+    conflict: &mut Option<ExampleConflict>,
+) -> Result<String> {
     if let [cmd, line] = args {
         if cmd == "narrow" {
             return super::behavior::narrow(None, line.parse()?);
@@ -257,7 +265,7 @@ fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String>
         [cmd]
             if matches!(
                 cmd.as_str(),
-                "inspect" | "call" | "views" | "compare" | "fixes" | "test" | "verify"
+                "inspect" | "call" | "views" | "compare" | "gaps" | "fixes" | "test" | "verify"
             ) =>
         {
             (cmd.as_str(), None)
@@ -276,7 +284,7 @@ fn respond(args: &[String], correction: &mut Option<FieldFix>) -> Result<String>
         return Err("limit.source".into());
     }
     let (query, source) = split_query(&input, mode)?;
-    let script = Script::parse(source).inspect_err(|error| {
+    let script = Script::parse_with_conflict(source, conflict).inspect_err(|error| {
         if mode == "inspect" {
             *correction = field_fix(source, error);
         }
@@ -307,6 +315,7 @@ pub(super) fn execute(
             )
         }
         "why" => return graph_json(&script.why_example(line.ok_or(USAGE)?)?, None),
+        "gaps" => return Ok(super::gaps::json_report(query, &script.gaps(query)?)),
         "views" => return views_json(&script.why_selection(query)?, None, "trace"),
         "compare" => {
             let (left, right) = query.split_once('\n').ok_or("why.query")?;
@@ -327,15 +336,17 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
         }
     }
     let mut correction = None;
-    match respond(args, &mut correction) {
+    let mut conflict = None;
+    match respond(args, &mut correction, &mut conflict) {
         Ok(reply) => {
             println!("{reply}");
             Ok(true)
         }
         Err(e) => {
             println!(
-                r#"{{"schema":"qwain.ide.v1","error":{}{}}}"#,
+                r#"{{"schema":"qwain.ide.v1","error":{}{}{}}}"#,
                 quoted(&e.to_string()),
+                super::examples::conflict(conflict.as_ref()),
                 correction.as_ref().map_or_else(String::new, fix_json)
             );
             Err(e)

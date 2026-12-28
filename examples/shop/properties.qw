@@ -1,0 +1,17 @@
+## Either participant can supply the higher score.
+## Try adding (3, 7) => 0. Both calls match the code, but the rows disagree.
+fn vote(x: int, y: int) -> int:
+	examples where symmetric(x, y):
+		(7, 3) => 1
+		(6, 6) => 0
+	return if x >= 7 and y >= 3: 1 else: 0
+
+## Shipping cannot cost more on a larger order with the same service.
+fn fee(total: int, express: bool) -> int:
+	examples where nonincreasing(total):
+		(35, false) => 5
+		(50, false) => 0
+		(80, true) => 9
+	if express:
+		return 9
+	return if total >= 50: 0 else: 5

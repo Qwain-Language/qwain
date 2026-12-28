@@ -72,6 +72,20 @@ Suppose a $50 order costs **$3** to ship. Neither rule fits. Qwain saves `50 => 
 qwain confirm cart.qw edit.qw ask 3 --out reduced
 ```
 
+### What if you only have one version?
+
+From `examples/shop`, run `qwain gaps cart.qw shipping`. Qwain tries nearby orders and asks about $50. You can [look for missing examples](docs/repair.md#which-examples-are-missing) before anyone proposes a change.
+
+In [properties.qw](examples/shop/properties.qw), two players qualify as a team. Does it matter who goes first?
+
+```qwain
+examples where symmetric(x, y):
+	(7, 3) => 1
+	(6, 6) => 0
+```
+
+Run `qwain gaps properties.qw vote`. The first question is `(3, 7) => ?`. Add `(3, 7) => 0` and both orders match the code, but [the examples contradict each other](docs/repair.md#can-two-passing-examples-contradict-each-other). Change the answer to `1` and the examples agree. Now the test catches the bug.
+
 ## Where the agent fits
 
 From `examples/shop`, take a snapshot and list the expressions an editor or agent can change.
@@ -100,7 +114,7 @@ qwain replace cart.qw e1 "total > 50" --snapshot map --out patch
 
 `patch/candidate.qw` now matches `edit.qw`. For this snapshot, `e1` has to be a `bool`. Change the source and Qwain will reject the stale edit. Both commands accept `--json`.
 
-Already have a failing example? Run `qwain repair boundary.qw 4`. [Follow the $5 back to the condition](docs/repair.md). If two fixes pass, [compare them in VS Code](docs/repair.md#ask-in-vs-code) and turn your answer into a fourth example.
+Already have a failing example? Run `qwain repair boundary.qw 4 --explain` to see which edits fix it and which orders they break. [Follow the $5 back to the condition](docs/repair.md). If two fixes pass, [compare them in VS Code](docs/repair.md#ask-in-vs-code) and turn your answer into a fourth example.
 
 [Ask several models for a fix in VS Code](docs/repair.md#ask-models-from-vs-code). Review one message, choose the recipients and decide which replies to run. If a formula overflows, [give its author a second try](docs/repair.md#can-the-model-try-again). When several pass, Qwain asks about an input where they disagree.
 
@@ -126,7 +140,7 @@ What if the warehouse receives the same order twice? [Save a shipment and replay
 ## Preview limits
 
 - Start with `qwain run` and `qwain test`. Use `test --typed` to compare results and receiver state across both interpreters. `run --typed` runs only the typed interpreter, which [supports a subset](docs/quickstart.md#which-command-should-i-use).
-- `distinguish` tries up to 256 probes. [A search can miss a real difference](docs/quickstart.md#what-can-the-search-miss). Agents can replace selected single-line expressions. The syntax and JSON formats can change.
+- `gaps` and `distinguish` each try up to 256 new inputs. [A search can miss a real difference](docs/quickstart.md#what-can-the-search-miss). Agents can replace selected single-line expressions. The syntax and JSON formats can change.
 
 **Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants read access to that file. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. [`--out NEW_DIR`](docs/quickstart.md#read-one-line-at-a-time) lets a program create checkpoints. [`--allow-save PATH`](docs/json.md#save-one-file) permits one file to be saved and can replace a file the program has read. Check JSON reports for private inputs and object state before sharing them.
 

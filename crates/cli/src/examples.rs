@@ -1,7 +1,7 @@
 //! Example diagnostics for scripts, projects and local repair reviews.
 //! A state mismatch names only the fields that differ.
 use super::{answer::quoted, diagnose::join, read_source};
-use qwain_core::script::{ExampleResult, Script, Value};
+use qwain_core::script::{ExampleConflict, ExampleResult, Script, Value};
 
 pub(super) fn json(v: &Value) -> String {
     let fields =
@@ -120,9 +120,52 @@ pub(super) fn failure(row: &ExampleResult) -> String {
     )
 }
 
+pub(super) fn conflict(problem: Option<&ExampleConflict>) -> String {
+    let Some(c) = problem else {
+        return String::new();
+    };
+    format!(
+        concat!(
+            r#","conflict":{{"function":{},"property":{},"propertyLine":{},"#,
+            r#""lines":[{},{}],"examples":[{},{}],"reason":{}}}"#
+        ),
+        quoted(&c.function),
+        quoted(&c.property),
+        c.property_line,
+        c.lines[0],
+        c.lines[1],
+        quoted(&c.examples[0]),
+        quoted(&c.examples[1]),
+        quoted(c.reason)
+    )
+}
+
+pub(super) fn check(file: &str) -> Result<bool, Box<dyn std::error::Error>> {
+    let mut problem = None;
+    let result = read_source(file)
+        .map_err(|e| e.to_string())
+        .and_then(|s| Script::parse_with_conflict(&s, &mut problem));
+    match result {
+        Ok(script) => println!(
+            r#"{{"schema":"qwain.check.v1","functions":{}}}"#,
+            script.function_count()
+        ),
+        Err(message) => {
+            println!(
+                r#"{{"schema":"qwain.check.v1","error":{}{}}}"#,
+                quoted(&message),
+                conflict(problem.as_ref())
+            );
+            return Err(format!("{file}:{message}").into());
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn run(file: &str, typed: bool) -> Result<bool, Box<dyn std::error::Error>> {
     let source = read_source(file)?;
-    let result = Script::parse(&source)
+    let mut problem = None;
+    let result = Script::parse_with_conflict(&source, &mut problem)
         .and_then(|script| {
             if typed {
                 script.test_typed_all()
@@ -141,8 +184,9 @@ pub(super) fn run(file: &str, typed: bool) -> Result<bool, Box<dyn std::error::E
         Ok(rows) => rows,
         Err(message) => {
             println!(
-                r#"{{"schema":"qwain.examples.v1","error":{}}}"#,
-                quoted(&message)
+                r#"{{"schema":"qwain.examples.v1","error":{}{}}}"#,
+                quoted(&message),
+                conflict(problem.as_ref())
             );
             return Err(format!("{file}:{message}").into());
         }

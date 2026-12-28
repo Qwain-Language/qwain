@@ -1,0 +1,115 @@
+use qwain_core::script::{GapReport, Script, Value};
+
+const SHOP: &str = include_str!("../../../examples/shop/gaps.qw");
+const CART: &str = include_str!("../../../examples/shop/cart.qw");
+
+fn search(source: &str, name: &str) -> GapReport {
+    Script::parse(source).unwrap().gaps(name).unwrap()
+}
+
+#[test]
+fn ask_for_the_threshold_then_its_neighbor_and_stop_when_both_are_known() {
+    let report = search(CART, "shipping");
+    assert_eq!((report.examples, report.probes, report.skipped), (2, 2, 0));
+    assert!(!report.limited);
+    assert_eq!(report.questions.len(), 1);
+    let q = &report.questions[0];
+    assert_eq!((q.kind, q.line), ("boundary", 6));
+    assert_eq!(q.example, "50 => ?");
+    let more = CART.replace("80 => 0", "50 => 0\n\t\t80 => 0");
+    assert_eq!(search(&more, "shipping").questions[0].example, "49 => ?");
+    let full = more.replace("50 => 0", "49 => 5\n\t\t50 => 0");
+    let done = search(&full, "shipping");
+    assert!(done.questions.is_empty());
+    assert_eq!(done.probes, 0);
+}
+
+#[test]
+fn interaction_requires_four_valid_cells_and_a_change_in_behavior() {
+    let report = search(SHOP, "discount");
+    assert_eq!(report.probes, 2);
+    let q = &report.questions[0];
+    assert_eq!(q.kind, "combination");
+    assert_eq!(q.example, "(69, true) => ?");
+    assert!(q.reason.contains("card") && q.reason.contains("total = 70"));
+    assert_eq!(report.questions.len(), 2);
+    assert_eq!(report.questions[1].example, "(70, false) => ?");
+    let redundant = SHOP.replace("and card:", "and (card or not card):");
+    let report = search(&redundant, "discount");
+    assert!(report.questions.iter().all(|q| q.kind == "boundary"));
+}
+
+#[test]
+fn a_reversal_can_expose_a_wrong_requirement_without_a_second_implementation() {
+    let report = search(SHOP, "vote");
+    let q = &report.questions[0];
+    assert_eq!(q.kind, "argument_order");
+    assert_eq!(q.example, "(3, 7) => ?");
+    assert_eq!(q.inputs, [Value::Int(3), Value::Int(7)]);
+    for (i, q) in report.questions.iter().enumerate() {
+        assert!(report.questions[..i].iter().all(|p| p.inputs != q.inputs));
+    }
+    let fixed = SHOP.replace("x >= 7 and y", "x >= 3 and y");
+    let report = search(&fixed, "vote");
+    assert!(report.questions.iter().all(|q| q.kind != "argument_order"));
+    let answered = SHOP.replace("(7, 3) => 1", "(7, 3) => 1\n\t\t(3, 7) => 1");
+    let error = Script::parse(&answered).unwrap().gaps("vote").unwrap_err();
+    assert!(error.ends_with("gaps.failing_example"));
+}
+
+#[test]
+fn try_ties_and_handle_reversed_comparisons_and_integer_extremes() {
+    let src = "fn f(a: int, b: int) -> bool:\n\texamples:\n\t\t(5, 2) => true\n\treturn a >= b";
+    let report = search(src, "f");
+    let tie = report
+        .questions
+        .iter()
+        .find(|q| q.kind == "equality")
+        .unwrap();
+    assert_eq!(tie.example, "(2, 2) => ?");
+    for (test, question) in [
+        ("-3 < x", "-3 => ?"),
+        ("x != -9223372036854775808", "-9223372036854775808 => ?"),
+        ("x != 9223372036854775807", "9223372036854775807 => ?"),
+    ] {
+        let src = format!("fn f(x: int) -> bool:\n\texamples:\n\t\t0 => true\n\treturn {test}");
+        assert_eq!(search(&src, "f").questions[0].example, question);
+    }
+}
+
+#[test]
+fn invalid_inputs_supply_no_evidence_and_unrelated_failures_do_not_run() {
+    let src = "fn f(x: int in 0..=9) -> bool:\n\texamples:\n\t\t2 => true\n\treturn x >= 0";
+    let report = search(src, "f");
+    assert_eq!(report.skipped, 1);
+    assert!(report.questions.is_empty());
+    let src = "fn f(x: int) -> bool:\n\texamples:\n\t\t2 => true\n\treturn x > 0 or 1 // x > 0";
+    let report = search(src, "f");
+    assert_eq!(report.skipped, 1);
+    assert!(report.questions.is_empty());
+    let src = format!("{CART}\nfn bad(x: int) -> int:\n\texamples:\n\t\t2 => 1\n\treturn x\n");
+    let script = Script::parse(&src).unwrap();
+    assert!(script.can_find_gaps("bad"));
+    let error = script.gaps("bad").unwrap_err();
+    assert!(error.ends_with("gaps.failing_example"));
+    assert_eq!(script.gaps("shipping").unwrap().questions.len(), 1);
+}
+
+#[test]
+fn bounded_search_is_deterministic_and_does_not_confuse_limits_with_coverage() {
+    let mut src = String::from("fn f(x: int) -> int:\n\texamples:\n\t\t90 => 90\n");
+    for i in 1..=34 {
+        src.push_str(&format!("\tif x < {i}:\n\t\treturn {i}\n"));
+    }
+    src.push_str("\treturn 90\n");
+    let report = search(&src, "f");
+    assert_eq!(report.questions.len(), 6);
+    assert!(report.limited && report.probes <= 256);
+    let short = Script::parse("fn f(x: int) -> int:\n\treturn x").unwrap();
+    assert!(!short.can_find_gaps("f"));
+    assert_eq!(short.gaps("f").unwrap_err(), "example.none");
+    let cases: String = (0..65).map(|i| format!("\t\t{i} => {i}\n")).collect();
+    let src = format!("fn f(x: int) -> int:\n\texamples:\n{cases}\treturn x");
+    let long = Script::parse(&src).unwrap();
+    assert_eq!(long.gaps("f").unwrap_err(), "gaps.example_limit");
+}

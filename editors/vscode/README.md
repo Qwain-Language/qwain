@@ -23,9 +23,27 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 **Qwain: Why?** in the Command Palette follows the example under the cursor. Elsewhere you can choose an example or type a call such as `shipping(51)`. A call without an example shows what happened without declaring the result correct.
 
+## Find a missing example
+
+Remove the `50 => 0` row from the example above. Run **Qwain: Find Missing Examples…** and choose `shipping`. The remaining orders pass, but the fee changes between 50 and 51. What should the shop charge at 50?
+
+Select `50 => ?` to copy the row, replace `?` with your answer and add it to `examples:`. Escape dismisses the list. This command runs the selected function's examples and tries up to 256 additional inputs against the current buffer. Run it only on trusted code. It makes no edits and sends nothing to a model.
+
+## When two examples disagree
+
+Try `examples where nonincreasing(total):` in the shipping example. Change the fee on the $80 order to 5. The $50 order already ships free. That price increase breaks the rule even before you run the function.
+
+The diagnostic names both rows. In a single file you can follow the links to the earlier example and the rule. Decide whether the price or the rule needs to change. **Find Missing Examples…** can also try nearby order totals once all the written examples pass.
+
+## Which other orders change?
+
+Choose **Explain fixes…** above the failed example. Each row describes an independent edit. Changing the final fee from 5 to 4 would charge the $35 customer less and still overcharge the $50 customer. Select that row to see both orders.
+
+Choose a passing row to check the expression again and open its diff. Closing the list leaves your buffer untouched. This command runs local examples and proposed expressions. It sends nothing to a model.
+
 ## Ask models for a fix
 
-Use extension 0.12.0 with the preview.12 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
+Use extension 0.13.0 with the preview.13 CLI. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
 
 Undo the change above, save the file, and run the examples. Click **Ask models…** above the failing order or run **Qwain: Ask Models for Fixes…**. Pick `e1`, the expression `total > 50`.
 
@@ -34,6 +52,10 @@ Undo the change above, save the file, and run the examples. Click **Ask models�
 3. Read the proposed expressions. Choose **Check Proposals…** and select only the ones you trust. This step runs code on local copies. Qwain has no sandbox.
 4. If a proposal fails, choose **Retry with feedback** to check the shared file on its own. This may run extra calls with large integers. Read the next message and confirm before sending it to the same model. Each review allows two retries in total. You decide which expressions to run each time.
 5. If one passes, review its diff. If several pass, answer the question in the comparison. **Apply Fix** is the only step that edits your buffers.
+
+If the model supplied a whole `return` statement where Qwain asked for its expression, read both lines in the proposal tab. Only the expression goes through the usual checks. A retry can show which examples the last proposal fixed, broke or left failing in the shared file. Choose **Why?** for the execution trace. It stays local.
+
+A passing fix can leave a gap. If the examples include `(7, 3)` and both values appear in conditions, Qwain may suggest `(3, 7) => ?`. Decide whether the order matters before adding an example. The suggestion leaves the buffer untouched.
 
 For example, a formula can pass all three packing examples and still overflow on a large order. Qwain can show the model a generated call such as `boxes(9223372036854775807, 5)`. If only a private example reveals the problem, Qwain stops without preparing a new message. Choose **Review Passing Proposals** to return to earlier fixes without sending another request.
 
@@ -125,7 +147,7 @@ In `update`, compare `update(1)` with `update(2)`. The first call finds a row to
 
 Open `examples/stream.qw`. Run the two examples in `add`. The line `"2"` brings the total to 42. The line `"two"` returns an error. Neither example reads a file.
 
-In `main`, put the cursor on `add` inside `runtime.files.fold_lines` and use **Go to Definition**. Hover over `fold_lines` and `create` to see which effects they require. To read the sample amounts and create `sum.txt`, follow [Read one line at a time](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.9/docs/quickstart.md#read-one-line-at-a-time) in the terminal.
+In `main`, put the cursor on `add` inside `runtime.files.fold_lines` and use **Go to Definition**. Hover over `fold_lines` and `create` to see which effects they require. To read the sample amounts and create `sum.txt`, follow [Read one line at a time](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.13/docs/quickstart.md#read-one-line-at-a-time) in the terminal.
 
 ## Follow a field
 
@@ -189,7 +211,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.12.0.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.13.0.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -197,7 +219,7 @@ The extension ignores workspace overrides for the executable. It sends the curre
 
 The preview accepts up to 32 UTF-8 documents of 64 KiB each in project mode. Single-file mode supports built-in standard modules. Type hints cover function signatures and unambiguous local names where Core can lower the function. Repair accepts up to 256 examples and 64 contributing targets. Search tries up to 24 edits. A failed search leaves the document alone.
 
-Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.9/docs/why.md#why-did-recording-stop) per call. The editor accepts up to 4 MiB for one recording or 8 MiB for a comparison. If a call exceeds a limit, run its example separately and try inspecting a helper function.
+Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.13/docs/why.md#why-did-recording-stop) per call. The editor accepts up to 4 MiB for one recording or 8 MiB for a comparison. If a call exceeds a limit, run its example separately and try inspecting a helper function.
 
 `limit.memory` means the cumulative cost of values reached the execution budget. Repeated copies can use up this budget even if the program holds little data at once. For a program with `main`, use `qwain run FILE --budget` in the terminal to see the counters.
 
@@ -218,7 +240,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.12.0.vsix
+npm run package -- --out qwain-vscode-0.13.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

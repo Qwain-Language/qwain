@@ -83,6 +83,13 @@ impl Script {
     }
 }
 
+pub(super) fn validate_replacement(text: &str) -> Result<()> {
+    if text.is_empty() || text.len() > 4096 || text.contains(['\n', '\r', '\0']) {
+        return Err("edit.invalid_expression".into());
+    }
+    Ok(())
+}
+
 impl ExpressionTargets<'_> {
     /// Resolve a statement root, never its independently editable index.
     pub fn root_at(&self, function: &str, line: usize) -> Option<&ExpressionTarget> {
@@ -135,9 +142,7 @@ impl ExpressionTargets<'_> {
             .iter()
             .find(|t| t.id == id)
             .ok_or("edit.unknown_target")?;
-        if text.is_empty() || text.len() > 4096 || text.contains(['\n', '\r', '\0']) {
-            return Err("edit.invalid_expression".into());
-        }
+        validate_replacement(text)?;
         with_stack(|| {
             let replacement = expr(text, site.line)?;
             let mut intended = self.script.functions[&site.function].body.clone();

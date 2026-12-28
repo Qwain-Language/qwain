@@ -1,0 +1,21 @@
+type DistanceError:
+	ExpectedKm
+	BadNumber
+	NegativeDistance
+
+fn parse_km(raw: str) -> Result[int, DistanceError]:
+	examples:
+		"12 км" => Ok(12)
+		"0 км" => Ok(0)
+		"-1 км" => Err(NegativeDistance)
+		"12 м" => Err(ExpectedKm)
+		"два км" => Err(BadNumber)
+
+	let parts = split(raw, " км") else return Err(ExpectedKm)
+	let digits, tail = parts else return Err(ExpectedKm)
+	if tail != "":
+		return Err(ExpectedKm)
+	let km = digits -> int else return Err(BadNumber)
+	if km <= 0:
+		return Err(NegativeDistance)
+	return Ok(km)

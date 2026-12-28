@@ -1,6 +1,6 @@
 //! The manifest owns the file list. A lock may supply versions, local
 //! directories and hashes, but never additional files to read or install.
-use super::{digest::sha256, manifest, Project, Result};
+use super::{manifest, sha256, Project, Result};
 use crate::script::Sources;
 use std::collections::BTreeMap;
 use std::fmt::Write;

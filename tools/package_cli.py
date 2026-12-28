@@ -21,7 +21,8 @@ BUNDLE_FILES = (
     "docs/projects.md", "docs/benchmarks.md", "docs/repair.md", "examples/README.md",
     "examples/packing/order.qw", "examples/packing/packing.qw", "examples/packing/qwain.toml",
     "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
-    "examples/shop/edit.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
+    "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/gaps.qw",
+    "examples/shop/properties.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
     "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw",
     "docs/dependencies.md", "examples/postage/main.qw", "examples/postage/offer.qw",
@@ -161,6 +162,20 @@ def verify_repair(binary, examples):
         original_shop = (examples / "shop/boundary.qw").read_bytes()
         shop = root / "boundary.qw"
         shop.write_bytes(original_shop)
+        diagnostic = request("repair", shop.name, "4", "--explain", "--json")
+        before = set(root.iterdir())
+        compared = request("repair", shop.name, "4", "--explain", "--expect", diagnostic["revision"],
+                           "--replace", "e3", "0", "--replace", "e1", "total >= 50", "--json")
+        rejected, accepted = compared["trials"]
+        if (rejected["status"] != "rejected" or rejected["regression"]["inputs"] != [35]
+                or rejected["selected"]["after"] != 0 or accepted["status"] != "verified"
+                or accepted["fixed"] != 1 or before != set(root.iterdir()) or shop.read_bytes() != original_shop):
+            raise SystemExit("Expected a shipping regression and a verified edit without writing files")
+        distance = request("repair", str(examples.resolve() / "shop/distance.qw"), "9", "--explain", "--json")
+        passed = [t for t in distance["trials"] if t["status"] == "verified"]
+        if (len(passed) != 1 or passed[0]["replacement"] != "km < 0"
+                or passed[0]["selected"]["before"]["values"][0]["variant"] != "NegativeDistance"):
+            raise SystemExit("Expected parse_km to preserve the nested error on the zero boundary")
         first = request("repair", shop.name, "4", "--out", "first", "--json")
         second = request("repair", shop.name, "4", "--replace", "e1", "total >= 49",
                          "--snapshot", "first", "--out", "second", "--json")
@@ -223,6 +238,12 @@ def verify(binary, version):
     run("test", "examples/podium.qw", "--typed", expected="11/11 examples passed")
     run("test", "examples/countdown.qw", "--typed", expected="12/12 examples passed")
     shop = binary.parent / "examples/shop"
+    run("check", "properties.qw", "--json", cwd=shop, expected="qwain.check.v1")
+    run("test", "properties.qw", "--typed", cwd=shop, expected="5/5 examples passed")
+    run("gaps", "properties.qw", "vote", cwd=shop, expected="(3, 7) => ?")
+    run("gaps", "cart.qw", "shipping", cwd=shop, expected="50 => ?")
+    run("gaps", "gaps.qw", "discount", cwd=shop, expected="(69, true) => ?")
+    run("gaps", "gaps.qw", "vote", cwd=shop, expected="(3, 7) => ?")
     run("distinguish", "cart.qw", "edit.qw", "shipping", "--out", "ask",
         cwd=shop, expected="shipping(50) => ?")
     run("confirm", "cart.qw", "edit.qw", "ask", "0", "--out", "review",

@@ -7,7 +7,10 @@ mod repair;
 use graph::Origin;
 pub use graph::{WhyComparison, WhyNode, WhyViews};
 pub use rank::{RankedSite, WhyRanking};
-pub use repair::{Repair, RepairMode, RepairSite, RepairTrace};
+pub use repair::{
+    Repair, RepairImpact, RepairMode, RepairObservation, RepairProposal, RepairSite, RepairTrace,
+    RepairTrial,
+};
 
 const STEP_LIMIT: usize = 128;
 const EDIT_LIMIT: usize = 8;
@@ -92,7 +95,7 @@ impl WhyAction {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct WhyOperation {
     pub left: Option<Value>,
     pub operator: String,

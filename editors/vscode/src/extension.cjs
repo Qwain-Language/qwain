@@ -59,6 +59,9 @@ function activate(context) {
       const d = diagnostic(state.doc, problem.line, problem.message, problem.raw);
       if (state.addition && problem.code === 'call.add_required') d.range = asRange(state.addition.range);
       if (d.message !== problem.raw) d.code = problem.code;
+      const related = core.relatedExamples(problem, state.conflict, state.doc.lineCount);
+      if (related.length) d.relatedInformation = related.map(({ line, message }) =>
+        new vscode.DiagnosticRelatedInformation(new vscode.Location(state.doc.uri, state.doc.lineAt(line).range), message));
       return d;
     });
     for (const [line, failure] of state.results) {
@@ -79,6 +82,7 @@ function activate(context) {
       if (state.controller.signal.aborted) return;
       if (e.core || e.message === 'limit.source') {
         state.problems = [e.message];
+        state.conflict = e.conflict;
         if (e.core && e.message.startsWith('deps.missing ')) state.group?.checkRestore?.(e.message);
         if (e.core && e.fieldFix) {
           try { state.addition = core.fieldEdit(state.source, e.fieldFix); } catch { /* diagnostic only */ }
@@ -352,6 +356,7 @@ function activate(context) {
           add(line, 'Why?', 'why', line);
           if (failed) {
             add(line, 'Preview fix…', 'fix', line);
+            add(line, 'Explain fixes…', 'explainFixes', line);
             add(line, 'Ask models…', 'askModels', line);
           }
         }
@@ -425,6 +430,28 @@ function activate(context) {
   }
   function canCompare(state) {
     return state.index.functions.some(f => f.canDistinguish);
+  }
+  async function explainFixes(state, run, line) {
+    line ??= await failedLine(state, run);
+    if (line === undefined) return;
+    const binary = cli();
+    const report = await run('repair', { line, explain: true });
+    const choices = repair.explanations(state, report, line);
+    const limit = report.limited ? ' · Search limit reached' : '';
+    if (!choices.length) return window.showInformationMessage('No alternatives checked.' + limit);
+    const chosen = await window.showQuickPick(choices, {
+      title: 'Qwain · ' + report.failure.function + ' L' + line + ' · ' + choices.length + ' trials' + limit,
+      placeHolder: 'Choose a passing change for a checked diff, or inspect a failure',
+      matchOnDetail: true, matchOnDescription: true
+    });
+    if (!chosen) return;
+    sameEditor({ state, binary });
+    if (!chosen.fix) return window.showInformationMessage(chosen.description, { modal: true, detail: chosen.detail });
+    await state.index.project?.confirmDisk?.(binary, state.controller.signal);
+    sameEditor({ state, binary });
+    const result = await repair.replay(state, line, chosen.fix, run);
+    sameEditor({ state, binary });
+    return checkedDiff(state, result.fix, result.report);
   }
   async function preview(state, run, arg, saved, answer) {
     let report, fixes, line, sites;
@@ -1048,14 +1075,43 @@ function activate(context) {
       await checkedDiff(state, selected.fix, selected.report, selected.origin);
     }
   });
-  for (const name of ['test', 'why', 'compare', 'fix', 'reviewRepair', 'askModels']) {
+  async function findGaps(state, run) {
+    const choices = state.index.functions.filter(f => f.canFindGaps)
+      .map(f => ({ label: f.name, description: `L${f.line} · ${f.result}` }));
+    if (!choices.length) {
+      throw new Error('Choose a pure int or bool function with 1–64 examples and no defaults. Check that the CLI matches the extension.');
+    }
+    const fn = await window.showQuickPick(choices, {
+      title: 'Find Missing Examples',
+      placeHolder: 'Run examples and probe this function. Choose only code you trust.'
+    });
+    if (!fn) return;
+    const report = await run('gaps', fn.label);
+    const summary = `${report.probes} inputs tried · ${report.skipped} skipped` +
+      (report.limited ? ' · Search limit reached' : '');
+    if (!report.questions.length) {
+      return window.showInformationMessage(`Qwain · No missing example found within this search. ${summary}`);
+    }
+    const row = await window.showQuickPick(report.questions.map(q => ({
+      label: q.example, description: `L${q.line}`, detail: q.reason
+    })), {
+      title: `${fn.label} · ${summary}`,
+      placeHolder: 'Select a row to copy it. Replace ? with the result you expect.'
+    });
+    if (!row) return;
+    assertCurrent(state);
+    await vscode.env.clipboard.writeText(row.label);
+    window.setStatusBarMessage('Qwain · Example copied. Replace ? before running it.', 5000);
+  }
+
+  for (const name of ['test', 'why', 'compare', 'gaps', 'fix', 'explainFixes', 'reviewRepair', 'askModels']) {
     register(name, async (uri, version, line, answer) => {
       const doc = uri ? workspace.textDocuments.find(d => key(d) === uri.toString()) : window.activeTextEditor?.document;
       if (!eligible(doc)) throw new Error('Open a .qw or .qwain document first.');
       if (!core.validPath(cli())) throw new Error(core.setup);
       const state = states.get(key(doc));
       if (!state || version !== undefined && state.version !== version) throw new Error(core.stale);
-      const reviewing = name === 'fix' || name === 'reviewRepair' || name === 'askModels';
+      const reviewing = name === 'gaps' || name === 'fix' || name === 'explainFixes' || name === 'reviewRepair' || name === 'askModels';
       if (state.group || reviewing) {
         await analyze(state);
         assertCurrent(state);
@@ -1073,11 +1129,13 @@ function activate(context) {
         return result;
       }
       try {
+        if (name === 'gaps') return await findGaps(state, run);
         if (name === 'askModels') {
           const failure = line ?? await failedLine(state, run);
           if (failure !== undefined) await ask(state, failure, run, action.controller.signal);
           return;
         }
+        if (name === 'explainFixes') return await explainFixes(state, run, line);
         if (reviewing) return await preview(state, run, line, name === 'reviewRepair', answer);
         if (name === 'why' || name === 'compare') {
           return await explain(state, line, run, name === 'compare', action.controller);

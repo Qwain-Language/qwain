@@ -93,7 +93,7 @@ function request(file, source, mode, argument, signal, project) {
         args.push('--impact', argument.id);
         if (argument.param) args.push('--default', argument.param);
       } else if (mode !== 'inspect') {
-        if (!['test', 'why', 'call', 'views', 'compare', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
+        if (!['test', 'why', 'call', 'views', 'compare', 'gaps', 'repair', 'verify', 'distinguish', 'confirm', 'narrow'].includes(mode)) {
           throw new Error('Use single-file mode for this command.');
         }
         args.push(mode);
@@ -110,15 +110,23 @@ function request(file, source, mode, argument, signal, project) {
       }
       source = comparisonFrame(mode, source, argument, project);
     } else if (mode === 'repair') {
-      const { line, sites, target, replacement, path = '' } = argument || {};
+      const { line, sites, explain, target, replacement, path = '' } = argument || {};
       if (!Number.isSafeInteger(line) || line < 1) throw new Error('example.unknown');
       args.push(String(line));
-      if (target !== undefined || replacement !== undefined) {
+      if (explain) {
+        if (sites || path || target !== undefined || replacement !== undefined) throw new Error('repair.outside_slice');
+        args.push('--explain');
+        if (explain !== true) {
+          if (project || explain.path !== undefined) throw new Error('repair.outside_slice');
+          args.push('--replace', proposalAddress(undefined, '', explain.target, explain.replacement));
+          source = explain.replacement + '\n' + source;
+        }
+      } else if (target !== undefined || replacement !== undefined) {
         if (sites) throw new Error('repair.outside_slice');
         args.push('--replace', proposalAddress(project, path, target, replacement));
         source = replacement + '\n' + source;
       } else if (sites) args.push('--sites');
-    } else if (['call', 'views', 'compare'].includes(mode)) {
+    } else if (['call', 'views', 'compare', 'gaps'].includes(mode)) {
       const queries = mode === 'compare' ? argument : [argument];
       if (!Array.isArray(queries) || queries.length !== (mode === 'compare' ? 2 : 1)) throw new Error('why.query');
       for (const q of queries) {
@@ -152,6 +160,7 @@ function request(file, source, mode, argument, signal, project) {
         mode === 'confirm' ? 'qwain.ide.decision.v1' :
         mode === 'narrow' ? 'qwain.ide.selection.v1' :
         mode === 'repair' ? 'qwain.repair.v1' :
+        mode === 'gaps' ? 'qwain.gaps.v1' :
         mode === 'views' ? 'qwain.why.views.v1' :
         mode === 'compare' ? 'qwain.why.views.compare.v1' :
         ['why', 'call'].includes(mode) ? 'qwain.why.graph.v1' : 'qwain.ide.v1';
@@ -162,7 +171,7 @@ function request(file, source, mode, argument, signal, project) {
         if (['repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
           return reject(new Error('This CLI does not support example repairs. Use Qwain: Select CLI… to choose the executable from the same build as the extension.'));
         }
-        return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix }));
+        return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix, conflict: reply.conflict }));
       }
       if (agent && (error || reply?.error || reply?.schema !== schema)) {
         return reject(new Error('Cannot read agent.read. Check the saved manifest and the selected CLI.'));
@@ -694,6 +703,15 @@ function explainError(message) {
   const [key, ...details] = message.split(' ');
   const field = details.join(' ');
   switch (key) {
+    case 'example.conflict': return field;
+    case 'example.property_syntax': return 'Use symmetric(x, y), nondecreasing(x) or nonincreasing(x).';
+    case 'example.property_pair': return 'Choose two different parameters with the same type.';
+    case 'example.property_parameter': return 'Use a parameter name from this function.';
+    case 'example.property_order': return 'An ordering rule needs an integer parameter and an integer result.';
+    case 'example.property_literal': return 'Write literal int or bool values here. Checking an example property cannot run code.';
+    case 'example.property_signature': return 'Use a pure function with 1–32 required int or bool parameters and an int or bool result.';
+    case 'example.property_limit': return 'Use up to eight properties and 64 examples in this block.';
+    case 'example.property_duplicate': return 'This property already appears in the same header.';
     case 'type.expected': return 'Expected a value of type ' + field + '.';
     case 'type.dict_conflict': {
       const conflict = /^(\w+) got (.+) \(line (\d+) wrote (.+)\)$/.exec(field);
@@ -780,6 +798,14 @@ function diagnostic(message) {
   return { line: Number(line || 1), code, raw, message: location + (fn ? fn + ' · ' : '') + explainError(raw) };
 }
 
+function relatedExamples(problem, conflict, count) {
+  if (problem.code !== 'example.conflict' || !conflict || conflict.lines?.[1] !== problem.line) return [];
+  return [
+    { line: conflict.lines[0] - 1, message: 'Other example · ' + conflict.examples?.[0] },
+    { line: conflict.propertyLine - 1, message: 'Example rule · ' + conflict.property }
+  ].filter(item => Number.isSafeInteger(item.line) && item.line >= 0 && item.line < count);
+}
+
 function commandError(message) {
   const project = /^((?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?(?::[\w.]+)?):(\d+ .+)$/s.exec(message);
   const local = project?.[2] || message;
@@ -790,5 +816,5 @@ function commandError(message) {
 }
 
 module.exports = { installedPath, request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
-  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, commandError,
+  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, relatedExamples, commandError,
   fieldEdit, originAt, point, symbols, symbolAt, rename, maxRepairs };

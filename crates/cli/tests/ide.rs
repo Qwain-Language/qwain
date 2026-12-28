@@ -447,3 +447,18 @@ fn bad_source_and_wrong_locations_are_structured_errors() {
     assert!(ide(&["call"], "shipping(50)", 2).contains("why.query"));
     assert!(ide(&["call"], &format!("main()\n{BOUNDARY}"), 2).contains(r#""error":"#));
 }
+
+#[test]
+fn explain_one_supplied_edit_in_a_single_stdin_snapshot() {
+    let args = ["repair", "4", "--explain", "--replace", "e1"];
+    let result = ide(&args, &format!("true\n{BOUNDARY}"), 0);
+    assert!(result.contains(r#""status":"explained""#));
+    assert!(result.contains(r#""probes":1,"#));
+    assert!(result.contains(r#""fixed":1,"regressed":1,"remaining":0"#));
+    assert!(result.contains(r#""before":5,"after":0,"expected":5"#));
+    assert!(!result.contains("total >= 50"));
+    let outside = ["repair", "4", "--explain", "--replace", "e99"];
+    let error = ide(&outside, &format!("true\n{BOUNDARY}"), 2);
+    assert!(error.contains("repair.outside_slice"));
+    ide(&args, BOUNDARY, 2);
+}

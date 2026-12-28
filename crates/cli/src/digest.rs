@@ -1,5 +1,5 @@
 //! SHA-256 for bounded, in-memory source files (FIPS 180-4, sections 5 and 6.2).
-//! This compares files with an already trusted lock. It does not authenticate it.
+//! Compare trusted lock contents and editor revisions. Hashes do not authenticate either.
 use std::fmt::Write;
 
 pub(super) fn sha256(bytes: &[u8]) -> String {

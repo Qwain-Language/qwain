@@ -12,7 +12,9 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain new DIR [--project]            Add --project to create qwain.toml.
   qwain run [FILE|DIR] [--entry NAME] [--typed] [--profile] [--budget]
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
+  qwain check FILE --json              Include conflicting example rows and their property.
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
+  qwain gaps FILE FUNCTION [--json]    Find missing examples with one implementation.
   qwain why [FILE] 'FUNCTION(ARGS)' [--module PATH]... [--json]
   qwain why FILE '@LINE' [--view summary|layers|trace] [--json]
   qwain why DIR '@PATH:LINE' [--entry NAME] [--view summary|layers|trace] [--json]
@@ -36,13 +38,13 @@ Execution
   qwain project [DIR] [--entry NAME] --sources   Read local editor sources, including private modules.
   qwain project FILE [--module PATH]... [--impact MODULE.FUNCTION [--default PARAM]] [--json]
   qwain project FILE [--module PATH]... --test [--json]
-  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH]   Read a project from stdin.
-  qwain ide inspect|test [LINE]|why LINE|call|views|compare|fixes   Read one editor snapshot from stdin.
-  qwain ide repair LINE [--sites|--replace ID] | verify
+  qwain ide project [test PATH [LINE]|why PATH LINE|call PATH|views PATH|compare PATH|gaps PATH]   Read a project from stdin.
+  qwain ide inspect|test [LINE]|why LINE|call|views|compare|gaps|fixes   Read one editor snapshot from stdin.
+  qwain ide repair LINE [--sites|--explain|--replace ID] | verify
   qwain ide distinguish | confirm   Compare two length-prefixed buffers from stdin.
   qwain ide project distinguish|confirm PATH LINE   Compare two repairs in one project snapshot.
   qwain ide narrow LINE | ide project narrow PATH LINE   Compare 2-8 repairs and replay answers from stdin.
-  qwain ide project repair PATH LINE [--sites|--replace PATH:ID] | verify
+  qwain ide project repair PATH LINE [--sites|--explain|--replace PATH:ID] | verify
   qwain run FILE [--typed] [--module PATH]... [--profile] [--budget] [--allow-read PATH]... [--allow-save PATH] [--out NEW_DIR] [--] [ARGS...]
   qwain run FILE PATH [ARGS...]       Also grants read access to PATH. Use -- for arguments only.
   qwain check FILE [--module PATH]...
@@ -55,6 +57,7 @@ Edits and examples
   qwain repair FILE LINE [--sites] [--out NEW_DIR] [--json]
   qwain repair DIR [--entry NAME] PATH:LINE [--sites] [--out NEW_DIR] [--json]
   qwain repair FILE|DIR [--entry NAME] [PATH:]LINE --replace [PATH:]ID EXPR --snapshot REVIEW [--out NEW_DIR] [--json]
+  qwain repair FILE|DIR [--entry NAME] [PATH:]LINE --explain [--expect REV --replace [PATH:]ID EXPR ...] [--json]
   qwain targets FILE [--out NEW_DIR] [--json]
   qwain replace FILE ID EXPRESSION --snapshot SNAPSHOT_DIR --out NEW_DIR [--json]
   qwain distinguish LEFT RIGHT FUNCTION --out NEW_DIR [--json]
@@ -95,6 +98,14 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                  --budget writes JSON counters to stderr. Add --profile to include per-line costs.\n\
                  Byte charges accumulate during execution. Measure peak RAM separately.\n\
                  --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
+            );
+        }
+        if name == "gaps" {
+            println!(
+                "\nRun only trusted code. Choose a pure function with 1 to 64 passing examples.\n\
+                 Use int or bool parameters without defaults and an int or bool result.\n\
+                 The search tries at most 256 new inputs. An empty list cannot prove coverage.\n\
+                 Replace ? with the result you expect before adding a row to examples."
             );
         }
         if name == "deps" {

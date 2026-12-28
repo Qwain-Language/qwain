@@ -1,17 +1,16 @@
 //! Explicit, offline operations on the files declared in qwain.toml.
 //! No directory walk, network access, package hooks or implicit restore.
+use crate::digest::sha256;
 use crate::{
     answer::quoted,
     diagnose::join,
     manifest::{self, Project},
     script, USAGE,
 };
-use digest::sha256;
 pub(super) use lock::Lock;
 use lock::Package;
 use std::path::Path;
 
-mod digest;
 mod lock;
 mod output;
 mod preview;

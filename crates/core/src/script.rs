@@ -23,6 +23,7 @@ mod parse;
 mod predicate;
 mod profile;
 pub mod project;
+mod properties;
 mod question;
 mod reduce;
 mod stream;
@@ -31,7 +32,8 @@ pub mod typed;
 mod types;
 mod why;
 pub use behavior::{
-    BehaviorDecision, BehaviorQuestion, BehaviorSide, ProjectQuestion, RepairSelection, MAX_REPAIRS,
+    BehaviorDecision, BehaviorQuestion, BehaviorSide, Gap, GapReport, ProjectQuestion,
+    RepairSelection, MAX_REPAIRS,
 };
 pub use choices::{Alternative, ComparisonChoices, Probe};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
@@ -40,11 +42,13 @@ pub use modules::MAX_MODULE_FILES;
 pub use predicate::{ComparisonSite, Observation, Predicate};
 use profile::Charge;
 pub use profile::{MemoryLine, MemoryProfile, MemoryScope};
+pub use properties::ExampleConflict;
 pub use question::{ComparisonDecision, ComparisonQuestion};
 pub use targets::{ExpressionTarget, ExpressionTargets};
 pub use why::{
-    Explanation, RankedSite, Repair, RepairMode, RepairSite, RepairTrace, WhyAction, WhyComparison,
-    WhyEdit, WhyField, WhyNode, WhyOperation, WhyRanking, WhyStep, WhyViews,
+    Explanation, RankedSite, Repair, RepairImpact, RepairMode, RepairObservation, RepairProposal,
+    RepairSite, RepairTrace, RepairTrial, WhyAction, WhyComparison, WhyEdit, WhyField, WhyNode,
+    WhyOperation, WhyRanking, WhyStep, WhyViews,
 };
 
 type Result<T> = std::result::Result<T, String>;
@@ -257,6 +261,7 @@ struct Function {
     result: String,
     effects: Vec<String>,
     contracts: Vec<Expr>,
+    example_where: Option<Box<LocatedExpr>>,
     examples: Vec<Example>,
     body: Block,
     aggregate: bool,
@@ -349,10 +354,21 @@ fn with_stack<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 
 impl Script {
     pub fn parse(source: &str) -> Result<Self> {
+        Self::parse_with_conflict(source, &mut None)
+    }
+
+    /// Keep both source locations for tools without parsing a diagnostic string.
+    pub fn parse_with_conflict(
+        source: &str,
+        conflict: &mut Option<ExampleConflict>,
+    ) -> Result<Self> {
+        *conflict = None;
         if source.len() > crate::MAX_SOURCE {
             return Err("limit.source".into());
         }
-        with_stack(|| parse::module(source, "", &mut modules::Project::default()))
+        with_stack(|| {
+            parse::module_with_conflict(source, "", &mut modules::Project::default(), conflict)
+        })
     }
 
     fn is_local(&self, f: &Function) -> bool {
