@@ -519,18 +519,14 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     let short = src
         .replace("INPUT", "Some([])")
         .replace("let ..xs", "let first, ..xs");
-    let script = Script::parse(&short).unwrap();
-    assert!(script
-        .typed_entry()
+    assert!(Script::parse(&short)
         .err()
         .unwrap()
-        .ends_with("typed.propagation"));
-    // The failed match cannot turn a short successful input into a
-    // successful return from the enclosing source function.
-    assert!(script
-        .run(&[], |_| unreachable!())
-        .unwrap_err()
-        .ends_with("pattern.arity"));
+        .starts_with("3 type.pattern_fallback "));
+    run(
+        &short.replacen("input else return", "input else return None", 1),
+        "missing",
+    );
 }
 
 #[test]
@@ -1339,4 +1335,63 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         let concrete = body.replace("agg pair[T](item: T)", "agg pair(item: Result[int, str])");
         run(&concrete, "0");
     }
+}
+
+#[test]
+fn absent_values_borrow_only_real_context_and_keep_sibling_constraints() {
+    let src = r#"type Score = int in 0..=4
+type Row = List[Score]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let xs: Row = [1, 2, 3]
+    let tagged: (Row, Option[int]) = (xs, None)
+    var row, _ = tagged
+    row[0] = 4
+    return runtime.out.write(row.to_json())"#;
+    run(src, "[4,2,3]");
+    let error = measured(&src.replace(" = 4", " = 5")).0.unwrap_err();
+    assert!(error.ends_with("type.expected List[Score]"));
+    for (value, expected) in [
+        ("[None, Some(1), None]", "[null,1,null]"),
+        ("[Some(1), None]", "[1,null]"),
+        ("if true: None else: Some(1)", "null"),
+        ("if true: Some(1) else: None", "1"),
+        ("None.to_json()", r#""null""#),
+    ] {
+        run(&format!("fn main() -> Result[Unit, IoError] uses [console.write]:\n    let x = {value}\n    return runtime.out.write(x.to_json())"),expected);
+    }
+    for value in ["None", "(None)", "[None, None]", "if true: None else: None"] {
+        let source = format!("fn f() -> int:\n    let x = {value}\n    return 0");
+        assert!(Script::parse(&source)
+            .err()
+            .unwrap()
+            .starts_with("2 type.option_annotation "));
+    }
+    run("fn main() -> Result[Unit, IoError] uses [console.write]:\n    let None = 1\n    let x = None\n    return runtime.out.write(x -> str)","1");
+}
+
+#[test]
+fn short_payloads_require_an_explicit_exit_even_in_dead_code() {
+    for wrapper in ["Option[Rows]", "Result[Rows, str]"] {
+        for pattern in ["first, ..rest", "..rest, last", "first, last"] {
+            let src=format!("type Rows = List[int]\nfn copy(xs: {wrapper}) -> {wrapper}:\n    if false:\n        let {pattern} = xs else return\n    return xs");
+            assert!(Script::parse(&src)
+                .err()
+                .unwrap()
+                .starts_with("4 type.pattern_fallback "));
+        }
+    }
+    let tuple = r#"fn pick(xs: Option[(int, int)]) -> Option[int]:
+    let first, last = xs else return
+    return Some(first)
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let n = pick(Some((2, 3))) else return runtime.out.write("none")
+    return runtime.out.write(n -> str)"#;
+    run(tuple, "2");
+    let explicit = r#"fn pick(xs: Result[List[int], str]) -> Result[int, str]:
+    let first, ..rest = xs else return Err("short")
+    return Ok(first)
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let n = pick(Ok([])) else return runtime.out.write("short")
+    return runtime.out.write(n -> str)"#;
+    run(explicit, "short");
 }

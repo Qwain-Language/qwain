@@ -1141,6 +1141,11 @@ impl<'a> Lower<'a> {
         self.expr_with(e, None)
     }
 
+    fn absent(&self, e: &Expr) -> bool {
+        matches!(e.ungrouped(), Expr::Name(n) if n == "None" && self.resolve(n).is_err()
+            && !self.script.variants.contains_key(n))
+    }
+
     fn expr_with(&mut self, e: &Expr, expected: Option<&Type>) -> Result<TypedExpr> {
         use Type::{Bool, Int, Str};
         let (ty, kind) = match e {
@@ -1177,19 +1182,32 @@ impl<'a> Lower<'a> {
                     Node::DictFor(slots, sources, key, Box::new(value)),
                 )
             }
+            Expr::Name(_) if self.absent(e) => {
+                return Err(super::check::MISSING_OPTION.into());
+            }
             Expr::Name(n) => {
                 let slot = self.resolve(n)?;
                 (self.slots[slot].ty.clone(), Node::Load(slot))
             }
             Expr::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
+                // Leading None literals have no effects. Take the item type
+                // from the first present value and keep the original order.
                 let mut item_ty = Int;
-                for item in items {
-                    let elem = self.expr(item)?;
-                    if values.is_empty() {
-                        item_ty = elem.ty.clone();
+                if !items.is_empty() {
+                    let i = items
+                        .iter()
+                        .position(|x| !self.absent(x))
+                        .ok_or(super::check::MISSING_OPTION)?;
+                    let first = self.expr(&items[i])?;
+                    item_ty = first.ty.clone();
+                    for item in &items[..i] {
+                        values.push(self.expr_as(item, &item_ty)?);
                     }
-                    values.push(elem.expect(item_ty.clone())?);
+                    values.push(first);
+                    for item in &items[i + 1..] {
+                        values.push(self.expr_as(item, &item_ty)?);
+                    }
                 }
                 (item_ty.list()?, Node::List(values))
             }
@@ -1305,6 +1323,7 @@ impl<'a> Lower<'a> {
                     ("+", Int | Str) => Node::Add(a, b),
                     ("-", Int) => Node::Subtract(a, b),
                     ("*", Int) => Node::Multiply(a, b),
+                    ("/", Int) => return Err(super::check::INTEGER_DIVISION.into()),
                     ("//", Int) => Node::Divide(a, b),
                     ("%", Int) => Node::Remainder(a, b),
                     ("and", Bool) => Node::Logic(Logic::And, a, b),
@@ -1344,7 +1363,20 @@ impl<'a> Lower<'a> {
                 (Bool, Node::Compare(Box::new(left), rest))
             }
             Expr::If(test, yes, no) => {
-                return TypedExpr::conditional(self.expr(test)?, self.expr(yes)?, self.expr(no)?)
+                let test = self.expr(test)?;
+                let (yes, no) = if self.absent(yes) {
+                    let no = self.expr(no)?;
+                    (self.expr_as(yes, &no.ty)?, no)
+                } else {
+                    let yes = self.expr(yes)?;
+                    let no = if self.absent(no) {
+                        self.expr_as(no, &yes.ty)?
+                    } else {
+                        self.expr(no)?
+                    };
+                    (yes, no)
+                };
+                return TypedExpr::conditional(test, yes, no);
             }
             Expr::Dict => return Err("typed.dict_annotation".into()),
             Expr::Cast(..) | Expr::Unary(..) => return Err("typed.expression".into()),

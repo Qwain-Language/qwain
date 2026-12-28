@@ -5,6 +5,12 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 mod dictionaries;
+
+// The lexical pass, lowering and execution all use the same diagnostic
+// when they first have enough evidence to reject an operation.
+pub(super) const INTEGER_DIVISION: &str = "operator.unsupported / (use // for integer division)";
+pub(super) const MISSING_OPTION: &str =
+    "type.option_annotation None needs a type (for example, let missing: Option[int] = None)";
 use bindings::{Inferences, Inferred, Site};
 use dictionaries::Dictionaries;
 
@@ -682,6 +688,17 @@ impl Scope<'_> {
                     self.expected(operand, "bool")?;
                 }
             }
+            Binary(a, op, b) if op == "/" => {
+                self.value(a)?;
+                self.value(b)?;
+                let integer = |v: &Expr| {
+                    self.evidence(v)
+                        .is_some_and(|t| self.canonical(&t) == "int")
+                };
+                if integer(a) && integer(b) {
+                    return Err(INTEGER_DIVISION.into());
+                }
+            }
             Index(a, b) | Binary(a, _, b) => {
                 self.value(a)?;
                 self.value(b)?;
@@ -861,6 +878,43 @@ impl Scope<'_> {
         (slots.len() == names.len()).then_some(slots)
     }
 
+    // A tuple does not constrain one field from the type of its neighbour.
+    // A list or conditional can borrow context from a present sibling.
+    fn untyped_absence(&self, value: &Expr) -> bool {
+        match value.ungrouped() {
+            Expr::Name(name) => {
+                name == "None"
+                    && !self.locals.contains_key(name)
+                    && !self.script.variants.contains_key(name)
+            }
+            Expr::Tuple(fields) => fields.iter().any(|e| self.untyped_absence(e)),
+            Expr::List(items) => !items.is_empty() && items.iter().all(|e| self.untyped_absence(e)),
+            Expr::If(_, yes, no) => self.untyped_absence(yes) && self.untyped_absence(no),
+            _ => false,
+        }
+    }
+
+    fn list_payload(&self, value: &Expr, guarded: Option<&dictionaries::Evidence>) -> bool {
+        if let Some(dictionaries::Evidence::Value(ty)) = guarded {
+            return self.canonical(ty).starts_with("List[");
+        }
+        // [] has no element type but is still a list. This also covers
+        // Ok, whose error type may be supplied by the enclosing function.
+        let payload = match value.ungrouped() {
+            Expr::Call(base, args)
+                if matches!(base.as_ref(), Expr::Name(n) if n=="Some" || n=="Ok")
+                    && args.len() == 1 =>
+            {
+                args[0].value()
+            }
+            other => other,
+        };
+        matches!(payload.ungrouped(), Expr::List(_))
+            || self
+                .evidence(payload)
+                .is_some_and(|ty| self.canonical(&ty).starts_with("List["))
+    }
+
     fn statement(&mut self, row: &Statement) -> Result<()> {
         match &row.kind {
             Stmt::Let {
@@ -899,10 +953,18 @@ impl Scope<'_> {
                         self.expected(value, ty)?;
                     }
                 }
-                let guarded = match (ty, fallback) {
-                    (None, Some(recovery)) => self.guard_payload(value, recovery),
-                    _ => None,
-                };
+                if ty.is_none() && fallback.is_none() && self.untyped_absence(value) {
+                    return Err(MISSING_OPTION.into());
+                }
+                let guarded = fallback
+                    .as_ref()
+                    .and_then(|recovery| self.guard_payload(value, recovery));
+                if matches!(fallback, Some(Fallback::Return(None)))
+                    && names.len() > 1
+                    && self.list_payload(value, guarded.as_ref())
+                {
+                    return Err(bindings::SHORT_LIST.into());
+                }
                 if ty.is_none() && !matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]) {
                     let source = match &guarded {
                         Some(dictionaries::Evidence::Value(t)) => Some(t.clone()),

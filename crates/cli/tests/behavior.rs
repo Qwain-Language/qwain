@@ -138,3 +138,43 @@ fn no_difference_does_not_export() {
     assert!(result.contains("behavior.no_witness"));
     assert!(!pair.0.join("query").exists());
 }
+
+#[test]
+fn boolean_answers_select_a_version_without_integer_coercion() {
+    let dir = common::temp_dir("bool-answer");
+    let left = "fn active(age: int) -> bool:\n\texamples:\n\t\t0 => true\n\t\t59 => true\n\t\t61 => false\n\t\t-1 => false\n\treturn age >= 0 and age < 60\n";
+    fs::write(dir.join("a.qw"), left).unwrap();
+    fs::write(dir.join("b.qw"), left.replace("< 60", "<= 60")).unwrap();
+    let pair = Pair(dir);
+    let q = pair.run(
+        &[
+            "distinguish",
+            "a.qw",
+            "b.qw",
+            "active",
+            "--out",
+            "q",
+            "--json",
+        ],
+        0,
+    );
+    assert!(q.contains("60 => ?"));
+    assert!(!q.contains("true") && !q.contains("false"));
+    for (answer, side) in [("false", "left"), ("true", "right")] {
+        let reply = pair.run(
+            &[
+                "confirm", "a.qw", "b.qw", "q", answer, "--out", side, "--json",
+            ],
+            0,
+        );
+        assert!(reply.contains(&format!(r#""answer":{answer},"example":"60 => {answer}""#)));
+        assert!(reply.contains(&format!(r#""selected":"{side}""#)));
+        let file = format!("{side}/candidate.qw");
+        assert!(pair.run(&["test", &file, "--typed"], 0).contains("5/5"));
+    }
+    for value in ["1", "0", "True", "false or true"] {
+        pair.run(&["confirm", "a.qw", "b.qw", "q", value, "--out", "bad"], 2);
+        assert!(!pair.0.join("bad").exists());
+    }
+    assert_eq!(pair.read("a.qw"), left);
+}

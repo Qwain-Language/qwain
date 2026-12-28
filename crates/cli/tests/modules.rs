@@ -56,3 +56,78 @@ fn project_runs_and_ir_names_the_source_module() {
         .contains("calls tournament.score.report (line 6)"));
     assert!(run(&["check", MAIN, "--module", LIB], 0).contains("checked: 2 functions"));
 }
+
+mod common;
+
+#[test]
+fn explicit_module_root_only_changes_logical_names_of_listed_files() {
+    use std::fs;
+    let dir = common::temp_dir("module-base");
+    fs::create_dir(dir.join("sim")).unwrap();
+    fs::write(
+        dir.join("sim/price.qw"),
+        "pub fn price() -> int:\n\treturn 1000\n",
+    )
+    .unwrap();
+    fs::write(dir.join("sim/total.qw"),"import sim.price.price\npub fn total(n: int) -> int:\n\texamples:\n\t\t2 => 2000\n\treturn n * price()\n").unwrap();
+    let call = |args: &[&str], code| {
+        let out = Command::new(env!("CARGO_BIN_EXE_qwain"))
+            .current_dir(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?} {out:?}");
+        String::from_utf8([out.stdout, out.stderr].concat()).unwrap()
+    };
+    let old = call(&["check", "sim/total.qw", "--module", "sim/price.qw"], 2);
+    assert!(old.contains("Explicit modules [price]") && old.contains("--module-root"));
+    assert!(call(&["check", "sim/total.qw", "--module-root", "."], 2).contains("import.unknown"));
+    assert!(call(
+        &[
+            "test",
+            "sim/total.qw",
+            "--typed",
+            "--module-root",
+            ".",
+            "--module",
+            "sim/price.qw"
+        ],
+        0
+    )
+    .contains("1/1"));
+    assert!(call(
+        &[
+            "why",
+            "sim/total.qw",
+            "total(2)",
+            "--module-root",
+            ".",
+            "--module",
+            "sim/price.qw"
+        ],
+        0
+    )
+    .contains("2000"));
+    fs::write(dir.join("other.qw"), "pub fn other() -> int:\n\treturn 1").unwrap();
+    for args in [
+        [
+            "check",
+            "sim/total.qw",
+            "--module-root",
+            "sim",
+            "--module",
+            "other.qw",
+        ],
+        [
+            "check",
+            "other.qw",
+            "--module-root",
+            "sim",
+            "--module",
+            "sim/price.qw",
+        ],
+    ] {
+        assert!(call(&args, 2).contains("module.outside_root"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -181,6 +181,7 @@ pub(super) fn numeric(a: i64, op: &str, b: i64) -> Result<Value> {
         "-" => a.checked_sub(b),
         "*" => a.checked_mul(b),
         "//" | "%" if b == 0 => return Err("runtime.division_by_zero".into()),
+        "/" => return Err(super::check::INTEGER_DIVISION.into()),
         "//" => a.checked_div_euclid(b),
         "%" if b == -1 => Some(0),
         "%" => a.checked_rem_euclid(b),

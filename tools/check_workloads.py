@@ -601,6 +601,42 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     print("Both interpreters preserved list and dictionary constraints through copies and unpacking.")
 
 
+def semantic_diagnostics(binary, folder):
+    """The same invalid line must stop every front end before code can run."""
+    file = folder / "diagnostics.qw"
+    commands = [
+        ["check"], ["check", "--json"], ["test"], ["test", "--typed"],
+        ["test", "--json"], ["test", "--typed", "--json"],
+        ["run"], ["run", "--typed"], ["why", "f(4)"], ["why", "f(4)", "--json"], ["ide", "inspect"]
+    ]
+    for body, expected in [
+        ("return n / 2", "operator.unsupported / (use // for integer division)"),
+        ("let x, _ = (n, None)\n    return x", "type.option_annotation "),
+        ("let x, ..rest = Some([n]) else return\n    return x", "type.pattern_fallback "),
+    ]:
+        source = ("fn f(n: int) -> int:\n    examples:\n        4 => 2\n    " + body + "\n"
+                  "fn main() -> Result[Unit, IoError] uses [console.write]:\n"
+                  '    return runtime.out.write("must not run")\n').encode()
+        file.write_bytes(source)
+        first = None
+        for cmd, *args in commands:
+            argv = [binary, cmd, *([] if cmd == "ide" else [file.name]), *args]
+            r = subprocess.run(argv, cwd=folder, input=source if cmd == "ide" else b"",
+                               capture_output=True, timeout=30, env=dict(os.environ, PATH=""))
+            problem = r.stderr.decode().strip().removeprefix(file.name + ":")
+            if r.returncode != 2 or not problem.startswith("4 " + expected) or (first and first != problem):
+                raise SystemExit(f"{cmd} {args} gave {r.returncode}, {r.stderr[:240]!r}, {r.stdout[:240]!r}")
+            first = problem
+            if cmd == "ide" or "--json" in args:
+                message = json.loads(r.stdout)["error"].removeprefix(file.name + ":")
+                if message != problem:
+                    raise SystemExit(f"{cmd} {args} JSON disagrees with stderr: {message!r}")
+            elif r.stdout:
+                raise SystemExit(f"{cmd} {args} unexpected output: {r.stdout[:240]!r}")
+        if file.read_bytes() != source:
+            raise SystemExit("Checking a diagnostic changed the file")
+
+
 def text_growth(binary, folder):
     source = """import std.text.join
 fn main() -> Result[Unit, IoError] uses [console.write]:
@@ -754,6 +790,7 @@ def verify_workloads(binary, orders_dir=None):
         shipments(binary, Path(tmp), examples)
         cumulative_budget(binary, Path(tmp))
         list_constraints(binary, Path(tmp))
+        semantic_diagnostics(binary, Path(tmp))
         text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))
         matrices(binary, Path(tmp))

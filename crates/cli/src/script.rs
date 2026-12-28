@@ -22,13 +22,20 @@ pub(super) fn publish_new(path: &Path, text: &str) -> Result<()> {
 // Only explicit paths or named manifest members enter this snapshot. No directory traversal
 // or import-directed file probing. Program input permissions remain separate.
 pub(super) fn load<'a>(file: &str, options: &'a [String]) -> Result<(Script, &'a [String])> {
-    let (files, options) = if let Some(root) = manifest::root(file) {
+    let manifest = manifest::root(file);
+    let (files, options) = if let Some(root) = manifest {
         let (name, remaining) = manifest::select(options)?;
-        if remaining.first().is_some_and(|s| s == "--module") {
+        if remaining
+            .first()
+            .is_some_and(|s| matches!(s.as_str(), "--module" | "--module-root"))
+        {
             return Err("manifest.closed_modules".into());
         }
         (manifest::Project::open(root)?.sources(name)?, remaining)
-    } else if options.first().is_some_and(|s| s == "--module") {
+    } else if options
+        .first()
+        .is_some_and(|s| matches!(s.as_str(), "--module" | "--module-root"))
+    {
         sources(file, options)?
     } else {
         let program =
@@ -39,8 +46,16 @@ pub(super) fn load<'a>(file: &str, options: &'a [String]) -> Result<(Script, &'a
         .iter()
         .map(|(p, s)| (p.as_str(), s.as_str()))
         .collect();
-    let program =
-        Script::parse_project(snapshot[0].0, &snapshot).map_err(|e| format!("{file}:{e}"))?;
+    let program = Script::parse_project(snapshot[0].0, &snapshot).map_err(|e| {
+        if e.contains(" import.unknown ") && manifest.is_none() {
+            let names = files.iter().skip(1)
+                .filter_map(|(path, _)| path.rsplit_once('.').map(|(name, _)| name.replace('/', ".")))
+                .collect::<Vec<_>>().join(", ");
+            format!("{file}:{e}. Explicit modules [{names}]. Use --module-root DIR before --module to name them from DIR.")
+        } else {
+            format!("{file}:{e}")
+        }
+    })?;
     Ok((program, options))
 }
 
@@ -49,6 +64,20 @@ pub(super) fn sources<'a>(
     file: &str,
     mut options: &'a [String],
 ) -> Result<(Sources, &'a [String])> {
+    // This directory names explicit sources only. It never adds a file.
+    let entry = Path::new(file).canonicalize()?;
+    let root = match options {
+        [flag, dir, rest @ ..] if flag == "--module-root" && !dir.starts_with("--") => {
+            options = rest;
+            let root = Path::new(dir).canonicalize().map_err(|_| "module.root")?;
+            if !root.is_dir() {
+                return Err("module.root".into());
+            }
+            root
+        }
+        [flag, ..] if flag == "--module-root" => return Err("module.root".into()),
+        _ => entry.parent().ok_or("module.root")?.to_owned(),
+    };
     let mut paths = vec![file];
     while let [flag, rest @ ..] = options {
         if flag != "--module" {
@@ -63,15 +92,13 @@ pub(super) fn sources<'a>(
         paths.push(path);
         options = rest;
     }
-    let entry = Path::new(file).canonicalize()?;
-    let root = entry.parent().ok_or("module.root")?;
     let mut files = Vec::new();
     for path in paths {
         let full = Path::new(path)
             .canonicalize()
             .map_err(|e| format!("{path}: {e}"))?;
         let relative = full
-            .strip_prefix(root)
+            .strip_prefix(&root)
             .map_err(|_| format!("module.outside_root {path}"))?;
         if !full.is_file()
             || !matches!(

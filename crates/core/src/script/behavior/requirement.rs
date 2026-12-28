@@ -18,12 +18,29 @@ pub struct Requirement {
     pub row: ExampleResult,
 }
 
+fn input_literal(value: &Value) -> String {
+    if let Value::Record(name, fields) = value {
+        let values = fields
+            .iter()
+            .map(|(_, v)| literal(v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{name}({values})")
+    } else {
+        literal(value)
+    }
+}
+
 pub(super) fn question_text(inputs: &[Value]) -> String {
     match inputs {
-        [one] => format!("{} => ?", literal(one)),
+        [one] => format!("{} => ?", input_literal(one)),
         _ => format!(
             "({}) => ?",
-            inputs.iter().map(literal).collect::<Vec<_>>().join(", ")
+            inputs
+                .iter()
+                .map(input_literal)
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
     }
 }
@@ -52,19 +69,44 @@ impl Script {
         if input.len() > 4096 {
             return Err("gaps.input_limit".into());
         }
+        if input.contains(['\r', '\n']) {
+            return Err("gaps.literal".into());
+        }
         let text = input.trim_matches([' ', '\t']);
         let args = text
             .strip_prefix('(')
             .and_then(|s| s.strip_suffix(')'))
             .unwrap_or(text);
-        if args.split(',').count() != f.params.len() {
+        let args = crate::script::block::split(args, ",");
+        if args.len() != f.params.len() {
             return Err("call.arity".into());
         }
         let inputs = args
-            .split(',')
+            .into_iter()
             .zip(&f.params)
             .map(|(arg, param)| {
-                let value = scalar(arg)?;
+                let ty = self.resolve_alias(&param.ty);
+                let value = if let Some(fields) = self.records.get(ty) {
+                    // Parse only the positional literal we render. Never evaluate
+                    // a call, default, expression or pasted source at this boundary.
+                    let body = arg
+                        .strip_prefix(ty)
+                        .and_then(|s| s.strip_prefix('('))
+                        .and_then(|s| s.strip_suffix(')'))
+                        .ok_or("gaps.literal")?;
+                    let parts = body.split(',').collect::<Vec<_>>();
+                    if fields.len() != parts.len() {
+                        return Err("call.arity".into());
+                    }
+                    let entries = fields
+                        .iter()
+                        .zip(parts)
+                        .map(|(field, text)| Ok((field.name.clone(), scalar(text)?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    Value::Record(ty.into(), entries)
+                } else {
+                    scalar(arg)?
+                };
                 self.ensure(&param.ty, &value)?;
                 Ok(value)
             })

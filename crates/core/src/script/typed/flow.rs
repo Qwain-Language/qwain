@@ -48,6 +48,15 @@ impl Lower<'_> {
     pub(super) fn expr_as(&mut self, expr: &Expr, ty: &Type) -> Result<TypedExpr> {
         let kind = match (expr, ty) {
             (Expr::Group(inner), _) => return self.expr_as(inner, ty),
+            (Expr::Tuple(fields), Type::Tuple(types)) if fields.len() == types.len() => {
+                Node::Tuple(
+                    fields
+                        .iter()
+                        .zip(types)
+                        .map(|(field, expected)| self.expr_as(field, expected))
+                        .collect::<Result<_>>()?,
+                )
+            }
             (
                 Expr::List(items),
                 Type::IntList | Type::IntMatrix | Type::RecordList(_) | Type::List(_),
@@ -60,11 +69,7 @@ impl Lower<'_> {
                         .collect::<Result<_>>()?,
                 )
             }
-            (Expr::Name(name), Type::Option(_))
-                if name == "None" && self.resolve(name).is_err() =>
-            {
-                Node::Absent
-            }
+            (Expr::Name(_), Type::Option(_)) if self.absent(expr) => Node::Absent,
             (Expr::Call(callee, args), Type::Option(inner)) if matches!(&**callee, Expr::Name(n) if n=="Some") =>
             {
                 let [Arg::Pos(v)] = args.as_slice() else {
@@ -361,8 +366,8 @@ impl Lower<'_> {
                 // A sole ..rest accepts every list length, including zero.
                 // A tuple's fixed arity is checked by pattern_slots below.
                 // Other list patterns could fail *after* Some or Ok.
-                if bindings.names.len() != 1 && !matches!(ty, Type::Tuple(_)) {
-                    return Err("typed.propagation".into());
+                if bindings.names.len() > 1 && !matches!(ty, Type::Tuple(_)) {
+                    return Err(bindings::SHORT_LIST.into());
                 }
                 match (&init.ty, &self.result) {
                     (Type::Result(_, a), Type::Result(_, b)) if a == b => (),

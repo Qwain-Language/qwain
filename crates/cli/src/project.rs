@@ -238,7 +238,10 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
                 if options == ["--sources"] {
                     return project.workspace(name);
                 }
-                if options.iter().any(|s| s == "--module") {
+                if options
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "--module" | "--module-root"))
+                {
                     return Err("manifest.closed_modules".into());
                 }
                 return report(&parse(&project.sources(name)?)?, options, json);

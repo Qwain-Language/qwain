@@ -336,7 +336,9 @@ pub(super) fn run(file: &str, query: &str, mut options: &[String], machine: bool
                 focus = Some(key.as_str());
                 options = rest;
             }
-            [flag, path, rest @ ..] if flag == "--module" || flag == "--entry" => {
+            [flag, path, rest @ ..]
+                if matches!(flag.as_str(), "--module" | "--module-root" | "--entry") =>
+            {
                 modules.extend([flag.clone(), path.clone()]);
                 options = rest;
             }

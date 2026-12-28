@@ -209,6 +209,10 @@ Both `text = text + part` and `text = "{text}{part}"` can reuse the existing str
 
 After `let before = m`, writes to `m` leave `before` unchanged, even if two rows started as copies of the same list. A direct assignment such as `m[y][x] = 8` checks both indices. Use `edit m[y] as row:` with an `else:` branch when the row might be missing. See [eight examples](../examples/list-values.qw) and [compare the cost of list operations](benchmarks.md).
 
+Use `n // 2` for integer division. When Qwain knows both operands are integers, `qwain check` flags `n / 2` before the program runs. For negative inputs, `-3 // 2` gives `-2` and `-3 % 2` gives `1`.
+
+`None` needs a type. Write `let missing: Option[int] = None` before using `(scores, missing)`, or give the whole tuple a type with `let pair: (List[int], Option[int]) = (scores, None)`. In `[None, Some(1)]`, the second item supplies the type. The two fields of a tuple can have different types, so one field cannot supply the type of the other.
+
 The common checker rejects list literals with conflicting known scalar types, such as `[1, "bad"]`. Older versions accepted this in source mode. For expressions whose types the common checker cannot establish, `--typed` can still catch more errors.
 
 A mutable copy keeps the element type Qwain can infer from its initializer. For example, if `scores` has type `List[Score]` and `Score` covers 0 through 9, `var copy = scores` keeps that range. The range also survives sorting, taking a slice and extracting a list from an `Option` or a `Result` with `else`. Writing 11 fails in both interpreters. For `var xs = [1, 2]`, even `qwain check` rejects `xs[1] = "bad"`. For `var xs = []`, a `push!` or `insert!` with a known item type can supply the missing type. Write `var xs: List[Score] = []` when you need that constraint from the start.
@@ -404,7 +408,7 @@ The program prints `[4,3]`. Change the 4 on the assignment line to 5. Both inter
 
 **Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches. A tuple rest also produces a list, so the captured fields must share one item type in typed mode.
 
-If you also need a first element, write an explicit fallback such as `let first, ..items = input else return None`. A successful `Some([])` contains no failure to propagate. With a bare `else return`, typed mode rejects this pattern up front and source mode reports `pattern.arity` if the list is empty.
+If you also need a first element, write an explicit fallback such as `let first, ..items = input else return None`. A successful `Some([])` contains no failure to propagate. When the payload is a known list, `qwain check` reports `type.pattern_fallback` on this pattern with a bare `else return`. The same rule applies to `Ok([])`. For a `Result`, you can write `else return Err("empty list")` if the error type is `str`.
 
 **Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
 

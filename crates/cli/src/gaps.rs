@@ -19,12 +19,13 @@ pub(super) fn json_report(name: &str, report: &GapReport) -> String {
         )
     });
     format!(
-        r#"{{"schema":"qwain.gaps.v1","function":{},"examples":{},"probes":{},"skipped":{},"limited":{},"questions":[{questions}]}}"#,
+        r#"{{"schema":"qwain.gaps.v1","function":{},"examples":{},"probes":{},"skipped":{},"limited":{},"no_strategy":{},"questions":[{questions}]}}"#,
         quoted(name),
         report.examples,
         report.probes,
         report.skipped,
-        report.limited
+        report.limited,
+        report.no_strategy
     )
 }
 
@@ -65,7 +66,9 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
     for q in &report.questions {
         println!("\n    {}\n    L{} · {}", q.example, q.line, q.reason);
     }
-    if report.questions.is_empty() {
+    if report.no_strategy {
+        println!("No search rule matched this function. Use --ask to supply an input.");
+    } else if report.questions.is_empty() {
         println!("No missing example found within this search. Coverage is still unknown.");
     } else {
         println!("\nReplace ? with the result you expect before adding a row to examples.");

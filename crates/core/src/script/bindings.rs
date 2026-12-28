@@ -3,6 +3,9 @@
 use super::{Pattern, Script};
 use std::collections::BTreeMap;
 
+pub(super) const SHORT_LIST: &str =
+    "type.pattern_fallback A successful list can be too short. Write an explicit fallback such as else return None or else return Err(...).";
+
 // Each imported script owns its table. Bundled modules can share a Script
 // and use the same line numbers as the caller.
 pub(super) type Site = (Option<&'static str>, usize);

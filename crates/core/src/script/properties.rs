@@ -5,7 +5,7 @@ use super::*;
 
 const MAX_PROPERTIES: usize = 8;
 pub(super) const MAX_ROWS: usize = 64;
-const MAX_PARAMS: usize = 32;
+pub(super) const MAX_PARAMS: usize = 32;
 
 #[derive(Debug)]
 pub struct ExampleConflict {
@@ -131,20 +131,21 @@ impl Rule {
     }
 }
 
+pub(super) fn scalar(s: &Script, ty: &str) -> bool {
+    let ty = s.resolve_alias(ty);
+    integer(ty) || ty == "bool"
+}
+
 pub(super) fn supported(s: &Script, f: &Function) -> bool {
-    let scalar = |ty: &str| {
-        let ty = s.resolve_alias(ty);
-        integer(ty) || ty == "bool"
-    };
     !f.aggregate
         && !f.name.contains('.')
         && f.name != "main"
         && f.effects.is_empty()
-        && scalar(&f.result)
+        && scalar(s, &f.result)
         && (1..=MAX_PARAMS).contains(&f.params.len())
         && f.params
             .iter()
-            .all(|p| p.default.is_none() && scalar(&p.ty))
+            .all(|p| p.default.is_none() && scalar(s, &p.ty))
 }
 
 pub(super) fn rules(s: &Script, f: &Function) -> Result<Vec<Rule>> {

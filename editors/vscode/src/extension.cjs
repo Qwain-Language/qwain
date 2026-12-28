@@ -702,7 +702,7 @@ function activate(context) {
     sameEditor(item);
     const text = answer ?? await window.showInputBox({
       title: 'Qwain · ' + repair.questionText(question),
-      prompt: 'Enter the expected integer. Only fixes that match your answers will remain.',
+      prompt: 'Enter the expected integer or boolean. Only fixes that match your answers will remain.',
       validateInput: repair.answerError
     });
     if (text === undefined) return;

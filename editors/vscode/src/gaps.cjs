@@ -2,13 +2,42 @@
 const { stale } = require('./core.cjs');
 const scalar = /^(?:true|false|0|-?[1-9]\d{0,18})$/;
 
+// Only accept scalar literals or a flat constructor with scalar arguments.
+// The CLI validates the exact record type, field order, arity and ranges.
+function canonicalInput(text) {
+  if (text.length > 4096 || /[\r\n]/.test(text)) return;
+  const body = text.trim().replace(/^\((.*)\)$/, '$1');
+  const args = [];
+  let start = 0, inside = false;
+  for (let i = 0; i <= body.length; i++) {
+    if (body[i] === '(') {
+      if (inside) return;
+      inside = true;
+    } else if (body[i] === ')') {
+      if (!inside) return;
+      inside = false;
+    } else if (!inside && (body[i] === ',' || i === body.length)) {
+      const arg = body.slice(start, i).trim();
+      if (scalar.test(arg)) args.push(arg);
+      else {
+        const record = /^(\p{Lu}[\p{L}\d_]*)\(([^()]*)\)$/u.exec(arg);
+        if (!record) return;
+        const fields = record[2].split(',').map(s => s.trim());
+        if (!fields.every(s => scalar.test(s))) return;
+        args.push(record[1] + '(' + fields.join(', ') + ')');
+      }
+      start = i + 1;
+    }
+  }
+  if (!inside && args.length) return args.length === 1 ? args[0] : '(' + args.join(', ') + ')';
+}
+
 // Use the original literal spelling for large integers. JSON numbers can lose
 // precision. Accept only the one answered row shown to the user.
 function gapEdit(source, name, input, answer, reply) {
   const { line, example, insert, status, actual } = reply;
-  const values = input.startsWith('(') && input.endsWith(')') ? input.slice(1, -1).split(', ') : [input];
   const row = input + ' => ' + answer;
-  if (!values.every(x => scalar.test(x)) || !scalar.test(answer) || typeof actual !== 'string' || !scalar.test(actual) ||
+  if (canonicalInput(input) !== input || !scalar.test(answer) || typeof actual !== 'string' || !scalar.test(actual) ||
       reply.function !== name || reply.exported !== false || example !== row ||
       status !== (actual === answer ? 'passes' : 'fails') ||
       !Number.isSafeInteger(line) || line < 4 || line > source.split('\n').length ||
@@ -35,6 +64,7 @@ async function findGaps(vscode, state, { run, assertCurrent, cli }) {
   const pinned = project?.pinned?.has(project.path);
   const report = await run('gaps', fn.label);
   const summary = `${report.probes} inputs tried · ${report.skipped} skipped` +
+    (report.no_strategy ? ' · No matching search rule' : '') +
     (report.limited ? ' · Search limit reached' : '');
   const rows = report.questions.map(q => ({
     label: q.example, description: `L${q.line}`, detail: q.reason
@@ -61,9 +91,8 @@ async function findGaps(vscode, state, { run, assertCurrent, cli }) {
     title: fn.label, prompt: 'Enter one input or a comma-separated list of arguments.', placeHolder: '35, false'
   }) : row.label.slice(0, -' => ?'.length);
   if (!input?.trim()) return;
-  const values = input.trim().replace(/^\((.*)\)$/, '$1').split(',').map(s => s.trim());
-  if (!values.every(x => scalar.test(x))) throw new Error('Use whole numbers, true or false.');
-  const args = values.length === 1 ? values[0] : '(' + values.join(', ') + ')';
+  const args = canonicalInput(input);
+  if (!args) throw new Error('Use whole numbers, true, false or flat records such as Bill(7).');
   assertCurrent(state);
   const raw = await window.showInputBox({
     title: `${fn.label} · ${args} => ?`,

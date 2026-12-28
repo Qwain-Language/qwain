@@ -184,3 +184,100 @@ fn a_full_block_is_searchable_but_has_no_room_for_an_answer() {
     assert!(script.can_find_gaps("f"));
     assert!(matches!(script.ask_example("f", "80"), Err(e) if e == "gaps.example_limit"));
 }
+
+#[test]
+fn flat_records_keep_sibling_fields_and_validate_literal_answers() {
+    let source = "type Id = int in 6..=7\ntype Bill:\n\trecipient: Id\n\tmarked: bool\nfn unchanged(p: Bill, tag: int) -> bool:\n\texamples:\n\t\t(Bill(7, true), 12) => true\n\treturn p.recipient == 7 and p.marked";
+    let script = Script::parse(source).unwrap();
+    let report = script.gaps("unchanged").unwrap();
+    assert!(!report.no_strategy);
+    assert!(report
+        .questions
+        .iter()
+        .any(|q| q.example == "(Bill(6, true), 12) => ?" && q.reason.contains("p.recipient")));
+    assert!(report
+        .questions
+        .iter()
+        .any(|q| q.example == "(Bill(7, false), 12) => ?"));
+    for question in &report.questions {
+        let input = question.example.strip_suffix(" => ?").unwrap();
+        assert!(!input.contains("Bill(8,"));
+        let q = script.ask_example("unchanged", input).unwrap();
+        assert_eq!(q.example(), question.example);
+        assert!(q.answer("false", &mut None).unwrap().row.passed());
+    }
+    for text in [
+        "Bill(8, true), 12",
+        "Bill(6, 1), 12",
+        "Bill(2+4, true), 12",
+        "Other(6, true), 12",
+        "Bill(6, true),\n12",
+        "Bill(6), 12",
+        "Bill(6, true), echo()",
+    ] {
+        assert!(script.ask_example("unchanged", text).is_err(), "{text}");
+    }
+    let nested = "type Leaf:\n\tn: int\ntype Block:\n\titem: Leaf\nfn keep(a: Block) -> bool:\n\texamples:\n\t\tBlock(Leaf(1)) => true\n\treturn true";
+    let script = Script::parse(nested).unwrap();
+    assert!(!script.can_find_gaps("keep"));
+    assert_eq!(script.gaps("keep").unwrap_err(), "gaps.unsupported a Block");
+}
+
+#[test]
+fn quotient_probes_follow_euclidean_steps_and_stay_inside_the_domain() {
+    let src = "fn units(bytes: int) -> int:\n\texamples:\n\t\t5500 => 1\n\t\t6500 => 2\n\treturn (bytes + 6143) // 6144";
+    let report = search(src, "units");
+    assert_eq!(
+        (report.probes, report.skipped, report.questions.len()),
+        (2, 0, 1)
+    );
+    assert_eq!(report.questions[0].example, "6144 => ?");
+    let first = src.replace("6500 => 2", "6500 => 2\n\t\t6144 => 1");
+    assert_eq!(search(&first, "units").questions[0].example, "6145 => ?");
+    let both = first.replace("6144 => 1", "6144 => 1\n\t\t6145 => 2");
+    let done = search(&both, "units");
+    assert!(!done.no_strategy && done.questions.is_empty() && done.probes == 0);
+    for (domain, row, expected) in [
+        ("int", "-11 => -2", "-10 => ?"),
+        ("int in 0..=10", "0 => 0", "9 => ?"),
+        ("int in -9..=0", "-2 => -1", "-1 => ?"),
+        (
+            "int",
+            "9223372036854775807 => 922337203685477580",
+            "9223372036854775799 => ?",
+        ),
+        (
+            "int",
+            "-9223372036854775808 => -922337203685477581",
+            "-9223372036854775801 => ?",
+        ),
+    ] {
+        let source = format!("fn f(n: {domain}) -> int:\n\texamples:\n\t\t{row}\n\treturn n // 10");
+        let report = search(&source, "f");
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.questions[0].example, expected);
+    }
+    let unknown = search(
+        "fn f(n: int) -> int:\n\texamples:\n\t\t3 => 1\n\treturn 3 // n",
+        "f",
+    );
+    assert!(unknown.no_strategy && unknown.probes == 0);
+    let unchanged = search(
+        "fn f(n: int) -> int:\n\texamples:\n\t\t3 => 1\n\tlet q = n // 2\n\treturn 1",
+        "f",
+    );
+    assert!(unchanged.questions.is_empty() && unchanged.probes > 0);
+}
+
+#[test]
+fn a_tariff_field_changes_without_changing_the_other_arguments() {
+    let source = "type Invoice:\n\tbytes: int\n\tflag: bool\nfn fee(x: int, p: Invoice, y: int) -> int:\n\texamples:\n\t\t(7, Invoice(5500, false), 9) => 1\n\treturn (p.bytes + 6143) // 6144";
+    let report = search(source, "fee");
+    let q = &report.questions[0];
+    assert_eq!(q.example, "(7, Invoice(6144, false), 9) => ?");
+    let script = Script::parse(source).unwrap();
+    let ask = script
+        .ask_example("fee", "(7, Invoice(6144, false), 9)")
+        .unwrap();
+    assert!(ask.answer("1", &mut None).unwrap().row.passed());
+}

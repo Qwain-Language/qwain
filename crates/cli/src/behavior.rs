@@ -8,8 +8,8 @@ use super::{
 };
 use qwain_core::{
     script::{
-        BehaviorDecision, BehaviorQuestion, BehaviorSide, RepairMode, Script, MAX_MODULE_FILES,
-        MAX_REPAIRS,
+        BehaviorAnswer, BehaviorDecision, BehaviorQuestion, BehaviorSide, RepairMode, Script,
+        MAX_MODULE_FILES, MAX_REPAIRS,
     },
     MAX_SOURCE,
 };
@@ -19,6 +19,16 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn parse_answer(value: &str) -> Result<BehaviorAnswer> {
+    match value {
+        "true" => Ok(BehaviorAnswer::Bool(true)),
+        "false" => Ok(BehaviorAnswer::Bool(false)),
+        text => Ok(BehaviorAnswer::Int(
+            text.parse().map_err(|_| "behavior.expected_integer")?,
+        )),
+    }
+}
 
 fn question_json(q: &BehaviorQuestion) -> String {
     format!(
@@ -61,14 +71,7 @@ pub(super) fn ide(confirm: bool) -> Result<String> {
     }
     let (answer, pair) = if confirm {
         let (answer, tail) = rest.split_once('\n').ok_or(invalid)?;
-        (
-            Some(
-                answer
-                    .parse::<i64>()
-                    .map_err(|_| "behavior.expected_integer")?,
-            ),
-            tail,
-        )
+        (Some(parse_answer(answer)?), tail)
     } else {
         (None, rest)
     };
@@ -133,9 +136,7 @@ pub(super) fn project_ide(path: &str, line: usize, confirm: bool) -> Result<Stri
     let (answer, data) = if confirm {
         let (header, tail) = rest.split_once('\n').ok_or(invalid)?;
         let (value, size) = header.split_once(' ').ok_or(invalid)?;
-        let value = value
-            .parse::<i64>()
-            .map_err(|_| "behavior.expected_integer")?;
+        let value = parse_answer(value)?;
         let size = size
             .parse::<usize>()
             .ok()
@@ -218,9 +219,7 @@ pub(super) fn narrow(path: Option<&str>, line: usize) -> Result<String> {
     for _ in 0..k {
         let (header, rest) = data.split_once('\n').ok_or(invalid)?;
         let (value, length) = header.split_once(' ').ok_or(invalid)?;
-        let value = value
-            .parse::<i64>()
-            .map_err(|_| "behavior.expected_integer")?;
+        let value = parse_answer(value)?;
         let length = length
             .parse::<usize>()
             .ok()
@@ -235,9 +234,9 @@ pub(super) fn narrow(path: Option<&str>, line: usize) -> Result<String> {
     }
     let result = if let Some(path) = path {
         super::project::snapshot(data, None)?
-            .narrow_repairs(path, line, name, &proposals, &answers)?
+            .narrow_with_answers(path, line, name, &proposals, &answers)?
     } else {
-        Script::parse(data)?.narrow_repairs(line, name, &proposals, &answers)?
+        Script::parse(data)?.narrow_with_answers(line, name, &proposals, &answers)?
     };
     let nullable = |s: Option<String>| s.map_or_else(|| "null".into(), |s| quoted(&s));
     Ok(format!(
@@ -253,7 +252,7 @@ pub(super) fn narrow(path: Option<&str>, line: usize) -> Result<String> {
 
 fn show(q: &BehaviorQuestion) {
     if q.receiver().is_some() {
-        println!("Confirm the entire example by filling in the missing number.");
+        println!("Confirm the entire example by filling in the missing value.");
         println!("{}\n{}", q.function(), q.example());
     } else {
         println!(
@@ -267,7 +266,7 @@ fn show(q: &BehaviorQuestion) {
 fn save_decision(
     out: &Path,
     question: &BehaviorQuestion,
-    answer: i64,
+    answer: BehaviorAnswer,
     result: &BehaviorDecision,
 ) -> Result<String> {
     let mut files = vec![("requirements.qw".into(), result.requirements.as_str())];
@@ -339,7 +338,7 @@ pub(super) fn run(cmd: &str, left: &str, args: &[String]) -> Result<bool> {
             Ok(true)
         }
         ("confirm", [pending, value]) => {
-            let answer: i64 = value.parse().map_err(|_| "behavior.expected_integer")?;
+            let answer = parse_answer(value)?;
             let saved = Path::new(pending);
             if !saved.symlink_metadata()?.is_dir() {
                 return Err("question.invalid_record".into());

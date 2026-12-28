@@ -46,7 +46,7 @@ function comparisonFrame(mode, left, { right, name, answer, example, fixes, answ
     Buffer.from(s).toString('utf8') === s;
   if (!valid(name) || /[\r\n\0]/.test(name) || Buffer.byteLength(name) > 4096) throw new Error(stale);
   const confirm = mode === 'confirm';
-  if (confirm && (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,20}$/.test(answer))) {
+  if (confirm && (!valid(example) || typeof answer !== 'string' || !/^(?:true|false|-?\d{1,20})$/.test(answer))) {
     throw new Error('behavior.expected_integer');
   }
   if (project || mode === 'narrow') {
@@ -58,7 +58,7 @@ function comparisonFrame(mode, left, { right, name, answer, example, fixes, answ
     if (mode === 'narrow') {
       if (!Array.isArray(answers) || answers.length >= fixes.length) throw new Error(stale);
       const history = answers.map(({ example, answer }) => {
-        if (!valid(example) || typeof answer !== 'string' || !/^-?\d{1,19}$/.test(answer)) throw new Error(stale);
+        if (!valid(example) || typeof answer !== 'string' || !/^(?:true|false|-?\d{1,19})$/.test(answer)) throw new Error(stale);
         return answer + ' ' + Buffer.byteLength(example) + '\n' + example;
       }).join('');
       return name + '\n' + fixes.length + ' ' + answers.length + '\n' + proposals + history + left;
@@ -705,7 +705,10 @@ function explainError(message) {
   const [key, ...details] = message.split(' ');
   const field = details.join(' ');
   switch (key) {
+    case 'type.option_annotation':
+    case 'type.pattern_fallback':
     case 'example.conflict': return field;
+    case 'operator.unsupported': return 'Unsupported operator ' + field;
     case 'example.property_syntax': return 'Use symmetric(x, y), nondecreasing(x) or nonincreasing(x).';
     case 'example.property_pair': return 'Choose two different parameters with the same type.';
     case 'example.property_parameter': return 'Use a parameter name from this function.';
@@ -778,8 +781,8 @@ function explainError(message) {
     case 'behavior.no_witness': return 'No difference found within the search limit. The fixes may still disagree. Try another function or add an example.';
     case 'behavior.ambiguous': return 'Several results differ at once. Add an explicit example for the expected result and fields.';
     case 'behavior.unsupported': case 'behavior.unsupported_type': case 'behavior.width':
-      return 'Choose a supported pure function or method with examples and scalar inputs. Qwain needs one integer result or changed field to compare.';
-    case 'behavior.expected_integer': return 'Enter a signed 64-bit integer.';
+      return 'Choose a supported pure function or method with examples and scalar inputs. Qwain needs one int or bool result or changed field to compare.';
+    case 'behavior.expected_integer': return 'Enter true, false or a signed 64-bit integer.';
     case 'behavior.group_size': return 'Compare two to eight fixes before answering.';
     case 'behavior.duplicate_repair': return 'This fix is already in the comparison.';
     case 'question.stale_revision': return stale;

@@ -31,6 +31,8 @@ Select `50 => ?` and enter the fee. Qwain checks your answer against the other e
 
 Use **Enter another input…** to check your own case, or **Copy a question…** to take it elsewhere. Pinned dependencies and full blocks of 64 examples allow copying only. Escape cancels. An edit during review invalidates the answer.
 
+You can answer a question about a flat record such as `Bill(6, true)`. Supply every field in declaration order. If a function returns `bool`, enter `true` or `false` when you compare two fixes.
+
 Run this on trusted code. The search runs the selected function's examples and tries up to 256 additional inputs. Checking an answer runs the examples again in both interpreters. Nothing goes to a model.
 
 ## When two examples disagree

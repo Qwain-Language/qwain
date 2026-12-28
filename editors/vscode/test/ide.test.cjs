@@ -943,3 +943,45 @@ test('only the answered row reaches the editor, including i64, CRLF and unsaved 
     assert.equal(gapEdit(main.text, ...arg, result).insert, '        ' + n + ' => ' + n + '\n');
   }
 });
+
+test('core diagnostics point to the same invalid operation in a file and an unsaved buffer', { skip: !cli }, async () => {
+  for (const [body, code, advice] of [
+    ['return n / 2', 'operator.unsupported', '//'],
+    ['let x, _ = (n, None)\n\treturn x', 'type.option_annotation', 'Option[int]'],
+    ['let x, ..xs = Some([n]) else return\n\treturn x', 'type.pattern_fallback', 'explicit fallback']
+  ]) {
+    const source = 'fn pairs(n: int) -> int:\n\texamples:\n\t\t4 => 2\n\t' + body + '\n';
+    await assert.rejects(core.request(cli, source, 'inspect'), error => {
+      const problem = core.diagnostic(error.message);
+      assert.equal(problem.line, 4);
+      assert.equal(problem.code, code);
+      assert.ok(problem.message.includes(advice), problem.message);
+      return true;
+    });
+  }
+});
+
+test('record questions preserve field order and never accept expressions as inputs', { skip: !cli }, async () => {
+  const src = 'type Bill:\n\tid: int\n\tflag: bool\nfn keep(p: Bill) -> bool:\n\texamples:\n\t\tBill(7, true) => true\n\treturn p.id == 7\n';
+  const report = await core.request(cli, src, 'gaps', 'keep');
+  assert.equal(report.questions[0].example, 'Bill(6, true) => ?');
+  const input = 'Bill(6, true)';
+  const reply = await core.request(cli, src, 'answer-gap', ['keep', input, 'false']);
+  assert.equal(gapEdit(src, 'keep', input, 'false', reply).insert, '\t\tBill(6, true) => false\n');
+  for (const bad of ['Bill(3+3, true)', 'Bill(f(), true)', 'Bill(6, true)\n', 'Bill(6, true) #']) {
+    const example = bad + ' => false';
+    assert.throws(() => gapEdit(src, 'keep', bad, 'false', { ...reply, example, insert: '\t\t' + example + '\n' }));
+  }
+});
+
+test('both bool answers round trip through the editor confirmation frame', { skip: !cli }, async () => {
+  const src = 'fn active(n: int) -> bool:\n\texamples:\n\t\t59 => true\n\t\t61 => false\n\treturn n < 60\n';
+  const args = { name: 'active', right: src.replace('< 60', '<= 60') };
+  const question = await core.request(cli, src, 'distinguish', args);
+  assert.equal(question.example, '60 => ?');
+  for (const [answer, side] of [['true', 'right'], ['false', 'left']]) {
+    const reply = await core.request(cli, src, 'confirm', { ...args, example: question.example, answer });
+    assert.equal(reply.selected, side);
+    assert.equal(reply.example, '60 => ' + answer);
+  }
+});

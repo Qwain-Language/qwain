@@ -142,11 +142,15 @@ qwain gaps examples/shop/gaps.qw vote --json
 
 The discount examples change the order total and the membership card together. Core holds one input fixed, changes the other, then repeats the experiment on the other side of the threshold. A card matters at $70 and makes no difference at $69. What discount should a member get at $69? The first missing row is `(69, true) => ?`.
 
-Run this only on trusted code. Choose a local, pure function with 1–64 passing examples, 1–32 required parameters and no defaults. The parameters and result must be `int` (including ranges) or `bool`. Both interpreters must support the function. An existing failure stops the search. Other functions' examples do not run.
+Run this only on trusted code. Choose a local, pure function with 1–64 passing examples and at least one required parameter. Leave out parameter defaults. Inputs can be integers (including ranges), booleans or flat records of those types. Each scalar parameter and each record field counts toward the limit of 32. The result must be `int` or `bool`. Both interpreters must support the function. An existing failure stops the search. Other functions' examples do not run.
 
 The JSON report `qwain.gaps.v1` counts `examples`, new inputs tried (`probes`) and invalid calls among them (`skipped`). Each question gives the input, a row with `?`, the line that suggested the probe and a reason. The kinds are `boundary`, `combination`, `equality`, `argument_order` and `property`. The two interpreters must agree on every result used as evidence. Only you supply the expected value.
 
-The search examines direct comparisons and flags, including pairs in the same condition. It can miss a threshold computed in a helper or a rule missing from the code entirely. It considers up to 32 pairs of points, 4,096 lookups including repeats and 256 distinct new inputs. It returns up to six questions. `limited` tells you if a bound cut the search short. Even an empty list with `limited: false` leaves coverage open.
+Suppose a payment is valid when `bill.recipient == 7`. The only example says `Bill(7) => true`. What should happen if the recipient changes? Qwain can ask `Bill(6) => ?` and `Bill(8) => ?`. Use `--ask "Bill(6)"` to answer. In a record with more fields, write every value in declaration order.
+
+A fee of `(bytes + 6143) // 6144` changes between 6144 and 6145 bytes. Even when the examples use 5500 and 6500, Qwain can find that pair. For `x // d` and `(x + c) // d`, it looks near each example for a step where the quotient changes. Here `x` is a parameter or a field, `c` is an integer literal and `d` is a positive integer literal. The two sides must fit the declared range and produce different results for the function.
+
+The search also examines direct comparisons and flags, including pairs in the same condition. It can miss a threshold computed in a helper or a rule missing from the code entirely. It considers up to 32 pairs of points, 4,096 lookups including repeats and 256 distinct new inputs. It returns up to six questions. `limited` tells you if a bound cut the search short. `no_strategy: true` means Qwain found no search rule for this function. Zero new probes can also mean all the inputs it considered already have examples. An empty list leaves coverage open.
 
 ## Keep the example while you review a fix
 
@@ -171,7 +175,7 @@ qwain repair $file 8 --explain --expect $sites.revision `
 
 The flat price fixes line 8 and breaks three earlier examples. Changing the divisor passes all five. Both trials leave your copy intact. Even a change to the new example invalidates the repair revision.
 
-You can supply an input the search missed. Use a single value like `50` or comma-separated arguments like `"35, false"`. Only decimal integers and lowercase booleans are accepted. The same limits as `gaps` apply. Leave one slot free in the block of 64 rows. A repeated input, a value outside its declared range or a conflict stops the operation.
+You can supply an input the search missed. Use a single value like `50` or comma-separated arguments like `"35, false"`. Use decimal integers, lowercase booleans or flat records with literal fields such as `Bill(6, true)`. Qwain never evaluates an expression from `--ask`. The same limits as `gaps` apply. Leave one slot free in the block of 64 rows. A repeated input, a value outside its declared range or a conflict stops the operation.
 
 Press Enter on a blank line to cancel. Without `--out`, you get a preview. With it, Qwain creates a fresh directory and writes only `requirements.qw`. A passing row can protect existing behavior. A failing row records a bug. Both outcomes exit 0 because the answer was checked. Errors exit 2. Run `qwain test order/requirements.qw --typed` to test the whole copy.
 
@@ -266,7 +270,7 @@ Enter `5` to keep free shipping at $50. The final diff changes the condition and
 
 Enter `0` instead and the threshold moves to $49. Enter `6` and both fixes fail. **Copy Example** lets you keep `49 => 6` for a new attempt. The file stays untouched.
 
-If the built-in search finds exactly two passing fixes, choose **Compare both fixes on a new input**. The editor looks for a difference in the file with the failing example. Choose a function or method if several qualify. The search accepts scalar inputs and asks for one integer, either a result or a field value. Qwain tries up to 256 probes. An unsuccessful search leaves the choice open.
+If the built-in search finds exactly two passing fixes, choose **Compare both fixes on a new input**. The editor looks for a difference in the file with the failing example. Choose a function or method if several qualify. The search accepts scalar inputs and asks for one result or field value. Enter an integer for `int` and `true` or `false` for `bool`. Qwain tries up to 256 probes. An unsuccessful search leaves the choice open.
 
 ### Three agents, three free shipping thresholds
 
@@ -299,7 +303,7 @@ e1 total >= 48
 49 => ?
 ```
 
-The second line counts proposals and answers. Each proposal occupies one line. Each answer gives a signed integer and the UTF-8 byte length of the exact question, then LF and those bytes. For a project, qualify each target (e.g. `packing.qw:e1`) and append the usual project frame instead of a single source file. Keep this request local. It can contain private modules.
+The second line counts proposals and answers. Each proposal occupies one line. Each answer gives a signed integer or a lowercase boolean and the UTF-8 byte length of the exact question, then LF and those bytes. For a project, qualify each target (e.g. `packing.qw:e1`) and append the usual project frame instead of a single source file. Keep this request local. It can contain private modules.
 
 ```json
 {"schema":"qwain.ide.selection.v1","function":"shipping","remaining":[1,2],"examples":["49 => 0"],"question":"48 => ?","source":null,"total":4}
@@ -324,6 +328,8 @@ qwain test decided/candidate.qw --typed
 ```
 
 The new copy keeps `total >= 50` and adds `49 => 5`. All four examples pass. This comparison searches a bounded set of inputs. It can miss a difference. If you change the original examples, start a new review.
+
+What if both versions return a boolean? Suppose `active(age)` uses `age < 60` in one file and `age <= 60` in the other. When `distinguish` asks about 60, answering `false` keeps the first version and adds `60 => false`. Answering `true` keeps the second. The CLI rejects `0` and `1` for a boolean result.
 
 ## Give an agent one module
 
