@@ -49,7 +49,7 @@ impl Charge {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct MemoryProfile {
     pub main: MemoryScope,
-    /// Combined across all calls to fold_lines, including a failing row.
+    /// Combined across fold_lines and fold_bytes, including a failing item.
     pub rows: MemoryScope,
 }
 

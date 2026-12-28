@@ -22,7 +22,10 @@ BUNDLE_FILES = (
     "examples/packing/order.qw", "examples/packing/packing.qw", "examples/packing/qwain.toml",
     "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
     "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/freight.qw",
-    "examples/shop/gaps.qw",
+    "examples/shop/gaps.qw", "examples/shop/pair.qw", "examples/signed.qw", "docs/host.md",
+    "tools/channel_host.cjs", "tools/check_channel.cjs", "tools/ml-dsa-65-public.json",
+    "tools/channel_tls.cjs", "tools/check_tls.cjs", "examples/forward.qw",
+    "tools/test_identity.cjs", "tools/block_host.cjs", "tools/check_blocks.cjs", "examples/block.qw",
     "examples/shop/properties.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
     "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw",
@@ -32,7 +35,7 @@ BUNDLE_FILES = (
     "examples/postage/packages/higher/price.qwain", "examples/postage/packages/higher/rates.qw",
     "examples/postage/packages/strict/price.qwain", "examples/postage/packages/strict/rates.qw",
     "examples/postage/packages/capped/price.qwain", "examples/postage/packages/capped/rates.qw",
-    "examples/bytes.qw", "examples/packet.qw", "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
+    "examples/bytes.qw", "examples/chunks.qw", "examples/packet.qw", "examples/why-xor/xor.qw", "examples/countdown.qw", "examples/podium.qw",
     "examples/bracket.qw", "examples/warehouse.qw", "examples/records.qw",
     "examples/total.qw", "examples/stream.qw", "examples/amounts.txt",
     "examples/orders/before.qw", "examples/orders/after.qw",
@@ -247,6 +250,12 @@ def verify(binary, version):
     run("test", "examples/why-xor/xor.qw", "--typed", expected="8/8 examples passed")
     run("why", "examples/why-xor/xor.qw", "predict(1,1,1,-2,0)", "--view", "layers",
         expected="score = -1")
+    run("check", "examples/signed.qw", expected="checked: 1 functions")
+    run("check", "examples/forward.qw", expected="checked: 1 functions")
+    run("test", "examples/chunks.qw", "--typed", expected="9/9 examples passed")
+    run("test", "examples/shop/pair.qw", "--typed", expected="2/2 examples passed")
+    run("audit", "examples/shop/pair.qw", "--ask", "qualify", "--json",
+        expected="(Player(3, true), Player(7, true)) => ?")
     run("test", "examples/packet.qw", "--typed", expected="4/4 examples passed")
     run("test", "examples/bytes.qw", "--typed", expected="8/8 examples passed")
     run("run", "examples/bytes.qw", expected="ff41 (2 bytes, sum 320)")

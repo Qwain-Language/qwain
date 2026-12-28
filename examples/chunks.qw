@@ -1,0 +1,66 @@
+## Each frame starts with its payload length as four big-endian bytes.
+## Either the header or the payload can cross a chunk boundary.
+type Journal:
+	frames: int = 0
+	bytes: int = 0
+	header: int = 0
+	length: int = 0
+	remaining: int = 0
+
+fn feed_hex(state: Journal, hex: str) -> Result[Journal, IoError]:
+	examples:
+		(Journal(), "0000") => Ok(Journal(0, 2, 2))
+		(Journal(0, 2, 2), "0002ff") => Ok(Journal(0, 5, 0, 0, 1))
+		(Journal(0, 5, 0, 0, 1), "78") => Ok(Journal(1, 6))
+		(Journal(), "00000000") => Ok(Journal(1, 4))
+		(Journal(), "00096001") => Err("Frame too large")
+	let data = Bytes.from_hex(hex) else return
+	return feed(state, data)
+
+fn feed(state: Journal, data: Bytes) -> Result[Journal, IoError]:
+	var frames = state.frames
+	var header = state.header
+	var length = state.length
+	var remaining = state.remaining
+	var i = 0
+	while i < data.len():
+		if remaining == 0:
+			length = length * 256 + data[i]
+			header = header + 1
+			i = i + 1
+			if header == 4:
+				if length > 614400:
+					return Err("Frame too large")
+				remaining = length
+				header = 0
+				length = 0
+				if remaining == 0:
+					frames = frames + 1
+		else:
+			let take = data.len() - i
+			if remaining > take:
+				remaining = remaining - take
+				i = data.len()
+			else:
+				i = i + remaining
+				remaining = 0
+				frames = frames + 1
+	return Ok(Journal(frames, state.bytes + data.len(), header, length, remaining))
+
+fn finish(state: Journal) -> Result[int, IoError]:
+	examples:
+		Journal() => Ok(0)
+		Journal(1, 6) => Ok(6)
+		Journal(0, 2, 2) => Err("Truncated header")
+		Journal(0, 5, 0, 0, 1) => Err("Truncated payload")
+	if state.header != 0:
+		return Err("Truncated header")
+	if state.remaining != 0:
+		return Err("Truncated payload")
+	return Ok(state.bytes)
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+	let path = runtime.args.get(0) else return Err("Expected a journal")
+	let state = runtime.files.fold_bytes(path, Journal(), feed) else return
+	let total = finish(state) else return
+	return runtime.out.write("frames = {state.frames}, bytes = {total}\n")

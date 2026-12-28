@@ -9,6 +9,8 @@ mod block;
 mod bytes;
 pub use bytes::{ByteOp, Bytes};
 mod calls;
+mod channel;
+pub use channel::{HostError, FRAME_BYTES, SIGNATURE_BYTES};
 mod check;
 mod choices;
 mod diagnose;

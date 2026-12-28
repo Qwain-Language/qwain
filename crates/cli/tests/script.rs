@@ -113,3 +113,39 @@ fn missing_input_and_malformed_flags_have_distinct_exit_codes() {
         assert!(out.stdout.is_empty());
     }
 }
+
+#[test]
+fn binary_folds_need_a_grant_and_report_the_last_single_byte() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("qwain-journal-{}.bin", std::process::id()));
+    let mut input = std::fs::File::create_new(&path).unwrap();
+    input.write_all(&65533u32.to_be_bytes()).unwrap();
+    input.set_len(65537).unwrap();
+    drop(input);
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/chunks.qw");
+    for typed in [false, true] {
+        let run = |grant| {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_qwain"));
+            cmd.arg("run").arg(&source);
+            if typed {
+                cmd.arg("--typed");
+            }
+            cmd.arg("--budget");
+            if grant {
+                cmd.arg("--allow-read").arg(&path);
+            }
+            cmd.arg("--").arg(&path).output().unwrap()
+        };
+        let denied = run(false);
+        assert_eq!(denied.status.code(), Some(1), "{denied:?}");
+        assert!(denied.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("effect.read_denied"));
+        let ok = run(true);
+        assert!(ok.status.success(), "{ok:?}");
+        assert_eq!(ok.stdout, b"frames = 1, bytes = 65537\n");
+        let budget = String::from_utf8(ok.stderr).unwrap();
+        assert!(budget.contains(r#""rows":2,"#), "{budget}");
+        assert!(budget.contains(r#""stream_input_bytes":65537"#), "{budget}");
+    }
+    std::fs::remove_file(path).unwrap();
+}

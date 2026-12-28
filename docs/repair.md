@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the preview.14 CLI with version 0.14.0 of the VS Code extension. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the preview.15 CLI with version 0.15.0 of the VS Code extension. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -220,7 +220,7 @@ Use `qwain audit . --json` in a project with a `qwain.toml` manifest. To select 
 
 - A function contract such as `where result >= 0` applies to every call, even without examples.
 - An `examples where` block checks the literal rows first. The search also compares observed answers on new inputs. For an ordering rule, all arguments except the named coordinate must match. Run `qwain test` separately to check ordinary examples.
-- The search covers pure functions with 1 to 32 required parameters. Inputs and outputs can be integers, bounded integers or booleans. It tries every combination when there are at most 256. Larger domains get a deterministic sample including nearby inputs, swapped pairs and boundaries from the code. It can miss a violation.
+- The search covers pure functions with required inputs. Use integers, bounded integers, booleans or flat records of these types. Count one slot per scalar input or record field, up to 32 slots. Return an integer or a boolean. It tries every combination when there are at most 256. Larger domains get a deterministic sample including nearby inputs, swapped pairs and boundaries from the code. It can miss a violation.
 - Each function stops at its first finding. A project can have up to 64 annotated functions and 4,096 probes. Both interpreters share their respective execution limits across the project. Every probe uses fresh local state.
 
 The JSON report uses `qwain.audit.v1`. Look at each function's `probes`, `exhaustive` and `finding`. The top-level `unannotated` count shows how many functions had no rules to check.
@@ -230,6 +230,36 @@ The JSON report uses `qwain.audit.v1`. Look at each function's `probes`, `exhaus
 | 0 | `no_counterexample` | All probes passed. Only `exhaustive: true` covers the entire input domain. |
 | 1 | `counterexample` | The report includes an observed violation of a property, a literal row or a contract. |
 | 2 | `incomplete`, `no_rules` or `error` | A signature was unsupported, evaluation stopped, the interpreters disagreed, no rules were declared or the request failed. Check for findings even when another function was incomplete. |
+
+## Keep a counterexample
+
+[Two players](../examples/shop/pair.qw) have 7 and 3 points. Both are active. Swapping them changes the result even though the function declares `symmetric(a, b)`.
+
+```sh
+qwain test examples/shop/pair.qw --typed
+qwain audit examples/shop/pair.qw
+qwain audit examples/shop/pair.qw --ask qualify --out review
+```
+
+The first command passes. The second exits with code 1. The last asks about the second call in the pair.
+
+```text
+qualify · (Player(3, true), Player(7, true)) => ?
+```
+
+Type `true`. Qwain adds a failing example to `review/requirements.qw` and leaves the original alone. Answering `false` conflicts with the written rule and the existing example. A blank answer cancels. Leave off `--out` for a preview.
+
+Run `qwain test review/requirements.qw --typed` to see the failure. In that copy, replace the return line with the following expression.
+
+```qwain
+	return a.active and b.active and ((a.points >= 7 and b.points >= 3) or (b.points >= 7 and a.points >= 3))
+```
+
+Repeat the test, then run `qwain audit review/requirements.qw`. All three examples pass. This function has 484 possible inputs, so the audit samples them.
+
+For a tool, request `qwain audit examples/shop/pair.qw --ask qualify --json`. Pass the returned `revision` back with `--expect REV --answer true --out NEW_DIR --json`. The token binds the source, function and proposed input. A stale token or existing destination stops the export. Inspect `status` in the `qwain.requirement.v1` reply. A successful export can contain a test that still fails.
+
+Use `--ask` on a single file with a violated relation and passing written examples. A contract failure alone supplies no pair to ask about. Project audits remain read-only.
 
 ## Can two passing examples contradict each other?
 
@@ -265,7 +295,7 @@ All five rows pass. The first question is `(3, 7) => ?`. A `property` question m
 
 All other arguments must match. In `fee`, an express order can cost more than a smaller standard order. Equal results are fine. To require more than one rule, write `examples where (nondecreasing(quantity), nonincreasing(coupons)):`. A repeated input with different answers conflicts under any of these headers.
 
-The static check compares every written pair against each property independently and reports the first conflict. It makes no claim about unseen inputs or combinations of properties. Use up to eight properties, 64 rows and 32 required parameters on a pure function. Write literal `int` or `bool` inputs and results. Ordering requires integers for the named input and result. Ranges and aliases work. Ordinary `examples:` still allows expressions. Function-level `where` continues to check individual calls.
+The static check compares every written pair against each property independently and reports the first conflict. It makes no claim about unseen inputs or combinations of properties. Use up to eight properties, 64 rows and 32 scalar slots on a pure function. Write literal `int` or `bool` values. A flat record input needs its full positional constructor. For example, `Player(7, true)` uses two slots. Swapping record arguments moves every field together. Ordering requires integers for the named input and result. Ranges and aliases work. Ordinary `examples:` still allows expressions. Function-level `where` continues to check individual calls.
 
 Single-file `check --json` (`qwain.check.v1`), `test --json`, `gaps --json` and `ide inspect` include a `conflict` object on this error (exit 2). It gives the function, property, one-based `propertyLine`, both `lines`, the corresponding `examples` and a reason. A changed property counts as a requirement change when comparing implementations.
 

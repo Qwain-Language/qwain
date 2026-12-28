@@ -1,0 +1,15 @@
+## The host sends the previous byte count, then one verified block in parts.
+## An empty part ends the block. The one reply becomes the next checkpoint.
+fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:
+	let prior = runtime.channel.receive() else return
+	let text = prior.to_utf8() else return
+	var total = 0
+	if text != "":
+		let value = text -> int else return Err("Invalid checkpoint")
+		total = value
+	while true:
+		let part = runtime.channel.receive() else return
+		if part.len() == 0:
+			break
+		total = total + part.len()
+	return runtime.channel.send("{total}".bytes())

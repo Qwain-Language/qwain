@@ -47,7 +47,7 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.14.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.15.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -186,6 +186,12 @@ A `Bytes` value holds up to 65,536 immutable bytes. Its `.len()`, indices and ra
 
 `Bytes.from_hex("00FF")` and `Bytes.from_list([0, 255])` both return `Ok` with the same two bytes. Hex input takes pairs of digits in either case, without spaces or a prefix. Invalid digits, an odd digit count and out-of-range integers return `Err`. Exceeding the size limit stops execution with `limit.collection`. Choose `.to_hex()` for lowercase hex or `.to_utf8()` for checked text before using a value in a string or JSON.
 
+## Receive a signed message
+
+A [trusted parent process](host.md) can supply a channel and an ML-DSA-65 verifier to [a Qwain program](../examples/signed.qw). This optional example uses Node.js. Ordinary `run` does not grant channel or verification access.
+
+To try a real connection on loopback, [send one signed batch over TLS](host.md#send-a-batch-over-tls). The trusted parent chooses the peer and opens the socket. For a signed message larger than one frame, [commit a block in chunks](host.md#commit-one-signed-block). That exercise also retries a delivery after losing the receipt.
+
 ## Read and write a binary file
 
 The [packet example](../examples/packet.qw) writes a six-byte sample. Its first two bytes spell `QW`. The remaining four include a zero, an invalid UTF-8 byte and a CRLF line ending.
@@ -211,6 +217,26 @@ Both writers take a `Bytes` value and return `Result[Unit, IoError]`. Text and b
 ## Read JSON
 
 The [picking list](json.md) checks an array of orders against the record types in the program. Try the same rules on a file with one order per line. When a quantity is out of range, Qwain reports the line, the item index and the field.
+
+## Read a binary file in chunks
+
+A 65,537-byte file is too large for one `Bytes` value. Count its bytes in two calls to a reducer. Save this as `size.qw`.
+
+```qwain
+fn count_bytes(total: int, chunk: Bytes) -> Result[int, IoError]:
+	return Ok(total + chunk.len())
+
+fn main() -> Result[Unit, IoError] uses [files.read, console.write]:
+	let path = runtime.args.get(0) else return Err("Expected a file")
+	let size = runtime.files.fold_bytes(path, 0, count_bytes) else return
+	return runtime.out.write("{size}\n")
+```
+
+Run `qwain run size.qw --typed --budget --allow-read data.bin -- data.bin` with your own input. For 65,537 bytes the reducer sees 65,536 bytes and then one byte. Short system reads do not end a chunk. Empty input returns the seed. EOF never calls the reducer with an empty value. A read error discards the partial chunk and returns an error with the chunk number. Bytes read before the error still count against the input limit.
+
+A chunk boundary can split a frame. [The journal reader](../examples/chunks.qw) carries the number of bytes still needed. Each frame has a four-byte big-endian length and up to 614,400 payload bytes. This example checks lengths and skips payloads. At EOF it distinguishes a complete journal from a truncated header or payload. Try `qwain test examples/chunks.qw --typed`.
+
+The same [stream limits](#read-one-line-at-a-time) apply to both folds. The budget reports the combined input size as `stream_input_bytes` when nonzero. Each chunk counts as one row. `fold_bytes` never authorizes replacement of the input file. For a complete snapshot up to 65,536 bytes use `read_bytes`.
 
 ## Read one line at a time
 
@@ -239,7 +265,7 @@ Each completed file survives a later error. Killing the process during a write c
 
 To [save a single file when the whole run succeeds](json.md#save-one-file), use `files.save` with `--allow-save PATH`. Updating an existing file also requires `--allow-read PATH` and a successful `read_text` or `read_bytes` of that exact path.
 
-Across all folds, one run can attempt 128 opens and read up to 65,536 lines or 64 MiB, whichever comes first. Each line can hold 64 KiB of UTF-8 text. Line endings count towards the total. Qwain budgets up to 4 MiB for the carried value, including its nested values.
+Across all folds, one run can attempt 128 opens and read up to 65,536 lines and chunks combined or 64 MiB, whichever comes first. Each line can hold 64 KiB of UTF-8 text. Line endings count towards the total. Qwain budgets up to 4 MiB for the carried value, including its nested values.
 
 Each row gets up to two million steps and 64 MiB of cumulative value charges. All rows together share a budget of one billion steps and 64 GiB of charges. These counters add up the sizes of values as Qwain evaluates them. Peak memory use can be much lower. Writes share a limit of 128 attempts and 4 MiB in total, with at most 1 MiB per string.
 
@@ -301,7 +327,7 @@ for amount in orders:
 
 The sum stays the same for every order. [Compute it once](../examples/orders/after.qw#L12) and the charge for the whole run drops from 44,715,881 to 647,297 bytes. Try 640 orders. The first version stops at `limit.memory`. The second prints `323 of 640 orders above average`.
 
-The program writes its answer to stdout. The table on stderr shows the eight costliest lines in each budget. The main table covers ordinary calls. A second table combines all rows processed by `fold_lines`. Each percentage uses the amount spent in its own table. A line calling `std.stats.sum` includes the work inside `sum`. Project functions keep their own module and line numbers.
+The program writes its answer to stdout. The table on stderr shows the eight costliest lines in each budget. The main table covers ordinary calls. A second table combines all rows processed by `fold_lines` or `fold_bytes`. Each percentage uses the amount spent in its own table. A line calling `std.stats.sum` includes the work inside `sum`. Project functions keep their own module and line numbers.
 
 Each charge counts one piece of interpreter work. Reading a record can charge its header, keys and values separately. The `charges` column counts those pieces. The `top operation` column names the operation that spent the most bytes on that line. Use a clock to measure time and the OS to measure peak RAM.
 
@@ -323,7 +349,7 @@ For a program with explicit imports, put `--typed` first if you use it, then any
 | `bytes`, `charges` | Total bytes and count of paid, nonzero charges. A refused operation can leave earlier charges on the same line. |
 | `operations` | Byte counts by operation. Their sum equals `bytes`. Zero entries are omitted. |
 
-`read` and `return` cover snapshots. `iterate` reserves loop bindings, `materialize` charges a full numeric list, a matrix or work done by the JSON decoder, and `detach` covers copies made by a write. `carry` and `input` belong to the line that called `fold_lines`, in the row budget. `value` covers other evaluated values. The [first unpaid charge](#find-the-operation-that-ran-out-of-budget) stays separate.
+`read` and `return` cover snapshots. `iterate` reserves loop bindings, `materialize` charges a full numeric list, a matrix or work done by the JSON decoder, and `detach` covers copies made by a write. `carry` and `input` belong to the line that called `fold_lines` or `fold_bytes`, in the row budget. `value` covers other evaluated values. The [first unpaid charge](#find-the-operation-that-ran-out-of-budget) stays separate.
 
 Rust hosts can return `Some(&mut self.profile)` from `FileHost::memory_profile`. Qwain fills the `MemoryProfile` before calling `report_run`. Use `Script::profile_modules()` to look up module numbers.
 
@@ -399,7 +425,7 @@ For a project with two entry points, open [the league example](projects.md). The
 
 Projects without a `[dependencies]` section need no new files. When you [pin a local library](dependencies.md#pin-your-own-package), keep `qwain.lock` and the package sources with `qwain.toml`. Qwain reserves `vendor/` for the installed copies in that project. Move any of your own modules out of that directory before adding the section.
 
-To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.14 CLI or **Qwain: Review Dependency Update…** in extension 0.14.0. The comparison runs local code. Review both libraries first.
+To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.15 CLI or **Qwain: Review Dependency Update…** in extension 0.15.0. The comparison runs local code. Review both libraries first.
 
 If you parse diagnostics, match the `save.access` or `save.replace` token. The message can now include the OS error number and a hint. Close readers before replacing a file on Windows and reopen it to read the new contents. [Check what was saved](json.md#save-one-file) before repeating a run.
 

@@ -1,0 +1,9 @@
+## The host holds the trusted key and context. Only an authenticated frame
+## may reach the consumer. Invalid signatures produce no outgoing frame.
+fn main() -> Result[Unit, IoError] uses [channel.read, crypto.verify, channel.write]:
+	let message = runtime.channel.receive() else return
+	let signature = runtime.channel.receive() else return
+	let valid = runtime.crypto.verify_ml_dsa_65(message, signature) else return
+	if not valid:
+		return Err("Invalid signature")
+	return runtime.channel.send(message)

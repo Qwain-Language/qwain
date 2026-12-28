@@ -903,16 +903,22 @@ impl Scope<'_> {
                 inner.value(v)?;
             }
             Call(callee, args) => {
-                if matches!(&**callee, Field(base, method) if method == "fold_lines"
-                    && matches!(&**base, Field(root, service) if service == "files"
-                        && matches!(&**root, Name(n) if n=="runtime")))
-                {
+                let input = match &**callee {
+                    Field(base, method) => match &**base {
+                        Field(root, service) if matches!(&**root, Name(n) if n == "runtime") => {
+                            stream::Input::method(service, method)
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(input) = input {
                     self.effect("files.read")?;
                     positional(args, 3)?;
                     let Name(step) = args[2].value() else {
                         return Err("stream.reducer".into());
                     };
-                    self.script.reducer(step)?;
+                    self.script.reducer(step, input)?;
                     self.value(args[0].value())?;
                     return self.value(args[1].value());
                 }

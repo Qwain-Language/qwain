@@ -1109,14 +1109,21 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 .map(|item| self.eval(item))
                 .collect::<Result<Vec<_>>>()
                 .map(Value::Tuple),
-            Node::FoldLines(path, seed, step) => {
+            Node::FoldLines(path, seed, step) | Node::FoldBytes(path, seed, step) => {
+                use crate::script::stream::Input;
+                let input = if matches!(node, Node::FoldBytes(..)) {
+                    Input::Chunks
+                } else {
+                    Input::Lines
+                };
                 let target = self.target(step)?;
                 let path = self.eval(path)?;
                 let seed = self.eval(seed)?;
                 let graph = self.graph;
-                self.budget.fold_lines(path, seed, step, |vm, state, line| {
-                    target.execute(graph, vec![Some(state), Some(line)], vm, None)
-                })
+                self.budget
+                    .fold_file(input, path, seed, step, |vm, state, line| {
+                        target.execute(graph, vec![Some(state), Some(line)], vm, None)
+                    })
             }
             Node::Runtime(name, args) => {
                 let args = args

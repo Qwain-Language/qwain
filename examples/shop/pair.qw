@@ -1,0 +1,11 @@
+type Player:
+	points: int in 0..=10
+	active: bool
+
+## Either teammate can supply the higher score.
+fn qualify(a: Player, b: Player) -> bool:
+	examples where symmetric(a, b):
+		(Player(7, true), Player(3, true)) => true
+		(Player(9, false), Player(7, true)) => false
+
+	return a.active and b.active and a.points >= 7 and b.points >= 3

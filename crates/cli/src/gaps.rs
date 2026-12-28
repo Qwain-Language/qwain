@@ -3,7 +3,7 @@ use super::{answer::quoted, diagnose::join, examples::json, read_source, USAGE};
 use qwain_core::script::{ExampleConflict, GapReport, Script};
 
 mod requirement;
-pub(super) use requirement::ide_answer;
+pub(super) use requirement::{ide_answer, run as decide};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -39,7 +39,7 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
     };
     if let [flag, rest @ ..] = flags {
         if flag == "--ask" {
-            return requirement::run(file, name, rest);
+            return requirement::run(file, name, rest, false);
         }
     }
     if flags == ["--json"] {

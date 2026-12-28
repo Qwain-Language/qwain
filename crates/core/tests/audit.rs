@@ -122,3 +122,71 @@ fn probe_limits_are_shared_and_checked_before_claiming_full_coverage() {
         "audit.function_limit"
     );
 }
+
+#[test]
+fn flat_records_are_counted_by_coordinate_and_swapped_as_whole_values() {
+    let source = "type Score = int in 1..=4
+type Entry:
+    score: Score
+    ready: bool
+fn ok(a: Entry, b: Entry, grant: bool) -> bool:
+    examples where symmetric(a, b):
+        (Entry(3, true), Entry(1, false), false) => false
+    return grant and a.ready and b.ready";
+    let s = Script::parse(source).unwrap();
+    let audit = s.audit().unwrap();
+    assert_eq!(audit.status(), "no_counterexample");
+    assert_eq!(audit.functions[0].probes, 8 * 8 * 2);
+    assert!(audit.functions[0].exhaustive);
+    assert!(s.ask_counterexample("ok").is_err());
+    let broken = Script::parse(&source.replace(" and b.ready", "")).unwrap();
+    let report = broken.audit().unwrap();
+    let Some(Finding::Property { first, second, .. }) = &report.functions[0].finding else {
+        panic!("{report:?}")
+    };
+    assert_eq!(first.args[0], second.args[1]);
+    assert_eq!(first.args[1], second.args[0]);
+    assert_eq!(first.args[2], second.args[2]);
+    assert_ne!(first.actual, second.actual);
+}
+
+#[test]
+fn sampled_record_checks_keep_flags_and_look_at_field_boundaries() {
+    let src = "type Item:
+    total: int
+    enabled: bool
+fn fee(item: Item) -> int where result >= 0:
+    if item.enabled and item.total == 573:
+        return -1
+    return 0";
+    let report = Script::parse(src).unwrap().audit().unwrap();
+    assert!(!report.functions[0].exhaustive);
+    assert!(
+        matches!(&report.functions[0].finding,Some(Finding::Contract{args,..})
+        if args == &[Value::Record("Item".into(),vec![("total".into(),Value::Int(573)),("enabled".into(),Value::Bool(true))])])
+    );
+}
+
+#[test]
+fn unsupported_shapes_and_nonliteral_record_examples_do_not_execute() {
+    let fields = (0..33)
+        .map(|i| format!("    n{i}: bool\n"))
+        .collect::<String>();
+    for ty in [
+        format!("type Item:\n{fields}"),
+        "type Item:\n    data: List[int]\n".to_string(),
+    ] {
+        let s = Script::parse(&format!(
+            "{ty}fn f(value: Item) -> int where result >= 0:\n    return 0"
+        ))
+        .unwrap();
+        assert_eq!(s.audit().unwrap().status(), "incomplete");
+    }
+    let source = include_str!("../../../examples/shop/pair.qw");
+    let bad = source.replace("Player(7, true)", "Player(7 // 0, true)");
+    assert!(Script::parse(&bad)
+        .unwrap_err()
+        .contains("example.property_literal"));
+    let bad = source.replace("Player(7, true)", "Player(12, true)");
+    assert!(Script::parse(&bad).is_err());
+}

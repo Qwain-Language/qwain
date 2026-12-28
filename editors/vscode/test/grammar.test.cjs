@@ -115,11 +115,19 @@ test('snippet defaults expand to Qwain declarations with tab indents', t => {
 });
 
 test('list edits and runtime files have distinct tokens without a CLI', () => {
+  const hosted = 'fn main() -> Result[Unit, IoError] uses [crypto.verify, channel.read, channel.write]:';
+  for (const effect of ['crypto.verify', 'channel.read', 'channel.write']) {
+    expectToken(hosted, effect, 'support.constant.effect');
+  }
+  expectToken('runtime.channel.receive()', 'receive', 'support.function');
+  expectToken('runtime.crypto.verify_ml_dsa_65(m, s)', 'verify_ml_dsa_65', 'support.function');
+  expectToken('runtime.channel.send(m)', 'send', 'support.function');
+  expectToken('runtime.files.send(m)', 'send', 'entity.name.function.call');
   const header = 'fn main() -> Result[Unit, IoError] uses [files.read, files.create, files.save, console.write]:';
   for (const effect of ['files.read', 'files.create', 'files.save', 'console.write']) {
     expectToken(header, effect, 'support.constant.effect');
   }
-  for (const method of ['fold_lines', 'read_lines', 'read_text', 'read_bytes', 'create_bytes', 'save_bytes', 'create', 'save']) {
+  for (const method of ['fold_lines', 'fold_bytes', 'read_lines', 'read_text', 'read_bytes', 'create_bytes', 'save_bytes', 'create', 'save']) {
     expectToken('runtime.files.' + method + '(', method, 'support.function');
     expectToken('store.files.' + method + '(', method, 'entity.name.function.call');
   }

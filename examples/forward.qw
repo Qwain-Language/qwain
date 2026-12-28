@@ -1,0 +1,6 @@
+## Relay two complete frames. The receiver checks the signature.
+fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:
+	let message = runtime.channel.receive() else return
+	let signature = runtime.channel.receive() else return
+	let first = runtime.channel.send(message) else return
+	return runtime.channel.send(signature)

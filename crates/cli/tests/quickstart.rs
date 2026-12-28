@@ -310,7 +310,7 @@ fn installer_is_idempotent_and_refuses_to_replace_other_files() {
             .unwrap()
     };
     // A similarly named VSIX in the current folder cannot be installed.
-    fs::write(root.join("qwain-vscode-0.14.0.vsix"), b"other").unwrap();
+    fs::write(root.join("qwain-vscode-0.15.0.vsix"), b"other").unwrap();
     for invalid in [&["--vscode"], &["--no-path"], &["--force"]] {
         assert!(!run(invalid).status.success());
         assert!(!profile.exists());
@@ -371,4 +371,64 @@ fn audit_only_visits_the_selected_entry_and_never_runs_main() {
     );
     fs::write(root.join("plain.qw"), "fn f(n: int) -> int:\n\treturn n").unwrap();
     assert!(invoke(root, &["audit", "plain.qw"], "", 2).contains("audit.no_rules"));
+}
+
+#[test]
+fn confirm_a_record_counterexample_on_the_same_snapshot_then_test_a_fix() {
+    let dir = Scratch::new();
+    let root = &dir.0;
+    let path = root.join("pair.qw");
+    let source = include_str!("../../../examples/shop/pair.qw")
+        .replace('\t', "    ")
+        .replace('\n', "\r\n");
+    fs::write(&path, &source).unwrap();
+    let observed = invoke(root, &["audit", "pair.qw", "--json"], "", 1);
+    assert!(observed.contains(r#""record":"Player","fields":{"points":3,"active":true}"#));
+    assert!(observed.contains("qualify(Player(3, true), Player(7, true))"));
+    let ask = ["audit", "pair.qw", "--ask", "qualify", "--json"];
+    let question = invoke(root, &ask, "", 0);
+    assert!(question.contains("(Player(3, true), Player(7, true)) => ?"));
+    assert!(!question.contains("actual"));
+    let revision = question
+        .split("\"revision\":\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let reply = |rev: &str, answer: &str, code| {
+        invoke(
+            root,
+            &[
+                "audit", "pair.qw", "--ask", "qualify", "--expect", rev, "--answer", answer,
+                "--out", "review", "--json",
+            ],
+            "",
+            code,
+        )
+    };
+    fs::write(&path, format!("{source}# changed\r\n")).unwrap();
+    assert!(reply(revision, "true", 2).contains("question.stale_revision"));
+    fs::write(&path, &source).unwrap();
+    assert!(reply(&format!("{revision}0"), "true", 2).contains("question.stale_revision"));
+    assert!(reply(revision, "false", 2).contains("example.conflict"));
+    assert!(reply(revision, "true\n    return false", 2).contains("literal"));
+    assert!(!root.join("review").exists());
+    assert!(reply(revision, "true", 0).contains(r#""status":"fails""#));
+    let out = "review/requirements.qw";
+    let requirements = fs::read_to_string(root.join(out)).unwrap();
+    assert_eq!(
+        source,
+        requirements.replace("        (Player(3, true), Player(7, true)) => true\r\n", "")
+    );
+    invoke(root, &["test", out, "--typed"], "", 1);
+    let fixed = requirements.replace(
+        "a.points >= 7 and b.points >= 3",
+        "((a.points >= 7 and b.points >= 3) or (b.points >= 7 and a.points >= 3))",
+    );
+    fs::write(root.join(out), fixed).unwrap();
+    invoke(root, &["test", out, "--typed"], "", 0);
+    invoke(root, &["audit", out], "", 0);
+    invoke(root, &["audit", out, "--ask", "qualify", "--json"], "", 2);
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
 }

@@ -173,3 +173,26 @@ Analysis returns `qwain.project.v1` with a `reused` array of module paths. Testi
 A snapshot accepts up to 32 files including the entry, each up to 64 KiB. Use `.qw` or `.qwain` and module identifiers for path segments. Supplying both extensions for one module is an error. For a manual CLI invocation such as `qwain project main.qw --module cup/round.qwain --module cup/rules.qw`, the entry directory is the default root. Core reads only supplied text. Unused sources stay out of the graph.
 
 To test a nested file that imports `sim.price.price`, run `qwain test sim/total.qw --typed --module-root . --module sim/price.qw` from the directory above `sim`. Without `--module-root .`, Qwain registers the supplied module as `price`. Put the root before the first `--module`. It sets the base for module names and never discovers files or grants runtime access. Every supplied path, including the entry, must resolve inside that directory. For a manifest project, use `qwain test . --typed` to keep the module list from `qwain.toml`.
+
+## Import a record with defaults
+
+Put this declaration in `rules.qw` and list the file in the project's modules.
+
+```qwain
+pub type Policy:
+	enabled: bool = false
+```
+
+In the importing file you can leave the field out.
+
+```qwain
+import rules.Policy
+
+fn allow() -> bool:
+	examples:
+		() => false
+	let p = Policy()
+	return p.enabled
+```
+
+Use `Policy(false)` to keep that choice even if the default changes. Public records in imported modules accept boolean and integer literals, including negative integers, and plain string literals without braces. A default that names a field or calls a function would need the declaring module's scope. For that case expose a factory function, or remove the default and pass the field explicitly. [JSON input](json.md) must still supply every field.

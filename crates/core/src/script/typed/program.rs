@@ -85,20 +85,24 @@ impl Lower<'_> {
         let Expr::Field(_, service) = base else {
             return Err("effect.runtime_scope".into());
         };
-        if let (
-            "files",
-            "fold_lines",
-            [Arg::Pos(path), Arg::Pos(seed), Arg::Pos(Expr::Name(step))],
-        ) = (service.as_str(), method, args)
+        if let (Some(input), [Arg::Pos(path), Arg::Pos(seed), Arg::Pos(Expr::Name(step))]) =
+            (crate::script::stream::Input::method(service, method), args)
         {
-            let f = self.script.reducer(step)?;
+            let f = self.script.reducer(step, input)?;
             let state = Type::declared(self.script, &f.params[0].ty)?;
             let path = self.checked(path, Type::Str)?;
             let seed = self.checked(seed, state)?;
             self.dependency(step, &f.params, 0..2);
             return Ok((
                 Type::declared(self.script, &f.result)?,
-                Node::FoldLines(path, seed, step.clone()),
+                match input {
+                    crate::script::stream::Input::Lines => {
+                        Node::FoldLines(path, seed, step.clone())
+                    }
+                    crate::script::stream::Input::Chunks => {
+                        Node::FoldBytes(path, seed, step.clone())
+                    }
+                },
             ));
         }
         let spec = crate::script::calls::signature(&format!("runtime.{service}.{method}"))

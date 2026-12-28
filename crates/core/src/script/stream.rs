@@ -8,6 +8,24 @@ pub(super) fn io_error(reason: &str) -> Value {
 }
 
 pub trait FileHost {
+    /// Each operation requires a separate grant. The host chooses the channel,
+    /// trusted public key and context. There is no signing or key lookup API.
+    fn verify_ml_dsa_65(
+        &mut self,
+        _message: &[u8],
+        _signature: &[u8],
+    ) -> std::result::Result<bool, HostError> {
+        Err(HostError::Denied)
+    }
+    /// Return one complete frame. Enforce a deadline and check the advertised
+    /// size before buffering a body. An empty frame is distinct from EOF.
+    fn receive(&mut self) -> std::result::Result<Bytes, HostError> {
+        Err(HostError::Denied)
+    }
+    fn send(&mut self, _message: &[u8]) -> std::result::Result<(), HostError> {
+        Err(HostError::Denied)
+    }
+
     /// Return a destination to opt into line profiling. The interpreter checks
     /// at startup and fills the destination just before `report_run`, including
     /// on a runtime error. Hosts must return the same choice throughout a run.
@@ -75,10 +93,18 @@ const STREAM_WORK: u64 = 64 << 30;
 pub struct Usage {
     pub main_bytes: u64,
     pub row_bytes: u64,
+    /// Nonempty input reads across all folds, including a partial read on failure.
     pub rows: usize,
+    /// Total bytes consumed by line and binary folds, including delimiters.
+    pub stream_input_bytes: usize,
     pub steps: u64,
     pub dict_lookups: u64,
     pub dict_steps: u64,
+    pub channel_reads: u64,
+    pub channel_writes: u64,
+    pub channel_bytes: u64,
+    pub verification_calls: u64,
+    pub verification_bytes: u64,
     pub step_failure: Option<StepFailure>,
     pub shared_read_bytes: u64,
     pub shared_return_bytes: u64,
@@ -111,10 +137,39 @@ pub struct MemoryFailure {
     pub line: usize,
     /// Built-in module and the source line that called it, if applicable.
     pub standard_call: Option<(&'static str, usize)>,
-    /// One-based input line within this fold, independent of Usage::rows.
+    /// One-based line or chunk within this fold, independent of Usage::rows.
     pub input_line: Option<usize>,
     pub requested_bytes: u64,
     pub remaining_bytes: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Input {
+    Lines,
+    Chunks,
+}
+impl Input {
+    pub(super) fn method(service: &str, name: &str) -> Option<Self> {
+        match (service, name) {
+            ("files", "fold_lines") => Some(Self::Lines),
+            ("files", "fold_bytes") => Some(Self::Chunks),
+            _ => None,
+        }
+    }
+
+    fn item_type(self) -> &'static str {
+        match self {
+            Self::Lines => "str",
+            Self::Chunks => "Bytes",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Lines => "line",
+            Self::Chunks => "chunk",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -138,7 +193,7 @@ impl Budget {
         (LINE_BYTES + 3).min(STREAM_BYTES - self.bytes + 1) as u64
     }
 
-    fn record_line(&mut self, bytes: usize) -> Result<()> {
+    fn record_input(&mut self, bytes: usize) -> Result<()> {
         if bytes != 0 {
             self.rows += 1;
             self.bytes += bytes;
@@ -160,7 +215,7 @@ impl Budget {
 }
 
 impl Script {
-    pub(super) fn reducer(&self, name: &str) -> Result<&Function> {
+    pub(super) fn reducer(&self, name: &str, input: Input) -> Result<&Function> {
         let f = self
             .functions
             .get(name)
@@ -181,7 +236,7 @@ impl Script {
             || self.records.contains_key(name)
             || self.variants.contains_key(name)
             || f.params.iter().any(|p| p.default.is_some())
-            || self.resolve_alias(&line.ty) != "str"
+            || self.resolve_alias(&line.ty) != input.item_type()
             || parts.len() != 2
             || self.resolve_alias(parts[0]) != self.resolve_alias(&state.ty)
             || !matches!(self.resolve_alias(parts[1]), "IoError" | "str")
@@ -230,7 +285,7 @@ impl<'a> Vm<'a> {
     }
 
     // Validate the seed before opening a file and every result before reading
-    // another line. Charge that full size once, when a reducer receives it.
+    // another item. Charge that full size once, when a reducer receives it.
     fn stream_state_size(&self, state: &Value) -> Result<usize> {
         let mut check = Vm::new(self.program, &[], None);
         check.bytes_left = STATE_BYTES;
@@ -242,6 +297,7 @@ impl<'a> Vm<'a> {
         self.usage.main_bytes = (VM_BYTES - self.bytes_left) as u64;
         self.usage.row_bytes = self.streams.work;
         self.usage.rows = self.streams.rows;
+        self.usage.stream_input_bytes = self.streams.bytes;
         self.usage.steps = (VM_STEPS - self.steps) as u64 + self.streams.steps;
         if let Some(host) = &mut self.host {
             if let Some(profile) = self.profile.take() {
@@ -253,8 +309,9 @@ impl<'a> Vm<'a> {
         }
     }
 
-    pub(super) fn fold_lines(
+    pub(super) fn fold_file(
         &mut self,
+        input: Input,
         path: Value,
         mut state: Value,
         reducer: &str,
@@ -272,44 +329,67 @@ impl<'a> Vm<'a> {
         let Value::Str(path) = path else {
             return Err("type.expected str".into());
         };
-        let ty = &self.program.reducer(reducer)?.params[0].ty;
+        let ty = &self.program.reducer(reducer, input)?.params[0].ty;
         self.program.ensure(ty, &state)?;
         let mut state_bytes = self.stream_state_size(&state)?;
         self.streams.opens += 1;
         if self.streams.opens > 128 {
             return Err("limit.stream_opens".into());
         }
-        let mut reader = match self.host.as_mut().ok_or("effect.files.read")?.open(&path) {
+        let host = self.host.as_mut().ok_or("effect.files.read")?;
+        let label = input.label();
+        let opened = match input {
+            Input::Lines => host.open(&path),
+            Input::Chunks => host.open_bytes(&path),
+        };
+        let mut reader = match opened {
             Ok(input) => input,
             Err(e) => return Ok(io_error(&e)),
         };
         let mut number = 0;
         loop {
-            let mut line = Vec::new();
-            let read = reader
-                .by_ref()
-                .take(self.streams.read_limit())
-                .read_until(b'\n', &mut line);
-            // A recoverable I/O error may still have consumed part of a row.
-            self.streams.record_line(line.len())?;
+            let mut data = Vec::new();
+            let read = match input {
+                Input::Lines => reader
+                    .by_ref()
+                    .take(self.streams.read_limit())
+                    .read_until(b'\n', &mut data),
+                Input::Chunks => {
+                    // Fill a chunk despite short OS reads. At a shared limit
+                    // only probe for EOF, never pass an unpaid byte to user code.
+                    let max = if self.streams.rows == STREAM_ROWS {
+                        1
+                    } else {
+                        (STREAM_BYTES - self.streams.bytes).clamp(1, eval::MAX_ITEMS)
+                    };
+                    reader.by_ref().take(max as u64).read_to_end(&mut data)
+                }
+            };
+            // Partial input on an I/O failure still consumes the shared quota.
+            self.streams.record_input(data.len())?;
             match read {
                 Ok(0) => break,
                 Ok(_) => number += 1,
-                Err(e) => return Ok(io_error(&format!("line {} {e}", number + 1))),
+                Err(e) => return Ok(io_error(&format!("{label} {} {e}", number + 1))),
             }
-            if line.last() == Some(&b'\n') {
-                line.pop();
-                if line.last() == Some(&b'\r') {
-                    line.pop();
+            let item = match input {
+                Input::Chunks => Value::Bytes(Bytes::new(data)?),
+                Input::Lines => {
+                    if data.last() == Some(&b'\n') {
+                        data.pop();
+                        if data.last() == Some(&b'\r') {
+                            data.pop();
+                        }
+                    }
+                    if data.len() > LINE_BYTES {
+                        return Err(format!("line {number} limit.stream_line"));
+                    }
+                    let Ok(line) = String::from_utf8(data) else {
+                        return Ok(io_error(&format!("line {number} io.invalid_utf8")));
+                    };
+                    Value::Str(line)
                 }
-            }
-            if line.len() > LINE_BYTES {
-                return Err(format!("line {number} limit.stream_line"));
-            }
-            let Ok(line) = String::from_utf8(line) else {
-                return Ok(io_error(&format!("line {number} io.invalid_utf8")));
             };
-            let line = Value::Str(line);
             let mut row = Vm::new(self.program, &[], None);
             row.profile = self.profile.take();
             // Before the reducer starts, the caller's fold owns the charge.
@@ -319,8 +399,8 @@ impl<'a> Vm<'a> {
             let (steps, bytes) = (row.steps, row.bytes_left);
             let result = (|| {
                 row.take_bytes(state_bytes, Charge::Carry, || "state")?;
-                row.charge_for(&line, Charge::Input)?;
-                advance(&mut row, state, line)
+                row.charge_for(&item, Charge::Input)?;
+                advance(&mut row, state, item)
             })();
             self.profile = row.profile.take();
             self.streams.steps += (steps - row.steps) as u64;
@@ -342,20 +422,23 @@ impl<'a> Vm<'a> {
                 self.memory_failure = Some(failure);
             }
             let result = result.map_err(|e| {
-                format!("line {number} {} {reducer} {e}", row.location(self.program))
+                format!(
+                    "{label} {number} {} {reducer} {e}",
+                    row.location(self.program)
+                )
             })?;
             match result {
                 Value::Variant(tag, mut items) if tag == "Ok" && items.len() == 1 => {
                     state = items.pop().unwrap();
                     state_bytes = self
                         .stream_state_size(&state)
-                        .map_err(|e| format!("line {number} {e}"))?;
+                        .map_err(|e| format!("{label} {number} {e}"))?;
                 }
                 Value::Variant(tag, items) if tag == "Err" => {
                     let [Value::Str(message)] = items.as_slice() else {
                         return Err("stream.result".into());
                     };
-                    return Ok(io_error(&format!("line {number} {message}")));
+                    return Ok(io_error(&format!("{label} {number} {message}")));
                 }
                 _ => return Err("stream.result".into()),
             }
@@ -458,9 +541,13 @@ fn main() -> Result[Unit, IoError] uses [files.read]:
             vm.depth = 1;
             vm.line = 5;
             let error = vm
-                .fold_lines(Value::Str("in".into()), Value::Int(0), "add", |_, _, _| {
-                    panic!("should fail before entering the reducer")
-                })
+                .fold_file(
+                    Input::Lines,
+                    Value::Str("in".into()),
+                    Value::Int(0),
+                    "add",
+                    |_, _, _| panic!("should fail before entering the reducer"),
+                )
                 .unwrap_err();
             assert!(error.ends_with("limit.memory"));
             let failure = vm.memory_failure.unwrap();

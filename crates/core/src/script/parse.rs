@@ -248,7 +248,13 @@ fn function(
         for effect in split(actions, ",") {
             if !matches!(
                 effect,
-                "files.read" | "files.create" | "files.save" | "console.write"
+                "files.read"
+                    | "files.create"
+                    | "files.save"
+                    | "console.write"
+                    | "crypto.verify"
+                    | "channel.read"
+                    | "channel.write"
             ) {
                 return Err(format!("effect.unknown {effect}"));
             }
@@ -383,6 +389,17 @@ fn check_function_names(script: &Script) -> Result<()> {
     Ok(())
 }
 
+// Imported constructors can fill in a literal in the caller's scope. An
+// expression that resolves a name must stay in the module that declared it.
+fn portable_default(value: &Expr) -> bool {
+    match value.ungrouped() {
+        Expr::Bool(_) | Expr::Int(_) => true,
+        Expr::Unary(op, inner) if op == "-" => matches!(inner.ungrouped(), Expr::Int(_)),
+        Expr::Str(text) => !text.contains(['{', '}']),
+        _ => false,
+    }
+}
+
 fn declare(
     script: &mut Script,
     header: &str,
@@ -423,10 +440,13 @@ fn declare(
                 }
             }
             if public && library {
-                // Field defaults are expressions in the declaring module's scope.
-                // Only plain data crosses module boundaries in this subset.
-                if members.iter().any(|field| field.default.is_some()) {
-                    return Err(format!("module.record_default {ty}"));
+                if let Some(field) = members.iter().find(|field| {
+                    field
+                        .default
+                        .as_ref()
+                        .is_some_and(|expr| !portable_default(expr))
+                }) {
+                    return Err(format!("module.record_default {ty}.{} (use a bool, integer or plain string literal, or pass the field explicitly without a default)",field.name));
                 }
                 script.exported_records.insert(ty.clone());
             }

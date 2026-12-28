@@ -2,7 +2,7 @@
 
 The first order is paid. The second is still waiting for payment. The third has a quantity of zero. Should a program print the subtotal before reporting the error?
 
-Run the [picking list](../examples/orders/pick.qw) from the root of the repository or the unpacked preview.14 archive.
+Run the [picking list](../examples/orders/pick.qw) from the root of the repository or the unpacked preview.15 archive.
 
 ```sh
 qwain test examples/orders/pick.qw --typed
