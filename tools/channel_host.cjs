@@ -124,7 +124,9 @@ async function serve(child, { receive, send, verifier }, signal) {
   }
 }
 
-async function run({ cli, source, typed = false, receive, send, verifier, timeoutMs = 5000 }) {
+async function run({ cli, source, typed = false, receive, send, verifier, timeoutMs = 5000, signal }) {
+  if (signal !== undefined && !(signal instanceof AbortSignal)) throw Error('host.options');
+  if (signal?.aborted) throw Error('host.cancelled');
   if (!isAbsolute(cli) || !isAbsolute(source) || typeof typed !== 'boolean' || !Number.isInteger(timeoutMs) ||
       timeoutMs < 1 || timeoutMs > 30000 ||
       [receive, send, verifier].some(fn => fn !== undefined && typeof fn !== 'function')) {
@@ -138,7 +140,7 @@ async function run({ cli, source, typed = false, receive, send, verifier, timeou
   const child = spawn(cli, args, { stdio: 'pipe', windowsHide: true });
   const control = new AbortController();
   const closed = once(child, 'close');
-  let diagnostic = '', timer;
+  let diagnostic = '', timer, cancel;
   child.stderr.setEncoding('utf8').on('data', chunk => {
     if (diagnostic.length < 4096) diagnostic += chunk.slice(0, 4096);
   });
@@ -147,6 +149,9 @@ async function run({ cli, source, typed = false, receive, send, verifier, timeou
   try {
     const deadline = new Promise((_, reject) => {
       timer = setTimeout(() => reject(Error('host.timeout')), timeoutMs);
+      cancel = () => reject(Error('host.cancelled'));
+      signal?.addEventListener('abort', cancel, { once: true });
+      if (signal?.aborted) cancel();
     });
     const [failure, [code]] = await Promise.race([
       Promise.all([serve(child, { receive, send, verifier }, control.signal), closed]),
@@ -159,6 +164,7 @@ async function run({ cli, source, typed = false, receive, send, verifier, timeou
     return { code, budget };
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
     control.abort();
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await closed.catch(() => {});
@@ -167,11 +173,11 @@ async function run({ cli, source, typed = false, receive, send, verifier, timeou
 
 // Batch mode. Record reads and verdicts in bounded memory, replay them once,
 // and withhold all outgoing bytes until the complete interaction agrees.
-async function compare({ cli, source, receive, verifier, allowWrite = false, timeoutMs }) {
+async function compare({ cli, source, receive, verifier, allowWrite = false, timeoutMs, signal }) {
   if (typeof allowWrite !== 'boolean') throw Error('host.options');
   const events = [];
   const output = [];
-  const base = { cli, source, timeoutMs };
+  const base = { cli, source, timeoutMs, signal };
   const first = await run({
     ...base,
     receive: receive && (async signal => {

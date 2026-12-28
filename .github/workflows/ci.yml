@@ -25,6 +25,12 @@ jobs:
       - run: cargo build --release --frozen --bin qwain
       - name: Verify the signed channel and replay without network access
         run: node tools/check_channel.cjs target/release/qwain
+      - name: Exchange one signed batch over mutual TLS on loopback
+        run: node tools/check_tls.cjs target/release/qwain
+      - name: Check signature benchmark answers without timing thresholds
+        run: node tools/benchmark_verify.cjs --check
+      - name: Check audit outcomes and probe counts
+        run: cargo run --release --frozen -p qwain-core --example measure_audit -- --check
       - name: Compare both engines on generated Qwain programs
         run: cargo run --release --frozen -p qwain-core --example audit_programs -- --seed ${{ github.run_id }} --cases 1600 --out target/generated
       - name: Save generated counterexamples

@@ -214,3 +214,19 @@ Build the CLI from this checkout. From the repository root, run `python -B tools
 Each timed cycle starts four fresh CLI processes. It runs the failing examples in the active file, reads the Why recording, looks for a repair and checks the edited buffers in both interpreters. `cycle_median_ms` is the median of those four-step totals, including process startup and pipe traffic. `samples` gives each step's wall time in nanoseconds and its input and output sizes in bytes. `proposal` times a supplied expression separately. The benchmark excludes VS Code rendering and the time a person spends reading the diff.
 
 The `index` section measures the full and incremental analysis replies on opening the project, submitting it unchanged and fixing the broken rule. It checks every reconstructed module against the full reply. For a paired timing run, add `--baseline PATH` pointing to another trusted CLI with the same repair protocol. The script alternates their order. CI checks the answers without a speed threshold.
+
+## Time a signature check or a property search
+
+From a source checkout, run these separately on an idle machine. Add `--check` to the Node command or `-- --check` to the Cargo command for a short correctness check.
+
+```sh
+node tools/benchmark_verify.cjs
+cargo run --frozen --release -p qwain-core --example measure_audit
+```
+
+Each command warms up once, rotates the order of four cases and reports 15 JSON lines per case. The `ns` field is the mean time per operation within a batch. Take the median of those 15 means. Keep the raw lines when comparing builds.
+
+- The verifier checks 200 signatures per batch, one at a time through the asynchronous Node adapter. It imports the public keys before timing. The inputs come from [NIST ACVP](https://github.com/usnistgov/ACVP-Server/tree/3adf0837732eab0f801b387692b2db2166687208/gen-val/json-files/ML-DSA-sigVer-FIPS204), group 3, cases 32 and 43. The two rejection cases change the first message byte. No socket or CLI process participates.
+- Each search batch calls `Script::audit` 20 times on already parsed code. This includes worker setup, building the typed plan, generating candidates, checking both interpreters and validating the report. The [team rule](../examples/shop/pair.qw) fails after three probes. The fixed rule samples 96 of 484 pairs. Restricting points to 0–7 gives 256 possible pairs. Two integer inputs in 0–15 also give 256 pairs. Both small domains are explored in full. The record rule also checks whether both players are active.
+
+Neither measurement includes compilation, file loading or process startup. A probe runs a candidate through both interpreters. Fewer probes can mean an early counterexample or an incomplete search.

@@ -24,6 +24,7 @@ BUNDLE_FILES = (
     "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/freight.qw",
     "examples/shop/gaps.qw", "examples/shop/pair.qw", "examples/signed.qw", "docs/host.md",
     "tools/channel_host.cjs", "tools/check_channel.cjs", "tools/ml-dsa-65-public.json",
+    "tools/channel_tls.cjs", "tools/check_tls.cjs", "examples/forward.qw",
     "examples/shop/properties.qw", "examples/receipts/main.qw", "examples/receipts/receipts.qw",
     "examples/league/main.qw", "examples/league/history.qw", "examples/league/qwain.toml",
     "examples/league/cup/round.qwain", "examples/league/cup/rules.qw",
@@ -249,6 +250,7 @@ def verify(binary, version):
     run("why", "examples/why-xor/xor.qw", "predict(1,1,1,-2,0)", "--view", "layers",
         expected="score = -1")
     run("check", "examples/signed.qw", expected="checked: 1 functions")
+    run("check", "examples/forward.qw", expected="checked: 1 functions")
     run("test", "examples/shop/pair.qw", "--typed", expected="2/2 examples passed")
     run("audit", "examples/shop/pair.qw", "--ask", "qualify", "--json",
         expected="(Player(3, true), Player(7, true)) => ?")

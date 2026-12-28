@@ -49,3 +49,54 @@ Rust embedders can implement the three optional methods on `FileHost` and set th
 - Requests contain ASCII `QH1`, one operation byte and a four-byte big-endian payload length. `R` requests a frame with length zero. `W` sends the stated payload. `V` sends the message followed by exactly 3,309 signature bytes outside the stated length.
 - Replies contain ASCII `QA1`, one status byte and a four-byte big-endian length. Status zero carries a frame for `R`, no body for `W` or one byte (0 or 1) for `V`. Statuses 1–5 mean denied, closed, timeout, length or provider error and carry no body.
 - The flags are `--channel-read`, `--channel-write` and `--verify-ml-dsa-65`. Use `--budget` for counters on stderr. The parent must enforce its own capabilities and quotas. Reject a bad length before allocating a body.
+
+## Send a batch over TLS
+
+[The sender](../examples/forward.qw) forwards two frames. [The receiver](../examples/signed.qw) returns the message only when its signature matches. Both programs run in separate Qwain processes. Their trusted parents own the TCP connection.
+
+Try [the loopback exercise](../tools/check_tls.cjs) from an unpacked kit. It needs Node.js 24.8 or later with ML-DSA support and OpenSSL 3 on PATH. The exercise creates two temporary TLS identities in memory and binds an ephemeral port on `127.0.0.1`. No keys are written to disk.
+
+```sh
+node tools/check_tls.cjs ./qwain
+```
+
+On Windows use `node tools/check_tls.cjs .\qwain.exe`. The first message arrives once. Changing the message keeps the TLS connection valid but fails the signature check. The exercise also closes a connection after reading both frames without acknowledging them.
+
+### Choose the peer in the parent
+
+[The transport](../tools/channel_tls.cjs) has two entry points. Call each once in its own trusted parent. In these examples `cli`, `sink` and `source` are absolute paths to the CLI, `examples/signed.qw` and `examples/forward.qw`. Supply the credentials and data from your application.
+
+```js
+const { acceptOnce } = require('./tools/channel_tls.cjs')
+const { mlDsa65 } = require('./tools/channel_host.cjs')
+
+const result = await acceptOnce(
+  { address, port, cert: receiverCert, key: receiverKey, peer: senderCert, signal },
+  { cli, source: sink, verifier: mlDsa65(publicKey, context), allowWrite: true }
+)
+if (result.accepted) await handle(result.output[0])
+```
+
+```js
+const { sendOnce } = require('./tools/channel_tls.cjs')
+
+const inputs = [message, signature]
+const receipt = await sendOnce(
+  { address, port, cert: senderCert, key: senderKey, peer: receiverCert, signal },
+  { cli, source, receive: () => inputs.shift(), allowWrite: true }
+)
+```
+
+Run the snippets inside async functions. The parent supplies an optional `AbortSignal` and chooses the endpoint. Use a literal IPv4 address on loopback (`127.0.0.1`) or a private network (`10/8`, `172.16/12`, `192.168/16`). Hostnames, wildcard binds and public IPs are refused. Only a listener can set `port: 0`. It can take a third argument, a synchronous callback that receives the assigned port. The listener closes to new connections on the first TCP connection, even if authentication later fails. A stray connection can consume the attempt.
+
+Give each parent its own PEM certificate and private key as Buffers. Exchange the exact peer certificates through a trusted channel in advance. Use distinct self-signed certificates. The listener certificate must list its IP in the subject alternative names. [Node TLS](https://nodejs.org/api/tls.html) checks the certificates in both directions. Each side also matches the exact peer certificate and negotiates `qwain-batch/1` over TLS 1.3. Changing either certificate requires updating the corresponding peer configuration. Keep the ML-DSA verification key and context separate from TLS credentials.
+
+### What does a receipt promise?
+
+The receiver sends a one-byte ready frame (`R`). The sender replies with a one-byte frame count (1–16) and that many data frames. Each frame has the four-byte length described above. The sender waits for each write before starting the next. Each side calls `compare` and also checks both budgets for equality. Only one batch can be consumed on the connection. Further input is discarded on close.
+
+- `accepted: true` (`A`) means the receiver consumed the declared batch and both executions succeeded. The acknowledgement precedes the application's call to `handle`. It cannot confirm durable storage.
+- `accepted: false` (`N`) means the receiver rejected the batch. It returns no output to the parent.
+- `transport.unconfirmed` means a send began and no valid receipt arrived. The receiver may have accepted the data. There is no automatic retry or duplicate detection across connections. If a repeat could charge a customer twice, use a durable application-level request ID before allowing retries.
+
+One deadline covers connection setup, the two runs on that endpoint and the receipt. Set `timeoutMs` to 1–30,000 milliseconds. The default is 5,000. Cancelling closes the connection and stops the running child. Local callbacks must observe their abort signals. A blocked event loop delays timer delivery. The optional transport grants no socket access to Qwain source.
