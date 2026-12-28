@@ -9,6 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import zipfile
 
+from check_install import BRIDGE as INSTALL_PROBE
 from package_cli import BUNDLE_FILES, ROOT, build, package, require_checkout, verify
 
 EDITOR = ROOT / "editors/vscode"
@@ -61,6 +62,8 @@ def main():
         require_checkout(args.commit)
     if not VSCE.is_file():
         parser.error("Run npm ci --ignore-scripts in tools/vsce and editors/vscode first")
+    # Catch syntax errors in the embedded clean-install check before compiling.
+    subprocess.run(["node", "--check"], input=INSTALL_PROBE.encode("utf-8"), check=True)
     host, cli_version, binary = build()
     digest = hashlib.sha256(binary.read_bytes()).digest()
     if cli_out:
