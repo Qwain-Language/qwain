@@ -209,6 +209,26 @@ impl Script {
                 if prev == "." && !short {
                     continue;
                 }
+                // A schema reference can follow return, an argument
+                // separator or a nested expression. A new binding is
+                // still out of scope in its own initializer.
+                if next == "." && at(i + 2) == "from_json" && at(i + 3) == "(" {
+                    let bound = locals.get(&(owner, t.text)).is_some_and(|&j| {
+                        let offset = symbols[j].definition;
+                        offset < t.offset && !binding_tokens(ts).any(|k| ts[k].offset == offset)
+                    });
+                    if !bound {
+                        if let Some(&j) = globals.get(t.text) {
+                            if symbols[j].kind == "type" {
+                                symbols[j].references.push(Reference {
+                                    offset: t.offset,
+                                    form: "name",
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
                 if next == "(" || prev == "each" || reducers.contains(&t.offset) {
                     if let Some(&j) = globals.get(t.text) {
                         symbols[j].references.push(Reference {

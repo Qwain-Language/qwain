@@ -80,6 +80,24 @@ test('stdio lifecycle, fragmented Cyrillic, hover, local definition and close', 
   await stop();
 });
 
+test('JSON schema references follow the type until a local shadows it', { timeout: 10000 }, async t => {
+  const { write, next, start, stop } = host(t);
+  const source = 'type Orders = List[int]\r\n' +
+    'fn decode(text: str) -> Result[Orders, str]:\r\n\treturn Orders.from_json(text)\r\n' +
+    'fn pick(text: str) -> Result[int, str]:\r\n\tlet Orders = Orders.from_json(text) else return\r\n' +
+    '\treturn Ok(Orders[0])';
+  await start();
+  write(open(source));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  for (const [line, word, pos] of [[2, 'Orders.from', [0, 5]], [4, 'Orders.from', [0, 5]], [5, 'Orders[', [4, 5]]]) {
+    const character = source.split('\r\n')[line].indexOf(word);
+    write(rpc('textDocument/definition', at(line, character), line + 2));
+    const reply = (await next()).result;
+    assert.deepEqual(reply?.range.start, { line: pos[0], character: pos[1] });
+  }
+  await stop();
+});
+
 test('line reducers have definitions, checked renames and precise effect diagnostics', { timeout: 10000 }, async t => {
   const { write, next, start, stop } = host(t);
   const source = '# 🚀\r\nfn add(total: int, line: str) -> Result[int, IoError]:\r\n\treturn Ok(total + 1)\r\n' +

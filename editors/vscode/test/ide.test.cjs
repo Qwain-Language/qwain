@@ -451,6 +451,20 @@ test('budget errors keep the source line, function and diagnostic code', { skip:
   assert.equal(core.diagnostic('12: Store.update! limit.steps').code, 'limit.steps');
 });
 
+test('JSON errors keep the code and identify the enclosing function', { skip: !cli }, async () => {
+  const source = 'fn encode(n: int) -> str:\n\texamples:\n\t\t1 => "null"\n' +
+    '\tlet value: Option[Option[int]] = Some(None)\n\treturn value.to_json()';
+  await assert.rejects(core.request(cli, source, 'test'), error => {
+    const problem = core.diagnostic(error.message);
+    assert.equal(problem.line, 5);
+    assert.equal(problem.code, 'json.ambiguous_null');
+    assert.match(problem.message, /^encode · .*Some\(None\).*null/);
+    return true;
+  });
+  assert.equal(core.diagnostic('12: Store.update! json.unsupported_type').code, 'json.unsupported_type');
+  assert.match(core.commandError('12 json.ambiguous_null'), /Some\(None\)/);
+});
+
 test('field diagnostics ignore quotes, comments, ambiguous names and arithmetic', () => {
   const line = '\tPlayer(..p, +team: "🍒, +score", +score: score + extra) # +score';
   const err = 'call.field_exists score';

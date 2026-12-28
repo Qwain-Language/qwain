@@ -715,6 +715,11 @@ function explainError(message) {
     case 'syntax.colon': return 'Add a colon at the end of the header.';
     case 'syntax.bracket': return 'Check the opening and closing brackets.';
     case 'syntax.string': return 'Close the string on this line.';
+    case 'json.ambiguous_null': return 'Some(None) and None would both become null. Choose one level of absence or use a record with an explicit flag.';
+    case 'json.unsupported_type': return 'Choose a JSON value such as a record, a list or a dictionary with string keys. Handle a Result before encoding it.';
+    case 'json.duplicate': return 'Two dictionary entries would have the same JSON key.';
+    case 'limit.json_depth': return 'A JSON value is nested more than 40 levels deep. Check its lists, fields and options.';
+    case 'limit.save': return 'A run can save one file. Combine the changes before calling runtime.files.save.';
     case 'limit.source': return 'This file exceeds the 64 KiB limit for Qwain analysis.';
     case 'limit.memory': return 'Qwain exhausted its cumulative value budget. This counts work across the run. ' +
       'Try a smaller input or reduce repeated copies.';
@@ -747,10 +752,10 @@ function explainError(message) {
   }
 }
 
-// A runtime limit includes the function between the line and error code.
+// A runtime diagnostic can include a function between the line and code.
 // Keep it in the message while exposing the same code in both editors.
 function diagnostic(message) {
-  const [, line, fn, raw] = /^(?:(\d+):? )?(?:([\w.]+!?) (?=(?:limit|runtime)\.))?(.*)$/s.exec(message);
+  const [, line, fn, raw] = /^(?:(\d+):? )?(?:([\w.]+!?) (?=(?:limit|runtime|json)\.))?(.*)$/s.exec(message);
   const code = raw.split(' ', 1)[0];
   return { line: Number(line || 1), code, raw, message: (fn ? fn + ' · ' : '') + explainError(raw) };
 }
