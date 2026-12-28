@@ -40,7 +40,9 @@ impl Script {
             || !f.effects.is_empty()
             || !scalar(&f.result)
             || !(1..=WIDTH_LIMIT).contains(&f.params.len())
-            || f.params.iter().any(|p| p.default.is_some() || !scalar(&p.ty))
+            || f.params
+                .iter()
+                .any(|p| p.default.is_some() || !scalar(&p.ty))
         {
             return Err("gaps.unsupported".into());
         }
