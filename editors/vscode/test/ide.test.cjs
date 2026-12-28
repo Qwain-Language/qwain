@@ -465,6 +465,17 @@ test('JSON errors keep the code and identify the enclosing function', { skip: !c
   assert.match(core.commandError('12 json.ambiguous_null'), /Some\(None\)/);
 });
 
+test('imported runtime diagnostics keep the module, line and error code', () => {
+  const d = core.diagnostic('codec:3 show json.ambiguous_null');
+  assert.equal(d.line, 3);
+  assert.equal(d.code, 'json.ambiguous_null');
+  assert.equal(d.raw, 'json.ambiguous_null');
+  assert.match(d.message, /^codec:3 · show · .*Some\(None\)/);
+  assert.match(core.commandError('data.codec:14: Box.emit! json.ambiguous_null'),
+    /^data\.codec:14 · Box\.emit! · .*Some\(None\).*\(json\.ambiguous_null\)$/);
+  assert.equal(core.diagnostic('codec:3 show limit.memory').code, 'limit.memory');
+});
+
 test('field diagnostics ignore quotes, comments, ambiguous names and arithmetic', () => {
   const line = '\tPlayer(..p, +team: "🍒, +score", +score: score + extra) # +score';
   const err = 'call.field_exists score';

@@ -125,6 +125,8 @@ test('list edits and runtime files have distinct tokens without a CLI', () => {
   expectToken('row.push!(7)', '!', 'storage.modifier.mutating');
   const effects = grammar.tokenizeLine('fn main() -> Result[Unit, IoError] uses [').ruleStack;
   expectToken('\tfiles.read, files.save,', 'files.save', 'support.constant.effect', effects);
+  const first = grammar.tokenizeLine('fn main() -> Unit uses [files.read').ruleStack;
+  expectToken('\t, files.save]:', 'files.save', 'support.constant.effect', first);
   const more = grammar.tokenizeLine('\tfiles.read,', effects).ruleStack;
   expectToken('\tconsole.write]:', 'console.write', 'support.constant.effect', more);
   const closed = grammar.tokenizeLine('\tconsole.write]:', more).ruleStack;

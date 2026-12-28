@@ -755,9 +755,10 @@ function explainError(message) {
 // A runtime diagnostic can include a function between the line and code.
 // Keep it in the message while exposing the same code in both editors.
 function diagnostic(message) {
-  const [, line, fn, raw] = /^(?:(\d+):? )?(?:([\w.]+!?) (?=(?:limit|runtime|json)\.))?(.*)$/s.exec(message);
+  const [, owner, line, fn, raw] = /^(?:(?:([\w.]+):)?(\d+):? )?(?:([\w.]+!?) (?=(?:limit|runtime|json)\.))?(.*)$/s.exec(message);
+  const location = owner ? owner + ':' + line + ' · ' : '';
   const code = raw.split(' ', 1)[0];
-  return { line: Number(line || 1), code, raw, message: (fn ? fn + ' · ' : '') + explainError(raw) };
+  return { line: Number(line || 1), code, raw, message: location + (fn ? fn + ' · ' : '') + explainError(raw) };
 }
 
 function commandError(message) {

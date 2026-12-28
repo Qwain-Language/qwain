@@ -85,11 +85,19 @@ test('JSON schema references follow the type until a local shadows it', { timeou
   const source = 'type Orders = List[int]\r\n' +
     'fn decode(text: str) -> Result[Orders, str]:\r\n\treturn Orders.from_json(text)\r\n' +
     'fn pick(text: str) -> Result[int, str]:\r\n\tlet Orders = Orders.from_json(text) else return\r\n' +
-    '\treturn Ok(Orders[0])';
+    '\treturn Ok(Orders[0])\r\n' +
+    'fn branch(text: str) -> Result[Orders, str]:\r\n\tif text == "":\r\n' +
+    '\t\tlet Orders = [1]\r\n\t\treturn Ok(Orders)\r\n\treturn Orders.from_json(text)\r\n' +
+    'type Reader:\r\n\tqty: int\r\n' +
+    'fn Reader.from_json(text: str) -> int:\r\n\treturn self.qty\r\n' +
+    'fn instance(Orders: Reader) -> int:\r\n\treturn Orders.from_json("x")';
   await start();
   write(open(source));
   assert.deepEqual((await next()).params.diagnostics, []);
-  for (const [line, word, pos] of [[2, 'Orders.from', [0, 5]], [4, 'Orders.from', [0, 5]], [5, 'Orders[', [4, 5]]]) {
+  for (const [line, word, pos] of [
+    [2, 'Orders.from', [0, 5]], [4, 'Orders.from', [0, 5]], [5, 'Orders[', [4, 5]],
+    [9, 'Orders)', [8, 6]], [10, 'Orders.from', [0, 5]], [16, 'Orders.from', [15, 12]],
+  ]) {
     const character = source.split('\r\n')[line].indexOf(word);
     write(rpc('textDocument/definition', at(line, character), line + 2));
     const reply = (await next()).result;
