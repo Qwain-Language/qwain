@@ -137,6 +137,12 @@ fn changed_source_local_edits_and_reused_versions_are_distinct() {
     d.run(RESTORE, 0);
     assert_eq!(d.read(RATES), good);
     assert_eq!(d.read("my-edits.qw"), "# local work");
+    let bytes = [255, 254, 0, 9];
+    fs::write(d.0.join(RATES), bytes).unwrap();
+    assert!(d
+        .run(&["deps", "restore", "--json"], 1)
+        .contains("modified"));
+    assert_eq!(fs::read(d.0.join(RATES)).unwrap(), bytes);
 }
 
 #[test]
@@ -153,7 +159,13 @@ fn defaults_reach_current_orders_and_a_comparison_reaches_the_archive_too() {
     let static_report = preview("packages/higher", &[], 0);
     assert!(static_report.contains("main.main -> main.checkout -> offer.quote -> vendor.postage.price.shipping -> vendor.postage.rates.free (default threshold)"), "{static_report}");
     assert!(static_report.contains("Examples not run") && !static_report.contains("archived"));
+    assert_eq!(
+        static_report.matches("vendor.postage.rates.free").count(),
+        1
+    );
+    assert!(static_report.contains("offer.quote  examples at 6,7"));
     let higher = preview("packages/higher", &["--test", "--json"], 1);
+    assert_eq!(higher.matches(r#""chain":["#).count(), 5);
     assert!(higher.contains(r#""passed":4,"total":4"#));
     assert!(higher.contains(r#""passed":2,"total":4"#));
     assert!(higher.contains(r#""executed":3,"reused":1"#));

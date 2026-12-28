@@ -15,8 +15,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub(super) fn publish_new(path: &Path, text: &str) -> Result<()> {
     let path = path.to_str().ok_or("save.name")?;
     let target = save::Target::grant(path)?;
-    target.check(path).map_err(|_| "save.exists")?;
-    target.publish(path, text)?;
+    target.publish_package(text)?;
     Ok(())
 }
 

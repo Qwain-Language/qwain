@@ -5,6 +5,41 @@ mod common {
     include!("../../../tests/common/mod.rs");
 }
 
+#[cfg(windows)]
+#[test]
+fn only_unsupported_package_links_allow_a_direct_write() {
+    let dir = common::temp_dir("exfat");
+    let path = dir.join("rates.qw");
+    let target = Target::grant(path.to_str().unwrap()).unwrap();
+    let finish = |code| target.package_link_error(std::io::Error::from_raw_os_error(code), "rate");
+    assert_eq!(finish(5), Err("save.publish"));
+    assert!(!path.exists());
+    finish(1).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"rate");
+    fs::write(&path, "edited").unwrap();
+    assert_eq!(finish(50), Err("save.changed"));
+    assert_eq!(fs::read(&path).unwrap(), b"edited");
+    drop(target);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn a_package_without_hard_links_keeps_the_file_exclusive_and_never_replaces_it() {
+    use std::io::Write;
+    let dir = common::temp_dir("exclusive");
+    let path = dir.join("rates.qw");
+    let name = path.to_str().unwrap();
+    let mut file = super::exclusive_new(name).unwrap();
+    file.write_all(b"first").unwrap();
+    assert!(fs::read(&path).is_err());
+    assert!(super::exclusive_new(name).is_err());
+    drop(file);
+    assert_eq!(super::exclusive_new(name).unwrap_err(), "save.changed");
+    assert_eq!(fs::read(&path).unwrap(), b"first");
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_first_snapshot_is_not_refreshed_by_another_read() {
     let dir = common::temp_dir("stale");

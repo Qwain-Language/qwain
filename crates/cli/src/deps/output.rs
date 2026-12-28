@@ -1,6 +1,6 @@
 //! Publish verified buffers in a trusted, stable directory. No overwrites.
-//! The manifest is the last file of a review, so a stopped export cannot
-//! masquerade as a complete project.
+//! Write the manifest last. All of its inputs must be in place before
+//! the review can be opened as a project.
 use super::{lock, manifest, script, Lock, Project, Result};
 use std::fs;
 use std::io::ErrorKind;

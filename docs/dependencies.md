@@ -96,14 +96,16 @@ qwain deps --json
 
 - Give `pin` one `NAME VERSION SOURCE` group per declared package. The version is an exact label beginning with a digit. Each source must be a separate directory inside the project. Use forward slashes. The CLI reads only the listed files. It never searches a registry, fetches Git repositories or runs install scripts.
 - Save `qwain.toml`, `qwain.lock` and those source files together. Keep their line endings intact. The lock records SHA-256 over the exact bytes of each UTF-8 module. It can detect drift from a lock you trust. Review the initial files and any changes to the lock yourself.
-- `restore` checks all missing sources before writing. It leaves local edits alone. Move a modified file aside if you want to restore the pinned one. If a copy stops halfway, verified files can be reused. A leftover `.qwain-….pending` file blocks that destination. Check for an active writer before moving it aside. Use a trusted directory on a filesystem that supports hard links.
+- `restore` checks all missing sources before writing. It leaves local edits alone. Move a modified file aside if you want to restore the pinned one. Keep the project in a trusted directory. If a copy stops halfway, Qwain can reuse verified files. A leftover `.qwain-….pending` file blocks that destination. Check for an active writer before moving it aside.
 - With dependencies declared, reserve `vendor/` for pinned modules. Projects without dependencies can still use it as an ordinary folder. Each entry and module counts toward the 32-file manifest limit. A source may be at most 65,536 bytes.
+
+On Windows drives without hard links, such as exFAT, `deps` opens each new file exclusively for the duration of the write. A power loss can leave a partial file. Check `qwain deps`, move any incomplete files aside and restore again. If the lock itself is incomplete, recover it from your trusted copy. Discard an interrupted review and export to a fresh directory.
 
 ## What the report covers
 
 `qwain deps preview` compares one package with the same module list. It follows calls reachable from the default entry. Pass `--entry NAME` after the source directory to choose another. Changed inputs can affect results even when all examples pass.
 
-Add `--json` last for a machine-readable report. `impact` contains possible caller chains and example lines. `tests` is `null` until you opt in with `--test`. Then `tests.before` and `tests.after` show which examples passed, failed or reused a result. Both interpreters must agree. `changed_examples` flags edited or moved examples. Check those expectations before drawing conclusions from the counts.
+Add `--json` last for a machine-readable report. The terminal groups overlapping paths. `impact` keeps a separate chain and example lines for each affected function. `tests` is `null` until you opt in with `--test`. Then `tests.before` and `tests.after` show which examples passed, failed or reused a result. Both interpreters must agree. `changed_examples` flags edited or moved examples. Check those expectations before drawing conclusions from the counts.
 
 `unreachable` lists package files outside this entry's imports. `other_entries` names programs still to check. A structural change, such as a new signature, can prevent precise analysis. Qwain marks the comparison incomplete and can still run the full examples when both versions parse. A failed or incomplete review returns 1. Invalid inputs and unreadable projects return 2. Neither result writes a review.
 

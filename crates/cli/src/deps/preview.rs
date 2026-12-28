@@ -3,6 +3,7 @@
 use super::{join, manifest, output, quoted, Lock, Package, Project, Result, USAGE};
 use crate::{examples, project, why};
 use qwain_core::script::project::{FileTests, Snapshot, TestSession};
+use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::Path;
 
@@ -28,7 +29,15 @@ fn impact(before: &Snapshot, after: &Snapshot, json: bool) -> Result<Impact> {
     let mut remaining = MAX_REPORT;
     for root in roots {
         let default = root.default.as_deref();
-        for row in index.impact(&root.id, default)? {
+        let mut rows = index.impact(&root.id, default)?;
+        let mut covered = BTreeSet::new();
+        if !json {
+            // Show complete paths first. Each shorter suffix already occurs
+            // in a longer path. Keep the example locations along the way.
+            rows.reverse();
+            covered.extend(rows.iter().filter_map(|row| row.chain.get(1).copied()));
+        }
+        for row in rows {
             let line = if json {
                 format!(
                     r#"{{"path":{},"line":{},"chain":[{}],"default":{},"examples":[{}]}}"#,
@@ -47,12 +56,20 @@ fn impact(before: &Snapshot, after: &Snapshot, json: bool) -> Result<Impact> {
                 } else {
                     format!("  examples at {}", join(row.examples, usize::to_string))
                 };
-                format!(
-                    "  {}:{}  {}{param}{cases}",
-                    row.path,
-                    row.line,
-                    row.chain.join(" -> ")
-                )
+                let id = row.chain[0];
+                if covered.contains(id) {
+                    if row.examples.is_empty() {
+                        continue;
+                    }
+                    format!("  {}:{}  {id}{cases}", row.path, row.line)
+                } else {
+                    format!(
+                        "  {}:{}  {}{param}{cases}",
+                        row.path,
+                        row.line,
+                        row.chain.join(" -> ")
+                    )
+                }
             };
             let Some(left) = remaining.checked_sub(line.len() + 1) else {
                 result.incomplete.push("limit.project_output".into());

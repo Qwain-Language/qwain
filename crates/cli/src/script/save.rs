@@ -158,6 +158,49 @@ impl<'a> Target<'a> {
     }
 
     pub(super) fn publish(&self, requested: &str, text: &str) -> Result<()> {
+        self.stage(requested, text, |_| Err("save.publish"))
+    }
+
+    pub(super) fn publish_package(&self, text: &str) -> Result<()> {
+        if !matches!(self.original, Original::Missing) {
+            return Err("save.exists");
+        }
+        self.stage(self.path, text, |_error| {
+            // Windows exFAT cannot link the staged file. Keep the reservation
+            // while writing a new, exclusively opened name. Program saves
+            // still require atomic publication and never take this path.
+            #[cfg(windows)]
+            {
+                self.package_link_error(_error, text)
+            }
+            #[cfg(not(windows))]
+            Err("save.publish")
+        })
+    }
+
+    #[cfg(windows)]
+    fn package_link_error(&self, error: std::io::Error, text: &str) -> Result<()> {
+        const ERROR_INVALID_FUNCTION: i32 = 1;
+        const ERROR_NOT_SUPPORTED: i32 = 50;
+        if !matches!(
+            error.raw_os_error(),
+            Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)
+        ) {
+            return Err("save.publish");
+        }
+        self.check_input()?;
+        let mut file = exclusive_new(self.path)?;
+        file.write_all(text.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "deps.incomplete_write")
+    }
+
+    fn stage(
+        &self,
+        requested: &str,
+        text: &str,
+        link_error: impl FnOnce(std::io::Error) -> Result<()>,
+    ) -> Result<()> {
         self.check(requested)?;
         self.directory()?;
         let mut options = File::options();
@@ -189,13 +232,29 @@ impl<'a> Target<'a> {
             pending.moved = true;
         } else {
             // A new name never overwrites a file that arrived meanwhile.
-            fs::hard_link(&self.temp, self.path).map_err(|e| match e.kind() {
-                ErrorKind::AlreadyExists => "save.changed",
-                _ => "save.publish",
-            })?;
+            if let Err(e) = fs::hard_link(&self.temp, self.path) {
+                if e.kind() == ErrorKind::AlreadyExists {
+                    return Err("save.changed");
+                }
+                return link_error(e);
+            }
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn exclusive_new(path: &str) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => "save.changed",
+            _ => "save.publish",
+        })
 }
 
 struct Pending<'a> {
