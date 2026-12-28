@@ -111,7 +111,10 @@ fn a_missing_partner_prompts_a_question_even_without_a_branch() {
 #[test]
 fn confirming_an_answer_cannot_silently_override_an_existing_property() {
     let left = Script::parse(SHOP).unwrap();
-    let fixed = SHOP.replace("x >= 7 and y >= 3", "x >= 3 and y >= 3 and (x >= 7 or y >= 7)");
+    let fixed = SHOP.replace(
+        "x >= 7 and y >= 3",
+        "x >= 3 and y >= 3 and (x >= 7 or y >= 7)",
+    );
     let right = Script::parse(&fixed).unwrap();
     let question = left.distinguish(&right, "vote").unwrap();
     assert_eq!(question.example(), "(3, 7) => ?");
