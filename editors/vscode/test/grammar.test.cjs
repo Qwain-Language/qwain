@@ -113,11 +113,11 @@ test('snippet defaults expand to Qwain declarations with tab indents', t => {
 });
 
 test('list edits and runtime files have distinct tokens without a CLI', () => {
-  const header = 'fn main() -> Result[Unit, IoError] uses [files.read, files.create, console.write]:';
-  for (const effect of ['files.read', 'files.create', 'console.write']) {
+  const header = 'fn main() -> Result[Unit, IoError] uses [files.read, files.create, files.save, console.write]:';
+  for (const effect of ['files.read', 'files.create', 'files.save', 'console.write']) {
     expectToken(header, effect, 'support.constant.effect');
   }
-  for (const method of ['fold_lines', 'read_lines', 'read_text', 'create']) {
+  for (const method of ['fold_lines', 'read_lines', 'read_text', 'create', 'save']) {
     expectToken('runtime.files.' + method + '(', method, 'support.function');
     expectToken('store.files.' + method + '(', method, 'entity.name.function.call');
   }

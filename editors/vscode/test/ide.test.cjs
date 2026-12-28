@@ -382,6 +382,12 @@ test('type names retain the source vocabulary and skip ambiguous names', () => {
 });
 
 test('runtime hovers skip user methods, comments and strings', () => {
+  for (const [word, expected] of [['save', /--allow-save PATH/], ['read_text', /preserving line endings/]]) {
+    const text = 'return runtime.files.' + word + '("state.json")';
+    assert.match(core.typeAt({ functions: [] }, 1, text, text.indexOf(word), word), expected);
+    const other = text.replace('runtime', 'storage');
+    assert.equal(core.typeAt({ functions: [] }, 1, other, other.indexOf(word), word), undefined);
+  }
   for (const prefix of ['# ', '"', 'store.', 'my_']) {
     const text = prefix + 'runtime.files.create("sum.txt", "42")';
     assert.equal(core.typeAt({ functions: [] }, 1, text, text.indexOf('create'), 'create'), undefined);

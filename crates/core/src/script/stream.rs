@@ -25,6 +25,20 @@ pub trait FileHost {
     fn create(&mut self, _name: &str, _text: &str) -> Result<()> {
         Err("effect.create_denied".into())
     }
+
+    /// Only a complete, validated read_text can supply a prior version.
+    fn observed_text(&mut self, _path: &str, _text: &str) {}
+
+    /// Validate permission and the requested path. Do not write anything.
+    fn check_save(&mut self, _path: &str) -> Result<()> {
+        Err("effect.save_denied".into())
+    }
+
+    /// Publish once, after main and its contracts succeed. Recheck the
+    /// destination and reject a changed snapshot before replacing any file.
+    fn save(&mut self, _path: &str, _text: &str) -> Result<()> {
+        Err("effect.save_denied".into())
+    }
 }
 
 // Existing embedders provide whole strings. The CLI supplies a real BufReader.

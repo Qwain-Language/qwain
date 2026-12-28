@@ -102,6 +102,20 @@ fn add_order(total: int, line: str) -> Result[int, str]:
 
 Each row must contain one complete value. A blank row is an error. The first line number in a stream error refers to the file. The coordinates after `at` refer to the JSON text passed to the decoder. Lines and columns start at one, columns count Unicode scalar values, and array indices start at zero.
 
+## Save one file
+
+Declare `files.save` in `main` and grant `--allow-save PATH` on the command line. The path passed to `runtime.files.save(path, text)` must match that argument exactly. A positional argument, an import, `--out` or a read grant alone can never authorize a save. With `--allow-save`, grant every input explicitly.
+
+For a new file, Qwain checks that the name is still free when it publishes. For an existing file, also grant `--allow-read PATH` and call `runtime.files.read_text(path)` before saving. Qwain compares the first successfully read text byte for byte with the file at publication. A second read cannot refresh that snapshot. If the file changed or disappeared, expect `save.changed`. Read it again in a new run before deciding what to keep.
+
+`save` stages the text in memory. An `Ok` from the call means the request was accepted. The CLI writes only after `main` and its contracts succeed. A second save after an accepted request stops the run with `limit.save` and discards both. Until the run finishes, reads still see the file on disk. A failure during publication makes the command fail and withholds stdout. [Checkpoints](quickstart.md#read-one-line-at-a-time) written earlier with `create` survive independently.
+
+Use an existing, trusted directory on a local filesystem. Choose a regular file with a name of at most 200 UTF-8 bytes. Start with a letter or digit. Letters, digits, spaces, dots, underscores and hyphens are allowed, except for reserved device names and a final space or dot. The target and its immediate parent must not be symbolic links.
+
+Qwain reserves a sibling named `.qwain-<name>.pending`, writes and syncs it, then links it to a new name or replaces the old file by rename. New files require hard link support. If the process stops mid-write, a pending file can remain. On `save.busy`, check for another writer and inspect any leftover file before removing it. Qwain will never reuse that file.
+
+The sibling coordinates Qwain writers. Keep other programs from changing the directory or file between the comparison and rename. This is a new file on disk, with private creation permissions on Unix and directory inheritance on Windows. Do not rely on preservation of the old file's metadata or links, or on recovery after power loss.
+
 ## Read a diagnostic
 
 The decoder stops at the first problem it encounters. `json.syntax` marks invalid syntax, `json.type` a mismatched kind and `json.range` an integer outside its bounds. Object errors distinguish `json.missing`, `json.duplicate` and `json.unknown`. An unknown key points to its opening quote. Dictionary keys appear as `.*` in paths. These messages omit raw input keys and values. A trace of an example can still include its input.

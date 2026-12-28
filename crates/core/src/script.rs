@@ -227,6 +227,7 @@ struct Vm<'a> {
     standard_call: Option<(&'static str, usize)>,
     args: &'a [String],
     output: String,
+    pending_save: Option<(String, String)>,
     host: Option<&'a mut dyn FileHost>,
     streams: stream::Budget,
     usage: Usage,
@@ -497,10 +498,25 @@ impl Script {
         with_stack(move || {
             let mut vm = Vm::new(self, args, Some(&mut host));
             let result = vm.call("main", vec![], None);
-            vm.report_usage();
-            let result = result.map_err(|e| format!("{} {e}", vm.location(self)))?;
-            finish_main(result, vm.output)
+            vm.finish_run(self, result)
         })
+    }
+}
+
+impl Vm<'_> {
+    // Both interpreters keep stdout and the save private until the final
+    // return, including the contract check and the last budget charge.
+    fn finish_run(mut self, root: &Script, result: Result<Value>) -> Result<String> {
+        self.report_usage();
+        let value = result.map_err(|e| format!("{} {e}", self.location(root)))?;
+        let output = finish_main(value, self.output)?;
+        if let Some((path, text)) = self.pending_save {
+            self.host
+                .ok_or("effect.save_denied")?
+                .save(&path, &text)
+                .map_err(|e| format!("main.error {}", e.escape_debug()))?;
+        }
+        Ok(output)
     }
 }
 

@@ -117,7 +117,7 @@ Write [your first program](docs/quickstart.md), [trace a shipping charge](docs/w
 - Start with `qwain run` and `qwain test`. Use `test --typed` to compare results and receiver state across both interpreters. `run --typed` runs only the typed interpreter, which [supports a subset](docs/quickstart.md#which-command-should-i-use).
 - `distinguish` tries up to 256 probes. [A search can miss a real difference](docs/quickstart.md#what-can-the-search-miss). Agents can replace selected single-line expressions. The syntax and JSON formats can change.
 
-**Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants read access to that file. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. [`--out NEW_DIR`](docs/quickstart.md#read-one-line-at-a-time) lets a program create files in a new directory. Check JSON reports for private inputs and object state before sharing them.
+**Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants read access to that file. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. [`--out NEW_DIR`](docs/quickstart.md#read-one-line-at-a-time) lets a program create checkpoints. [`--allow-save PATH`](docs/json.md#save-one-file) permits one file to be saved and can replace a file the program has read. Check JSON reports for private inputs and object state before sharing them.
 
 ## License and credits
 

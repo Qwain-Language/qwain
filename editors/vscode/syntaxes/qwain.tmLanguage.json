@@ -97,12 +97,12 @@
           "endCaptures": { "0": { "name": "punctuation.section.brackets.qwain" } },
           "patterns": [
             { "include": "#comments" },
-            { "match": "\\b(?:files\\.(?:read|create)|console\\.write)\\b", "name": "support.constant.effect.qwain" },
+            { "match": "\\b(?:files\\.(?:read|create|save)|console\\.write)\\b", "name": "support.constant.effect.qwain" },
             { "match": ",", "name": "punctuation.separator.qwain" }
           ]
         },
         {
-          "match": "(?<!\\.)\\b(runtime)(\\.)(files)(\\.)(fold_lines|read_lines|read_text|create)(?=\\s*\\()",
+          "match": "(?<!\\.)\\b(runtime)(\\.)(files)(\\.)(fold_lines|read_lines|read_text|create|save)(?=\\s*\\()",
           "captures": {
             "1": { "name": "variable.language.qwain" },
             "2": { "name": "punctuation.accessor.qwain" },

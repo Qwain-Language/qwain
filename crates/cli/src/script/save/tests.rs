@@ -1,0 +1,93 @@
+use super::Target;
+use std::fs;
+
+mod common {
+    include!("../../../tests/common/mod.rs");
+}
+
+#[test]
+fn the_first_snapshot_is_not_refreshed_by_another_read() {
+    let dir = common::temp_dir("stale");
+    let file = dir.join("data.json");
+    let name = file.to_str().unwrap();
+    fs::write(&file, "ABC\r\n").unwrap();
+    let mut target = Target::grant(name).unwrap();
+    target.observe("ABC\r\n");
+    fs::write(&file, "ABD\r\n").unwrap();
+    assert_eq!(target.publish(name, "new"), Err("save.changed"));
+    assert_eq!(fs::read(&file).unwrap(), b"ABD\r\n");
+    assert!(!target.temp.exists());
+    target.observe("ABD\r\n");
+    fs::write(&file, "ABC\r\n").unwrap();
+    assert_eq!(target.publish(name, "new"), Err("save.changed"));
+    assert_eq!(fs::read(&file).unwrap(), b"ABC\r\n");
+    drop(target);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn creation_and_replacement_are_never_interchangeable() {
+    let dir = common::temp_dir("changed");
+    let path = dir.join("app.txt");
+    let name = path.to_str().unwrap();
+    let missing = Target::grant(name).unwrap();
+    fs::write(&path, "other").unwrap();
+    assert_eq!(missing.publish(name, "mine"), Err("save.changed"));
+    assert_eq!(fs::read(&path).unwrap(), b"other");
+    let mut existing = Target::grant(name).unwrap();
+    existing.observe("other");
+    fs::remove_file(&path).unwrap();
+    assert_eq!(existing.publish(name, "mine"), Err("save.changed"));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    drop((existing, missing));
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn two_writers_of_the_same_version_cannot_both_win() {
+    let dir = common::temp_dir("compete");
+    let path = dir.join("state");
+    let name = path.to_str().unwrap();
+    fs::write(&path, "old").unwrap();
+    let barrier = std::sync::Barrier::new(2);
+    let save = |value| {
+        let mut target = Target::grant(name).unwrap();
+        target.observe("old");
+        barrier.wait();
+        target.publish(name, value)
+    };
+    let (a, b) = std::thread::scope(|s| {
+        let a = s.spawn(|| save("alice"));
+        let b = save("bob");
+        (a.join().unwrap(), b)
+    });
+    let text = fs::read_to_string(path).unwrap();
+    assert_eq!(a.is_ok(), text == "alice", "{a:?} {b:?}");
+    assert_eq!(b.is_ok(), text == "bob", "{a:?} {b:?}");
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn moved_parents_and_links_do_not_redirect_a_save() {
+    use std::os::unix::fs::symlink;
+    let dir = common::temp_dir("link");
+    let dest = dir.join("store");
+    fs::create_dir(&dest).unwrap();
+    let path = dest.join("db");
+    let name = path.to_str().unwrap();
+    let other = dir.join("unrelated");
+    fs::write(&other, "other").unwrap();
+    let target = Target::grant(name).unwrap();
+    symlink(&other, &path).unwrap();
+    assert!(matches!(Target::grant(name), Err("save.not_file")));
+    assert_eq!(target.publish(name, "new"), Err("save.not_file"));
+    fs::rename(&dest, dir.join("moved")).unwrap();
+    fs::create_dir(&dest).unwrap();
+    assert_eq!(target.publish(name, "new"), Err("save.directory"));
+    assert_eq!(fs::read_dir(&dest).unwrap().count(), 0);
+    assert_eq!(fs::read(other).unwrap(), b"other");
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -35,9 +35,7 @@ impl Script {
             let mut vm = Vm::new(self, args, Some(&mut host));
             vm.in_main = true;
             let value = plan.execute(vec![], &mut vm, None);
-            vm.report_usage();
-            let value = value.map_err(|e| format!("{} {e}", vm.location(self)))?;
-            super::super::finish_main(value, vm.output)
+            vm.finish_run(self, value)
         })
     }
 }

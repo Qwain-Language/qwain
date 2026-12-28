@@ -516,9 +516,19 @@ impl Scope<'_> {
         }
         if let Expr::Field(root, service) = base {
             if matches!(&**root, Expr::Name(n) if n=="runtime") && service != "args" {
-                if service == "files" && method == "create" {
-                    self.effect("files.create")?;
-                    return positional(args, 2);
+                if service == "files" && matches!(method, "create" | "save") {
+                    self.effect(if method == "create" {
+                        "files.create"
+                    } else {
+                        "files.save"
+                    })?;
+                    positional(args, 2)?;
+                    if method == "save" {
+                        for arg in args {
+                            self.expected(arg.value(), "str")?;
+                        }
+                    }
+                    return Ok(());
                 }
                 self.effect(match (service.as_str(), method) {
                     ("files", "read_lines" | "read_text") => "files.read",

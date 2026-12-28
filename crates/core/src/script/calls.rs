@@ -22,6 +22,7 @@ impl<'a> Vm<'a> {
             memory_failure: None,
             profile,
             output: String::new(),
+            pending_save: None,
             in_main: false,
             trace: None,
             dependencies: None,
@@ -103,6 +104,10 @@ impl<'a> Vm<'a> {
                     }
                 };
                 if name == "runtime.files.read_text" {
+                    self.host
+                        .as_mut()
+                        .ok_or("effect.files.read")?
+                        .observed_text(path, &text);
                     return Ok(eval::success(Value::Str(text)));
                 }
                 if text.lines().count() > eval::MAX_ITEMS {
@@ -110,6 +115,21 @@ impl<'a> Vm<'a> {
                 }
                 let rows = text.lines().map(|s| Value::Str(s.into())).collect();
                 Ok(Value::Variant("Ok".into(), vec![Value::List(rows)]))
+            }
+            ("runtime.files.save", [(None, Value::Str(path)), (None, Value::Str(text))])
+                if permits("files.save") =>
+            {
+                if self.pending_save.is_some() {
+                    return Err("limit.save".into());
+                }
+                self.streams.reserve_output(text.len())?;
+                let host = self.host.as_mut().ok_or("effect.files.save")?;
+                if let Err(message) = host.check_save(path) {
+                    return Ok(stream::io_error(&message));
+                }
+                self.take_bytes(path.len() + text.len(), Charge::Materialize, || "save")?;
+                self.pending_save = Some((path.clone(), text.clone()));
+                Ok(eval::success(Value::Unit))
             }
             ("runtime.files.create", [(None, Value::Str(name)), (None, Value::Str(text))])
                 if permits("files.create") =>
