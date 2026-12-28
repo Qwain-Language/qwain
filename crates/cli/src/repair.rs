@@ -7,8 +7,8 @@ use super::{
 };
 use qwain_core::{
     script::{
-        ExampleResult, Repair, RepairMode, RepairObservation, RepairProposal, RepairSite, RepairTrace,
-        Script, Value, MAX_MODULE_FILES,
+        ExampleResult, Repair, RepairMode, RepairObservation, RepairProposal, RepairSite,
+        RepairTrace, Script, Value, MAX_MODULE_FILES,
     },
     MAX_SOURCE,
 };

@@ -592,9 +592,11 @@ fn probe_inputs<'a>(seeds: &'a [Input], guards: &'a [i64]) -> impl Iterator<Item
     swaps(true)
         .chain(seeds.iter().flat_map(|seed| seed.neighbors(None)))
         .chain(swaps(false))
-        .chain(guards.iter().flat_map(move |&n| {
-            seeds.iter().flat_map(move |seed| seed.neighbors(Some(n)))
-        }))
+        .chain(
+            guards
+                .iter()
+                .flat_map(move |&n| seeds.iter().flat_map(move |seed| seed.neighbors(Some(n)))),
+        )
         .take(PROBE_LIMIT)
 }
 
