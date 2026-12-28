@@ -221,6 +221,24 @@ impl Scope<'_> {
     // Only use facts independent of evaluation order. A bare [], None or
     // {} can consume context from another write but cannot supply it.
     fn evidence(&self, value: &Expr) -> Option<String> {
+        if let Expr::Call(callee, args) = value.ungrouped() {
+            if let Expr::Field(base, method) = callee.as_ref() {
+                if let Some(ty) = base.json_receiver(method, |n| self.locals.contains_key(n)) {
+                    let result = format!("Result[{ty}, str]");
+                    self.script.validate_type(&result).ok()?;
+                    return Some(result);
+                }
+                if method == "to_json" && args.is_empty() {
+                    let ty = self.evidence(base)?;
+                    let ty = self.script.resolve_alias(&ty);
+                    if self.script.custom_to_json(ty) {
+                        let f = self.script.functions.get(&format!("{ty}.to_json"))?;
+                        return Some(f.result.clone());
+                    }
+                    return Some("str".into());
+                }
+            }
+        }
         match value.ungrouped() {
             Expr::Name(name) => {
                 if let Some(Evidence::Value(ty)) = self.dictionaries.locals.get(name) {

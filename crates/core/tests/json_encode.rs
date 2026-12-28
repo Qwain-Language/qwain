@@ -186,3 +186,72 @@ fn escaped_bytes_and_nested_values_are_bounded() {
     let e = run(&script, "write", v).unwrap_err();
     assert!(e.ends_with("limit.json_depth"), "{e}");
 }
+
+#[test]
+fn the_actual_receiver_selects_the_encoder_even_in_a_generic_aggregate() {
+    let source = r#"type Row:
+    qty: int
+
+fn Row.to_json(prefix: str = "row") -> str:
+    return "{prefix}-{self.qty}"
+
+agg encode[T](item: T) -> str:
+    let x = first else return "empty"
+    return x.to_json()
+
+fn show(n: int) -> str:
+    examples:
+        2 => "row-2 / row-2 / row-2 / 2"
+    let rows = [Row(n)]
+    return encode(rows) + " / " + Row(n).to_json() + " / " + rows[0].to_json() + " / " + encode([n])
+
+fn empty(n: int) -> str:
+    examples:
+        1 => "null/[]/{{}}"
+    return None.to_json() + "/" + [].to_json() + "/" + {}.to_json()"#;
+    let script = Script::parse(source).unwrap();
+    for case in script.test_typed_all().unwrap() {
+        assert!(case.passed(), "{case:?}");
+        let why = script.why_example(case.line).unwrap();
+        assert_eq!(why.actual, case.expected);
+    }
+}
+
+#[test]
+fn a_contract_resolves_a_type_even_when_the_body_has_a_same_named_local() {
+    let source = r#"type N = int
+
+fn read(raw: str) -> Result[N, str] where result == N.from_json(raw):
+    examples:
+        "1" => Ok(1)
+    let N = N.from_json(raw) else return
+    return Ok(N)"#;
+    let script = Script::parse(source).unwrap();
+    let value = run(&script, "read", Str("1".into())).unwrap();
+    assert_eq!(value, Variant("Ok".into(), vec![Int(1)]));
+    let case = &script.test_typed_all().unwrap()[0];
+    assert!(case.passed());
+    assert_eq!(script.why_example(case.line).unwrap().actual, case.expected);
+}
+
+#[test]
+fn dictionary_writes_infer_the_result_of_decoding_and_encoding() {
+    let source = r#"fn read(raw: str) -> Result[int, str]:
+    examples:
+        "1" => Ok(1)
+    var d = {}
+    d["n"] = int.from_json(raw)
+    return d["n"]
+
+fn emit(xs: List[int]) -> str:
+    examples:
+        [1] => "1"
+    var d = {}
+    for x in xs:
+        d[x -> str] = x.to_json()
+    return d["1"]"#;
+    let script = Script::parse(source).unwrap();
+    let cases = script.test_typed_all().unwrap();
+    assert_eq!(cases.len(), 2);
+    assert!(cases.iter().all(|case| case.passed()), "{cases:?}");
+}

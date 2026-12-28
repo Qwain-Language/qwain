@@ -357,7 +357,14 @@ impl<'a> Vm<'a> {
             self.returned();
             (none, vec![])
         } else {
-            let Flow::Return(value, changes) = self.block(&f.body, &mut env)? else {
+            // Contracts resolve names in the signature. A body local can
+            // have the same spelling as a type used by a contract.
+            let flow = if f.contracts.is_empty() {
+                self.block(&f.body, &mut env)?
+            } else {
+                self.nested(&f.body, &mut env, false)?
+            };
+            let Flow::Return(value, changes) = flow else {
                 return Err(format!("return.missing {name}"));
             };
             (

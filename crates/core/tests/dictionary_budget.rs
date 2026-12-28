@@ -119,3 +119,22 @@ fn inspect(n: int) -> int:
     assert!(!why.truncated);
     assert_eq!(why.actual, Value::Int(16));
 }
+
+#[test]
+fn computing_read_only_keys_inline_does_not_copy_the_dictionary() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var d: Dict[str, int] = {}
+    for n in 0..1000:
+        d[n -> str] = n
+    var total = 0
+    for i in 0..1000:
+        let key = i.to_json()
+        let x = d.get(KEY) else return Err("missing")
+        total = total + d[KEY] + x
+    return runtime.out.write(total -> str)"#;
+    for key in ["key", "i.to_json()"] {
+        let (output, usage) = both(&source.replace("KEY", key));
+        assert_eq!(output.unwrap(), "999000");
+        assert!(usage.main_bytes < 4 << 20, "{key}: {usage:?}");
+    }
+}

@@ -568,7 +568,12 @@ impl Vm<'_> {
         Ok(Flow::Next(None))
     }
 
-    fn nested(&mut self, block: &Block, env: &mut Env, needs_value: bool) -> Result<Flow> {
+    pub(super) fn nested(
+        &mut self,
+        block: &Block,
+        env: &mut Env,
+        needs_value: bool,
+    ) -> Result<Flow> {
         env.push();
         let flow = self.run_block(block, env, needs_value)?;
         env.pop();

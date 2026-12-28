@@ -163,9 +163,14 @@ impl Display for TypedExpr {
                 }
                 Ok(())
             }
-            Call(name, args) | Record(name, args) | Variant(name, args) | Method(_, name, args) => {
+            Call(name, args)
+            | Record(name, args)
+            | Variant(name, args)
+            | Method(_, name, args)
+            | ValueMethod(_, name, args) => {
                 match &self.kind {
                     Method(i, ..) => write!(out, "call %{i}.{name}(")?,
+                    ValueMethod(base, ..) => write!(out, "call ({base}).{name}(")?,
                     Record(..) => write!(out, "record {name}(")?,
                     Variant(..) => write!(out, "variant {name}(")?,
                     _ => write!(out, "call {name}(")?,

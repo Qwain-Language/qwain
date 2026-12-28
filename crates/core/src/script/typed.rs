@@ -146,6 +146,7 @@ pub enum Node {
     /// Source order is preserved. Each argument carries its declaration index.
     Call(String, Vec<(usize, TypedExpr)>),
     Method(usize, String, Vec<(usize, TypedExpr)>),
+    ValueMethod(Box<TypedExpr>, String, Vec<(usize, TypedExpr)>),
     Record(String, Vec<(usize, TypedExpr)>),
     Variant(String, Vec<(usize, TypedExpr)>),
     Wrap(bool, Box<TypedExpr>),
@@ -1163,23 +1164,7 @@ impl<'a> Lower<'a> {
                     };
                     (Type::Option(Box::new(ty)), call)
                 }
-                (Expr::Field(base, method), []) if method == "to_json" => {
-                    let value = self.expr(base)?;
-                    let custom = match &value.ty {
-                        Type::Record(id) => self
-                            .script
-                            .records
-                            .keys()
-                            .nth(*id)
-                            .is_some_and(|owner| self.script.custom_to_json(owner)),
-                        _ => false,
-                    };
-                    if custom {
-                        self.method(base, method, args)?
-                    } else {
-                        (Str, Node::ToJson(Box::new(value)))
-                    }
-                }
+                (Expr::Field(base, method), []) if method == "to_json" => self.json_output(base)?,
                 (Expr::Field(list, method), []) if method == "sort" => {
                     let source = self.expr(list)?;
                     if !matches!(source.ty, Type::Record(_)) {

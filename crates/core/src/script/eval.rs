@@ -283,8 +283,8 @@ pub(super) fn split_text(args: Args) -> Result<Value> {
     }
 }
 
-// A method in an argument or index can change the receiver. Keep a snapshot
-// in that case. Ordinary calls receive arguments by value in their own frame.
+// Only a mutating call in an argument or index can replace a local.
+// Ordinary calls and read-only methods use values in their own frame.
 pub(super) fn stable_argument(expr: &Expr) -> bool {
     use Expr::*;
     match expr {
@@ -299,8 +299,13 @@ pub(super) fn stable_argument(expr: &Expr) -> bool {
         }
         If(test, yes, no) => stable_argument(test) && stable_argument(yes) && stable_argument(no),
         List(xs) | Tuple(xs) => xs.iter().all(stable_argument),
-        Call(callee, args) if matches!(**callee, Name(_)) => {
-            args.iter().all(|arg| stable_argument(arg.value()))
+        Call(callee, args) => {
+            let stable = match &**callee {
+                Name(_) => true,
+                Field(base, method) => !method.ends_with('!') && stable_argument(base),
+                _ => false,
+            };
+            stable && args.iter().all(|arg| stable_argument(arg.value()))
         }
         _ => false,
     }

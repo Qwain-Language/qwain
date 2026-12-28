@@ -116,6 +116,29 @@ fn a_failed_main_or_a_busy_destination_never_publishes_a_partial_answer() {
 }
 
 #[test]
+fn an_override_inside_an_aggregate_publishes_the_same_bytes_in_both_engines() {
+    let source = r#"type Item:
+    qty: int
+
+fn Item.to_json() -> str:
+    return self.qty -> str
+
+agg first_json[T](item: T) -> str:
+    let value = first else return "null"
+    return value.to_json()
+
+fn main() -> Result[Unit, IoError] uses [files.save]:
+    return runtime.files.save("state.json", first_json([Item(2)]))"#;
+    for typed in [false, true] {
+        let dir = common::temp_dir("save-custom");
+        let out = run(&dir, typed, source, &["--allow-save", "state.json"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(dir.join("state.json")).unwrap(), b"2");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 #[cfg(target_os = "linux")]
 fn a_failed_stdout_flush_reports_the_error_after_saving() {
     let dir = common::temp_dir("save-stdout");

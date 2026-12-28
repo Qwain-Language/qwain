@@ -984,10 +984,14 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
         }
         self.budget.eval_depth += 1;
-        let value = self.node(&expr.kind);
+        let mut returned = matches!(
+            expr.kind,
+            Node::Call(..) | Node::Method(..) | Node::ValueMethod(..)
+        );
+        let value = self.node(&expr.kind, &mut returned);
         self.budget.eval_depth -= 1;
         let value = value?;
-        if matches!(expr.kind, Node::Call(..) | Node::Method(..)) {
+        if returned {
             self.budget.charge_return(&value)?;
         } else if matches!(
             expr.kind,
@@ -1004,7 +1008,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         Ok(value)
     }
 
-    fn node(&mut self, node: &Node) -> Result<Value> {
+    fn node(&mut self, node: &Node, returned: &mut bool) -> Result<Value> {
         match node {
             Node::Spread(name, base, args) => self.construct(name, args, false, Some(base)),
             Node::Tuple(items) => items
@@ -1111,6 +1115,12 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 }
                 Ok(result)
             }
+            Node::ValueMethod(base, name, args) => {
+                let target = self.target(name)?;
+                let mut owner = self.eval(base)?;
+                let values = self.arguments(target, args)?;
+                target.execute(self.graph, values, self.budget, Some(&mut owner))
+            }
             Node::Wrap(success, inner) => {
                 let v = self.eval(inner)?;
                 self.constructor()?;
@@ -1125,8 +1135,22 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 self.budget.decode_json(name, raw)
             }
             Node::ToJson(value) => {
-                let value = self.eval(value)?;
-                self.budget.encode_json(&value)
+                let mut input = self.eval(value)?;
+                if value.ty == Type::Parameter {
+                    if let Value::Record(name, _) = &input {
+                        if self.plan.script.custom_to_json(name) {
+                            let target = self.target(&format!("{name}.to_json"))?;
+                            *returned = true;
+                            return target.execute(
+                                self.graph,
+                                vec![],
+                                self.budget,
+                                Some(&mut input),
+                            );
+                        }
+                    }
+                }
+                self.budget.encode_json(&input)
             }
             Node::Split(text, sep) => {
                 eval::split_text(vec![(None, self.eval(text)?), (None, self.eval(sep)?)])
