@@ -4,6 +4,7 @@ Start in the root of the archive or the repository with `qwain` on your PATH.
 
 | Program | Try changing one rule |
 | --- | --- |
+| [Shipping library](postage/qwain.toml) | [Review two updates](../docs/dependencies.md). Both charge $5 today. Which one also changes an archived order? |
 | [Picking list](orders/pick.qw) | [Read JSON orders](../docs/json.md) as an array or one per line. What happens when the last order requests zero units? |
 | [Shipment journal](orders/ship.qw) | [Run a batch twice](../docs/json.md#ship-an-order-once). Then change one quantity on a paid order. What should happen to the file? |
 | [Boxes per order](packing/order.qw) | Eight items, seven per box. Why does the quote charge for one box? [Check the agent's formula](../docs/repair.md#give-an-agent-one-module) against all 13 examples. Five fail in the original. |

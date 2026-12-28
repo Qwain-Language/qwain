@@ -1,8 +1,9 @@
-//! Command-line driver. Only session commands write a journal.
+//! Command-line driver.
 mod answer;
 mod behavior;
 mod budget;
 mod compare;
+mod deps;
 mod diagnose;
 mod examples;
 mod ide;
@@ -59,6 +60,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "repair" => return repair::run(rest),
         "ide" => return ide::run(rest),
         "project" => return project::run(rest),
+        "deps" => return deps::run(rest),
         "compare" => return compare::files(rest),
         "session" => return session::run(rest),
         _ => {}

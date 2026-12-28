@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, VecDeque};
 
 mod incremental;
 pub(super) use incremental::Dependencies;
-pub use incremental::{FileTests, TestSession};
+pub use incremental::{FileTests, FunctionChange, TestSession};
 mod manifest;
 pub use manifest::Manifest;
 

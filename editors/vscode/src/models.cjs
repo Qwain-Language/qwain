@@ -63,7 +63,7 @@ async function targets(state, binary, report, line, signal) {
   signal.throwIfAborted();
   const choices = [];
   for (const site of report.sites) {
-    if (!allowed.has(site.path)) continue;
+    if (!allowed.has(site.path) || project?.pinned?.has(site.path)) continue;
     const source = allowed.get(site.path);
     // Validate the location against the exact editor snapshot. A dirty
     // allowed module must never silently replace the saved CLI export.

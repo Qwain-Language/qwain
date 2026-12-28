@@ -1,0 +1,10 @@
+import offer.quote
+
+fn checkout(total: int) -> str:
+	examples:
+		50 => "Fee 0"
+
+	return quote(total)
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	return runtime.out.write(checkout(50))

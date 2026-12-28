@@ -12,6 +12,7 @@ use qwain_core::{
 };
 use std::io::{self, Read};
 mod session;
+pub(super) use session::test_summary;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

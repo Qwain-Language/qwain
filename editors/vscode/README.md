@@ -156,7 +156,9 @@ Open the editor kit’s `examples/league` directory as a trusted workspace folde
 3. On `qualifies` run **Qwain: Show Project Impact**. Choose **Change default for passing**. The previous round passes its own threshold, so it drops out of the list.
 4. In `rules.qw` change 70 to 75 in the signature. Leave the file unsaved. Run the first example in `invitation` and use **Why?** to follow the failing condition into `rules.qw`. Undo the change and run it again.
 
-Choose **Qwain: Select Project Entry…** to switch between `default` and `history`. The local CLI reads the selected entry and all declared modules. Unsaved source buffers take precedence until you close them. Save changes to the manifest to reload the file list. Changes to closed modules also refresh the index. The extension uses the full local project, including files outside `agent.read`.
+Choose **Qwain: Select Project Entry…** to switch between `default` and `history`. The local CLI reads the selected entry and all declared modules. Unsaved application buffers take precedence until you close them. Save changes to the manifest to reload the file list. Changes to closed modules also refresh the index. The extension uses the full local project, including files outside `agent.read`.
+
+For a project with `[dependencies]`, run `qwain deps restore` in the project folder. The CLI verifies the installed modules against `qwain.lock`. A changed file or an unsaved edit in a pinned module blocks project analysis. To try an update, use `qwain deps preview` in a terminal. The extension never restores packages on its own.
 
 Choose **Qwain: Return to Single Files** to leave project mode. To work without a manifest, open the relevant files and choose **Qwain: Use Active File as Project Entry** on the entry file. This manual mode uses only open buffers under its directory. Closing an imported file removes it from the next analysis.
 

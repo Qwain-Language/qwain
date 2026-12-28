@@ -23,6 +23,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --frozen
       - run: cargo build --release --frozen --bin qwain
+      - name: Restore local packages and review both shipping rules
+        run: python -B tools/check_dependencies.py target/release/qwain
       - name: Check list isolation, memory budgets, checkpoints and Why
         run: python -B tools/check_workloads.py target/release/qwain
       - name: Check benchmark answers without timing thresholds

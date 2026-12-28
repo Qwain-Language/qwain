@@ -185,11 +185,12 @@ function activate(context) {
     if (!folder) return;
     const active = folders.get(key(folder));
     if (uri.toString() === Uri.joinPath(folder.uri, 'qwain.toml').toString() ||
+        uri.toString() === Uri.joinPath(folder.uri, 'qwain.lock').toString() ||
         active && (active.members.has(uri.toString()) || !active.entries && inFolder(folder, uri))) {
       rebuild(folder);
     }
   }
-  const watcher = workspace.createFileSystemWatcher('**/{qwain.toml,*.qw,*.qwain}');
+  const watcher = workspace.createFileSystemWatcher('**/{qwain.toml,qwain.lock,*.qw,*.qwain}');
   subs.push(watcher, watcher.onDidCreate(changed), watcher.onDidDelete(changed), watcher.onDidChange(changed),
     workspace.onDidChangeWorkspaceFolders(() => restart()),
     workspace.onDidOpenTextDocument(doc => { if (eligible(doc)) refresh(doc, true); }),
@@ -680,6 +681,10 @@ function activate(context) {
     }
     // A watcher can lag behind a disk write. Avoid opening an outdated import
     // at all, then check again once both editor buffers are ready.
+    const pinned = state.index?.project?.pinned;
+    if (pinned?.has(edit.path) || (edit.caller && pinned?.has(edit.caller.path))) {
+      throw new Error('This change would edit a pinned module. Use qwain deps preview.');
+    }
     if (!states.has(edit.uri) && state.index?.project?.confirmDisk) {
       await state.index.project.confirmDisk(binary, state.controller.signal);
       sameEditor(item);

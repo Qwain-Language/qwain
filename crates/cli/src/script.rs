@@ -10,6 +10,16 @@ use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// Reuse the host's create-only publication primitive without giving a
+/// running program a file grant. Never observe or replace an existing file.
+pub(super) fn publish_new(path: &Path, text: &str) -> Result<()> {
+    let path = path.to_str().ok_or("save.name")?;
+    let target = save::Target::grant(path)?;
+    target.check(path).map_err(|_| "save.exists")?;
+    target.publish(path, text)?;
+    Ok(())
+}
+
 // Only explicit paths or named manifest members enter this snapshot. No directory traversal
 // or import-directed file probing. Program input permissions remain separate.
 pub(super) fn load<'a>(file: &str, options: &'a [String]) -> Result<(Script, &'a [String])> {

@@ -678,3 +678,35 @@ test('aggregate hover distinguishes an item from the list accepted at a call', {
   assert.equal(core.typeAt(index, 1, 'agg total(value: int) -> int:', 4, 'total'),
     'agg total(value: int) -> int\ntotal(List[int]) -> int');
 });
+
+test('pinned modules use verified bytes even with unsaved overlays and late watcher events', { skip: !cli }, async t => {
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'qwain-pinned-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const demo = path.resolve(__dirname, '../../../examples/postage');
+  for (const name of ['main.qw', 'offer.qw', 'qwain.toml', 'qwain.lock', 'packages']) {
+    fs.cpSync(path.join(demo, name), path.join(dir, name), { recursive: true });
+  }
+  const uriFor = name => require('node:url').pathToFileURL(path.join(dir, name)).href;
+  const docs = name => ({ uri: uriFor(name), text: fs.readFileSync(path.join(dir, name), 'utf8') });
+  const entry = docs('main.qw');
+  const load = (...more) => core.diskProject(dir, 'default', uriFor, [entry, ...more]);
+  await assert.rejects(core.inspectProject(cli, load(), entry.uri), /deps\.missing/);
+  assert.equal(fs.existsSync(path.join(dir, 'vendor')), false);
+  require('node:child_process').execFileSync(cli, ['deps', 'restore'], { cwd: dir, windowsHide: true });
+  const name = 'vendor/postage/rates.qw', rates = docs(name);
+  const group = load(rates);
+  const index = await core.inspectProject(cli, group, rates.uri);
+  assert.ok(index.project.pinned.has(name));
+  const symbol = core.symbolAt(index, rates.text, { line: 1, character: 9 });
+  assert.equal(symbol.canRename, false);
+  assert.deepEqual((await group.agentFiles(cli)).map(f => f.path), ['offer.qw']);
+  assert.throws(() => require('../src/repair.cjs').resolve({ index }, { path: name }), /pinned/);
+  const changed = { ...rates, text: rates.text.replace('50', '60') };
+  await assert.rejects(core.inspectProject(cli, load(changed), entry.uri), /deps\.modified/);
+  const lock = path.join(dir, 'qwain.lock');
+  fs.writeFileSync(lock, fs.readFileSync(lock, 'utf8').replace('0.1.0', '0.1.1'));
+  await assert.rejects(group.confirmDisk(cli), e => e.message === core.stale);
+  fs.writeFileSync(path.join(dir, name), changed.text);
+  await assert.rejects(core.inspectProject(cli, load(rates), entry.uri), /deps\.modified/);
+  assert.deepEqual((await group.agentFiles(cli)).map(f => f.path), ['offer.qw']);
+});

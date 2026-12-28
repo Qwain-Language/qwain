@@ -1,0 +1,114 @@
+"""Check the downloadable kits on a runner with no Qwain checkout or user profile."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+from tempfile import TemporaryDirectory
+import zipfile
+
+from check_dependencies import check
+
+
+# Use the actual extension's project loader, with the same executable a user
+# would see offered by VS Code. No npm install, editor mocks or source imports.
+BRIDGE = r"""
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const fs = require('node:fs');
+const { pathToFileURL } = require('node:url');
+const [file, binary, dir] = process.argv.slice(1);
+const core = require(file);
+assert.equal(core.installedPath(), binary);
+const uri = name => pathToFileURL(path.join(dir, name)).href;
+const main = { uri: uri('main.qw'), text: fs.readFileSync(path.join(dir, 'main.qw'), 'utf8') };
+const project = () => core.diskProject(dir, 'default', uri, [main]);
+(async () => {
+    await assert.rejects(core.inspectProject(binary, project(), main.uri), /deps\.missing/);
+    assert.ok(!fs.existsSync(path.join(dir, 'vendor')));
+    require('node:child_process').execFileSync(binary, ['deps', 'restore'], {cwd: dir});
+    const group = project();
+    const index = await core.inspectProject(binary, group, main.uri);
+    assert.equal(index.project.pinned.size, 2);
+    assert.deepEqual((await group.agentFiles(binary)).map(f => f.path), ['offer.qw']);
+    assert.deepEqual((await core.projectRun(binary, index, 'test')).failures, []);
+    fs.appendFileSync(path.join(dir, 'vendor/postage/rates.qw'), '\n# local edit\n');
+    await assert.rejects(group.confirmDisk(binary), /deps\.modified/);
+    console.log('The VSIX loaded the installed CLI and rejected a changed dependency.');
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+
+
+def digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def unpack(archive, dest):
+    # These are build artifacts from this workflow. Refuse paths or links
+    # that could put files outside the temporary install directory.
+    if archive.suffix in (".zip", ".vsix"):
+        with zipfile.ZipFile(archive) as z:
+            for name in z.namelist():
+                if not (dest / name).resolve().is_relative_to(dest) or "\\" in name:
+                    raise ValueError(f"Unexpected member {name}")
+            z.extractall(dest)
+    else:
+        with tarfile.open(archive, "r:gz") as tar:
+            if any(not (m.isfile() or m.isdir()) for m in tar):
+                raise ValueError("Unexpected links in kit")
+            tar.extractall(dest, filter="data")
+
+
+def install(root, commit):
+    windows = os.name == "nt"
+    suffix = "zip" if windows else "tar.gz"
+    host = "x86_64-pc-windows-msvc" if windows else "x86_64-unknown-linux-gnu"
+    cli, = root.rglob(f"qwain-0.*-{host}.{suffix}")
+    editors, = root.rglob(f"qwain-editors-*-{host}.{suffix}")
+    vsix, = root.rglob("qwain-vscode-*.vsix")
+    for item in (cli, editors, vsix):
+        sums = item.with_name(item.name + ".sha256" if item == cli else "SHA256SUMS")
+        if f"{digest(item)}  {item.name}" not in sums.read_text(encoding="ascii").splitlines():
+            raise ValueError(f"Checksum mismatch for {item.name}")
+    node = shutil.which("node")
+    if not node:
+        raise SystemExit("Node is required to exercise the editor bridge")
+    with TemporaryDirectory(prefix="qwain kits ") as temp:
+        work = Path(temp).resolve()
+        home = work / "fresh profile"
+        home.mkdir()
+        env = {k: os.environ[k] for k in ("SystemRoot", "WINDIR", "TEMP", "TMP") if k in os.environ}
+        env.update(PATH="", HOME=str(home), LOCALAPPDATA=str(home), USERPROFILE=str(home))
+        installed = home / ("Qwain/bin/qwain.exe" if windows else ".local/bin/qwain")
+        for archive, folder in [(cli, "cli"), (editors, "editor")]:
+            kit = work / folder
+            unpack(archive, kit)
+            if archive == cli:
+                if (kit / "SOURCE_COMMIT").read_text(encoding="ascii").strip() != commit:
+                    raise ValueError("Unexpected CLI revision")
+            else:
+                build = json.loads((kit / "build.json").read_bytes())
+                if (build["commit"] != commit or build["host"] != host
+                        or digest(kit / vsix.name) != digest(vsix)):
+                    raise ValueError("Unexpected editor revision")
+            executable = kit / installed.name
+            for _ in range(2):
+                subprocess.run([executable, "install", "--no-path"], cwd=home, env=env, check=True, timeout=30)
+                if digest(installed) != digest(executable):
+                    raise ValueError("Installed CLI differs from the kit")
+            check(installed, kit / "examples/postage")
+        unpack(vsix, work / "vsix")
+        bridge = work / "vsix/extension/src/core.cjs"
+        if digest(bridge) != digest(kit / "editors/vscode/src/core.cjs"):
+            raise ValueError("LSP and VSIX bridges differ")
+        subprocess.run([node, "-e", BRIDGE, bridge, installed, kit / "examples/postage"],
+                       cwd=home, env=env, check=True, timeout=60)
+
+
+if __name__ == "__main__":
+    if any((Path(__file__).resolve().parents[1] / path).exists() for path in ("crates", "examples", "Cargo.toml")):
+        raise SystemExit("Use a fresh machine with only the install checks and downloaded artifacts")
+    install(Path(sys.argv[1]).resolve(), sys.argv[2])

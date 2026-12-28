@@ -402,3 +402,35 @@ test('explicit manifest resolves closed files and invalidates on a disk event', 
   assert.equal((await next()).result.range.start.line, 1);
   await stop();
 });
+
+test('a project never restores on open and rereads the lock on a watched change', { timeout: 15000 }, async t => {
+  const fs = require('node:fs');
+  const { pathToFileURL } = require('node:url');
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'qwain-pinned-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const example = path.resolve(__dirname, '../../examples/postage');
+  for (const file of ['main.qw', 'offer.qw', 'qwain.toml', 'qwain.lock', 'packages']) {
+    fs.cpSync(path.join(example, file), path.join(root, file), { recursive: true });
+  }
+  const main = path.join(root, 'main.qw');
+  const lock = path.join(root, 'qwain.lock');
+  const { write, next, start, stop } = host(t, ['--project', root]);
+  const reload = () => write(rpc('workspace/didChangeWatchedFiles', {
+    changes: [{ uri: pathToFileURL(lock).href, type: 2 }]
+  }));
+  await start();
+  write(rpc('textDocument/didOpen', { textDocument: {
+    uri: pathToFileURL(main).href, text: fs.readFileSync(main, 'utf8'), languageId: 'qwain', version: 1
+  } }));
+  assert.match(JSON.stringify((await next()).params.diagnostics), /deps\.missing|deps restore/);
+  assert.equal(fs.existsSync(path.join(root, 'vendor')), false);
+  require('node:child_process').execFileSync(process.env.QWAIN_BIN, ['deps', 'restore'], {
+    cwd: root, windowsHide: true
+  });
+  reload();
+  assert.deepEqual((await next()).params.diagnostics, []);
+  fs.appendFileSync(lock, 'unexpected\n');
+  reload();
+  assert.match(JSON.stringify((await next()).params.diagnostics), /deps\.lock_extra/);
+  await stop();
+});

@@ -1,0 +1,9 @@
+import vendor.postage.rates.free
+
+pub fn shipping(total: int) -> int:
+	if free(total):
+		return 0
+	return 5
+
+pub fn archived(total: int) -> bool:
+	return free(total, threshold: 50)

@@ -2,6 +2,15 @@
 use super::{Arc, BTreeMap, BTreeSet, Result, Script, Snapshot};
 use crate::script::{typed::TypedFunction, with_stack, ExampleResult};
 
+/// One root of a static impact query, not a claim that any value changed.
+#[derive(Debug, PartialEq, Eq)]
+pub struct FunctionChange {
+    pub id: String,
+    /// Only callers that omit this argument rely on the edited default.
+    /// None means the whole declaration may affect its callers.
+    pub default: Option<String>,
+}
+
 impl Snapshot {
     pub(in crate::script) fn reusable(
         &self,
@@ -32,6 +41,48 @@ impl Snapshot {
     /// True only for the very same checked module, including linked dependencies.
     pub fn shares(&self, other: &Self, path: &str) -> bool {
         matches!((self.file(path), other.file(path)), (Ok(a), Ok(b)) if std::ptr::eq(a, b))
+    }
+
+    /// Use the same parsed edits that invalidate example results. A change to
+    /// names, imports or types requires a full check and has no precise list.
+    pub fn changes_since(&self, old: &Self) -> Option<Vec<FunctionChange>> {
+        let edits = self.changes(old)?;
+        let mut roots = Vec::new();
+        for (module, function, param) in &edits {
+            if param.is_some() && edits.contains(&(module.clone(), function.clone(), None)) {
+                continue;
+            }
+            let f = &self.modules[module].1.functions[function];
+            roots.push(FunctionChange {
+                id: format!("{module}.{function}"),
+                default: param.map(|i| f.params[i].name.clone()),
+            });
+        }
+        Some(roots)
+    }
+
+    /// Example edits do not change the call graph. Report them separately so
+    /// changing or deleting an assertion cannot look like the same passing test.
+    pub fn changed_examples(&self, old: &Self) -> Vec<String> {
+        fn cases(snapshot: &Snapshot) -> BTreeMap<String, &[crate::script::Example]> {
+            let mut cases = BTreeMap::new();
+            for (module, (_, script)) in &snapshot.modules {
+                for f in script.local_functions().filter(|f| !f.examples.is_empty()) {
+                    cases.insert(format!("{module}.{}", f.name), f.examples.as_slice());
+                }
+            }
+            cases
+        }
+        let before = cases(old);
+        let after = cases(self);
+        before
+            .keys()
+            .chain(after.keys())
+            .filter(|id| before.get(*id) != after.get(*id))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     // Structural changes can change name resolution anywhere in the graph.

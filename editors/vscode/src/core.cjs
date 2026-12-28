@@ -349,17 +349,23 @@ function diskProject(dir, name, uriFor, documents) {
     const snapshot = await request(file, '', 'workspace', { dir, name }, group.controller.signal);
     if (group.controller.signal.aborted) throw new Error(stale);
     const members = new Map();
+    const pinned = new Set(snapshot.pinned || []);
+    if (pinned.size && !/^[0-9a-f]{64}$/.test(snapshot.lock)) throw new Error(stale);
     for (const { path, source } of snapshot.files) {
       if (typeof path !== 'string' || !/^(?:[A-Za-z_]\w*\/)*[A-Za-z_]\w*\.qw(?:ain)?$/.test(path)) {
         throw new Error(stale);
       }
       const member = overlays.get(path) || { uri: uriFor(path), path, text: source };
+      if (pinned.has(path) && member.text !== source) {
+        throw Object.assign(new Error('deps.modified ' + path + ' · Use qwain deps preview to try a different version.'), { core: true });
+      }
       if (projectPath(root, member.uri) !== path || members.has(member.uri)) throw new Error(stale);
       members.set(member.uri, member);
       if (snapshot.entry === path) group.entry = member.uri;
     }
     if (!members.has(group.entry)) throw new Error(stale);
     group.members = members;
+    group.pinned = pinned;
     group.entries = snapshot.entries;
     // Permission to inspect the project never grants permission to share it.
     // Read the saved export again at send time, even if the file watcher is late.
@@ -409,6 +415,7 @@ function linkProject(group, report) {
     locations.set(index, symbols(unit, text).map(s =>
       s.kind === 'function' || s.kind === 'type' ? { ...s, uses: s.uses.map(u => ({ ...u })) } : s));
     index.project = { ...group, path: member.path, modules };
+    if (group.pinned?.has(member.path)) delete index.fieldFix;
     indices.set(uri, index);
     const globals = new Map();
     for (const s of symbols(index, text)) {
@@ -462,6 +469,9 @@ async function inspectProject(file, group, uri, signal) {
       'project.blocked Check ' + path + ' · ' + message), { core: true });
   }
   // An unrelated open file is still a single document.
+  if (!indices.has(uri) && group.pinned?.has(member.path)) {
+    throw Object.assign(new Error('project.unreachable ' + member.path + ' · Select an entry that imports this module.'), { core: true });
+  }
   return indices.get(uri) || request(file, member.text, 'inspect', undefined, signal);
 }
 
@@ -565,7 +575,8 @@ function symbolAt(index, source, pos) {
     const use = symbol.uses.find(({ range: { start, end } }) =>
       start.line === pos.line && start.character <= pos.character && pos.character < end.character);
     if (use) return { symbol: symbol.linked || symbol, range: use.range,
-      canRename: symbol.rename && index.fullyTyped && !index.diagnostics.length };
+      canRename: symbol.rename && index.fullyTyped && !index.diagnostics.length &&
+        !index.project?.pinned?.has(index.path) };
   }
 }
 

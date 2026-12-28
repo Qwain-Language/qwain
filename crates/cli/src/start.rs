@@ -22,6 +22,10 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain why FILE --rank [--probe] [--out NEW_DIR] [--json]
 
 Execution
+  qwain deps [DIR] [--json]            Verify installed modules without running code.
+  qwain deps [DIR] pin NAME VERSION SOURCE [NAME VERSION SOURCE]... [--json]
+  qwain deps [DIR] restore [--json]    Restore missing files from local sources.
+  qwain deps [DIR] preview NAME VERSION SOURCE [--entry NAME] [--test] [--out NEW_DIR] [--json]
   qwain project [DIR] [--entry NAME] [--impact MODULE.FUNCTION [--default PARAM]] [--json]
   qwain project [DIR] [--entry NAME] --test [--session] [--json]
   qwain ide project session [--test|--delta]    Read length-prefixed snapshots from stdin.
@@ -89,6 +93,14 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                  --budget writes JSON counters to stderr. Add --profile to include per-line costs.\n\
                  Byte charges accumulate during execution. Measure peak RAM separately.\n\
                  --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
+            );
+        }
+        if name == "deps" {
+            println!(
+                "\nDeclare the files under [dependencies] in qwain.toml. SOURCE is a directory inside the project.\n\
+                 Pin all packages once to create qwain.lock, then restore. Existing files are never replaced.\n\
+                 Preview traces callers without running code. Add --test for examples in both interpreters.\n\
+                 --out creates a separate project for review. Trust the sources before running examples."
             );
         }
         if name == "repair" {
