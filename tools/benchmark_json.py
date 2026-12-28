@@ -63,12 +63,25 @@ def cases(examples):
     del lines
     grants = ("--allow-read", "shipped.json", "--allow-read", "orders.json",
               "--allow-save", "shipped.json", "--", "orders.json")
-    for count in (64, 512, 2048):
+    for count in (64, 256, 512, 2048):
         batch = [order(i) for i in range(count)]
         state = compact({v["id"]: v["items"] for v in batch if v["paid"]})
         data = compact(batch)
         yield Case("save", count, ship, grants, data, f"Ship {total(batch)} units\n".encode(), b"{}", state)
         yield Case("replay", count, ship, grants, data, b"No new shipments\n", state, state)
+
+
+def memory_limit(report, error):
+    # The CLI follows the primary diagnostic with advice about --budget.
+    # Require the diagnostic at the same line as the structured failure.
+    if not isinstance(report, dict) or report.get("schema") != "qwain.budget.v1":
+        return False
+    failure = report.get("memory_failure")
+    if not isinstance(failure, dict) or failure.get("scope") != "main":
+        return False
+    line = failure.get("line")
+    return (type(line) is int and line > 0
+            and error.partition(b"\n")[0].rstrip(b"\r") == f"main.qw:{line} limit.memory".encode())
 
 
 def sample(binary, folder, case, engine, *, probe=False, allow_limit=False):
@@ -89,8 +102,7 @@ def sample(binary, folder, case, engine, *, probe=False, allow_limit=False):
     budget, _, error = run.stderr.partition(b"\n") if probe else (None, None, run.stderr)
     report = json.loads(budget) if budget and budget.startswith(b"{") else None
     if (allow_limit and probe and case.before is not None and run.returncode == 2
-            and not run.stdout and error.strip().endswith(b" limit.memory")
-            and report and "memory_failure" in report and state.read_bytes() == case.before):
+            and not run.stdout and memory_limit(report, error) and state.read_bytes() == case.before):
         return None, report
     if (run.returncode or error or run.stdout != case.answer
             or (case.after is not None and state.read_bytes() != case.after)):

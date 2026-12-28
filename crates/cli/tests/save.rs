@@ -116,6 +116,29 @@ fn a_failed_main_or_a_busy_destination_never_publishes_a_partial_answer() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
+fn a_failed_stdout_flush_reports_the_error_after_saving() {
+    let dir = common::temp_dir("save-stdout");
+    let file = dir.join("state.json");
+    let short = UPDATE.replace(r#""saved\n""#, r#""ok""#);
+    fs::write(dir.join("app.qw"), short).unwrap();
+    for typed in [false, true] {
+        fs::write(&file, "old").unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_qwain"));
+        command.current_dir(&dir).args(["run", "app.qw"]);
+        if typed {
+            command.arg("--typed");
+        }
+        let full = fs::File::options().write(true).open("/dev/full").unwrap();
+        let result = command.args(GRANTS).stdout(full).output().unwrap();
+        reject(result, 2, "io.stdout");
+        assert_eq!(fs::read(&file).unwrap(), b"oldnext\n");
+        assert!(!dir.join(".qwain-state.json.pending").exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn grants_reject_bad_names_and_duplicate_flags_without_writing() {
     let dir = common::temp_dir("save-path");
     for name in [

@@ -128,6 +128,19 @@ fn save_is_an_explicit_main_only_effect_even_in_dead_code() {
         (SAVE.replace("files.save, ", ""), "effect.denied files.save"),
         (SAVE.replace("main()", "helper()"), "effect.runtime_scope"),
         (SAVE.replace("text + \"!\"", "42"), "type.expected str"),
+        (SAVE.replace("text + \"!\"", "[1]"), "type.expected str"),
+        (
+            SAVE.replace("read_text(\"state\")", "read_text(42)"),
+            "type.expected str",
+        ),
+        (
+            SAVE.replace("read_text(\"state\")", "read_text([])"),
+            "type.expected str",
+        ),
+        (
+            SAVE.replace("save(\"state\"", "save({}"),
+            "type.expected str",
+        ),
         (
             SAVE.replace("text + \"!\"", "body: text"),
             "call.unexpected_label",

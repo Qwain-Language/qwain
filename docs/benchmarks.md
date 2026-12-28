@@ -42,7 +42,7 @@ Build the CLI in release mode. From the repository root, run
 python -B tools/benchmark_json.py target/release/qwain --rounds 12 --out orders.json
 ```
 
-The script generates orders with Unicode, quotes and control characters. It checks a 1,024-order document, a round trip back to compact JSON, and a 20,000-line stream. Then it runs the [shipment journal](json.md#ship-an-order-once) with batches of 64, 512 and 2,048 orders. Four of every five are paid. Each save starts from an empty journal. Each replay starts from an already processed batch.
+The script generates orders with Unicode, quotes and control characters. It checks a 1,024-order document, a round trip back to compact JSON, and a 20,000-line stream. Then it runs the [shipment journal](json.md#ship-an-order-once) with batches of 64, 256, 512 and 2,048 orders. Four of every five are paid. Each save starts from an empty journal. Each replay starts from an already processed batch.
 
 The timer covers a full CLI process, including startup, parsing and file operations. Preparing inputs and checking answers happen outside the timer. The script runs both interpreters, checks their budget reports separately, warms each configuration and rotates their order. It verifies the journal bytes after every save and replay. The budget counts cumulative work, so use a system profiler to measure peak RAM.
 

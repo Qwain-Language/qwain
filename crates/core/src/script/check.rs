@@ -508,34 +508,45 @@ impl Scope<'_> {
         Ok(())
     }
 
+    // Host paths, payloads and JSON documents all require text. The
+    // shallow checker knows a literal's outer shape even without an item
+    // type. Leave genuinely dynamic values for the interpreter to check.
+    fn text_argument(&self, value: &Expr) -> Result<()> {
+        match value.ungrouped() {
+            Expr::If(_, yes, no) => {
+                self.text_argument(yes)?;
+                self.text_argument(no)
+            }
+            Expr::Dict | Expr::List(_) | Expr::Tuple(_) | Expr::Range(..) => {
+                Err("type.expected str".into())
+            }
+            e => match self.hint(e) {
+                Some("str" | "T") | None => Ok(()),
+                Some(_) => Err("type.expected str".into()),
+            },
+        }
+    }
+
     fn method(&self, base: &Expr, method: &str, args: &[Arg]) -> Result<()> {
         if let Some(name) = base.json_receiver(method, |n| self.locals.contains_key(n)) {
             positional(args, 1)?;
-            self.expected(args[0].value(), "str")?;
+            self.text_argument(args[0].value())?;
             return self.json.borrow_mut().register(self.script, name);
         }
         if let Expr::Field(root, service) = base {
             if matches!(&**root, Expr::Name(n) if n=="runtime") && service != "args" {
-                if service == "files" && matches!(method, "create" | "save") {
-                    self.effect(if method == "create" {
-                        "files.create"
-                    } else {
-                        "files.save"
-                    })?;
-                    positional(args, 2)?;
-                    if method == "save" {
-                        for arg in args {
-                            self.expected(arg.value(), "str")?;
-                        }
-                    }
-                    return Ok(());
-                }
-                self.effect(match (service.as_str(), method) {
-                    ("files", "read_lines" | "read_text") => "files.read",
-                    ("out", "write") => "console.write",
+                let (action, arity) = match (service.as_str(), method) {
+                    ("files", "create") => ("files.create", 2),
+                    ("files", "save") => ("files.save", 2),
+                    ("files", "read_lines" | "read_text") => ("files.read", 1),
+                    ("out", "write") => ("console.write", 1),
                     _ => return Err(format!("name.unknown_method {service}.{method}")),
-                })?;
-                return positional(args, 1);
+                };
+                self.effect(action)?;
+                positional(args, arity)?;
+                return args
+                    .iter()
+                    .try_for_each(|arg| self.text_argument(arg.value()));
             }
         }
         self.value(base)?;

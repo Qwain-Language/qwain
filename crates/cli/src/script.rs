@@ -224,7 +224,13 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
     };
     match result {
         Ok(out) => {
-            std::io::stdout().lock().write_all(out.as_bytes())?;
+            // A short answer without a newline can stay in the stdout buffer.
+            // Report delivery failure even if the save already succeeded.
+            let mut stdout = std::io::stdout().lock();
+            stdout
+                .write_all(out.as_bytes())
+                .and_then(|_| stdout.flush())
+                .map_err(|error| format!("io.stdout {error}"))?;
             Ok(true)
         }
         Err(e) if e.starts_with("main.error") => {

@@ -69,7 +69,25 @@ impl<'a> Vm<'a> {
             return Err("effect.runtime_scope".into());
         }
         let main = self.program.functions.get("main").ok_or("name.no_main")?;
-        let permits = |effect: &str| main.effects.iter().any(|e| e == effect);
+        let required = match name {
+            "runtime.args" => None,
+            "runtime.files.read_text" | "runtime.files.read_lines" => Some("files.read"),
+            "runtime.files.create" => Some("files.create"),
+            "runtime.files.save" => Some("files.save"),
+            "runtime.out.write" => Some("console.write"),
+            _ => return Err(format!("effect.denied {name}")),
+        };
+        if let Some(action) = required {
+            if !main.effects.iter().any(|e| e == action) {
+                return Err(format!("effect.denied {action}"));
+            }
+            if args
+                .iter()
+                .any(|(_, value)| !matches!(value, Value::Str(_)))
+            {
+                return Err("type.expected str".into());
+            }
+        }
         match (name, args.as_slice()) {
             ("runtime.args", []) => Ok(Value::List(
                 self.args.iter().cloned().map(Value::Str).collect(),
@@ -77,7 +95,7 @@ impl<'a> Vm<'a> {
             (
                 "runtime.files.read_lines" | "runtime.files.read_text",
                 [(None, Value::Str(path))],
-            ) if permits("files.read") => {
+            ) => {
                 let input = match self.host.as_mut().ok_or("effect.files.read")?.open(path) {
                     Ok(input) => input,
                     Err(message) => return Ok(stream::io_error(&message)),
@@ -116,9 +134,7 @@ impl<'a> Vm<'a> {
                 let rows = text.lines().map(|s| Value::Str(s.into())).collect();
                 Ok(Value::Variant("Ok".into(), vec![Value::List(rows)]))
             }
-            ("runtime.files.save", [(None, Value::Str(path)), (None, Value::Str(text))])
-                if permits("files.save") =>
-            {
+            ("runtime.files.save", [(None, Value::Str(path)), (None, Value::Str(text))]) => {
                 if self.pending_save.is_some() {
                     return Err("limit.save".into());
                 }
@@ -131,9 +147,7 @@ impl<'a> Vm<'a> {
                 self.pending_save = Some((path.clone(), text.clone()));
                 Ok(eval::success(Value::Unit))
             }
-            ("runtime.files.create", [(None, Value::Str(name)), (None, Value::Str(text))])
-                if permits("files.create") =>
-            {
+            ("runtime.files.create", [(None, Value::Str(name)), (None, Value::Str(text))]) => {
                 self.streams.reserve_output(text.len())?;
                 match self
                     .host
@@ -145,14 +159,14 @@ impl<'a> Vm<'a> {
                     Err(e) => Ok(stream::io_error(&e)),
                 }
             }
-            ("runtime.out.write", [(None, Value::Str(text))]) if permits("console.write") => {
+            ("runtime.out.write", [(None, Value::Str(text))]) => {
                 if self.output.len() + text.len() > 1_048_576 {
                     return Err("limit.output".into());
                 }
                 self.output.push_str(text);
                 Ok(Value::Variant("Ok".into(), vec![Value::Unit]))
             }
-            _ => Err(format!("effect.denied {name}")),
+            _ => Err("call.arity".into()),
         }
     }
 
