@@ -11,6 +11,7 @@ pub(super) enum Evidence {
     Literal(Site, &'static str),
     PartialTuple(Vec<Option<String>>),
     Value(String),
+    Scalar(String, usize),
     Range,
     WrappedRange,
 }
@@ -49,16 +50,25 @@ impl Item {
     }
 }
 
-pub(super) type Writes = BTreeMap<Site, (usize, Item)>;
+#[derive(Default)]
+pub(super) struct Writes {
+    entries: BTreeMap<Site, (usize, Item)>,
+    // The expected type at a use is weaker than a write. Keep it out of
+    // inferred until every branch has been visited, even a zero-trip loop.
+    contexts: Inferences,
+}
 
 pub(super) fn finish(writes: Writes, inferred: &mut Inferences) {
-    for (site, (_, item)) in writes {
+    for (site, (_, item)) in writes.entries {
         let binding = match item {
             Item::Known(ty) => Inferred::Collection(format!("Dict[str, {ty}]")),
             Item::Encoded => Inferred::Encoded,
             Item::Needs(_) => continue,
         };
         inferred.insert(site, binding);
+    }
+    for (site, context) in writes.contexts {
+        inferred.entry(site).or_insert(context);
     }
 }
 
@@ -192,10 +202,9 @@ impl Scope<'_> {
             return Some(Evidence::WrappedRange);
         }
         match self.evidence(value) {
-            Some(ty)
-                if !mutable || matches!(self.canonical(&ty), "int" | "str" | "bool" | "Bytes") =>
-            {
-                Some(Evidence::Value(ty))
+            Some(ty) if !mutable => Some(Evidence::Value(ty)),
+            Some(ty) if matches!(self.canonical(&ty), "int" | "str" | "bool" | "Bytes") => {
+                Some(Evidence::Scalar(ty, line))
             }
             None if !mutable => self.partial_tuple(value).map(Evidence::PartialTuple),
             _ => None,
@@ -206,15 +215,22 @@ impl Scope<'_> {
     // scopes. Never feed a partial answer back into evidence(): all paths
     // must have a chance to contribute before either engine sees it.
     pub(super) fn contextual_literal(&self, name: &str, ty: &str) {
-        let Some(&Evidence::Literal(site, prefix)) = self.dictionaries.locals.get(name) else {
-            return;
+        let (site, prefix) = match self.dictionaries.locals.get(name) {
+            Some(&Evidence::Literal(site, prefix)) => (site, prefix),
+            Some(&Evidence::Empty(site)) => (site, "Dict["),
+            Some(&Evidence::EmptyList(site)) => (site, "List["),
+            _ => return,
         };
         if ty.starts_with(prefix) {
-            self.inferred
+            self.dictionaries
+                .writes
                 .borrow_mut()
+                .contexts
                 .entry(site)
                 .and_modify(|previous| {
-                    if matches!(previous, Inferred::Collection(t) if t != ty) {
+                    if matches!(previous, Inferred::Collection(t)
+                        if !self.script.same_field_type(t, ty, &mut BTreeSet::new()))
+                    {
                         *previous = Inferred::Ambiguous;
                     }
                 })
@@ -225,7 +241,7 @@ impl Scope<'_> {
     pub(super) fn empty_collection(&self, name: &str) -> bool {
         matches!(
             self.dictionaries.locals.get(name),
-            Some(Evidence::Literal(..))
+            Some(Evidence::Literal(..) | Evidence::Empty(_) | Evidence::EmptyList(_))
         )
     }
 
@@ -350,7 +366,7 @@ impl Scope<'_> {
         match value.ungrouped() {
             Expr::Name(name) => {
                 match self.dictionaries.locals.get(name) {
-                    Some(Evidence::Value(ty)) => return Some(ty.clone()),
+                    Some(Evidence::Value(ty) | Evidence::Scalar(ty, _)) => return Some(ty.clone()),
                     Some(Evidence::EmptyList(site)) => {
                         return match self.inferred.borrow().get(site) {
                             Some(Inferred::Collection(ty)) => Some(ty.clone()),
@@ -492,6 +508,69 @@ impl Scope<'_> {
         Ok(())
     }
 
+    // A replacement of the whole variable and an indexed write must
+    // constrain the same declaration, including across nested scopes.
+    pub(super) fn assignment(&self, name: &str, value: &Expr, line: usize) -> Result<()> {
+        if let Some((_, Some(ty))) = self.locals.get(name) {
+            return self.expected(value, ty);
+        }
+        let Some(fact) = self.dictionaries.locals.get(name) else {
+            return Ok(());
+        };
+        match fact {
+            Evidence::Scalar(ty, origin) => {
+                let expected = self.canonical(ty);
+                if let Some(actual) = self.scalar(value) {
+                    if expected != actual {
+                        return Err(format!("type.assignment {name} expected {expected} got {actual} (line {origin})"));
+                    }
+                }
+                self.expected(value, ty)
+            }
+            Evidence::Empty(site) | Evidence::EmptyList(site) => {
+                let dict = matches!(fact, Evidence::Empty(_));
+                let kind = if dict { "Dict" } else { "List" };
+                let Some(actual) = self.evidence(value) else {
+                    if matches!(
+                        (dict, value.ungrouped()),
+                        (true, Expr::List(_)) | (false, Expr::Dict | Expr::DictFor(..))
+                    ) {
+                        return Err(format!(
+                            "type.assignment {name} expected {kind} (line {})",
+                            site.1
+                        ));
+                    }
+                    return Ok(());
+                };
+                let ty = self.canonical(&actual);
+                match types::components(ty) {
+                    Some(("Dict", parts)) if dict && parts.len() == 2 && parts[0] == "str" => {
+                        self.record_entry(*site, name, line, Item::Known(parts[1].to_owned()))
+                    }
+                    Some(("List", _)) if !dict => {
+                        let mut inferred = self.inferred.borrow_mut();
+                        if let Some(Inferred::Collection(prior)) = inferred.get(site) {
+                            if !self.script.same_field_type(prior, ty, &mut BTreeSet::new()) {
+                                return Err(format!(
+                                    "type.assignment {name} expected {prior} got {ty} (line {})",
+                                    site.1
+                                ));
+                            }
+                        } else {
+                            inferred.insert(*site, Inferred::Collection(ty.to_owned()));
+                        }
+                        Ok(())
+                    }
+                    _ => Err(format!(
+                        "type.assignment {name} expected {kind} got {ty} (line {})",
+                        site.1
+                    )),
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub(super) fn dictionary_write(&self, place: &Expr, value: &Expr, line: usize) -> Result<()> {
         let Expr::Index(base, key) = place else {
             return Ok(());
@@ -525,8 +604,27 @@ impl Scope<'_> {
                 None => return Ok(()),
             },
         };
-        let mut writes = self.dictionaries.writes.borrow_mut();
+        self.record_entry(site, name, line, item)
+    }
+
+    fn record_entry(&self, site: Site, name: &str, line: usize, item: Item) -> Result<()> {
+        let writes = &mut self.dictionaries.writes.borrow_mut().entries;
         if let Some((prior, expected)) = writes.get(&site) {
+            // A whole dictionary can carry a restricted integer domain.
+            // Element expressions provide only the base type. Keep the
+            // domain for runtime checks in either order of the two writes.
+            if let (Item::Known(a), Item::Known(b)) = (expected, &item) {
+                if self.canonical(a) == "int" && self.canonical(b) == "int" {
+                    if self.script.resolve_alias(b) == "int" {
+                        return Ok(());
+                    }
+                    if self.script.resolve_alias(a) == "int" {
+                        self.script.validate_type(&format!("Dict[str, {b}]"))?;
+                        writes.insert(site, (line, item));
+                        return Ok(());
+                    }
+                }
+            }
             if !expected.compatible(self.script, &item) {
                 return Err(format!(
                     "type.dict_conflict {name} got {} (line {prior} wrote {})",

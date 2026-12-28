@@ -77,7 +77,9 @@ impl Lower<'_> {
                 };
                 Node::Present(Box::new(self.expr_as(v, inner)?))
             }
-            (Expr::Dict, Type::Dict(_)) => Node::Constant(Value::Dict(Default::default())),
+            (Expr::Dict, Type::Dict(_) | Type::EmptyDict) => {
+                Node::Constant(Value::Dict(Default::default()))
+            }
             (Expr::Call(callee, args), Type::Result(ok, err)) if matches!(&**callee,Expr::Name(n) if n=="Ok" || n=="Err") =>
             {
                 let [Arg::Pos(v)] = args.as_slice() else {
@@ -241,6 +243,7 @@ impl Lower<'_> {
         let item = match (base, &key.ty) {
             (Type::Bytes, Type::Range) => Type::Bytes,
             (Type::Bytes, Type::Int) => Type::Int,
+            (Type::EmptyDict, _) => return Err("typed.dict_annotation".into()),
             (Type::Dict(t), Type::Str) => *t.clone(),
             (Type::Dict(_), _) => return Err("typed.expected Str".into()),
             (_, Type::Range) => {

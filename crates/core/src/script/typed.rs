@@ -32,6 +32,10 @@ pub enum Type {
     Tuple(Vec<Type>),
     List(Box<Type>),
     Dict(Box<Type>),
+    /// A statically empty value needs no guessed element type. A slot of
+    /// either type cannot accept a nonempty value or an element write.
+    EmptyDict,
+    EmptyList,
     Result(Box<Type>, Box<Type>),
     Option(Box<Type>),
     Enum(String),
@@ -530,7 +534,11 @@ impl TypedExpr {
     }
 
     fn expect(mut self, ty: Type) -> Result<Self> {
-        if matches!(&self.kind, Node::List(items) if items.is_empty()) && ty.element().is_ok() {
+        let empty_list = self.ty == Type::EmptyList
+            || matches!(&self.kind, Node::List(items) if items.is_empty());
+        if (empty_list && ty.element().is_ok())
+            || (self.ty == Type::EmptyDict && matches!(ty, Type::Dict(_)))
+        {
             self.ty = ty.clone();
         }
         if self.ty != ty {
@@ -871,6 +879,21 @@ impl<'a> Lower<'a> {
                 } else if bindings.encoded() {
                     let item = self.encoded_item_type()?;
                     self.expr_as(value, &Type::Dict(Box::new(item)))?
+                } else if matches!(value.ungrouped(), Expr::Dict) {
+                    TypedExpr {
+                        ty: Type::EmptyDict,
+                        kind: Node::Constant(Value::Dict(Default::default())),
+                        line: None,
+                    }
+                } else if !mutable
+                    && bindings.ambiguous()
+                    && matches!(value.ungrouped(), Expr::List(xs) if xs.is_empty())
+                {
+                    TypedExpr {
+                        ty: Type::EmptyList,
+                        kind: Node::List(vec![]),
+                        line: None,
+                    }
                 } else {
                     self.expr(value)?
                 };
@@ -1433,11 +1456,12 @@ mod tests {
             Script::parse("fn f() -> bool:\n\treturn false and [0] < [1]").unwrap_err(),
             "2 type.comparison"
         );
+        assert_eq!(
+            Script::parse("fn f() -> int:\n\tvar n = 0\n\tif false:\n\t\tn = 'x'\n\treturn n")
+                .unwrap_err(),
+            "4 type.assignment n expected int got str (line 2)"
+        );
         for (src, reason) in [
-            (
-                "fn f() -> int:\n\tvar n = 0\n\tif false:\n\t\tn = 'x'\n\treturn n",
-                "4 typed.expected Int",
-            ),
             (
                 "fn f(a: List[int]) -> int:\n\tif false:\n\t\treturn a['x']\n\treturn 2",
                 "3 typed.expected Int",

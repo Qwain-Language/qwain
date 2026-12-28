@@ -69,7 +69,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 Both modes check conversions and string templates before running your code. For example, `[true] -> int` now fails at `qwain check`, even in a branch that no example visits. The same check runs before `main` can open a file.
 
-The typed interpreter also builds a plan for every reachable function. It can still reject a script that runs in source mode. For example, an unused `let data = {}` leaves the value type unknown. Remove the unused binding or give it a type. A `typed.disagreement` means the two interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
+The typed interpreter also builds a plan for every reachable function. It can still reject a script that runs in source mode. For example, after `var data = {}` and `data["items"] = []` the type of the list elements may still be unknown. Give `data` a type such as `Dict[str, List[int]]`. A `typed.disagreement` means the two interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
 Upgrading? Check the changes since [preview.11](#moving-a-program-from-preview11), [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
@@ -523,9 +523,11 @@ fn labels() -> Dict[str, List[str]]:
 	return data
 ```
 
-The same rule works for `let data = []` in a function returning `List[str]`. A parameter or a local with a declared type can also supply the missing type. If two uses require different types, give each one its own binding.
+The same rule works for `let data = []` in a function returning `List[str]`. A parameter or a local with a declared type can also supply the missing type. An empty `let` can supply both `Dict[str, int]` and `Dict[str, str]`. Each use gets an empty value. No existing elements change type.
 
-Use `var prices: Dict[str, int] = {}` when no write establishes the value type. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
+For `var data = {}` or `var data = []`, Qwain checks writes in all branches, including whole-variable assignments. When the writes leave the element type open, the return type or a parameter can supply it. For example, the function above also works with `var data = {}`. A new declaration inside a branch has its own type. If you start with `var count = 0` and later assign `count = "one"`, the checker points to both lines, even in a branch the examples skip.
+
+Use `var prices: Dict[str, int] = {}` to specify the value type directly. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
 
 Rust tools that inspect the typed plan should read the rest position from `Action::Unpack`. Statement loops use `Action::While`. A value loop now appears as `Node::While` inside its initializer, with the binding in `Action::Store`. `Loop::otherwise` holds the matching kind of fallback and the old `destination` field is gone. `Node::Statements` represents a branch that ends without a value or transfers control.
 

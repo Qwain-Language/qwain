@@ -629,9 +629,16 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
     );
     run(&grouped, "220");
 
-    // An unrelated unannotated dictionary is outside the typed subset.
+    // An unused literal needs no item type. It still costs a binding.
+    let immutable = source.replace("let rows = each", "let unused = {}\n    let rows = each");
+    run(&immutable, "220");
+
+    // Keep checking guard discovery when a tuple field has no element type.
     // The known return type of box still determines this guard.
-    let dynamic = source.replace("let rows = each", "let unused = {}\n    let rows = each");
+    let dynamic = source.replace(
+        "let rows = each",
+        "let unused = ({}, 1)\n    let rows = each",
+    );
     let program = Script::parse(&dynamic).unwrap();
     assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
     assert!(program

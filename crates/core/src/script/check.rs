@@ -28,7 +28,7 @@ pub(super) type GuardSites = BTreeMap<usize, EachMode>;
 pub(super) fn check(script: &mut Script) -> Result<()> {
     let generic_guards = RefCell::new(BTreeMap::new());
     let inferred = RefCell::new(Inferences::new());
-    let dict_types = RefCell::new(BTreeMap::new());
+    let dict_types = RefCell::new(dictionaries::Writes::default());
     let json = RefCell::new(json::Schemas::default());
     let mut pending = Vec::new();
     let empty = Scope {
@@ -1299,6 +1299,9 @@ impl Scope<'_> {
                     _ => self.place(place)?,
                 }
                 self.value(value)?;
+                if let Expr::Name(name) = place {
+                    self.assignment(name, value, row.line)?;
+                }
                 if let Expr::Index(base, index) = place {
                     if self.evidence(index).as_deref() == Some("int") {
                         self.expect_list_item(base, value)?;

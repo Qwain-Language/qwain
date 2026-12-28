@@ -58,6 +58,10 @@ impl<'a> Bindings<'a> {
         self.declared
     }
 
+    pub fn ambiguous(self) -> bool {
+        matches!(self.inferred, Some(Inferred::Ambiguous))
+    }
+
     pub fn encoded(self) -> bool {
         matches!(self.inferred, Some(Inferred::Encoded))
     }
