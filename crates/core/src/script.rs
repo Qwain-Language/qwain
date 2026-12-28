@@ -6,6 +6,8 @@ use std::sync::Arc;
 mod behavior;
 mod bindings;
 mod block;
+mod bytes;
+pub use bytes::{ByteOp, Bytes};
 mod calls;
 mod check;
 mod choices;
@@ -67,6 +69,7 @@ pub enum Value {
     Int(i64),
     Bool(bool),
     Str(String),
+    Bytes(Bytes),
     List(Items),
     Tuple(Vec<Value>),
     Dict(Entries),

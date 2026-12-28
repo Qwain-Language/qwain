@@ -1084,6 +1084,8 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         let value = value?;
         if returned {
             self.budget.charge_return(&value)?;
+        } else if matches!(expr.kind, Node::Get(..)) {
+            self.budget.charge_lookup(&value)?;
         } else if matches!(
             expr.kind,
             Node::Index(..)
@@ -1202,6 +1204,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 ))
             }
             Node::Variant(name, args) => self.construct(name, args, true, None),
+            Node::Bytes(op, input) => {
+                let input = self.eval(input)?;
+                self.budget.byte_operation(*op, input)
+            }
             Node::FromJson(name, raw) => {
                 let raw = self.eval(raw)?;
                 self.budget.decode_json(name, raw)
@@ -1230,8 +1236,9 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                         ));
                     }
                 }
+                let right = self.eval(b)?;
                 Ok(Value::Bool(
-                    eval::compare(&key, "in", &self.eval(b)?)? != *negate,
+                    self.budget.compare_values(&key, "in", &right)? != *negate,
                 ))
             }
             Node::LocalGet(slot, index) => {
@@ -1392,7 +1399,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 let mut left = self.eval(first)?;
                 for (op, other) in rest {
                     let right = self.eval(other)?;
-                    if !eval::compare(&left, op.spelling(), &right)? {
+                    if !self.budget.compare_values(&left, op.spelling(), &right)? {
                         return Ok(Value::Bool(false));
                     }
                     left = right;

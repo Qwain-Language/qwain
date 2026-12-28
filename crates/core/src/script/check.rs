@@ -360,6 +360,11 @@ impl Scope<'_> {
 
     fn place(&self, target: &Expr) -> Result<()> {
         self.value(target)?;
+        if let Expr::Index(base, _) = target {
+            if self.is_bytes(base) {
+                return Err("edit.immutable Bytes".into());
+            }
+        }
         self.writable(match target {
             Expr::Field(base, _) | Expr::Index(base, _) => base,
             _ => target,
@@ -414,6 +419,17 @@ impl Scope<'_> {
             Name(n) => self.locals.get(n)?.1.as_deref()?,
             Call(base, _) => {
                 if let Field(receiver, method) = base.as_ref() {
+                    if let Some(op) =
+                        ByteOp::constructor(receiver, method, |n| self.locals.contains_key(n))
+                    {
+                        return Some(op.output());
+                    }
+                    if let Some(op) = self
+                        .hint(receiver)
+                        .and_then(|ty| ByteOp::method(ty, method))
+                    {
+                        return Some(op.output());
+                    }
                     if method == "to_json" {
                         let owner = self.hint(receiver)?;
                         // The caller supplies T. A record method may return
@@ -458,7 +474,7 @@ impl Scope<'_> {
         }
         let expected = self.canonical(ty);
         let actual = self.hint(e);
-        if matches!(actual, Some("int" | "str" | "bool"))
+        if matches!(actual, Some("int" | "str" | "bool" | "Bytes"))
             && expected != "T"
             && actual != Some(expected)
         {
@@ -546,6 +562,22 @@ impl Scope<'_> {
     }
 
     fn method(&self, base: &Expr, method: &str, args: &[Arg]) -> Result<()> {
+        if let Some(op) = ByteOp::constructor(base, method, |n| self.locals.contains_key(n)) {
+            positional(args, 1)?;
+            let input = args[0].value();
+            if op == ByteOp::FromHex {
+                return self.text_argument(input);
+            }
+            if let Some(ty) = self.evidence(input) {
+                if ty != "T"
+                    && ty != "List[int]"
+                    && !matches!(types::components(&ty),Some(("List",ref parts)) if parts.len()==1 && self.canonical(parts[0])=="int")
+                {
+                    return Err("type.expected List[int]".into());
+                }
+            }
+            return Ok(());
+        }
         if let Some(name) = base.json_receiver(method, |n| self.locals.contains_key(n)) {
             positional(args, 1)?;
             self.text_argument(args[0].value())?;
@@ -568,6 +600,15 @@ impl Scope<'_> {
             }
         }
         self.value(base)?;
+        if matches!(method, "to_utf8" | "bytes" | "to_hex" | "len") {
+            match self.evidence(base).as_deref() {
+                Some(ty) if ByteOp::method(self.canonical(ty), method).is_some() => {
+                    return positional(args, 0)
+                }
+                None | Some("T") if args.is_empty() => return Ok(()),
+                _ => {}
+            }
+        }
         if method == "to_json" {
             if let Some(ty) = self.hint(base) {
                 if !self.script.custom_to_json(ty) {
@@ -575,10 +616,22 @@ impl Scope<'_> {
                     self.json.borrow_mut().check_output(self.script, ty)?;
                     return Ok(());
                 }
+            } else if self.is_bytes(base) {
+                return Err("json.unsupported_type Bytes".into());
             } else if args.is_empty() {
                 // A loop variable or pattern can have only a runtime type.
                 return Ok(());
             }
+        }
+        if self.is_bytes(base) {
+            if method == "get" {
+                positional(args, 1)?;
+                return self.byte_index(args[0].value());
+            }
+            if method.ends_with('!') {
+                return Err("edit.immutable Bytes".into());
+            }
+            return Err(format!("name.unknown_method Bytes.{method}"));
         }
         if method.ends_with('!') {
             self.writable(base)?;
@@ -643,6 +696,9 @@ impl Scope<'_> {
                 return Err(format!("name.unknown_variable {name}"));
             }
             self.value(&field)?;
+            if self.is_bytes(&field) {
+                return Err("type.expected_scalar".into());
+            }
             text = rest;
         }
         Ok(())
@@ -660,6 +716,22 @@ impl Scope<'_> {
         Ok(inner)
     }
 
+    fn is_bytes(&self, base: &Expr) -> bool {
+        self.evidence(base)
+            .is_some_and(|ty| self.canonical(&ty) == "Bytes")
+    }
+
+    fn byte_index(&self, key: &Expr) -> Result<()> {
+        if !self.is_range(key)
+            && self
+                .evidence(key)
+                .is_some_and(|ty| self.canonical(&ty) != "int")
+        {
+            return Err("type.expected int or range".into());
+        }
+        Ok(())
+    }
+
     // Only check operators when their operand types are known independently
     // of execution. A constrained int is still an integer for this decision.
     fn scalar(&self, e: &Expr) -> Option<&'static str> {
@@ -667,6 +739,7 @@ impl Scope<'_> {
             "int" => Some("int"),
             "bool" => Some("bool"),
             "str" => Some("str"),
+            "Bytes" => Some("Bytes"),
             _ => None,
         }
     }
@@ -687,6 +760,12 @@ impl Scope<'_> {
             return Ok(());
         };
         if matches!(op, "in" | "not in") {
+            if right == "Bytes" {
+                if self.scalar(a).is_some_and(|ty| ty != "int") {
+                    return Err("type.expected int".into());
+                }
+                return Ok(());
+            }
             return Err(format!(
                 "type.membership expected a collection after {op}, got {right}"
             ));
@@ -694,7 +773,7 @@ impl Scope<'_> {
         let Some(left) = self.scalar(a) else {
             return Ok(());
         };
-        if left != right || (left == "bool" && !matches!(op, "==" | "!=")) {
+        if left != right || (matches!(left, "bool" | "Bytes") && !matches!(op, "==" | "!=")) {
             return Err(format!("type.comparison {left} {op} {right}"));
         }
         Ok(())
@@ -727,6 +806,9 @@ impl Scope<'_> {
                 for (head, subtract) in eval::cast_terms(e) {
                     self.value(head)?;
                     if subtract.is_empty() {
+                        if self.is_bytes(head) {
+                            return Err(format!("type.cast Bytes -> {target}"));
+                        }
                         if target == "int" && self.scalar(head) == Some("bool") {
                             return Err("type.cast bool -> int".into());
                         }
@@ -738,6 +820,10 @@ impl Scope<'_> {
                         }
                     }
                 }
+            }
+            Cast(e, target) if self.is_bytes(e) || self.canonical(target) == "Bytes" => {
+                self.value(e)?;
+                return Err("type.cast".into());
             }
             Cast(e, _) | Group(e) => self.value(e)?,
             Binary(a, op, b) if matches!(op.as_str(), "and" | "or") => {
@@ -754,6 +840,9 @@ impl Scope<'_> {
             Index(a, b) => {
                 self.value(a)?;
                 self.value(b)?;
+                if self.is_bytes(a) {
+                    self.byte_index(b)?;
+                }
             }
             Compare(first, tail) => {
                 self.value(first)?;
@@ -1123,6 +1212,9 @@ impl Scope<'_> {
                 match place {
                     Expr::Index(row, column) if matches!(row.as_ref(), Expr::Index(..)) => {
                         self.place(row)?;
+                        if self.is_bytes(row) {
+                            return Err("edit.immutable Bytes".into());
+                        }
                         self.value(column)?;
                     }
                     _ => self.place(place)?,

@@ -162,6 +162,20 @@ impl Lower<'_> {
             self.variable(base, true)?;
         }
         let receiver = self.expr(base)?;
+        let ty = match receiver.ty {
+            Type::Str => "str",
+            Type::Bytes => "Bytes",
+            _ => "",
+        };
+        if let Some(op) = crate::script::ByteOp::method(ty, method) {
+            if !args.is_empty() {
+                return Err("call.arity".into());
+            }
+            return Ok((
+                Type::declared(self.script, op.output())?,
+                Node::Bytes(op, Box::new(receiver)),
+            ));
+        }
         if let Node::Load(slot) = receiver.kind {
             if receiver.ty.element().is_ok() {
                 return self.list_method(slot, method, args);
@@ -225,6 +239,8 @@ impl Lower<'_> {
     pub(super) fn index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
         let key = self.expr(key)?;
         let item = match (base, &key.ty) {
+            (Type::Bytes, Type::Range) => Type::Bytes,
+            (Type::Bytes, Type::Int) => Type::Int,
             (Type::Dict(t), Type::Str) => *t.clone(),
             (Type::Dict(_), _) => return Err("typed.expected Str".into()),
             (_, Type::Range) => {
@@ -249,6 +265,9 @@ impl Lower<'_> {
             ));
         }
         let slot = self.variable(base, true)?;
+        if self.slots[slot].ty == Type::Bytes {
+            return Err("edit.immutable Bytes".into());
+        }
         let (key, ty) = self.index(&self.slots[slot].ty.clone(), key)?;
         Ok(Action::Write(slot, key, self.expr_as(value, &ty)?))
     }
@@ -266,7 +285,7 @@ impl Lower<'_> {
         let mut types = vec![];
         for source in &sources {
             match &source.ty {
-                Type::Range => types.push(Type::Int),
+                Type::Range | Type::Bytes => types.push(Type::Int),
                 Type::Dict(t) => types.extend([Type::Str, *t.clone()]),
                 t => types.push(t.element()?),
             }

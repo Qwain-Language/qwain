@@ -1,7 +1,7 @@
 //! Collect evidence at writes in the lexical checker. All paths contribute,
 //! even a loop with no iterations. Never execute a value to discover its type.
 use super::bindings::{Inferences, Inferred, Site};
-use super::{types, BTreeMap, BTreeSet, Expr, Fallback, RefCell, Result, Scope, Script};
+use super::{types, BTreeMap, BTreeSet, ByteOp, Expr, Fallback, RefCell, Result, Scope, Script};
 
 #[derive(Clone)]
 pub(super) enum Evidence {
@@ -89,7 +89,7 @@ impl<'a> Dictionaries<'a> {
 impl Scope<'_> {
     // Ranges can name slices, but the language has no range annotation.
     // Keep this fact separate from the types allowed in Dict[str, T].
-    fn is_range(&self, value: &Expr) -> bool {
+    pub(super) fn is_range(&self, value: &Expr) -> bool {
         match value.ungrouped() {
             Expr::Range(..) => true,
             Expr::Name(n) => matches!(self.dictionaries.locals.get(n), Some(Evidence::Range)),
@@ -115,6 +115,13 @@ impl Scope<'_> {
     // Only a known integer index identifies a single list element.
     fn indexed_type(&self, base: &Expr, idx: &Expr) -> Option<String> {
         let ty = self.evidence(base)?;
+        if self.canonical(&ty) == "Bytes" {
+            return if self.is_range(idx) {
+                Some("Bytes".into())
+            } else {
+                (self.evidence(idx)?.as_str() == "int").then(|| "int".into())
+            };
+        }
         let (kind, parts) = types::components(&ty)?;
         let item = match (kind, parts.as_slice()) {
             ("List", [_]) if self.is_range(idx) => return Some(ty),
@@ -173,7 +180,9 @@ impl Scope<'_> {
             return Some(Evidence::WrappedRange);
         }
         match self.evidence(value) {
-            Some(ty) if !mutable || matches!(ty.as_str(), "int" | "str" | "bool") => {
+            Some(ty)
+                if !mutable || matches!(self.canonical(&ty), "int" | "str" | "bool" | "Bytes") =>
+            {
                 Some(Evidence::Value(ty))
             }
             None if !mutable => self.partial_tuple(value).map(Evidence::PartialTuple),
@@ -242,6 +251,18 @@ impl Scope<'_> {
     pub(super) fn evidence(&self, value: &Expr) -> Option<String> {
         if let Expr::Call(callee, args) = value.ungrouped() {
             if let Expr::Field(base, method) = callee.as_ref() {
+                if let Some(op) = ByteOp::constructor(base, method, |n| self.locals.contains_key(n))
+                {
+                    return Some(op.output().into());
+                }
+                if matches!(method.as_str(), "to_utf8" | "bytes" | "to_hex" | "len") {
+                    if let Some(op) = self
+                        .evidence(base)
+                        .and_then(|ty| ByteOp::method(self.canonical(&ty), method))
+                    {
+                        return Some(op.output().into());
+                    }
+                }
                 if let Some(ty) = base.json_receiver(method, |n| self.locals.contains_key(n)) {
                     let result = format!("Result[{ty}, str]");
                     self.script.validate_type(&result).ok()?;
@@ -377,6 +398,10 @@ impl Scope<'_> {
                 continue;
             }
             let Some(ty) = self.evidence(src) else { return };
+            if self.canonical(&ty) == "Bytes" {
+                types.push("int".to_owned());
+                continue;
+            }
             let Some((kind, parts)) = types::components(&ty) else {
                 return;
             };

@@ -29,6 +29,7 @@ impl Iterator for Row<'_> {
         } else {
             match self.sources.next()? {
                 Value::List(items) => items[self.index].clone(),
+                Value::Bytes(bytes) => Value::Int(i64::from(bytes.as_slice()[self.index])),
                 Value::Dict(fields) => {
                     let (key, value) = &fields[self.index];
                     self.pending = Some(value);
@@ -236,7 +237,10 @@ impl Vm<'_> {
         for e in sources {
             let item = self.eval(e, env)?;
             // Report the first bad source before evaluating a later one.
-            if !matches!(item, Value::List(_) | Value::Dict(_) | Value::Range(..)) {
+            if !matches!(
+                item,
+                Value::List(_) | Value::Dict(_) | Value::Range(..) | Value::Bytes(_)
+            ) {
                 return Err("type.iterable".into());
             }
             items.push(item);
@@ -254,6 +258,7 @@ impl Vm<'_> {
         let mut largest_start = 0;
         for item in items {
             let n = match item {
+                Value::Bytes(bytes) => bytes.as_slice().len() as i128,
                 Value::List(xs) => xs.len() as i128,
                 Value::Dict(xs) => xs.len() as i128,
                 Value::Range(start, Some(end), incl) => {

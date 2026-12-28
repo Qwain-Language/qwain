@@ -399,7 +399,7 @@ fn declare(
     if script.imports.contains_key(&ty) || script.field_contracts.contains_key(&ty) {
         return Err(format!("import.conflict {ty}"));
     }
-    if type_declared(script, &ty) {
+    if ty == "Bytes" || type_declared(script, &ty) {
         return Err(format!("name.duplicate_type {ty}"));
     }
     if let Some(alias) = alias {
@@ -515,7 +515,8 @@ pub(super) fn module_with_conflict(
             if fields.iter().any(|p| p.default.is_some()) {
                 return Err(format!("{} contract.field_default", row.no));
             }
-            if script.records.contains_key(&key)
+            if key == "Bytes"
+                || script.records.contains_key(&key)
                 || script.aliases.contains_key(&key)
                 || script.variants.values().any(|(ty, _)| ty == &key)
                 || script.field_contracts.insert(key.clone(), fields).is_some()

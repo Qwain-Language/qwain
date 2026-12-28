@@ -23,6 +23,7 @@ pub enum Type {
     Int,
     Bool,
     Str,
+    Bytes,
     IntList,
     IntMatrix,
     /// Nominal record identifiers index the borrowed script's ordered declarations.
@@ -153,6 +154,7 @@ pub enum Node {
     Wrap(bool, Box<TypedExpr>),
     Split(Box<TypedExpr>, Box<TypedExpr>),
     FromJson(String, Box<TypedExpr>),
+    Bytes(super::ByteOp, Box<TypedExpr>),
     ToJson(Box<TypedExpr>),
     ParseInt(Box<TypedExpr>),
     IntSum(Vec<CastTerm>),
@@ -469,6 +471,7 @@ impl Type {
             "int" => Ok(Self::Int),
             "bool" => Ok(Self::Bool),
             "str" | "IoError" => Ok(Self::Str),
+            "Bytes" => Ok(Self::Bytes),
             _ if ty.starts_with("int in ") => Ok(Self::Int),
             _ => {
                 if let Some((kind, parts)) = super::types::components(ty) {
@@ -1283,7 +1286,20 @@ impl<'a> Lower<'a> {
                     }
                 }
                 (Expr::Field(base, method), args) => {
-                    if let Some(name) = base.json_receiver(method, |n| self.resolve(n).is_ok()) {
+                    if let Some(op) =
+                        super::ByteOp::constructor(base, method, |n| self.resolve(n).is_ok())
+                    {
+                        let [Arg::Pos(input)] = args else {
+                            return Err("call.arity".into());
+                        };
+                        let ty = Type::declared(self.script, op.input())?;
+                        (
+                            Type::declared(self.script, op.output())?,
+                            Node::Bytes(op, self.checked(input, ty)?),
+                        )
+                    } else if let Some(name) =
+                        base.json_receiver(method, |n| self.resolve(n).is_ok())
+                    {
                         let [Arg::Pos(raw)] = args else {
                             return Err("call.arity".into());
                         };
@@ -1338,7 +1354,7 @@ impl<'a> Lower<'a> {
                 let right = self.expr(&tail[0].1)?;
                 let ty = match &right.ty {
                     Type::Dict(_) => Str,
-                    Type::Range => Int,
+                    Type::Range | Type::Bytes => Int,
                     t => t.element()?,
                 };
                 (

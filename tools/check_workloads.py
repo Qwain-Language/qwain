@@ -759,6 +759,8 @@ def semantic_diagnostics(binary, folder):
         ["audit"], ["audit", "--json"]
     ]
     for body, expected in [
+        ("let bad = 'abc'.bytes()[false]\n    return n", "type.expected int or range"),
+        ("let bad = 'abc'.bytes() -> str\n    return n", "type.cast Bytes -> str"),
         ("return n / 2", "operator.unsupported / (use // for integer division)"),
         ("return n + 'abc'", "type.arithmetic int + str"),
         ("return true -> int", "type.cast bool -> int"),
@@ -788,6 +790,34 @@ def semantic_diagnostics(binary, folder):
                 raise SystemExit(f"{cmd} {args} unexpected output: {r.stdout[:240]!r}")
         if file.read_bytes() != source:
             raise SystemExit("Checking a diagnostic changed the file")
+
+
+def binary_data(binary, folder):
+    """Check all octets against Python and catch full copies on repeated byte slices."""
+    raw = bytes(range(256)) * 32
+    file = folder / "binary.qw"
+    file.write_text("""fn main() -> Result[Unit, IoError] uses [console.write]:
+    let data = Bytes.from_hex("%s") else return
+    let small = Bytes.from_list([0, 255]) else return
+    var sum = 0
+    for i in 0..512:
+        let view = data[1..]
+        let part = view.get(0..8190) else return Err("view")
+        sum = sum + part[i]
+    let head = small.to_hex()
+    let hex = data.to_hex()
+    let n = data.len()
+    return runtime.out.write("{n}/{sum}/{head}/{hex}")
+""" % raw.hex().upper(), encoding="utf-8")
+    expected = f"{len(raw)}/{sum(raw[1:513])}/00ff/{raw.hex()}".encode()
+    budgets = []
+    for typed in (False, True):
+        result = run(binary, folder, file.name, typed, "--budget", "--profile", expected=expected)
+        budget = json.loads(result.stderr)
+        check_profile(budget)
+        budgets.append(budget)
+    if budgets[0] != budgets[1] or budgets[0]["main_bytes"] > 1_000_000:
+        raise SystemExit(f"Byte views disagree or copy the backing data: {budgets}")
 
 
 def text_growth(binary, folder):
@@ -947,6 +977,7 @@ def verify_workloads(binary, orders_dir=None):
         list_constraints(binary, Path(tmp))
         semantic_diagnostics(binary, Path(tmp))
         audit_rules(binary, Path(tmp))
+        binary_data(binary, Path(tmp))
         text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))
         matrices(binary, Path(tmp))

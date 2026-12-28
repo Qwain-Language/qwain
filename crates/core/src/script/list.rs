@@ -7,6 +7,22 @@ use std::sync::Arc;
 const PAGE: usize = 64;
 type Page = Arc<Vec<Value>>;
 
+pub(super) fn bounds(
+    len: usize,
+    from: i64,
+    to: Option<i64>,
+    inclusive: bool,
+) -> Option<Range<usize>> {
+    let start = usize::try_from(from).ok()?;
+    let end = match to {
+        None => len,
+        Some(n) => usize::try_from(n)
+            .ok()?
+            .checked_add(usize::from(inclusive))?,
+    };
+    (start <= len && end <= len).then_some(start..end.max(start))
+}
+
 /// A Qwain list. Clones share their storage until a write. Construct one
 /// from a vector, an array or an iterator of [Value]s.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -135,14 +151,7 @@ impl Items {
         to: Option<i64>,
         inclusive: bool,
     ) -> Option<Range<usize>> {
-        let start = usize::try_from(from).ok()?;
-        let end = match to {
-            None => self.len,
-            Some(n) => usize::try_from(n)
-                .ok()?
-                .checked_add(usize::from(inclusive))?,
-        };
-        (start <= self.len && end <= self.len).then_some(start..end.max(start))
+        bounds(self.len, from, to, inclusive)
     }
 
     // A shared page table can contain pages whose own refcount is still one.
@@ -321,8 +330,8 @@ impl Vm<'_> {
                 .ok_or_else(|| "bounds.index".into());
         }
         let value = super::eval::lookup(list, key)?.ok_or("bounds.index")?;
-        // A slice allocates fresh pages, whereas an indexed row shares them.
-        if matches!(key, Value::Range(..)) {
+        // List slices allocate fresh pages. Byte slices only change the view.
+        if matches!(key, Value::Range(..)) && matches!(list, Value::List(_)) {
             self.charge_materialized(&value)?;
         }
         Ok(value)
@@ -365,7 +374,9 @@ impl Vm<'_> {
     }
 
     pub(super) fn charge_materialized(&mut self, value: &Value) -> Result<()> {
-        if matches!(value, Value::List(items) if items.integers() || items.matrix()) {
+        if matches!(value, Value::Bytes(_))
+            || matches!(value, Value::List(items) if items.integers() || items.matrix())
+        {
             self.charge_for(value, Charge::Materialize)?;
         }
         Ok(())
@@ -439,6 +450,9 @@ impl Vm<'_> {
         } else {
             Charge::Read
         };
+        if matches!(value, Value::Bytes(_)) {
+            return self.take_bytes(size_of_val(value), operation, || "bytes");
+        }
         if let Value::List(items) = value {
             if items.integers() || items.matrix() {
                 self.take_bytes(size_of_val(value), operation, || "list")?;

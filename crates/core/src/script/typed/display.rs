@@ -20,6 +20,7 @@ impl Display for Type {
             Self::Bool => "bool",
             Self::Int => "int",
             Self::Str => "str",
+            Self::Bytes => "Bytes",
             Self::IntList => "List[int]",
             Self::IntMatrix => "List[List[int]]",
             Self::Record(id) => return write!(out, "record#{id}"),
@@ -133,6 +134,12 @@ impl Display for TypedExpr {
             TryEach(name, source) => write!(out, "try each {name} in {source}"),
             Wrap(ok, value) => write!(out, "{}({value})", if *ok { "Ok" } else { "Err" }),
             Split(raw, sep) => write!(out, "split({raw}, {sep})"),
+            Bytes(op, input) => match op {
+                crate::script::ByteOp::FromHex | crate::script::ByteOp::FromList => {
+                    write!(out, "Bytes.{}({input})", op.name())
+                }
+                _ => write!(out, "{input}.{}()", op.name()),
+            },
             FromJson(name, raw) => write!(out, "{name}.from_json({raw})"),
             ToJson(value) => write!(out, "{value}.to_json()"),
             ParseInt(raw) => write!(out, "{raw} -> int"),

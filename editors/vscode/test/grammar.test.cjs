@@ -36,6 +36,7 @@ function expectToken(line, text, scope, state = textmate.INITIAL) {
 }
 
 test('both suffixes share the same grammar, snippets and indentation rules', () => {
+  expectToken('let packet: Bytes = text.bytes()', 'Bytes', 'support.type');
   expectToken('examples where symmetric(x, y):', 'examples', 'keyword.control.examples');
   const [language] = manifest.contributes.languages;
   assert.deepEqual(language.extensions, ['.qw', '.qwain']);

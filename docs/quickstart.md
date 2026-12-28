@@ -169,6 +169,23 @@ agg total(value: int) -> int:
 
 From the repository root or the extracted archive, run `qwain run examples/total.qw --typed`. The program adds the integers from 1 through 9 and prints `45`. Use `qwain test examples/total.qw --typed` to compare the two interpreters. You can also import a `pub agg` from a project module.
 
+## Work with bytes
+
+The text `"Qé"` takes three bytes in UTF-8. What happens when you keep the first two?
+
+```qwain
+let data = "Qé".bytes()        # 51 c3 a9
+let prefix = data[0..2]
+let hex = prefix.to_hex()      # "51c3"
+let text = prefix.to_utf8()    # Err("Invalid UTF-8")
+```
+
+Try `qwain test examples/bytes.qw --typed` and `qwain run examples/bytes.qw`. The [example](../examples/bytes.qw) also reads a packet that contains both zero and 255.
+
+A `Bytes` value holds up to 65,536 immutable bytes. Its `.len()`, indices and ranges count bytes. Indexing and iteration yield integers from 0 through 255. Slices share storage with the original. Use `data.get(i)` or `data.get(start..end)` to receive `None` if an index or endpoint falls outside the buffer.
+
+`Bytes.from_hex("00FF")` and `Bytes.from_list([0, 255])` both return `Ok` with the same two bytes. Hex input takes pairs of digits in either case, without spaces or a prefix. Invalid digits, an odd digit count and out-of-range integers return `Err`. Exceeding the size limit stops execution with `limit.collection`. Choose `.to_hex()` for lowercase hex or `.to_utf8()` for checked text before using a value in a string or JSON.
+
 ## Read JSON
 
 The [picking list](json.md) checks an array of orders against the record types in the program. Try the same rules on a file with one order per line. When a quantity is out of range, Qwain reports the line, the item index and the field.

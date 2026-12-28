@@ -198,6 +198,9 @@ pub(super) fn compare(a: &Value, op: &str, b: &Value) -> Result<bool> {
                 (Int(x), Range(start, end, inclusive)) => {
                     x >= start && end.is_none_or(|stop| *x < stop || (*inclusive && *x == stop))
                 }
+                (Int(n), Bytes(bytes)) => {
+                    u8::try_from(*n).is_ok_and(|v| bytes.as_slice().contains(&v))
+                }
                 (Str(key), Dict(entries)) => entries.position(key).is_some(),
                 (_, List(items)) => items.iter().any(|item| item == a),
                 _ => return Err("type.membership".into()),
@@ -237,6 +240,13 @@ pub(super) fn lookup(collection: &Value, key: &Value) -> Result<Option<Value>> {
         (Value::List(items), Value::Range(from, to, inclusive)) => Ok(items
             .slice_range(*from, *to, *inclusive)
             .map(|range| Value::List(range.map(|i| items[i].clone()).collect()))),
+        (Value::Bytes(bytes), Value::Int(i)) => Ok(usize::try_from(*i)
+            .ok()
+            .and_then(|i| bytes.as_slice().get(i))
+            .map(|&v| Value::Int(i64::from(v)))),
+        (Value::Bytes(bytes), Value::Range(from, to, inclusive)) => {
+            Ok(bytes.slice(*from, *to, *inclusive).map(Value::Bytes))
+        }
         (Value::Dict(entries), Value::Str(key)) => {
             Ok(entries.position(key).map(|i| entries[i].1.clone()))
         }
@@ -424,11 +434,23 @@ impl Vm<'_> {
         }
     }
 
+    // get(range) wraps the same shared view as indexing in an Option.
+    pub(super) fn charge_lookup(&mut self, value: &Value) -> Result<()> {
+        if let Value::Variant(name, fields) = value {
+            if let [v @ Value::Bytes(_)] = fields.as_slice() {
+                self.take_bytes(size_of_val(value) + name.len(), Charge::Value, || "variant")?;
+                return self.charge_read(v);
+            }
+        }
+        self.charge(value)
+    }
+
     fn charge_at(&mut self, value: &Value, depth: usize, operation: Charge) -> Result<()> {
         if depth >= 64 {
             return Err("limit.value_depth".into());
         }
         let text = match value {
+            Value::Bytes(bytes) => bytes.as_slice().len(),
             Value::Str(s) | Value::Record(s, _) | Value::Variant(s, _) => s.len(),
             _ => 0,
         };
@@ -440,6 +462,7 @@ impl Vm<'_> {
             Value::Int(_) => "int",
             Value::Bool(_) => "bool",
             Value::Str(_) => "str",
+            Value::Bytes(_) => "bytes",
             Value::List(_) => "list",
             Value::Tuple(_) => "tuple",
             Value::Variant(..) => "variant",
@@ -653,8 +676,10 @@ impl Vm<'_> {
                 // Read the local first, then evaluate the key exactly once.
                 // When the key cannot mutate the collection, only copy the result.
                 if let Some(name) = local_name(base) {
-                    if matches!(env.vars.get(name), Some(Value::List(_) | Value::Dict(_)))
-                        && stable_argument(key)
+                    if matches!(
+                        env.vars.get(name),
+                        Some(Value::List(_) | Value::Dict(_) | Value::Bytes(_))
+                    ) && stable_argument(key)
                     {
                         self.expression_step()?;
                         self.trace_local(env, name);
@@ -723,7 +748,7 @@ impl Vm<'_> {
                 }
                 for (op, other) in rest {
                     let right = self.eval(other, env)?;
-                    let result = compare(&left, op, &right)?;
+                    let result = self.compare_values(&left, op, &right)?;
                     self.observe(
                         || WhyAction::Compute,
                         &Value::Bool(result),
@@ -911,6 +936,15 @@ impl Vm<'_> {
         let Expr::Field(base, method) = callee else {
             return Err("type.callee".into());
         };
+        if let Some(op) = ByteOp::constructor(base, method, |n| env.vars.contains_key(n)) {
+            let [Arg::Pos(input)] = args else {
+                return Err("call.arity".into());
+            };
+            let input = self.eval(input, env)?;
+            let result = self.byte_operation(op, input)?;
+            self.charge(&result)?;
+            return Ok(result);
+        }
         if let Some(name) = base.json_receiver(method, |n| env.vars.contains_key(n)) {
             let [Arg::Pos(raw)] = args else {
                 return Err("call.arity".into());
@@ -974,6 +1008,19 @@ impl Vm<'_> {
             }
         }
         let mut value = self.eval(base, env)?;
+        let owner_type = match &value {
+            Value::Bytes(_) => "Bytes",
+            Value::Str(_) => "str",
+            _ => "",
+        };
+        if let Some(op) = ByteOp::method(owner_type, method) {
+            if !args.is_empty() {
+                return Err("call.arity".into());
+            }
+            let result = self.byte_operation(op, value)?;
+            self.charge(&result)?;
+            return Ok(result);
+        }
         if method == "to_json"
             && args.is_empty()
             && !matches!(&value, Value::Record(name, _) if self.program.custom_to_json(name))
@@ -987,7 +1034,7 @@ impl Vm<'_> {
         }
         let args = self.arguments(args, None, env)?;
         let result = match &mut value {
-            Value::List(_) | Value::Dict(_) if method == "get" => {
+            Value::List(_) | Value::Dict(_) | Value::Bytes(_) if method == "get" => {
                 let args = positional(args)?;
                 let [key] = args.as_slice() else {
                     return Err("call.arity".into());
@@ -1022,6 +1069,8 @@ impl Vm<'_> {
         }
         if record {
             self.charge_return(&result)?;
+        } else if method == "get" {
+            self.charge_lookup(&result)?;
         } else {
             self.charge(&result)?;
         }
