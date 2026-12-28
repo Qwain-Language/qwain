@@ -535,6 +535,47 @@ def cumulative_budget(binary, folder):
     print("Both interpreters agreed on the first unpaid read, page copy and loop allocation.")
 
 
+def list_constraints(binary, folder):
+    def reject(source, commands, diagnostic):
+        (folder / "items.qw").write_bytes(source.encode())
+        for command in commands:
+            for flags in ([[]] if command == "check" else [[], ["--typed"]]):
+                result = subprocess.run(
+                    [binary, command, "items.qw", *flags], cwd=folder, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+                )
+                if result.returncode != 2 or diagnostic not in result.stderr + result.stdout:
+                    raise SystemExit(f"{command} {flags} failed to reject the list write: "
+                                     f"{result.returncode} {result.stderr[:200]!r} {result.stdout[:200]!r}")
+
+    for init in ('[1, 2]\n    xs[1] = "bad"', '[1, "bad"]',
+                 '[]\n    xs.push!(1)\n    xs.push!("bad")'):
+        reject(f"""fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = {init}
+    return runtime.out.write(xs.to_json())
+""", ["check", "test", "run"], b"type.expected int")
+
+    source = """type Score = int in 0..=9
+fn updated(n: int) -> int:
+    examples:
+        11 => 11
+    let original: List[Score] = [1, 2]
+    var copyANNOTATION = original
+    copy[1] = n
+    return copy[1]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    return runtime.out.write(updated(11) -> str)
+"""
+    for annotation in ("", ": List[Score]"):
+        code = source.replace("ANNOTATION", annotation)
+        reject(code, ["test", "run"], b"type.expected List[Score]")
+        (folder / "items.qw").write_bytes(code.replace("11", "9").encode())
+        for typed in (False, True):
+            run(binary, folder, "items.qw", typed, expected=b"9")
+    print("Both interpreters preserved list item types and copied ranges.")
+
+
 def text_growth(binary, folder):
     source = """import std.text.join
 fn main() -> Result[Unit, IoError] uses [console.write]:
@@ -552,15 +593,17 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 """
     costs = []
     for count in (10000, 20000):
-        (folder / "growth.qw").write_bytes(source.replace("SIZE", str(count)).encode())
         first = None
-        for typed in (False, True):
-            output = run(binary, folder, "growth.qw", typed, "--budget", "--profile",
-                         expected="Яя".encode() * count)
-            report = json.loads(output.stderr)
-            if first is not None and report != first:
-                raise SystemExit("String budgets differ between interpreters")
-            first = report
+        for operation in ("text + part", '"{text}{part}"'):
+            code = source.replace("SIZE", str(count)).replace("text + part", operation)
+            (folder / "growth.qw").write_bytes(code.encode())
+            for typed in (False, True):
+                output = run(binary, folder, "growth.qw", typed, "--budget", "--profile",
+                             expected="Яя".encode() * count)
+                report = json.loads(output.stderr)
+                if first is not None and report != first:
+                    raise SystemExit(f"String budgets differ for {operation}, typed={typed}")
+                first = report
         line = next(r for r in first["profile"]["main"]["lines"] if r["line"] == 7)
         if line["charges"] != count * 3:
             raise SystemExit("Missing string operand or result charges")
@@ -685,6 +728,7 @@ def verify_workloads(binary, orders_dir=None):
         json_round_trip(binary, Path(tmp))
         shipments(binary, Path(tmp), examples)
         cumulative_budget(binary, Path(tmp))
+        list_constraints(binary, Path(tmp))
         text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))
         matrices(binary, Path(tmp))

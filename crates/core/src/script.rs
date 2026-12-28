@@ -310,6 +310,7 @@ pub struct Script {
     generic_guards: BTreeMap<usize, check::GuardSites>,
     // Keyed by the declaration in this module, never by the local's spelling.
     inferred_dicts: BTreeMap<usize, check::DictType>,
+    inferred_lists: check::ListTypes,
     // Checked once per module, shared by every row and both interpreters.
     json: json::Schemas,
 }

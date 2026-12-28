@@ -5,6 +5,7 @@ use super::{types, BTreeMap, BTreeSet, Expr, Fallback, RefCell, Result, Scope, S
 #[derive(Clone)]
 pub(super) enum Evidence {
     Empty(usize),
+    EmptyList(usize),
     Value(String),
     Range,
     WrappedRange,
@@ -92,17 +93,23 @@ impl<'a> Dictionaries<'a> {
 impl Script {
     pub(in crate::script) fn binding_type<'a>(
         &'a self,
+        standard: Option<&'static str>,
         line: usize,
         value: &Expr,
         declared: Option<&'a str>,
     ) -> Option<&'a str> {
-        if declared.is_none() && matches!(value.ungrouped(), Expr::Dict) {
+        if let Some(ty) = declared {
+            return Some(ty);
+        }
+        if matches!(value.ungrouped(), Expr::Dict) {
             match self.inferred_dicts.get(&line)? {
                 DictType::Known(ty) => Some(ty),
                 DictType::Encoded => None,
             }
         } else {
-            declared
+            self.inferred_lists
+                .get(&(standard, line))
+                .map(String::as_str)
         }
     }
 }
@@ -187,8 +194,10 @@ impl Scope<'_> {
         if mutable && matches!(value.ungrouped(), Expr::Dict) {
             return Some(Evidence::Empty(line));
         }
-        // An unannotated mutable local can change contents. Its initial
-        // scalar kind is stable, but a list need not keep its item type.
+        if mutable && !known && matches!(value.ungrouped(), Expr::List(xs) if xs.is_empty()) {
+            return Some(Evidence::EmptyList(line));
+        }
+        // The binding already carries an explicit or inferred type.
         if known {
             return None;
         }
@@ -261,8 +270,13 @@ impl Scope<'_> {
         }
         match value.ungrouped() {
             Expr::Name(name) => {
-                if let Some(Evidence::Value(ty)) = self.dictionaries.locals.get(name) {
-                    return Some(ty.clone());
+                match self.dictionaries.locals.get(name) {
+                    Some(Evidence::Value(ty)) => return Some(ty.clone()),
+                    Some(Evidence::EmptyList(line)) => {
+                        let module = self.function.and_then(|f| f.standard);
+                        return self.list_types.borrow().get(&(module, *line)).cloned();
+                    }
+                    _ => {}
                 }
                 if !self.locals.contains_key(name) {
                     if let Some((owner, _)) = self.script.variants.get(name) {
@@ -359,6 +373,28 @@ impl Scope<'_> {
                 inner.dictionaries.insert(name, Evidence::Value(ty));
             }
         }
+    }
+
+    // An empty initializer can take its element type from a concrete write.
+    // Branches share the declaration site, while shadowing creates a new site.
+    pub(super) fn expect_list_item(&self, base: &Expr, value: &Expr) -> Result<()> {
+        if let Some(ty) = self.evidence(base) {
+            if let Some(("List", parts)) = types::components(self.canonical(&ty)) {
+                if let [item] = parts.as_slice() {
+                    self.expected(value, item)?;
+                }
+            }
+        } else if let Expr::Name(name) = base.ungrouped() {
+            if let Some(Evidence::EmptyList(line)) = self.dictionaries.locals.get(name) {
+                if let Some(item) = self.evidence(value) {
+                    let ty = format!("List[{item}]");
+                    self.script.validate_type(&ty)?;
+                    let module = self.function.and_then(|f| f.standard);
+                    self.list_types.borrow_mut().insert((module, *line), ty);
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn dictionary_write(&self, place: &Expr, value: &Expr, line: usize) -> Result<()> {

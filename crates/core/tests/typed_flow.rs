@@ -192,9 +192,15 @@ fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
     groups["b"] = ["a"]
     groups["a"] = xs[1..3]
     return groups["a"][1]"#;
-    let script = Script::parse(src).unwrap();
+    assert_eq!(Script::parse(src).unwrap_err(), "2 type.expected int");
+    // The common checker cannot see through every expression. The slice
+    // must not acquire an int constraint from a discarded dynamic value.
+    let dynamic = src.replace("[0,", "[[0][0],");
+    let script = Script::parse(&dynamic).unwrap();
     assert_eq!(script.call("pick", vec![]).unwrap(), Str("b".into()));
     assert!(script.typed("pick").is_err());
+    let homogeneous = src.replace("[0,", r#"["zero","#);
+    same(&homogeneous, "pick", vec![], Str("b".into()));
 }
 
 #[test]

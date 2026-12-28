@@ -101,7 +101,7 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 
 The program prints `changed`. Line 5 charges three value headers per iteration and the four bytes of `part` twice, once to read them and once to append them. The prefix already lives in `text`. Doubling the number of additions doubles that line's charge. Line 6 makes an independent copy and pays for the full 80,000 bytes plus a header.
 
-This rule covers an unannotated or explicitly `str` local assigned its own value plus a string local or plain literal. Parentheses are fine. In `text = text + text`, the suffix still costs its full length. Calls, interpolated suffixes and longer expressions use ordinary evaluation. Each string still has a 1 MiB limit. Earlier builds charged both the read and the result for the entire prefix and can stop with `limit.memory` on this example.
+Replace line 5 with `text = "{text}{part}"`. You should see the same charges. Both forms can reuse an unannotated or explicitly `str` local. With `+`, the right operand must be a string local or a plain literal. With interpolation, the first placeholder must be the destination itself, with no text before it. Every subsequent field still reads its full value, including a second `{text}`. So `text = "{text}{text}"` pays for one full copy of the old text. Each string still has a 1 MiB limit. Earlier builds charged both the read and the result for the entire prefix and can stop with `limit.memory` on this example.
 
 ## Counting elements
 

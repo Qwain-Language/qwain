@@ -46,7 +46,7 @@ fn link_defaults_and_check_even_dead_recursive_branches() {
     assert_eq!(g.call(vec![]).unwrap(), Value::Int(0));
     assert_eq!(g.callees().next().unwrap().name(), "f");
     reject(&source.replace("f(0)", "f(0) + true"), "typed.expected Int");
-    reject("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, false]\n\treturn n", "5 typed.expected Int");
+    reject("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, [false][0]]\n\treturn n", "5 typed.expected Int");
 }
 
 #[test]

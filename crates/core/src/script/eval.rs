@@ -782,7 +782,14 @@ impl Vm<'_> {
         }
     }
 
-    fn interpolate(&mut self, text: &str, env: &mut Env) -> Result<Value> {
+    // The first placeholder in s = "{s}..." borrows the destination.
+    // All remaining fields, including another {s}, are ordinary reads.
+    pub(super) fn template_prefix(&mut self) -> Result<()> {
+        self.expression_step()?;
+        self.take_bytes(size_of::<Value>(), Charge::Read, || "str")
+    }
+
+    pub(super) fn interpolate(&mut self, text: &str, env: &mut Env) -> Result<Value> {
         // A short template usually has about as many bytes as its result.
         // Bound the initial reservation for long or mostly empty fields.
         let mut out = String::with_capacity(text.len().min(256));

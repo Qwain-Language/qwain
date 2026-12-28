@@ -203,11 +203,15 @@ Across all folds, one run can attempt 128 opens and read up to 65,536 lines or 6
 
 Each row gets up to two million steps and 64 MiB of cumulative value charges. All rows together share a budget of one billion steps and 64 GiB of charges. These counters add up the sizes of values as Qwain evaluates them. Peak memory use can be much lower. Writes share a limit of 128 attempts and 4 MiB in total, with at most 1 MiB per string.
 
-A direct `text = text + part` can reuse the existing string buffer. See [what an append costs](benchmarks.md#what-does-an-append-cost) for the exact rule and a runnable example.
+Both `text = text + part` and `text = "{text}{part}"` can reuse the existing string buffer. See [what an append costs](benchmarks.md#what-does-an-append-cost) for the exact rule and a runnable example.
 
 ## Inspect a list update
 
 After `let before = m`, writes to `m` leave `before` unchanged, even if two rows started as copies of the same list. A direct assignment such as `m[y][x] = 8` checks both indices. Use `edit m[y] as row:` with an `else:` branch when the row might be missing. See [eight examples](../examples/list-values.qw) and [compare the cost of list operations](benchmarks.md).
+
+The common checker rejects list literals with conflicting known scalar types, such as `[1, "bad"]`. Older versions accepted this in source mode. For expressions whose types the common checker cannot establish, `--typed` can still catch more errors.
+
+A mutable copy keeps the element type Qwain can infer from its initializer. For example, if `scores` has type `List[Score]` and `Score` covers 0 through 9, `var copy = scores` keeps that range. Writing 11 fails in both interpreters. For `var xs = [1, 2]`, even `qwain check` rejects `xs[1] = "bad"`. For `var xs = []`, a `push!` or `insert!` with a known item type can supply the missing type. Write `var xs: List[Score] = []` when you need that constraint from the start.
 
 Run `qwain run examples/total.qw --typed --budget` to see the program's answer on stdout and a JSON report on stderr. Put `--budget` before the first program argument or `--`. If execution fails, stderr can also contain a diagnostic.
 

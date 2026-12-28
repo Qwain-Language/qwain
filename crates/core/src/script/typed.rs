@@ -555,6 +555,7 @@ impl TypedExpr {
 /// Lexical names only exist during lowering. Each declaration gets one slot,
 /// even if an inner block shadows a variable or a variable is never read.
 struct Lower<'a> {
+    standard: Option<&'static str>,
     script: &'a Script,
     generic_guards: Option<&'a mut GuardSites>,
     aggregate_item: Option<String>,
@@ -593,6 +594,7 @@ impl<'a> Lower<'a> {
         let type_parameter = f.generic_item.then(|| binding.unwrap_or(Type::Parameter));
         Ok(Self {
             script,
+            standard: f.standard,
             generic_guards,
             aggregate_item: f.aggregate.then(|| f.params[0].name.clone()),
             result: Type::with_item(script, &f.result, type_parameter.as_ref())?,
@@ -850,7 +852,9 @@ impl<'a> Lower<'a> {
                 value,
                 fallback: None,
             } => {
-                let ty = self.script.binding_type(row.line, value, ty.as_deref());
+                let ty = self
+                    .script
+                    .binding_type(self.standard, row.line, value, ty.as_deref());
                 let init = if let Some(t) = ty {
                     self.expr_as(value, &self.annotation(t)?)?
                 } else if matches!(value.ungrouped(), Expr::Dict)
@@ -1394,9 +1398,15 @@ mod tests {
                 "fn f(a: List[int]) -> int:\n\tif false:\n\t\treturn a['x']\n\treturn 2",
                 "3 typed.expected Int",
             ),
+            // The common checker already catches plain mixed literals.
+            // Indexed values still require the typed lowering pass.
             (
-                "fn f() -> int:\n\treturn 1\n\tlet a = [1, false]",
+                "fn f() -> int:\n\treturn 1\n\tlet a = [1, [false][0]]",
                 "3 typed.expected Int",
+            ),
+            (
+                "fn f(x: List[int] = [1, [true][0]]) -> int:\n\treturn x[0]",
+                "1 typed.expected Int",
             ),
             (
                 "fn f(a: List[int]) -> int:\n\treturn a.sort()",
@@ -1405,10 +1415,6 @@ mod tests {
             (
                 "fn f() -> int:\n\tlet a = true + true\n\treturn 0",
                 "2 typed.operator",
-            ),
-            (
-                "fn f(x: List[int] = [1, true]) -> int:\n\treturn x[0]",
-                "1 typed.expected Int",
             ),
             (
                 "fn f(x: int) -> int where result == false:\n\treturn x",

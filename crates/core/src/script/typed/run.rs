@@ -380,34 +380,71 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         Ok(None)
     }
 
+    fn interpolate(&mut self, parts: &[TypedExpr]) -> Result<Value> {
+        let mut out = String::new();
+        for part in parts {
+            // A template's literal spans are part of the parent string.
+            // Explicit casts still evaluate every summand, including literals.
+            if let Node::Constant(Value::Str(text)) = &part.kind {
+                eval::append(&mut out, text)?;
+                continue;
+            }
+            if let Node::Load(slot) = part.kind {
+                self.budget.expression_step()?;
+                let value = self.slots[slot].as_ref().ok_or("typed.uninitialized")?;
+                self.budget.charge_read(value)?;
+                eval::append_scalar(&mut out, value)?;
+            } else {
+                eval::append_scalar(&mut out, &self.eval(part)?)?;
+            }
+        }
+        Ok(Value::Str(out))
+    }
+
     fn append_assignment(&mut self, slot: usize, expr: &TypedExpr) -> Result<bool> {
         use crate::script::Charge;
-        let Node::Add(left, right) = &expr.kind else {
-            return Ok(false);
-        };
-        if !matches!(left.kind, Node::Load(n) if n == slot)
-            || !matches!(self.layout[slot].declared.as_deref(), None | Some("str"))
-        {
+        if !matches!(self.layout[slot].declared.as_deref(), None | Some("str")) {
             return Ok(false);
         }
-        let (suffix, operation) = match &right.kind {
-            Node::Constant(Value::Str(s)) => (s, Charge::Value),
-            Node::Load(n) => {
-                let Some(Value::Str(s)) = &self.slots[*n] else {
-                    return Ok(false);
-                };
-                (s, Charge::Read)
-            }
-            _ => return Ok(false),
-        };
         let Some(Value::Str(prefix)) = &self.slots[slot] else {
             return Ok(false);
         };
-        let part = self.budget.append_suffix(prefix, suffix, operation)?;
+        let part = match &expr.kind {
+            Node::Text(parts) if matches!(parts.first().map(|p| &p.kind), Some(Node::Load(n)) if *n == slot) =>
+            {
+                self.budget.expression_step()?;
+                self.budget.eval_depth += 1;
+                let value = self
+                    .budget
+                    .template_prefix()
+                    .and_then(|_| self.interpolate(&parts[1..]));
+                self.budget.eval_depth -= 1;
+                let value = value?;
+                self.budget.charge(&value)?;
+                let Value::Str(part) = value else {
+                    unreachable!()
+                };
+                part
+            }
+            Node::Add(left, right) if matches!(left.kind, Node::Load(n) if n == slot) => {
+                let (suffix, operation) = match &right.kind {
+                    Node::Constant(Value::Str(s)) => (s, Charge::Value),
+                    Node::Load(n) => {
+                        let Some(Value::Str(s)) = &self.slots[*n] else {
+                            return Ok(false);
+                        };
+                        (s, Charge::Read)
+                    }
+                    _ => return Ok(false),
+                };
+                self.budget.append_suffix(prefix, suffix, operation)?
+            }
+            _ => return Ok(false),
+        };
         let Some(Value::Str(text)) = &mut self.slots[slot] else {
             unreachable!()
         };
-        text.push_str(&part);
+        eval::append(text, &part)?;
         Ok(true)
     }
 
@@ -1083,26 +1120,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 self.budget.runtime(name, args)
             }
             Node::StrSum(parts) => eval::str_sum(parts.iter().map(|part| self.cast_term(part))),
-            Node::Text(parts) => {
-                let mut out = String::new();
-                for part in parts {
-                    // A template's literal spans are part of the parent string.
-                    // Explicit casts still evaluate every summand, including literals.
-                    if let Node::Constant(Value::Str(text)) = &part.kind {
-                        eval::append(&mut out, text)?;
-                        continue;
-                    }
-                    if let Node::Load(slot) = part.kind {
-                        self.budget.expression_step()?;
-                        let value = self.slots[slot].as_ref().ok_or("typed.uninitialized")?;
-                        self.budget.charge_read(value)?;
-                        eval::append_scalar(&mut out, value)?;
-                    } else {
-                        eval::append_scalar(&mut out, &self.eval(part)?)?;
-                    }
-                }
-                Ok(Value::Str(out))
-            }
+            Node::Text(parts) => self.interpolate(parts),
             Node::Push(slot, arg) => {
                 self.budget.expression_step()?;
                 let item = self.eval(arg)?;

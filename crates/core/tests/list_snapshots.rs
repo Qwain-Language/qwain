@@ -38,6 +38,126 @@ fn measured(source: &str) -> (Result<String, String>, Usage) {
 }
 
 #[test]
+fn copies_keep_element_constraints_before_writes_and_detaches() {
+    let source = r#"type Score = int in 0..=9
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var source: List[Score] = [1]
+    var copy = source
+    copy[0] = 9
+    let a = source[0]
+    let b = copy[0]
+    return runtime.out.write("{a},{b}")"#;
+    for from in ["source", "(source)", "source[0..1]", "other"] {
+        let init = if from == "other" {
+            "let other = source\n    var copy = other".to_owned()
+        } else {
+            format!("var copy = {from}")
+        };
+        let code = source.replace("var copy = source", &init);
+        run(&code, "1,9");
+        for update in [
+            "copy[0] = 11",
+            "copy.push!(11)",
+            "copy[0..1] = [11]",
+            "copy = [11]",
+        ] {
+            let bad = code.replace("copy[0] = 9", update);
+            let (result, usage) = measured(&bad);
+            assert!(
+                result.unwrap_err().contains("type.expected List[Score]"),
+                "{bad}"
+            );
+            assert_eq!(usage.detach_bytes, 0);
+        }
+    }
+}
+
+#[test]
+fn rows_and_nested_writes_keep_the_declared_domain() {
+    let source = r#"type Score = int in 0..=9
+type Row = List[Score]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let matrix: List[Row] = [[2]]
+    var copy = matrix
+    var row = copy[0]
+    copy[0][0] = 8
+    row[0] = 9
+    let a = matrix[0][0]
+    let b = copy[0][0]
+    let c = row[0]
+    return runtime.out.write("{a},{b},{c}")"#;
+    run(source, "2,8,9");
+    for bad in [
+        source.replace(" = 8", " = 10"),
+        source.replace(" = 9", " = -1"),
+    ] {
+        assert!(measured(&bad)
+            .0
+            .unwrap_err()
+            .contains("type.expected List["));
+    }
+}
+
+#[test]
+fn inferred_list_item_mismatches_are_rejected_even_on_an_untaken_path() {
+    for update in [r#"xs[1] = "bad""#, "xs.push!(false)", "xs[0] = false"] {
+        let src = format!("fn f() -> int:\n    var xs = [1, 2]\n    if false:\n        {update}\n    return xs[0]");
+        assert_eq!(Script::parse(&src).unwrap_err(), "4 type.expected int");
+    }
+}
+
+#[test]
+fn scalar_list_conflicts_are_caught_before_lowering() {
+    for (source, error) in [
+        ("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, false]\n\treturn n", "5 type.expected int"),
+        ("fn f() -> int:\n\treturn 1\n\tlet a = [1, false]", "3 type.expected int"),
+        ("fn f(x: List[int] = [1, true]) -> int:\n\treturn x[0]", "1 type.expected int"),
+        ("fn f() -> int:\n\tvar xs = [1, 'bad']\n\treturn 0", "2 type.expected int"),
+        ("fn f() -> int:\n\tvar xs = []\n\txs.push!(1)\n\txs.push!('bad')\n\treturn 0", "4 type.expected int"),
+        ("fn f(x: bool) -> int:\n\tvar xs = []\n\tif x:\n\t\txs.push!(true)\n\telse:\n\t\txs.insert!(0, 3)\n\treturn 0", "6 type.expected bool"),
+    ] {
+        assert_eq!(Script::parse(source).unwrap_err(), error, "{source}");
+    }
+    let valid = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs = []
+    xs.push!("yes")
+    if true:
+        var xs = []
+        xs.push!(42)
+    return runtime.out.write(xs[0])"#;
+    run(valid, "yes");
+}
+
+#[test]
+fn templates_borrow_only_the_first_destination_read() {
+    let src = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var text = ""
+    let token = "abcdefgh"
+    for i in 0..4096:
+        text = "{text}{token}"
+    return runtime.out.write(text)"#;
+    let expected = "abcdefgh".repeat(4096);
+    let cost = run(src, &expected);
+    assert_eq!(
+        cost,
+        run(
+            &src.replace(r#""{text}{token}""#, "text + token"),
+            &expected
+        )
+    );
+    let more = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var text = "ø"
+    let before = text
+    let n = 3
+    let done = false
+    text = "{text}{{{n}}}{done}:{text}"
+    text = "{text}!"
+    text = "[{text}]"
+    return runtime.out.write("{before} {text}")"#;
+    run(more, "ø [ø{3}false:ø!]");
+}
+
+#[test]
 fn collecting_unit_preserves_each_evaluated_expression_including_generic_items() {
     let src = r#"import std.stats.count
 agg copies[T](item: T) -> List[T]:

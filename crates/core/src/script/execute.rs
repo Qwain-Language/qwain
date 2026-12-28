@@ -418,16 +418,6 @@ impl Vm<'_> {
     }
 
     fn append_assignment(&mut self, env: &mut Env, name: &str, rhs: &Expr) -> Result<bool> {
-        let Expr::Binary(left, op, right) = rhs.ungrouped() else {
-            return Ok(false);
-        };
-        let right = right.ungrouped();
-        if op != "+"
-            || !matches!(right, Expr::Name(_) | Expr::Str(_))
-            || !matches!(left.ungrouped(), Expr::Name(n) if n == name)
-        {
-            return Ok(false);
-        }
         let Some(Value::Str(prefix)) = env.vars.get(name) else {
             return Ok(false);
         };
@@ -436,25 +426,54 @@ impl Vm<'_> {
         {
             return Ok(false);
         }
-        let (suffix, operation) = match right {
-            Expr::Str(s) if !s.contains(['{', '}']) => (s, Charge::Value),
-            Expr::Name(n) => {
-                let Some(Value::Str(s)) = env.vars.get(n) else {
+        let part = match rhs.ungrouped() {
+            Expr::Str(template) => {
+                let Some((head, tail)) = template.strip_prefix('{').and_then(|s| s.split_once('}'))
+                else {
                     return Ok(false);
                 };
-                (s, Charge::Read)
+                if head.trim() != name {
+                    return Ok(false);
+                }
+                self.expression_step()?;
+                let value = self.expression_frame(false, |vm| {
+                    vm.template_prefix()?;
+                    vm.trace_local(env, name);
+                    vm.interpolate(tail, env)
+                })?;
+                self.charge(&value)?;
+                let Value::Str(part) = value else {
+                    unreachable!()
+                };
+                part
+            }
+            Expr::Binary(left, op, right)
+                if op == "+" && matches!(left.ungrouped(), Expr::Name(n) if n == name) =>
+            {
+                let right = right.ungrouped();
+                let (suffix, operation) = match right {
+                    Expr::Str(s) if !s.contains(['{', '}']) => (s, Charge::Value),
+                    Expr::Name(n) => {
+                        let Some(Value::Str(s)) = env.vars.get(n) else {
+                            return Ok(false);
+                        };
+                        (s, Charge::Read)
+                    }
+                    _ => return Ok(false),
+                };
+                let part = self.append_suffix(prefix, suffix, operation)?;
+                self.trace_local(env, name);
+                if let Expr::Name(n) = right {
+                    self.trace_local(env, n);
+                }
+                part
             }
             _ => return Ok(false),
         };
-        let part = self.append_suffix(prefix, suffix, operation)?;
-        self.trace_local(env, name);
-        if let Expr::Name(n) = right {
-            self.trace_local(env, n);
-        }
         let Some(Value::Str(text)) = env.vars.get_mut(name) else {
             unreachable!()
         };
-        text.push_str(&part);
+        eval::append(text, &part)?;
         if self.trace.is_some() {
             self.observe_root(|| WhyAction::Assign(name.into()), rhs, &env.vars[name]);
             self.remember(env, name);
@@ -653,7 +672,12 @@ impl Vm<'_> {
                 value,
                 fallback,
             } => {
-                let ty = self.program.binding_type(self.line, value, ty.as_deref());
+                let ty = self.program.binding_type(
+                    self.standard_call.map(|(module, _)| module),
+                    self.line,
+                    value,
+                    ty.as_deref(),
+                );
                 let mut raw = match (value, fallback) {
                     (Expr::Each(name, source), Some(_)) => {
                         self.expression_step()?;

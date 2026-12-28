@@ -17,16 +17,20 @@ pub(super) enum EachMode {
     Infer,
 }
 
+// Bundled functions share this Script but have their own source lines.
+pub(super) type ListTypes = BTreeMap<(Option<&'static str>, usize), String>;
 pub(super) type GuardSites = BTreeMap<usize, EachMode>;
 
 pub(super) fn check(script: &mut Script) -> Result<()> {
     let generic_guards = RefCell::new(BTreeMap::new());
+    let list_types = RefCell::new(BTreeMap::new());
     let dict_types = RefCell::new(BTreeMap::new());
     let json = RefCell::new(json::Schemas::default());
     let mut pending = Vec::new();
     let empty = Scope {
         script,
         generic_guards: &generic_guards,
+        list_types: &list_types,
         dictionaries: Dictionaries::new(&dict_types),
         json: &json,
         function: None,
@@ -74,6 +78,7 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
     }
     // Guard discovery also lowers the body. Give it the same dictionary
     // types as the ordinary interpreter and the executable typed plan.
+    script.inferred_lists = list_types.into_inner();
     script.inferred_dicts = dictionaries::finish(dict_types.into_inner());
     script.json = json.into_inner();
     for (f, mut guards) in pending {
@@ -98,6 +103,7 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
 struct Scope<'a> {
     script: &'a Script,
     generic_guards: &'a RefCell<GuardSites>,
+    list_types: &'a RefCell<ListTypes>,
     dictionaries: Dictionaries<'a>,
     json: &'a RefCell<json::Schemas>,
     // Only the function body can access runtime, never defaults, examples or contracts.
@@ -603,7 +609,12 @@ impl Scope<'_> {
                 return Err(error);
             }
         };
-        positional(args, arity)
+        positional(args, arity)?;
+        match method {
+            "push!" => self.expect_list_item(base, args[0].value()),
+            "insert!" => self.expect_list_item(base, args[1].value()),
+            _ => Ok(()),
+        }
     }
 
     fn interpolation(&self, mut text: &str) -> Result<()> {
@@ -697,8 +708,16 @@ impl Scope<'_> {
                 self.value(no)?;
             }
             List(items) | Tuple(items) => {
+                let mut scalar = None;
                 for e in items {
                     self.value(e)?;
+                    if matches!(value, List(_)) {
+                        if let Some(ty) = scalar {
+                            self.expected(e, ty)?;
+                        } else if let Some(ty @ ("int" | "str" | "bool")) = self.hint(e) {
+                            scalar = Some(ty);
+                        }
+                    }
                 }
             }
             Each(name, source) => {
@@ -812,28 +831,49 @@ impl Scope<'_> {
                         self.expected(value, ty)?;
                     }
                 }
-                let hint = ty.clone().or_else(|| match (names.as_slice(), fallback) {
-                    ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
-                        if self.function.is_some_and(|f| f.aggregate && f.generic_item)
-                            && matches!(value.ungrouped(), Expr::Name(n) if n == "first")
-                            && self.hint(value) == Some("Option[T]")
-                        {
-                            Some("T".into())
-                        } else {
-                            self.decoded_type(value).map(str::to_owned)
+                // Retain a known list element type at the declaration, including
+                // aliases and ranges. Empty lists supply no evidence by themselves.
+                let list = if *mutable
+                    && ty.is_none()
+                    && fallback.is_none()
+                    && matches!(names.as_slice(), [Pattern::Bind(_)])
+                {
+                    self.evidence(value)
+                        .filter(|t| self.canonical(t).starts_with("List["))
+                } else {
+                    None
+                };
+                if let Some(t) = &list {
+                    let module = self.function.and_then(|f| f.standard);
+                    self.list_types
+                        .borrow_mut()
+                        .insert((module, row.line), t.clone());
+                }
+                let hint = ty
+                    .clone()
+                    .or(list)
+                    .or_else(|| match (names.as_slice(), fallback) {
+                        ([Pattern::Bind(_)], Some(Fallback::Return(_))) if !mutable => {
+                            if self.function.is_some_and(|f| f.aggregate && f.generic_item)
+                                && matches!(value.ungrouped(), Expr::Name(n) if n == "first")
+                                && self.hint(value) == Some("Option[T]")
+                            {
+                                Some("T".into())
+                            } else {
+                                self.decoded_type(value).map(str::to_owned)
+                            }
                         }
-                    }
-                    ([_], None) if !mutable => match self.hint(value) {
-                        // A call such as head([2]) has a concrete type. When
-                        // forwarding the caller's item instead, keep its T
-                        // until we know which encoder the caller supplied.
-                        Some("T") if matches!(value.ungrouped(), Expr::Call(..)) => {
-                            Some(self.evidence(value).unwrap_or_else(|| "T".into()))
-                        }
-                        hint => hint.map(str::to_owned),
-                    },
-                    _ => None,
-                });
+                        ([_], None) if !mutable => match self.hint(value) {
+                            // A call such as head([2]) has a concrete type. When
+                            // forwarding the caller's item instead, keep its T
+                            // until we know which encoder the caller supplied.
+                            Some("T") if matches!(value.ungrouped(), Expr::Call(..)) => {
+                                Some(self.evidence(value).unwrap_or_else(|| "T".into()))
+                            }
+                            hint => hint.map(str::to_owned),
+                        },
+                        _ => None,
+                    });
                 let evidence = match (names.as_slice(), ty, fallback) {
                     ([Pattern::Bind(name)], None, None) => self
                         .dictionary_binding(value, *mutable, row.line, hint.is_some())
@@ -887,6 +927,11 @@ impl Scope<'_> {
                     _ => self.place(place)?,
                 }
                 self.value(value)?;
+                if let Expr::Index(base, index) = place {
+                    if self.evidence(index).as_deref() == Some("int") {
+                        self.expect_list_item(base, value)?;
+                    }
+                }
                 self.dictionary_write(place, value, row.line)?;
             }
             Stmt::Edit(place, key, yes, no) => {
