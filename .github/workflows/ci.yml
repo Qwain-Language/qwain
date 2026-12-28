@@ -25,6 +25,8 @@ jobs:
       - run: cargo build --release --frozen --bin qwain
       - name: Verify the signed channel and replay without network access
         run: node tools/check_channel.cjs target/release/qwain
+      - name: Check TLS setup diagnostics without disclosing certificate material
+        run: node --test tools/test_identity.test.cjs
       - name: Exchange one signed batch over mutual TLS on loopback
         run: node tools/check_tls.cjs target/release/qwain
       - name: Check block boundaries, concurrent delivery and restart

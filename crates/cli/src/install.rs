@@ -135,9 +135,37 @@ fn enable_path(bin: &Path) -> Result<()> {
     Ok(())
 }
 
-fn editor(source: &Path) -> Result<Command> {
+const EDITOR_VERSION: &str = "0.16.0";
+
+fn reported_version(list: &str) -> Option<&str> {
+    let mut matches = list.lines().filter_map(|line| {
+        let (id, version) = line.trim().split_once('@')?;
+        id.eq_ignore_ascii_case("qwain-language.qwain")
+            .then_some(version)
+    });
+    let version = matches.next()?;
+    // Only print an unambiguous Qwain release number, never the extension list.
+    let mut parts = version.split('.');
+    (matches.next().is_none()
+        && (0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        })
+        && parts.next().is_none())
+    .then_some(version)
+}
+
+struct Editor {
+    code: PathBuf,
+    kit: PathBuf,
+    file: String,
+}
+
+fn editor(source: &Path) -> Result<Editor> {
     // Look only beside the running CLI. Never install an arbitrary VSIX from cwd.
-    let vsix = source.with_file_name("qwain-vscode-0.15.0.vsix");
+    let file = format!("qwain-vscode-{EDITOR_VERSION}.vsix");
+    let vsix = source.with_file_name(&file);
     if !fs::symlink_metadata(&vsix).is_ok_and(|m| m.is_file()) {
         return Err("Run install --vscode from the extracted Qwain editor kit.".into());
     }
@@ -147,14 +175,36 @@ fn editor(source: &Path) -> Result<Command> {
         .map(|dir| dir.join(launcher))
         .find(|p| p.is_file())
         .ok_or("Add the VS Code command 'code' to PATH or use Extensions: Install from VSIX.")?;
-    let mut command = Command::new(code);
-    // Only the fixed filename crosses the Windows batch-file boundary.
-    // The directory may contain spaces or shell metacharacters.
-    command
-        .current_dir(vsix.parent().ok_or("Missing kit directory")?)
-        .arg("--install-extension")
-        .arg(vsix.file_name().ok_or("Missing VSIX filename")?);
-    Ok(command)
+    Ok(Editor {
+        code,
+        kit: vsix.parent().ok_or("Missing kit directory")?.to_owned(),
+        file,
+    })
+}
+
+fn install_editor(editor: Editor) -> Result<()> {
+    // Pass only fixed arguments to code.cmd, even when the kit path contains spaces.
+    let status = Command::new(&editor.code)
+        .current_dir(&editor.kit)
+        .args(["--install-extension", &editor.file])
+        .status()?;
+    if !status.success() {
+        return Err("CLI installed. VS Code failed to install the extension. Try Extensions: Install from VSIX.".into());
+    }
+    let listing = Command::new(editor.code)
+        .current_dir(editor.kit)
+        .args(["--list-extensions", "--show-versions"])
+        .output();
+    let version = listing.as_ref().ok().filter(|out| out.status.success())
+        .and_then(|out| std::str::from_utf8(&out.stdout).ok())
+        .and_then(reported_version)
+        .ok_or_else(|| format!("CLI installed. Could not confirm Qwain {EDITOR_VERSION} in VS Code. Check qwain-language.qwain with 'code --list-extensions --show-versions'."))?;
+    if version != EDITOR_VERSION {
+        return Err(format!("CLI installed. VS Code reports Qwain {version}, expected {EDITOR_VERSION}. To switch versions, install {} from this kit with Extensions: Install from VSIX.", editor.file).into());
+    }
+    println!("VS Code reports Qwain {version}.");
+    println!("Open a .qw file in a trusted folder and click Use installed Qwain.");
+    Ok(())
 }
 
 pub(super) fn run(args: &[String]) -> Result<bool> {
@@ -176,11 +226,32 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
     if path {
         enable_path(&bin)?;
     }
-    if let Some(mut cmd) = code {
-        if !cmd.status()?.success() {
-            return Err("CLI installed. VS Code failed to install the extension. Try Extensions: Install from VSIX.".into());
-        }
-        println!("Open a .qw file in a trusted folder and click Use installed Qwain.");
+    if let Some(editor) = code {
+        install_editor(editor)?;
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reported_version;
+
+    #[test]
+    fn report_only_one_unambiguous_qwain_extension() {
+        assert_eq!(
+            reported_version("other.qwain@0.16.0\nQwain-Language.Qwain@0.15.0\r\n"),
+            Some("0.15.0")
+        );
+        for list in [
+            "",
+            "qwain-language.qwain-test@0.16.0",
+            "qwain-language.qwain@0.16.0\nqwain-language.qwain@0.15.0",
+            "qwain-language.qwain@0.16.0\u{1b}[0m",
+            "qwain-language.qwain@.16.0",
+            "qwain-language.qwain@0.16",
+            "qwain-language.qwain@0.16.0.1",
+        ] {
+            assert_eq!(reported_version(list), None);
+        }
+    }
 }

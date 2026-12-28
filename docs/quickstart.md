@@ -47,7 +47,11 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.15.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.16.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+
+After `install --vscode`, look for `VS Code reports Qwain 0.16.0.` The installer checks the profile that the `code` command uses. If it reports another version or cannot confirm the installation, the CLI stays installed and the command exits with an error. Check the version in the Extensions view of the profile you use and reload any open windows.
+
+**Rolling back to preview.15?** Move the new executable aside and restore the old one. From the unpacked preview.15 editor kit, run `code --install-extension qwain-vscode-0.15.0.vsix --force` to replace the extension. Run `code --list-extensions --show-versions` and look for `qwain-language.qwain@0.15.0`. Reload VS Code and select the restored CLI.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -427,7 +431,7 @@ For a project with two entry points, open [the league example](projects.md). The
 
 Projects without a `[dependencies]` section need no new files. When you [pin a local library](dependencies.md#pin-your-own-package), keep `qwain.lock` and the package sources with `qwain.toml`. Qwain reserves `vendor/` for the installed copies in that project. Move any of your own modules out of that directory before adding the section.
 
-To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.15 CLI or **Qwain: Review Dependency Update…** in extension 0.15.0. The comparison runs local code. Review both libraries first.
+To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.16 CLI or **Qwain: Review Dependency Update…** in extension 0.16.0. The comparison runs local code. Review both libraries first.
 
 If you parse diagnostics, match the `save.access` or `save.replace` token. The message can now include the OS error number and a hint. Close readers before replacing a file on Windows and reopen it to read the new contents. [Check what was saved](json.md#save-one-file) before repeating a run.
 
