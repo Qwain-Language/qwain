@@ -665,13 +665,19 @@ function typeAt(index, line, text, start, word) {
   if (/(?:^|[^\w.])runtime\.files\.$/.test(before) && /^\s*\(/.test(text.slice(start + word.length))) {
     if (word === 'fold_lines') return 'runtime.files.fold_lines(path, initial, step)\n' +
       'Calls step(state, line) for each UTF-8 line. Stops at the first Err. Requires files.read in main.';
+    if (word === 'read_bytes') return 'runtime.files.read_bytes(path: str) -> Result[Bytes, IoError]\n' +
+      'Reads up to 65,536 bytes exactly. Requires files.read in main and --allow-read PATH.';
+    if (word === 'create_bytes') return 'runtime.files.create_bytes(name: str, data: Bytes) -> Result[Unit, IoError]\n' +
+      'Creates a new binary file under --out. Requires files.create in main.';
+    if (word === 'save_bytes') return 'runtime.files.save_bytes(path: str, data: Bytes) -> Result[Unit, IoError]\n' +
+      'Saves after main succeeds. Requires files.save and --allow-save PATH. Read an existing file first with --allow-read PATH.';
     if (word === 'create') return 'runtime.files.create(name: str, text: str) -> Result[Unit, IoError]\n' +
       'Creates a new file under --out. Requires files.create in main.';
     if (word === 'read_text') return 'runtime.files.read_text(path: str) -> Result[str, IoError]\n' +
       'Reads up to 1 MiB of UTF-8, preserving line endings. Requires files.read in main.';
     if (word === 'save') return 'runtime.files.save(path: str, text: str) -> Result[Unit, IoError]\n' +
       'Stages one file for publication after main succeeds. Requires files.save and --allow-save PATH. ' +
-      'To update a file, also grant --allow-read PATH and call read_text first.';
+      'To update a file, also grant --allow-read PATH and call read_text or read_bytes first.';
   }
   if (before.endsWith('.')) return;
   if (/(?:^|[(,])\s*\+\s*$/.test(before) && /^\s*:/.test(text.slice(start + word.length))) return;

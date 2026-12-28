@@ -792,6 +792,45 @@ def semantic_diagnostics(binary, folder):
             raise SystemExit("Checking a diagnostic changed the file")
 
 
+def binary_files(binary, folder, sample):
+    """Exercise all three file operations on unpacked examples with fresh destinations."""
+    profiles = []
+    for typed in (False, True):
+        root = folder / ("packet-typed" if typed else "packet")
+        root.mkdir()
+        (root / "packet.qw").write_bytes(sample.read_bytes())
+        run(binary, root, "packet.qw", typed, "--out", "demo")
+        packet = root / "demo/packet.bin"
+        if packet.read_bytes() != b"QW\x00\xff\r\n":
+            raise SystemExit("create_bytes changed the sample")
+        results = []
+        for n in (0, 4, 65534):
+            raw = (bytes(range(256)) * 256)[:n] if n != 4 else b"\x00\xff\r\n"
+            packet.write_bytes(b"QW" + raw)
+            result = run(binary, root, "packet.qw", typed, "--budget", "--profile",
+                         "--allow-read", "demo/packet.bin", "--allow-save", "payload.bin",
+                         "--", "demo/packet.bin")
+            data = json.loads(result.stderr)
+            check_profile(data)
+            results.append(data)
+            output = root / "payload.bin"
+            if output.read_bytes() != raw or packet.read_bytes() != b"QW" + raw:
+                raise SystemExit(f"Packet changed in transit at {n} bytes")
+            output.unlink()
+        profiles.append(results)
+        packet.write_bytes(b"QW" + bytes(65535))
+        for args, code, error in [(["demo/packet.bin"], 1, b"effect.read_denied"),
+                                  (["--allow-read", "demo/packet.bin", "--allow-save", "payload.bin",
+                                    "--", "demo/packet.bin"], 2, b"limit.input")]:
+            result = subprocess.run([binary, "run", "packet.qw", *(["--typed"] if typed else []), *args],
+                                    cwd=root, capture_output=True, timeout=30, env=dict(os.environ, PATH=""))
+            if result.returncode != code or error not in result.stderr or result.stdout or output.exists():
+                raise SystemExit(f"Unexpected binary file result: {result!r}")
+    if profiles[0] != profiles[1]:
+        raise SystemExit("The interpreters charged different budgets for binary files")
+    print("Binary file grants, byte limits, exact payloads and profiles passed in both interpreters.")
+
+
 def binary_data(binary, folder):
     """Check all octets against Python and catch full copies on repeated byte slices."""
     raw = bytes(range(256)) * 32
@@ -977,6 +1016,7 @@ def verify_workloads(binary, orders_dir=None):
         list_constraints(binary, Path(tmp))
         semantic_diagnostics(binary, Path(tmp))
         audit_rules(binary, Path(tmp))
+        binary_files(binary, Path(tmp), examples.parent / 'packet.qw')
         binary_data(binary, Path(tmp))
         text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))

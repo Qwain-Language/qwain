@@ -153,7 +153,9 @@ In `update`, compare `update(1)` with `update(2)`. The first call finds a row to
 
 Open `examples/stream.qw`. Run the two examples in `add`. The line `"2"` brings the total to 42. The line `"two"` returns an error. Neither example reads a file.
 
-In `main`, put the cursor on `add` inside `runtime.files.fold_lines` and use **Go to Definition**. Hover over `fold_lines` and `create` to see which effects they require. To read the sample amounts and create `sum.txt`, follow [Read one line at a time](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.13/docs/quickstart.md#read-one-line-at-a-time) in the terminal.
+Open `examples/packet.qw` and hover over `read_bytes`, `create_bytes` or `save_bytes` to see the file grants. [Run the example in a terminal](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.14/docs/quickstart.md#read-and-write-a-binary-file) to extract a binary payload.
+
+In `main`, put the cursor on `add` inside `runtime.files.fold_lines` and use **Go to Definition**. Hover over `fold_lines` and `create` to see which effects they require. To read the sample amounts and create `sum.txt`, follow [Read one line at a time](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.14/docs/quickstart.md#read-one-line-at-a-time) in the terminal.
 
 ## Follow a field
 
@@ -225,7 +227,7 @@ The extension ignores workspace overrides for the executable. It sends the curre
 
 The preview accepts up to 32 UTF-8 documents of 64 KiB each in project mode. Single-file mode supports built-in standard modules. Type hints cover function signatures and unambiguous local names where Core can lower the function. Repair accepts up to 256 examples and 64 contributing targets. Search tries up to 24 edits. A failed search leaves the document alone.
 
-Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.13/docs/why.md#why-did-recording-stop) per call. The editor accepts up to 4 MiB for one recording or 8 MiB for a comparison. If a call exceeds a limit, run its example separately and try inspecting a helper function.
+Why can [record up to 8,192 events](https://github.com/Qwain-Language/qwain/blob/v0.1.0-preview.14/docs/why.md#why-did-recording-stop) per call. The editor accepts up to 4 MiB for one recording or 8 MiB for a comparison. If a call exceeds a limit, run its example separately and try inspecting a helper function.
 
 `limit.memory` means the cumulative cost of values reached the execution budget. Repeated copies can use up this budget even if the program holds little data at once. For a program with `main`, use `qwain run FILE --budget` in the terminal to see the counters.
 

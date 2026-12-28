@@ -251,6 +251,14 @@ impl Scope<'_> {
     pub(super) fn evidence(&self, value: &Expr) -> Option<String> {
         if let Expr::Call(callee, args) = value.ungrouped() {
             if let Expr::Field(base, method) = callee.as_ref() {
+                if let Expr::Field(root, service) = base.as_ref() {
+                    if matches!(root.as_ref(),Expr::Name(n) if n=="runtime")
+                        && service == "files"
+                        && method == "read_bytes"
+                    {
+                        return Some("Result[Bytes, str]".into());
+                    }
+                }
                 if let Some(op) = ByteOp::constructor(base, method, |n| self.locals.contains_key(n))
                 {
                     return Some(op.output().into());

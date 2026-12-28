@@ -99,8 +99,8 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                 "\nUse -- before program arguments to pass them without granting file access.\n\
                  --allow-read PATH grants one input. Repeat for each file.\n\
                  --allow-save PATH publishes one file after main succeeds. To update an existing file,\n\
-                 grant --allow-read for the same path and read it with runtime.files.read_text first.\n\
-                 --out NEW_DIR lets files.create write new files. The filesystem must support hard links.\n\
+                 grant --allow-read for that path and call read_text or read_bytes first.\n\
+                 --out NEW_DIR permits create and create_bytes. The filesystem must support hard links.\n\
                  --profile shows the lines that spent the most memory budget on stderr.\n\
                  --budget writes JSON counters to stderr. Add --profile to include per-line costs.\n\
                  Byte charges accumulate during execution. Measure peak RAM separately.\n\

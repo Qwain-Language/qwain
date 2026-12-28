@@ -229,6 +229,11 @@ struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
 pub use stream::{FileHost, MemoryFailure, StepFailure, Usage};
 
+enum PendingSave {
+    Text(String),
+    Binary(Bytes),
+}
+
 struct Vm<'a> {
     program: &'a Script,
     steps: usize,
@@ -239,7 +244,7 @@ struct Vm<'a> {
     standard_call: Option<(&'static str, usize)>,
     args: &'a [String],
     output: String,
-    pending_save: Option<(String, String)>,
+    pending_save: Option<(String, PendingSave)>,
     host: Option<&'a mut dyn FileHost>,
     streams: stream::Budget,
     usage: Usage,
@@ -573,11 +578,13 @@ impl Vm<'_> {
         self.report_usage();
         let value = result.map_err(|e| format!("{} {e}", self.location(root)))?;
         let output = finish_main(value, self.output)?;
-        if let Some((path, text)) = self.pending_save {
-            self.host
-                .ok_or("effect.save_denied")?
-                .save(&path, &text)
-                .map_err(|e| format!("main.error {}", e.escape_debug()))?;
+        if let Some((path, payload)) = self.pending_save {
+            let host = self.host.ok_or("effect.save_denied")?;
+            match payload {
+                PendingSave::Text(text) => host.save(&path, &text),
+                PendingSave::Binary(bytes) => host.save_bytes(&path, bytes.as_slice()),
+            }
+            .map_err(|e| format!("main.error {}", e.escape_debug()))?;
         }
         Ok(output)
     }

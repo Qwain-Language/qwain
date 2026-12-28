@@ -542,7 +542,7 @@ impl Scope<'_> {
         Ok(())
     }
 
-    // Host paths, payloads and JSON documents all require text. The
+    // Host paths, text payloads and JSON documents all require text. The
     // shallow checker knows a literal's outer shape even without an item
     // type. Leave genuinely dynamic values for the interpreter to check.
     fn text_argument(&self, value: &Expr) -> Result<()> {
@@ -555,6 +555,7 @@ impl Scope<'_> {
                 Err("type.expected str".into())
             }
             e => match self.hint(e) {
+                None if self.is_bytes(e) => Err("type.expected str".into()),
                 Some("str" | "T") | None => Ok(()),
                 Some(_) => Err("type.expected str".into()),
             },
@@ -585,18 +586,28 @@ impl Scope<'_> {
         }
         if let Expr::Field(root, service) = base {
             if matches!(&**root, Expr::Name(n) if n=="runtime") && service != "args" {
-                let (action, arity) = match (service.as_str(), method) {
-                    ("files", "create") => ("files.create", 2),
-                    ("files", "save") => ("files.save", 2),
-                    ("files", "read_lines" | "read_text") => ("files.read", 1),
-                    ("out", "write") => ("console.write", 1),
-                    _ => return Err(format!("name.unknown_method {service}.{method}")),
-                };
-                self.effect(action)?;
-                positional(args, arity)?;
-                return args
-                    .iter()
-                    .try_for_each(|arg| self.text_argument(arg.value()));
+                let spec = calls::signature(&format!("runtime.{service}.{method}"))
+                    .ok_or_else(|| format!("name.unknown_method {service}.{method}"))?;
+                self.effect(spec.effect)?;
+                positional(args, spec.params.len())?;
+                for (arg, &ty) in args.iter().zip(spec.params) {
+                    if ty == "str" {
+                        self.text_argument(arg.value())?;
+                    } else {
+                        let value = arg.value();
+                        if matches!(
+                            value.ungrouped(),
+                            Expr::Dict | Expr::List(_) | Expr::Tuple(_) | Expr::Range(..)
+                        ) || self
+                            .evidence(value)
+                            .is_some_and(|t| self.canonical(&t) != ty)
+                        {
+                            return Err(format!("type.expected {ty}"));
+                        }
+                        self.expected(value, ty)?;
+                    }
+                }
+                return Ok(());
             }
         }
         self.value(base)?;

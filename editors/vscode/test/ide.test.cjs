@@ -519,7 +519,7 @@ test('type names retain the source vocabulary and skip ambiguous names', () => {
 });
 
 test('runtime hovers skip user methods, comments and strings', () => {
-  for (const [word, expected] of [['save', /--allow-save PATH/], ['read_text', /preserving line endings/]]) {
+  for (const [word, expected] of [['save', /--allow-save PATH/], ['read_text', /preserving line endings/], ['read_bytes', /--allow-read PATH/], ['create_bytes', /--out/], ['save_bytes', /--allow-save PATH/]]) {
     const text = 'return runtime.files.' + word + '("state.json")';
     assert.match(core.typeAt({ functions: [] }, 1, text, text.indexOf(word), word), expected);
     const other = text.replace('runtime', 'storage');

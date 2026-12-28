@@ -244,6 +244,7 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
                     && host.out.is_none()
                     && host.save.is_none()
                 {
+                    host.legacy_input = true;
                     host.permits.push(flag);
                 }
                 break;
@@ -283,6 +284,7 @@ struct Files<'a> {
     profile: Option<MemoryProfile>,
     modules: Vec<&'a str>,
     permits: Vec<&'a String>,
+    legacy_input: bool,
     save: Option<save::Target<'a>>,
     out: Option<&'a Path>,
     output_dir: Option<File>,
@@ -299,6 +301,13 @@ impl FileHost for Files<'_> {
         } else if let Some(profile) = &self.profile {
             budget::show(u, profile, &self.modules);
         }
+    }
+
+    fn open_bytes(&mut self, requested: &str) -> std::result::Result<Box<dyn BufRead>, String> {
+        if self.legacy_input {
+            return Err("effect.read_denied".into());
+        }
+        self.open(requested)
     }
 
     fn open(&mut self, requested: &str) -> std::result::Result<Box<dyn BufRead>, String> {
@@ -326,6 +335,12 @@ impl FileHost for Files<'_> {
         }
     }
 
+    fn observed_bytes(&mut self, path: &str, bytes: &[u8]) {
+        if let Some(target) = self.save.as_mut().filter(|s| s.path == path) {
+            target.observe(bytes);
+        }
+    }
+
     fn check_save(&mut self, path: &str) -> std::result::Result<(), String> {
         self.save
             .as_ref()
@@ -335,26 +350,34 @@ impl FileHost for Files<'_> {
     }
 
     fn save(&mut self, path: &str, text: &str) -> std::result::Result<(), String> {
+        self.save_bytes(path, text.as_bytes())
+    }
+
+    fn save_bytes(&mut self, path: &str, data: &[u8]) -> std::result::Result<(), String> {
         self.save
             .as_ref()
             .ok_or("effect.save_denied")?
-            .publish(path, text)?;
+            .publish(path, data)?;
         Ok(())
     }
 
     fn create(&mut self, name: &str, text: &str) -> std::result::Result<(), String> {
+        self.create_bytes(name, text.as_bytes())
+    }
+
+    fn create_bytes(&mut self, name: &str, data: &[u8]) -> std::result::Result<(), String> {
         let dir = self.out.ok_or("effect.create_denied")?;
         if !output_name(name) {
             return Err("output.name".into());
         }
         if let Some(held) = &self.output_dir {
-            return publish(dir, held, name, text);
+            return publish(dir, held, name, data);
         }
         fs::create_dir(dir).map_err(|e| e.to_string())?;
         let result = open_output_dir(dir)
             .map_err(|e| e.to_string())
             .and_then(|held| {
-                publish(dir, &held, name, text)?;
+                publish(dir, &held, name, data)?;
                 self.output_dir = Some(held);
                 Ok(())
             });
@@ -410,13 +433,13 @@ fn is_original_output_dir(dir: &Path, held: &File) -> std::io::Result<bool> {
 
 // Link only after a successful sync. A stopped process can leave a staging
 // file but never a partial checkpoint.
-fn publish(dir: &Path, held: &File, name: &str, text: &str) -> std::result::Result<(), String> {
+fn publish(dir: &Path, held: &File, name: &str, data: &[u8]) -> std::result::Result<(), String> {
     if !is_original_output_dir(dir, held).map_err(|e| e.to_string())? {
         return Err("output.directory".into());
     }
     let temp = dir.join(".qwain-partial");
     let mut f = File::create_new(&temp).map_err(|e| e.to_string())?;
-    let result = f.write_all(text.as_bytes()).and_then(|_| f.sync_all());
+    let result = f.write_all(data).and_then(|_| f.sync_all());
     drop(f);
     let result = result.map_err(|e| e.to_string()).and_then(|_| {
         fs::hard_link(&temp, dir.join(name)).map_err(|e| {

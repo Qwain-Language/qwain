@@ -42,7 +42,7 @@ pub(super) struct Target<'a> {
 enum Original {
     Missing,
     Unread,
-    Read(String),
+    Read(Vec<u8>),
     Changed,
 }
 
@@ -136,10 +136,11 @@ impl<'a> Target<'a> {
         }
     }
 
-    pub(super) fn observe(&mut self, text: &str) {
+    pub(super) fn observe(&mut self, data: impl AsRef<[u8]>) {
+        let bytes = data.as_ref();
         match &self.original {
-            Original::Unread => self.original = Original::Read(text.to_owned()),
-            Original::Read(before) if before == text => {}
+            Original::Unread => self.original = Original::Read(bytes.to_owned()),
+            Original::Read(before) if before == bytes => {}
             _ => self.original = Original::Changed,
         }
     }
@@ -155,7 +156,7 @@ impl<'a> Target<'a> {
         }
     }
 
-    fn compare(&self, before: &str) -> PublishResult {
+    fn compare(&self, before: &[u8]) -> PublishResult {
         // Reopening with write permission also checks the destination's
         // access rules. Never truncate or write through its existing inode.
         let current = File::options()
@@ -171,21 +172,21 @@ impl<'a> Target<'a> {
             .take(before.len() as u64 + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| "save.read")?;
-        if bytes != before.as_bytes() {
+        if bytes != before {
             return Err("save.changed".into());
         }
         Ok(())
     }
 
-    pub(super) fn publish(&self, requested: &str, text: &str) -> PublishResult {
-        self.stage(requested, text, |_| Err("save.publish"))
+    pub(super) fn publish(&self, requested: &str, data: impl AsRef<[u8]>) -> PublishResult {
+        self.stage(requested, data.as_ref(), |_| Err("save.publish"))
     }
 
     pub(super) fn publish_package(&self, text: &str) -> PublishResult {
         if !matches!(self.original, Original::Missing) {
             return Err("save.exists".into());
         }
-        self.stage(self.path, text, |_error| {
+        self.stage(self.path, text.as_bytes(), |_error| {
             // Windows exFAT cannot link the staged file. Keep the reservation
             // while writing a new, exclusively opened name. Program saves
             // still require atomic publication and never take this path.
@@ -218,7 +219,7 @@ impl<'a> Target<'a> {
     fn stage(
         &self,
         requested: &str,
-        text: &str,
+        data: &[u8],
         link_error: impl FnOnce(std::io::Error) -> Result<()>,
     ) -> PublishResult {
         self.check(requested)?;
@@ -238,9 +239,7 @@ impl<'a> Target<'a> {
             owner: self,
             moved: false,
         };
-        let written = output
-            .write_all(text.as_bytes())
-            .and_then(|_| output.sync_all());
+        let written = output.write_all(data).and_then(|_| output.sync_all());
         drop(output);
         written.map_err(|_| "save.write")?;
 

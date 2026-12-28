@@ -186,6 +186,28 @@ A `Bytes` value holds up to 65,536 immutable bytes. Its `.len()`, indices and ra
 
 `Bytes.from_hex("00FF")` and `Bytes.from_list([0, 255])` both return `Ok` with the same two bytes. Hex input takes pairs of digits in either case, without spaces or a prefix. Invalid digits, an odd digit count and out-of-range integers return `Err`. Exceeding the size limit stops execution with `limit.collection`. Choose `.to_hex()` for lowercase hex or `.to_utf8()` for checked text before using a value in a string or JSON.
 
+## Read and write a binary file
+
+The [packet example](../examples/packet.qw) writes a six-byte sample. Its first two bytes spell `QW`. The remaining four include a zero, an invalid UTF-8 byte and a CRLF line ending.
+
+Run these commands from the archive root with a fresh `demo` directory name and no existing `payload.bin`.
+
+```sh
+qwain test examples/packet.qw --typed
+qwain run examples/packet.qw --out demo
+qwain run examples/packet.qw --allow-read demo/packet.bin --allow-save payload.bin -- demo/packet.bin
+```
+
+The last command leaves `00 ff 0d 0a` in `payload.bin`. It reads the path after `--` as a program argument. The separate `--allow-read` grants permission to open that exact path. Omit the grant and the call returns `Err("effect.read_denied")`.
+
+| Call in `main` | Effect | Permission and timing |
+| --- | --- | --- |
+| `runtime.files.read_bytes(path)` | `files.read` | Requires `--allow-read PATH`. Returns `Result[Bytes, IoError]`. A file larger than 65,536 bytes stops execution with `limit.input`. |
+| `runtime.files.create_bytes(name, data)` | `files.create` | Creates a new file under `--out NEW_DIR` immediately. A later error leaves the checkpoint in place. |
+| `runtime.files.save_bytes(path, data)` | `files.save` | Publishes to `--allow-save PATH` after a successful run. Read an existing destination in full before saving. Qwain checks its bytes again before replacement. |
+
+Both writers take a `Bytes` value and return `Result[Unit, IoError]`. Text and binary writes share a limit of 128 files and 4 MiB per run, including at most one deferred save. Use a trusted directory. [Save one file](json.md#save-one-file) explains how concurrent changes and failed writes are handled.
+
 ## Read JSON
 
 The [picking list](json.md) checks an array of orders against the record types in the program. Try the same rules on a file with one order per line. When a quantity is out of range, Qwain reports the line, the item index and the field.
@@ -215,7 +237,7 @@ The CLI creates the directory on the first write and keeps it open until the run
 
 Each completed file survives a later error. Killing the process during a write can leave a temporary `.qwain-partial` file. To resume, grant read access to a completed checkpoint and choose a fresh `--out` directory.
 
-To [save a single file when the whole run succeeds](json.md#save-one-file), use `files.save` with `--allow-save PATH`. Updating an existing file also requires `--allow-read PATH` and a successful `read_text` of that exact path.
+To [save a single file when the whole run succeeds](json.md#save-one-file), use `files.save` with `--allow-save PATH`. Updating an existing file also requires `--allow-read PATH` and a successful `read_text` or `read_bytes` of that exact path.
 
 Across all folds, one run can attempt 128 opens and read up to 65,536 lines or 64 MiB, whichever comes first. Each line can hold 64 KiB of UTF-8 text. Line endings count towards the total. Qwain budgets up to 4 MiB for the carried value, including its nested values.
 

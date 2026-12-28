@@ -6,6 +6,8 @@ Start in the root of the archive or the repository with `qwain` on your PATH.
 | --- | --- |
 | [Two parcels](shop/freight.qw) | Does it matter which one you hand over first? [Keep your answer and compare two fixes](../docs/repair.md#keep-the-example-while-you-review-a-fix). |
 | [Shipping library](postage/qwain.toml) | [Review two updates](../docs/dependencies.md). Which one changes an archived order? [Try a third](../docs/dependencies.md#what-if-both-versions-pass) that passes every example. |
+| [Bytes](bytes.qw) | What happens when a prefix ends halfway through a UTF-8 character? |
+| [Binary packet](packet.qw) | [Save the payload](../docs/quickstart.md#read-and-write-a-binary-file). Which bytes remain when you strip the header? |
 | [Picking list](orders/pick.qw) | [Read JSON orders](../docs/json.md) as an array or one per line. What happens when the last order requests zero units? |
 | [Shipment journal](orders/ship.qw) | [Run a batch twice](../docs/json.md#ship-an-order-once). Then change one quantity on a paid order. What should happen to the file? |
 | [Boxes per order](packing/order.qw) | Eight items, seven per box. Why does the quote charge for one box? [Check the agent's formula](../docs/repair.md#give-an-agent-one-module) against all 13 examples. Five fail in the original. |

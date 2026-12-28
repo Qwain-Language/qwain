@@ -102,7 +102,7 @@
           ]
         },
         {
-          "match": "(?<!\\.)\\b(runtime)(\\.)(files)(\\.)(fold_lines|read_lines|read_text|create|save)(?=\\s*\\()",
+          "match": "(?<!\\.)\\b(runtime)(\\.)(files)(\\.)(fold_lines|read_lines|read_text|read_bytes|create_bytes|save_bytes|create|save)(?=\\s*\\()",
           "captures": {
             "1": { "name": "variable.language.qwain" },
             "2": { "name": "punctuation.accessor.qwain" },

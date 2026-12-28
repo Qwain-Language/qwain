@@ -22,11 +22,20 @@ pub trait FileHost {
         self.report_usage(usage);
     }
     fn open(&mut self, path: &str) -> Result<Box<dyn BufRead>>;
+    /// Raw input is opt-in. A host that only offers text may normalize it.
+    fn open_bytes(&mut self, _path: &str) -> Result<Box<dyn BufRead>> {
+        Err("effect.read_denied".into())
+    }
     fn create(&mut self, _name: &str, _text: &str) -> Result<()> {
         Err("effect.create_denied".into())
     }
 
-    /// Only a complete, validated read_text can supply a prior version.
+    fn create_bytes(&mut self, _name: &str, _bytes: &[u8]) -> Result<()> {
+        Err("effect.create_denied".into())
+    }
+
+    /// Only a complete read_text or read_bytes can supply a prior version.
+    fn observed_bytes(&mut self, _path: &str, _bytes: &[u8]) {}
     fn observed_text(&mut self, _path: &str, _text: &str) {}
 
     /// Validate permission and the requested path. Do not write anything.
@@ -36,6 +45,10 @@ pub trait FileHost {
 
     /// Publish once, after main and its contracts succeed. Recheck the
     /// destination and reject a changed snapshot before replacing any file.
+    fn save_bytes(&mut self, _path: &str, _bytes: &[u8]) -> Result<()> {
+        Err("effect.save_denied".into())
+    }
+
     fn save(&mut self, _path: &str, _text: &str) -> Result<()> {
         Err("effect.save_denied".into())
     }

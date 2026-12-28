@@ -215,3 +215,51 @@ fn code() -> int:
     .unwrap();
     both(&program, "code", vec![], Int(6));
 }
+
+#[test]
+fn raw_input_requires_an_explicit_host_and_is_checked_before_effects() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [files.read, files.save]:
+    let data = runtime.files.read_bytes("input") else return
+    return runtime.files.save_bytes("output", data)"#;
+    let s = Script::parse(source).unwrap();
+    let no_read =
+        |_: &str| -> Result<String, String> { panic!("binary call fell through to a text host") };
+    for result in [
+        s.run_with_host(&[], no_read),
+        s.run_typed_with_host(&[], no_read),
+    ] {
+        assert!(result.unwrap_err().contains("effect.read_denied"));
+    }
+    for (from, to, error) in [
+        ("files.read, ", "", "effect.denied files.read"),
+        (", files.save]", "]", "effect.denied files.save"),
+        (
+            "read_bytes(\"input\")",
+            "read_bytes(42)",
+            "type.expected str",
+        ),
+        (
+            "save_bytes(\"output\", data)",
+            "save_bytes(\"output\", \"ff\")",
+            "type.expected Bytes",
+        ),
+        (
+            "save_bytes(\"output\", data)",
+            "save(\"output\", data)",
+            "type.expected str",
+        ),
+        (
+            "save_bytes(\"output\", data)",
+            "save_bytes(data, data)",
+            "type.expected str",
+        ),
+        (
+            "save_bytes(\"output\", data)",
+            "save_bytes(\"output\", [1])",
+            "type.expected Bytes",
+        ),
+    ] {
+        let message = Script::parse(&source.replace(from, to)).unwrap_err();
+        assert!(message.contains(error), "{from} => {to}: {message}");
+    }
+}

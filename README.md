@@ -139,12 +139,14 @@ What if the warehouse receives the same order twice? [Save a shipment and replay
 
 [Add up a file one line at a time](docs/quickstart.md#read-one-line-at-a-time) and save a checkpoint. If a run stops at `limit.memory`, [`--budget`](docs/quickstart.md#find-the-operation-that-ran-out-of-budget) shows which operation ran out of room. [`--profile`](docs/quickstart.md#which-line-spent-the-budget) shows where the budget went. [Browse the examples](examples/README.md).
 
+What happens when a packet ends in `00 ff 0d 0a`? [Strip the header and keep all four bytes](docs/quickstart.md#read-and-write-a-binary-file), including the zero and the original line ending.
+
 ## Preview limits
 
 - Start with `qwain run` and `qwain test`. Use `test --typed` to compare results and receiver state across both interpreters. `run --typed` runs only the typed interpreter, which [supports a subset](docs/quickstart.md#which-command-should-i-use).
 - `gaps` and `distinguish` each try up to 256 new inputs. [A search can miss a real difference](docs/quickstart.md#what-can-the-search-miss). Agents can replace selected single-line expressions. The syntax and JSON formats can change.
 
-**Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants read access to that file. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. [`--out NEW_DIR`](docs/quickstart.md#read-one-line-at-a-time) lets a program create checkpoints. [`--allow-save PATH`](docs/json.md#save-one-file) permits one file to be saved and can replace a file the program has read. Check JSON reports for private inputs and object state before sharing them.
+**Review agent code before running it.** Qwain has no sandbox. `qwain run FILE PATH` grants text access to that file. Binary reads always require `--allow-read PATH`. Pass arguments after `--` and grant access explicitly with `--allow-read PATH`. [`--out NEW_DIR`](docs/quickstart.md#read-one-line-at-a-time) lets a program create checkpoints. [`--allow-save PATH`](docs/json.md#save-one-file) permits one file to be saved and can replace a file the program has read. Check JSON reports for private inputs and object state before sharing them.
 
 ## License and credits
 
