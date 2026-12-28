@@ -5,6 +5,20 @@ use super::{Alternative, ComparisonChoices, Result, Script, Value};
 /// Shared bound for distinguishing edits and comparing library versions.
 pub const MAX_PROBE_PAIRS: usize = 256;
 
+/// Flat records use declaration order, even when the source used a type alias.
+pub(super) fn input_literal(value: &Value) -> String {
+    if let Value::Record(name, fields) = value {
+        let values = fields
+            .iter()
+            .map(|(_, v)| scalar_literal(v))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{name}({values})")
+    } else {
+        scalar_literal(value)
+    }
+}
+
 /// Format a checked scalar as Qwain source. Interpolation delimiters must
 /// remain literal when the new example is parsed and evaluated again.
 pub(super) fn scalar_literal(v: &Value) -> String {

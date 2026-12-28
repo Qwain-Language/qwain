@@ -93,16 +93,16 @@
             "1": { "name": "keyword.control.qwain" },
             "2": { "name": "punctuation.section.brackets.qwain" }
           },
-          "end": "\\]|^(?![ \\t]*(?:$|#|,|(?:files|console)\\.|\\]))",
+          "end": "\\]|^(?![ \\t]*(?:$|#|,|(?:files|console|channel|crypto)\\.|\\]))",
           "endCaptures": { "0": { "name": "punctuation.section.brackets.qwain" } },
           "patterns": [
             { "include": "#comments" },
-            { "match": "\\b(?:files\\.(?:read|create|save)|console\\.write)\\b", "name": "support.constant.effect.qwain" },
+            { "match": "\\b(?:files\\.(?:read|create|save)|console\\.write|crypto\\.verify|channel\\.(?:read|write))\\b", "name": "support.constant.effect.qwain" },
             { "match": ",", "name": "punctuation.separator.qwain" }
           ]
         },
         {
-          "match": "(?<!\\.)\\b(runtime)(\\.)(files)(\\.)(fold_lines|read_lines|read_text|read_bytes|create_bytes|save_bytes|create|save)(?=\\s*\\()",
+          "match": "(?<!\\.)\\b(runtime)(\\.)(files(?=\\.(?:fold_lines|read_lines|read_text|read_bytes|create_bytes|save_bytes|create|save)\\b)|channel(?=\\.(?:receive|send)\\b)|crypto(?=\\.verify_ml_dsa_65\\b))(\\.)(\\w+)(?=\\s*\\()",
           "captures": {
             "1": { "name": "variable.language.qwain" },
             "2": { "name": "punctuation.accessor.qwain" },

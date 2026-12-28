@@ -136,6 +136,16 @@ pub(super) fn scalar(s: &Script, ty: &str) -> bool {
     integer(ty) || ty == "bool"
 }
 
+/// One coordinate per scalar or scalar field. A record with 33 fields
+/// cannot evade the audit width limit by using one parameter.
+pub(super) fn input_width(s: &Script, ty: &str) -> Option<usize> {
+    if scalar(s, ty) {
+        return Some(1);
+    }
+    let fields = s.records.get(s.resolve_alias(ty))?;
+    (!fields.is_empty() && fields.iter().all(|field| scalar(s, &field.ty))).then_some(fields.len())
+}
+
 pub(super) fn supported(s: &Script, f: &Function) -> bool {
     !f.aggregate
         && !f.name.contains('.')
@@ -143,9 +153,11 @@ pub(super) fn supported(s: &Script, f: &Function) -> bool {
         && f.effects.is_empty()
         && scalar(s, &f.result)
         && (1..=MAX_PARAMS).contains(&f.params.len())
+        && f.params.iter().all(|p| p.default.is_none())
         && f.params
             .iter()
-            .all(|p| p.default.is_none() && scalar(s, &p.ty))
+            .try_fold(0usize, |n, p| n.checked_add(input_width(s, &p.ty)?))
+            .is_some_and(|width| width <= MAX_PARAMS)
 }
 
 pub(super) fn rules(s: &Script, f: &Function) -> Result<Vec<Rule>> {
@@ -201,7 +213,34 @@ impl Row {
         let args = args
             .iter()
             .zip(&f.params)
-            .map(|(arg, p)| literal(arg, &p.ty))
+            .map(|(arg, p)| {
+                let ty = s.resolve_alias(&p.ty);
+                let Some(fields) = s.records.get(ty) else {
+                    return literal(arg, &p.ty);
+                };
+                // Do not call a constructor during static inspection. Every field
+                // must have an explicit positional scalar literal.
+                let Expr::Call(callee, values) = arg.ungrouped() else {
+                    return Err("example.property_literal".into());
+                };
+                if !matches!(callee.as_ref(),Expr::Name(n) if n==ty) || values.len() != fields.len()
+                {
+                    return Err("example.property_literal".into());
+                }
+                let entries = fields
+                    .iter()
+                    .zip(values)
+                    .map(|(field, value)| {
+                        let Arg::Pos(expr) = value else {
+                            return Err("example.property_literal".to_owned());
+                        };
+                        Ok((field.name.clone(), literal(expr, &field.ty)?))
+                    })
+                    .collect::<Result<_>>()?;
+                let record = Value::Record(ty.into(), entries);
+                s.ensure(&p.ty, &record)?;
+                Ok(record)
+            })
             .collect::<Result<_>>()?;
         Ok(Self {
             line: case.line,
@@ -211,7 +250,11 @@ impl Row {
     }
 
     fn text(&self) -> String {
-        let inputs = self.args.iter().map(scalar_literal).collect::<Vec<_>>();
+        let inputs = self
+            .args
+            .iter()
+            .map(question::input_literal)
+            .collect::<Vec<_>>();
         let output = scalar_literal(&self.expected);
         match inputs.as_slice() {
             [one] => format!("{one} => {output}"),

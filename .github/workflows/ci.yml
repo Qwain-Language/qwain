@@ -23,6 +23,8 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo test --workspace --frozen
       - run: cargo build --release --frozen --bin qwain
+      - name: Verify the signed channel and replay without network access
+        run: node tools/check_channel.cjs target/release/qwain
       - name: Compare both engines on generated Qwain programs
         run: cargo run --release --frozen -p qwain-core --example audit_programs -- --seed ${{ github.run_id }} --cases 1600 --out target/generated
       - name: Save generated counterexamples

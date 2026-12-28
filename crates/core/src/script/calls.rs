@@ -54,6 +54,14 @@ pub(super) fn signature(name: &str) -> Option<&'static RuntimeMethod> {
             &["str", "Bytes"],
             "Unit",
         ),
+        method("runtime.channel.receive", "channel.read", &[], "Bytes"),
+        method("runtime.channel.send", "channel.write", &["Bytes"], "Unit"),
+        method(
+            "runtime.crypto.verify_ml_dsa_65",
+            "crypto.verify",
+            &["Bytes", "Bytes"],
+            "bool",
+        ),
         method("runtime.out.write", "console.write", &["str"], "Unit"),
     ];
     METHODS.iter().find(|spec| spec.name == name)
@@ -222,6 +230,14 @@ impl<'a> Vm<'a> {
             }
         }
         match (name, args.as_slice()) {
+            ("runtime.channel.receive", []) => self.receive_frame(),
+            ("runtime.channel.send", [(None, Value::Bytes(data))]) => {
+                self.send_frame(data.as_slice())
+            }
+            (
+                "runtime.crypto.verify_ml_dsa_65",
+                [(None, Value::Bytes(data)), (None, Value::Bytes(sig))],
+            ) => self.verify_frame(data.as_slice(), sig.as_slice()),
             ("runtime.args", []) => Ok(Value::List(
                 self.args.iter().cloned().map(Value::Str).collect(),
             )),

@@ -1,6 +1,6 @@
 //! Accept a new requirement independently of any proposed implementation.
 use super::*;
-use crate::script::{properties, ExampleConflict};
+use crate::script::{properties, question::input_literal, ExampleConflict};
 
 /// A checked input borrows the exact snapshot that supplied its existing rows.
 pub struct ExampleQuestion<'a> {
@@ -16,19 +16,6 @@ pub struct Requirement {
     pub source: String,
     pub example: String,
     pub row: ExampleResult,
-}
-
-fn input_literal(value: &Value) -> String {
-    if let Value::Record(name, fields) = value {
-        let values = fields
-            .iter()
-            .map(|(_, v)| literal(v))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{name}({values})")
-    } else {
-        literal(value)
-    }
 }
 
 pub(super) fn question_text(inputs: &[Value]) -> String {
@@ -111,8 +98,37 @@ impl Script {
                 Ok(value)
             })
             .collect::<Result<Vec<_>>>()?;
+        self.new_question(f, inputs)
+    }
+
+    /// Ask about the second observation of a violated relation without
+    /// suggesting its current result. Written examples are probed first.
+    pub fn ask_counterexample(&self, name: &str) -> Result<ExampleQuestion<'_>> {
+        let f = self.gap_function(name)?;
+        if f.examples.len() == properties::MAX_ROWS {
+            return Err("gaps.example_limit".into());
+        }
+        let item = self
+            .audit()?
+            .functions
+            .into_iter()
+            .find(|f| f.name == name)
+            .ok_or("audit.no_property")?;
+        match item.finding {
+            Some(Finding::Property { second, .. }) => self.new_question(f, second.args),
+            Some(Finding::Incomplete { .. }) => Err("audit.incomplete".into()),
+            Some(Finding::Example { .. }) => Err("gaps.failing_example".into()),
+            _ => Err("audit.no_property_counterexample".into()),
+        }
+    }
+
+    fn new_question<'a>(
+        &'a self,
+        f: &'a Function,
+        inputs: Vec<Value>,
+    ) -> Result<ExampleQuestion<'a>> {
         if self
-            .passing_examples(name)?
+            .passing_examples(&f.name)?
             .iter()
             .any(|r| r.inputs == inputs)
         {

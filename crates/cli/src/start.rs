@@ -11,10 +11,12 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain demo [--out NEW_DIR]           Review one change to a checkout rule.
   qwain new DIR [--project]            Add --project to create qwain.toml.
   qwain run [FILE|DIR] [--entry NAME] [--typed] [--profile] [--budget]
+  qwain host FILE [--typed] [--budget] [--channel-read] [--channel-write] [--verify-ml-dsa-65]
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
   qwain check FILE --json              Include conflicting example rows and their property.
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain audit [FILE|DIR] [--entry NAME] [--json]  Look for violations of declared rules.
+  qwain audit FILE --ask FUNCTION [--expect REV --answer VALUE] [--out NEW_DIR] [--json]
   qwain gaps FILE FUNCTION [--json]    Find missing examples with one implementation.
   qwain gaps FILE FUNCTION --ask INPUT --prediction VALUE --json
   qwain gaps FILE FUNCTION --ask INPUT [--expect REV --answer VALUE] [--out NEW_DIR] [--json]
@@ -107,10 +109,18 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                  --typed runs the typed interpreter alone. Use test --typed to compare both interpreters."
             );
         }
+        if name == "host" {
+            println!(
+                "Use only with a trusted parent on private binary pipes. See docs/host.md.\n\
+                The parent supplies the public key, verifier, context, channel and deadline.\n\
+                File and console effects are unavailable. No network connection is opened."
+            );
+        }
         if name == "audit" {
             println!("\nUse trusted code only. Check examples where and function contracts in both interpreters.\n\
-                Choose a pure function with 1 to 32 required int or bool inputs and an int or bool result.\n\
-                A project includes only the selected entry and reachable imports. No files are changed.\n\
+                Use int, bool or flat records as inputs, up to 32 scalar fields in total. Return int or bool.\n\
+                A project includes only the selected entry and reachable imports.\n\
+                --ask asks about a property violation. --out saves a confirmed example to a new directory.\n\
                 Up to 256 calls per function, 4096 per audit. Only small domains can be exhaustive.\n\
                 Exit 0 means no counterexample found, 1 means a violation, 2 means incomplete or no rules.\n\
                 Try qwain audit examples/shop/properties.qw");

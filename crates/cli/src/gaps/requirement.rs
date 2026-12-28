@@ -58,11 +58,15 @@ fn decide(
     file: &str,
     name: &str,
     options: &[String],
+    audit: bool,
     machine: bool,
     conflict: &mut Option<ExampleConflict>,
 ) -> Result<()> {
-    let [input, rest @ ..] = options else {
-        return Err(USAGE.into());
+    let (input, rest) = if audit {
+        (None, options)
+    } else {
+        let (input, rest) = options.split_first().ok_or(USAGE)?;
+        (Some(input), rest)
     };
     let (flags, out) = match rest {
         [flags @ .., flag, dir] if flag == "--out" && !dir.is_empty() && !dir.starts_with('-') => {
@@ -72,7 +76,9 @@ fn decide(
     };
     let (supplied, prediction) = match flags {
         [] if !machine || out.is_none() => (None, None),
-        [flag, value] if flag == "--prediction" && machine && out.is_none() => (None, Some(value)),
+        [flag, value] if !audit && flag == "--prediction" && machine && out.is_none() => {
+            (None, Some(value))
+        }
         [guard, rev, flag, answer] if guard == "--expect" && flag == "--answer" => {
             (Some((rev, answer)), None)
         }
@@ -81,20 +87,37 @@ fn decide(
     let source = read_source(file)?;
     // Bind even a custom input to this version, function and original file
     // before running any examples. A revision is not proof of human consent.
-    let revision = sha256(
+    let mut revision = sha256(
         format!(
             "{SCHEMA} {}\n{}\n{}\n{source}",
             env!("CARGO_PKG_VERSION"),
             quoted(name),
-            quoted(input)
+            input.map_or_else(|| "audit".into(), |text| quoted(text))
         )
         .as_bytes(),
     );
-    if supplied.is_some_and(|(rev, _)| rev != &revision) {
+    if supplied.is_some_and(|(rev, _)| {
+        if audit {
+            rev.split_once('.').map(|pair| pair.0) != Some(&revision)
+        } else {
+            rev != &revision
+        }
+    }) {
         return Err("question.stale_revision".into());
     }
     let script = Script::parse_with_conflict(&source, conflict)?;
-    let q = script.ask_example(name, input)?;
+    let q = if let Some(input) = input {
+        script.ask_example(name, input)?
+    } else {
+        let q = script.ask_counterexample(name)?;
+        // Bind a replay to the exact question, even across a search change.
+        revision.push('.');
+        revision.push_str(&sha256(q.example().as_bytes()));
+        if supplied.is_some_and(|(rev, _)| rev != &revision) {
+            return Err("question.stale_revision".into());
+        }
+        q
+    };
     let answer = match supplied {
         Some((_, answer)) => answer.clone(),
         None if machine => {
@@ -155,13 +178,13 @@ fn decide(
     Ok(())
 }
 
-pub(super) fn run(file: &str, name: &str, args: &[String]) -> Result<bool> {
+pub(crate) fn run(file: &str, name: &str, args: &[String], audit: bool) -> Result<bool> {
     let (options, machine) = match args {
         [rest @ .., flag] if flag == "--json" => (rest, true),
         _ => (args, false),
     };
     let mut conflict = None;
-    decide(file, name, options, machine, &mut conflict).inspect_err(|err| {
+    decide(file, name, options, audit, machine, &mut conflict).inspect_err(|err| {
         if machine {
             println!(
                 r#"{{"schema":"{SCHEMA}","error":{}{}}}"#,

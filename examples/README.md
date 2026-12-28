@@ -4,6 +4,8 @@ Start in the root of the archive or the repository with `qwain` on your PATH.
 
 | Program | Try changing one rule |
 | --- | --- |
+| [Two players](shop/pair.qw) | [Ask about a counterexample](../docs/repair.md#keep-a-counterexample) and save your answer as a test. |
+| [Signed message](signed.qw) | [Run two interpreters on one message](../docs/host.md) with a local Node.js host. What reaches the receiver if the context changes? |
 | [Two parcels](shop/freight.qw) | Does it matter which one you hand over first? [Keep your answer and compare two fixes](../docs/repair.md#keep-the-example-while-you-review-a-fix). |
 | [Shipping library](postage/qwain.toml) | [Review two updates](../docs/dependencies.md). Which one changes an archived order? [Try a third](../docs/dependencies.md#what-if-both-versions-pass) that passes every example. |
 | [Bytes](bytes.qw) | What happens when a prefix ends halfway through a UTF-8 character? |

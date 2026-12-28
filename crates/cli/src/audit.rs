@@ -31,11 +31,26 @@ fn collect(args: &[String]) -> Result<AuditReport> {
     Ok(report)
 }
 
+fn literal(value: &Value) -> String {
+    match value {
+        Value::Record(name, fields) => format!(
+            "{}({})",
+            name,
+            fields
+                .iter()
+                .map(|(_, v)| json(v))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        _ => json(value),
+    }
+}
+
 fn call(name: &str, args: &[Value]) -> String {
     format!(
         "{}({})",
         name,
-        args.iter().map(json).collect::<Vec<_>>().join(", ")
+        args.iter().map(literal).collect::<Vec<_>>().join(", ")
     )
 }
 
@@ -160,6 +175,11 @@ fn show(f: &AuditedFunction) {
 }
 
 pub(super) fn run(args: &[String]) -> Result<bool> {
+    if let [file, flag, name, rest @ ..] = args {
+        if flag == "--ask" && !file.starts_with('-') {
+            return super::gaps::decide(file, name, rest, true);
+        }
+    }
     let as_json = args.iter().any(|a| a == "--json");
     let args = match args {
         [rest @ .., flag] if flag == "--json" => rest,

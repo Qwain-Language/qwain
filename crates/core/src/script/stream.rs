@@ -8,6 +8,24 @@ pub(super) fn io_error(reason: &str) -> Value {
 }
 
 pub trait FileHost {
+    /// Each operation requires a separate grant. The host chooses the channel,
+    /// trusted public key and context. There is no signing or key lookup API.
+    fn verify_ml_dsa_65(
+        &mut self,
+        _message: &[u8],
+        _signature: &[u8],
+    ) -> std::result::Result<bool, HostError> {
+        Err(HostError::Denied)
+    }
+    /// Return one complete frame. Enforce a deadline and check the advertised
+    /// size before buffering a body. An empty frame is distinct from EOF.
+    fn receive(&mut self) -> std::result::Result<Bytes, HostError> {
+        Err(HostError::Denied)
+    }
+    fn send(&mut self, _message: &[u8]) -> std::result::Result<(), HostError> {
+        Err(HostError::Denied)
+    }
+
     /// Return a destination to opt into line profiling. The interpreter checks
     /// at startup and fills the destination just before `report_run`, including
     /// on a runtime error. Hosts must return the same choice throughout a run.
@@ -79,6 +97,11 @@ pub struct Usage {
     pub steps: u64,
     pub dict_lookups: u64,
     pub dict_steps: u64,
+    pub channel_reads: u64,
+    pub channel_writes: u64,
+    pub channel_bytes: u64,
+    pub verification_calls: u64,
+    pub verification_bytes: u64,
     pub step_failure: Option<StepFailure>,
     pub shared_read_bytes: u64,
     pub shared_return_bytes: u64,

@@ -1,5 +1,6 @@
 //! Look for counterexamples to declared rules. Only a pair of observed
 //! outcomes can contradict a relation. An unexecuted call is never a vote.
+use super::gaps::Slot;
 use super::*;
 use crate::script::{
     properties::{self, Row, Rule},
@@ -311,14 +312,35 @@ fn candidates(
     rules: &[Rule],
     rows: &[Row],
 ) -> Result<(Vec<Vec<Value>>, bool)> {
-    let domains = f
-        .params
-        .iter()
-        .map(|p| Domain::new(script.resolve_alias(&p.ty)))
-        .collect::<Result<Vec<_>>>()?;
+    // Enumerate scalar coordinates, but always invoke the function on
+    // complete values. Swapping two records moves all their fields together.
+    let mut domains = vec![];
+    let mut base = vec![];
+    for (index, param) in f.params.iter().enumerate() {
+        let ty = script.resolve_alias(&param.ty);
+        if let Some(fields) = script.records.get(ty) {
+            let mut entries = Vec::with_capacity(fields.len());
+            for (i, p) in fields.iter().enumerate() {
+                let d = Domain::new(script.resolve_alias(&p.ty))?;
+                domains.push((
+                    Slot {
+                        index,
+                        field: Some(i),
+                    },
+                    d,
+                ));
+                entries.push((p.name.clone(), d.center()));
+            }
+            base.push(Value::Record(ty.into(), entries));
+        } else {
+            let d = Domain::new(ty)?;
+            domains.push((Slot { index, field: None }, d));
+            base.push(d.center());
+        }
+    }
     let size = domains
         .iter()
-        .fold(1usize, |n, d| n.saturating_mul(d.len()));
+        .fold(1usize, |n, (_, d)| n.saturating_mul(d.len()));
     let mut out = vec![];
     let add = |out: &mut Vec<Vec<Value>>, args: Vec<Value>| {
         if out.len() < PROBE_LIMIT
@@ -336,27 +358,26 @@ fn candidates(
     }
     if size <= PROBE_LIMIT {
         for mut k in 0..size {
-            let args = domains
-                .iter()
-                .map(|d| {
-                    let v = d.at(k % d.len());
-                    k /= d.len();
-                    v
-                })
-                .collect();
+            let mut args = base.clone();
+            for (slot, d) in &domains {
+                slot.set(&mut args, &d.at(k % d.len()));
+                k /= d.len();
+            }
             add(&mut out, args);
+        }
+        if out.len() != size {
+            return Err("audit.domain".into());
         }
         return Ok((out, true));
     }
     let boundary = gaps::boundary_inputs(script, f);
     let mut seeds = out.clone();
-    let base: Vec<_> = domains.iter().map(|d| d.center()).collect();
     seeds.push(base.clone());
     // A numeric boundary may only matter with a flag enabled.
-    for (i, domain) in domains.iter().enumerate() {
+    for (slot, domain) in &domains {
         if matches!(domain, Domain::Flag) {
             let mut other = base.clone();
-            other[i] = Value::Bool(true);
+            slot.set(&mut other, &Value::Bool(true));
             if !seeds.contains(&other) {
                 seeds.push(other);
             }
@@ -386,10 +407,11 @@ fn candidates(
         }
     }
     for seed in &seeds {
-        for (i, value) in seed.iter().enumerate() {
+        for (slot, _) in &domains {
+            let value = slot.get(seed);
             let mut change = |v| {
                 let mut args = seed.clone();
-                args[i] = v;
+                slot.set(&mut args, &v);
                 propose(args)
             };
             match value {
@@ -421,22 +443,22 @@ fn candidates(
     // Sample interior values before the extrema. A checked overflow at
     // either extreme ends this function's search with an incomplete result.
     for x in [2, -2, 7, -7, 16, -16, 64, -64, 256, -256] {
-        for (i, domain) in domains.iter().enumerate() {
+        for (slot, domain) in &domains {
             if let Domain::Int(lo, hi) = *domain {
                 let mut args = base.clone();
-                args[i] = Value::Int(x.clamp(lo, hi));
+                slot.set(&mut args, &Value::Int(x.clamp(lo, hi)));
                 if propose(args) {
                     return Ok((out, false));
                 }
             }
         }
     }
-    for (i, domain) in domains.iter().enumerate() {
+    for (slot, domain) in &domains {
         if let Domain::Int(lo, hi) = *domain {
             let mid = (i128::from(lo) + i128::from(hi)).div_euclid(2) as i64;
             for x in [mid, lo, hi] {
                 let mut args = base.clone();
-                args[i] = Value::Int(x);
+                slot.set(&mut args, &Value::Int(x));
                 if propose(args) {
                     return Ok((out, false));
                 }

@@ -34,6 +34,12 @@ pub(super) fn json(
             )
         })
         .unwrap_or_default();
+    if u.channel_reads + u.channel_writes + u.verification_calls != 0 {
+        detail.push_str(&format!(
+            r#","channel_reads":{},"channel_writes":{},"channel_bytes":{},"verification_calls":{},"verification_bytes":{}"#,
+            u.channel_reads, u.channel_writes, u.channel_bytes, u.verification_calls, u.verification_bytes
+        ));
+    }
     if u.dict_lookups != 0 {
         detail.push_str(&format!(
             r#","dict_lookups":{},"dict_steps":{}"#,

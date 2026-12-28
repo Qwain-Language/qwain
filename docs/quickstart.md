@@ -47,7 +47,7 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.14.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.15.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -185,6 +185,10 @@ Try `qwain test examples/bytes.qw --typed` and `qwain run examples/bytes.qw`. Th
 A `Bytes` value holds up to 65,536 immutable bytes. Its `.len()`, indices and ranges count bytes. Indexing and iteration yield integers from 0 through 255. Slices share storage with the original. Use `data.get(i)` or `data.get(start..end)` to receive `None` if an index or endpoint falls outside the buffer.
 
 `Bytes.from_hex("00FF")` and `Bytes.from_list([0, 255])` both return `Ok` with the same two bytes. Hex input takes pairs of digits in either case, without spaces or a prefix. Invalid digits, an odd digit count and out-of-range integers return `Err`. Exceeding the size limit stops execution with `limit.collection`. Choose `.to_hex()` for lowercase hex or `.to_utf8()` for checked text before using a value in a string or JSON.
+
+## Receive a signed message
+
+A [trusted parent process](host.md) can supply a channel and an ML-DSA-65 verifier to [a Qwain program](../examples/signed.qw). This optional example uses Node.js. Ordinary `run` does not grant channel or verification access.
 
 ## Read and write a binary file
 
@@ -399,7 +403,7 @@ For a project with two entry points, open [the league example](projects.md). The
 
 Projects without a `[dependencies]` section need no new files. When you [pin a local library](dependencies.md#pin-your-own-package), keep `qwain.lock` and the package sources with `qwain.toml`. Qwain reserves `vendor/` for the installed copies in that project. Move any of your own modules out of that directory before adding the section.
 
-To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.14 CLI or **Qwain: Review Dependency Update…** in extension 0.14.0. The comparison runs local code. Review both libraries first.
+To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.15 CLI or **Qwain: Review Dependency Update…** in extension 0.15.0. The comparison runs local code. Review both libraries first.
 
 If you parse diagnostics, match the `save.access` or `save.replace` token. The message can now include the OS error number and a hint. Close readers before replacing a file on Windows and reopen it to read the new contents. [Check what was saved](json.md#save-one-file) before repeating a run.
 

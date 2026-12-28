@@ -115,6 +115,14 @@ test('snippet defaults expand to Qwain declarations with tab indents', t => {
 });
 
 test('list edits and runtime files have distinct tokens without a CLI', () => {
+  const hosted = 'fn main() -> Result[Unit, IoError] uses [crypto.verify, channel.read, channel.write]:';
+  for (const effect of ['crypto.verify', 'channel.read', 'channel.write']) {
+    expectToken(hosted, effect, 'support.constant.effect');
+  }
+  expectToken('runtime.channel.receive()', 'receive', 'support.function');
+  expectToken('runtime.crypto.verify_ml_dsa_65(m, s)', 'verify_ml_dsa_65', 'support.function');
+  expectToken('runtime.channel.send(m)', 'send', 'support.function');
+  expectToken('runtime.files.send(m)', 'send', 'entity.name.function.call');
   const header = 'fn main() -> Result[Unit, IoError] uses [files.read, files.create, files.save, console.write]:';
   for (const effect of ['files.read', 'files.create', 'files.save', 'console.write']) {
     expectToken(header, effect, 'support.constant.effect');

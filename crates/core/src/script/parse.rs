@@ -248,7 +248,13 @@ fn function(
         for effect in split(actions, ",") {
             if !matches!(
                 effect,
-                "files.read" | "files.create" | "files.save" | "console.write"
+                "files.read"
+                    | "files.create"
+                    | "files.save"
+                    | "console.write"
+                    | "crypto.verify"
+                    | "channel.read"
+                    | "channel.write"
             ) {
                 return Err(format!("effect.unknown {effect}"));
             }

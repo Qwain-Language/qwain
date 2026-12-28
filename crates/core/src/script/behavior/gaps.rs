@@ -31,8 +31,6 @@ pub struct GapReport {
 impl Script {
     pub(super) fn gap_function(&self, name: &str) -> Result<&Function> {
         let f = self.local_function(name)?;
-        // Property rules still require scalar parameters. Gap search can also
-        // change a single scalar field, keeping the rest of the example intact.
         if f.aggregate
             || f.name.contains('.')
             || f.name == "main"
@@ -48,22 +46,7 @@ impl Script {
             if param.default.is_some() {
                 return Err(unsupported());
             }
-            if properties::scalar(self, &param.ty) {
-                width += 1;
-            } else {
-                let fields = self
-                    .records
-                    .get(self.resolve_alias(&param.ty))
-                    .ok_or_else(unsupported)?;
-                if fields.is_empty()
-                    || fields
-                        .iter()
-                        .any(|field| !properties::scalar(self, &field.ty))
-                {
-                    return Err(unsupported());
-                }
-                width += fields.len();
-            }
+            width += properties::input_width(self, &param.ty).ok_or_else(unsupported)?;
             if width > properties::MAX_PARAMS {
                 return Err("gaps.width".into());
             }
@@ -144,20 +127,20 @@ enum Pivot {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-struct Slot {
-    index: usize,
-    field: Option<usize>,
+pub(super) struct Slot {
+    pub(super) index: usize,
+    pub(super) field: Option<usize>,
 }
 
 impl Slot {
-    fn get(self, seed: &[Value]) -> &Value {
+    pub(super) fn get(self, seed: &[Value]) -> &Value {
         match (&seed[self.index], self.field) {
             (Value::Record(_, fields), Some(i)) => &fields[i].1,
             (v, _) => v,
         }
     }
 
-    fn set(self, args: &mut [Value], value: &Value) {
+    pub(super) fn set(self, args: &mut [Value], value: &Value) {
         let target = &mut args[self.index];
         if let (Value::Record(_, fields), Some(i)) = (&mut *target, self.field) {
             fields[i].1 = value.clone();
