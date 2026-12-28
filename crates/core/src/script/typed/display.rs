@@ -134,6 +134,7 @@ impl Display for TypedExpr {
             Wrap(ok, value) => write!(out, "{}({value})", if *ok { "Ok" } else { "Err" }),
             Split(raw, sep) => write!(out, "split({raw}, {sep})"),
             FromJson(name, raw) => write!(out, "{name}.from_json({raw})"),
+            ToJson(value) => write!(out, "{value}.to_json()"),
             ParseInt(raw) => write!(out, "{raw} -> int"),
             Get(xs, key) => write!(out, "{xs}.get({key})"),
             Contains(a, b, negate) => {

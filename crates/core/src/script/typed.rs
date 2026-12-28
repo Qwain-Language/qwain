@@ -151,6 +151,7 @@ pub enum Node {
     Wrap(bool, Box<TypedExpr>),
     Split(Box<TypedExpr>, Box<TypedExpr>),
     FromJson(String, Box<TypedExpr>),
+    ToJson(Box<TypedExpr>),
     ParseInt(Box<TypedExpr>),
     IntSum(Vec<CastTerm>),
     Get(Box<TypedExpr>, Box<TypedExpr>),
@@ -1154,6 +1155,23 @@ impl<'a> Lower<'a> {
                         Type::Option(Box::new(ty)),
                         Node::Get(Box::new(base), Box::new(key)),
                     )
+                }
+                (Expr::Field(base, method), []) if method == "to_json" => {
+                    let value = self.expr(base)?;
+                    let custom = match &value.ty {
+                        Type::Record(id) => self
+                            .script
+                            .records
+                            .keys()
+                            .nth(*id)
+                            .is_some_and(|owner| self.script.custom_to_json(owner)),
+                        _ => false,
+                    };
+                    if custom {
+                        self.method(base, method, args)?
+                    } else {
+                        (Str, Node::ToJson(Box::new(value)))
+                    }
                 }
                 (Expr::Field(list, method), []) if method == "sort" => {
                     let source = self.expr(list)?;

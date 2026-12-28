@@ -1,10 +1,21 @@
-//! Decode into the declared Qwain type in one pass. No untyped object tree,
-//! calls to user code, implicit conversions or access to the file host.
+//! Read and write JSON directly from Qwain values. Neither traversal calls
+//! user code, performs implicit conversions or has access to the file host.
 use super::*;
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
+mod encode;
 mod tokens;
+
+const MAX_DEPTH: usize = 40;
+
+impl Script {
+    // Keep an explicit method on a record in charge of direct calls.
+    // The built-in encoder never invokes methods on nested fields.
+    pub(super) fn custom_to_json(&self, owner: &str) -> bool {
+        self.records.contains_key(owner) && self.functions.contains_key(&format!("{owner}.to_json"))
+    }
+}
 
 impl Expr {
     // A local always wins. A method on an instance named like a type must
@@ -145,7 +156,7 @@ impl Decoder<'_, '_, '_> {
     }
 
     fn value(&mut self, ty: &str, depth: usize) -> Parsed<Value> {
-        if depth > 40 {
+        if depth > MAX_DEPTH {
             return Err(Failure::Stop("limit.json_depth".into()));
         }
         self.vm.tick().map_err(Failure::Stop)?;

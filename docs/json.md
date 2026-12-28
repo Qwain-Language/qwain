@@ -65,6 +65,22 @@ Look for `json.missing $[0].paid`. The example passes because the program reject
 
 Fields with defaults and fields of type `Option` must also appear. Supply `null` explicitly for an absent option. Decoding never runs a default expression. Records retain declaration order. Duplicate keys are checked after decoding escapes, so `"qty"` and `"q\u0074y"` refer to the same field. Use a named alias for a collection at the root. A local variable with the same name as a type still takes precedence.
 
+## Write JSON from a value
+
+Call `value.to_json()` for a compact UTF-8 string. Here the second call to `from_json` would recover the same order even if the original text had different spacing or field order.
+
+```qwain
+fn normalize(text: str) -> Result[str, str]:
+	let order = Order.from_json(text) else return
+	return Ok(order.to_json())
+```
+
+Records use declaration order, dictionaries keep insertion order, and lists keep element order. Keys and strings are escaped, including newlines, so each document fits on one physical line. The encoder adds no final newline. The 1 MiB text limit applies **after** escaping.
+
+`None` becomes `null`. `Some(value)` writes the inner value. Encoding `Some(None)` would lose a level of information, so execution stops with `json.ambiguous_null`. Handle a `Result` before encoding it. Tuples, ranges and user-defined variants have no built-in JSON representation.
+
+An explicit `fn Order.to_json()` takes precedence on a direct call to that method. Encoding a list or record visits its values without calling any methods, including those on nested records.
+
 ## Pick a reader
 
 Inside `main`, declare `uses [files.read]` along with any other effects. A positional input path after the source grants permission to that file. For explicit access use `qwain run examples/orders/pick.qw --allow-read examples/orders/paid.json -- examples/orders/paid.json`. Putting a path after `--` alone grants no permission.

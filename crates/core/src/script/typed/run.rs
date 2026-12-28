@@ -1109,6 +1109,10 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 let raw = self.eval(raw)?;
                 self.budget.decode_json(name, raw)
             }
+            Node::ToJson(value) => {
+                let value = self.eval(value)?;
+                self.budget.encode_json(&value)
+            }
             Node::Split(text, sep) => {
                 eval::split_text(vec![(None, self.eval(text)?), (None, self.eval(sep)?)])
             }

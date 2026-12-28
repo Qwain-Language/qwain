@@ -400,6 +400,14 @@ impl Scope<'_> {
             Group(e) => return self.hint(e),
             Name(n) => self.locals.get(n)?.1.as_deref()?,
             Call(base, _) => {
+                if let Field(receiver, method) = base.as_ref() {
+                    if method == "to_json" {
+                        let owner = self.hint(receiver)?;
+                        if !self.script.custom_to_json(owner) {
+                            return Some("str");
+                        }
+                    }
+                }
                 let Name(n) = &**base else { return None };
                 if self.script.records.contains_key(n) {
                     n
@@ -521,6 +529,20 @@ impl Scope<'_> {
             }
         }
         self.value(base)?;
+        if method == "to_json" {
+            if let Some(ty) = self.hint(base) {
+                if !self.script.custom_to_json(ty) {
+                    positional(args, 0)?;
+                    if ty != "T" {
+                        self.json.borrow_mut().register(self.script, ty)?;
+                    }
+                    return Ok(());
+                }
+            } else if args.is_empty() {
+                // A loop variable or pattern can have only a runtime type.
+                return Ok(());
+            }
+        }
         if method.ends_with('!') {
             self.writable(base)?;
         }

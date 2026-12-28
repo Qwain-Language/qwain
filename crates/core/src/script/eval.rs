@@ -900,6 +900,14 @@ impl Vm<'_> {
             }
         }
         let mut value = self.eval(base, env)?;
+        if method == "to_json"
+            && args.is_empty()
+            && !matches!(&value, Value::Record(name, _) if self.program.custom_to_json(name))
+        {
+            let result = self.encode_json(&value)?;
+            self.charge(&result)?;
+            return Ok(result);
+        }
         if method != "get" {
             self.charge_materialized(&value)?;
         }
