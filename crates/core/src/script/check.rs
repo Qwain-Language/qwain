@@ -10,7 +10,7 @@ use dictionaries::Dictionaries;
 
 // A direct "each ... else" can either handle a failed call or a short list.
 // For an aggregate returning T the answer depends on the caller's element type.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum EachMode {
     Values,
     Propagate,
@@ -77,7 +77,10 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
     script.inferred_dicts = dictionaries::finish(dict_types.into_inner());
     script.json = json.into_inner();
     for (f, mut guards) in pending {
-        typed::check_body(script, &f, &mut guards)?;
+        typed::check_body(script, &f, &mut guards, None)?;
+        if f.generic_item && !guards.is_empty() {
+            script.generic_guards.insert(f.line, guards.clone());
+        }
         for (line, mode) in guards {
             match mode {
                 EachMode::Propagate => { script.generic_result_sites.insert(line); }

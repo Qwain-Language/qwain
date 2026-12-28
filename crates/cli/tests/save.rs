@@ -114,6 +114,40 @@ fn a_failed_main_or_a_busy_destination_never_publishes_a_partial_answer() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+#[test]
+fn a_generic_result_guard_handles_errors_before_saving() {
+    let source = r#"type Row:
+    n: int
+
+fn Row.to_json() -> Result[str, str]:
+    if self.n == 0:
+        return Ok("ok")
+    return Err("bad")
+
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+agg encode[T](item: T) -> str:
+    let x = first else return "0"
+    let p = x.to_json()
+    let a, b = each head in [[p], [p]] else return "0"
+    return "1"
+
+fn main() -> Result[Unit, IoError] uses [files.save]:
+    return runtime.files.save("state.json", encode([Row(2)]))"#;
+    let grouped = source.replace("each head in [[p], [p]]", "(each head in [[p], [p]])");
+    for typed in [false, true] {
+        for (src, expected) in [(source, b"0"), (grouped.as_str(), b"1")] {
+            let dir = common::temp_dir("save-guard");
+            let out = run(&dir, typed, src, &["--allow-save", "state.json"]);
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(fs::read(dir.join("state.json")).unwrap(), expected);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
 
 #[test]
 fn a_chain_of_custom_encoders_writes_the_same_bytes_in_both_engines() {

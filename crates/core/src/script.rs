@@ -212,6 +212,7 @@ struct Env {
     types: BTreeMap<String, String>,
     scopes: Vec<BTreeMap<String, Option<Binding>>>,
     aggregate: Option<(String, Items)>,
+    bound_guards: Option<Arc<check::GuardSites>>,
 }
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
@@ -237,6 +238,8 @@ struct Vm<'a> {
     in_main: bool,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,
+    // Per-run specialization, keyed by module, declaration and record.
+    guards: BTreeMap<(&'a str, usize, usize), Arc<check::GuardSites>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -299,6 +302,7 @@ pub struct Script {
     // Guarded each sites whose aggregate returns T and binds T to a Result.
     // A site belongs to this module, including when called via an import.
     generic_result_sites: std::collections::BTreeSet<usize>,
+    generic_guards: BTreeMap<usize, check::GuardSites>,
     // Keyed by the declaration in this module, never by the local's spelling.
     inferred_dicts: BTreeMap<usize, check::DictType>,
     // Checked once per module, shared by every row and both interpreters.

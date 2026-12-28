@@ -26,6 +26,7 @@ impl<'a> Vm<'a> {
             in_main: false,
             trace: None,
             dependencies: None,
+            guards: BTreeMap::new(),
             steps: stream::VM_STEPS,
             bytes_left: stream::VM_BYTES,
             depth: 0,
@@ -55,12 +56,52 @@ impl<'a> Vm<'a> {
         }
     }
 
-    pub(super) fn returns_result(&self, name: &str) -> bool {
+    // An override on T can turn a local into a Result. Use the same
+    // lexical analysis as the concrete typed call, never a sample of the
+    // mapped values. An empty list still has the same propagation mode.
+    fn bind_guards(&mut self, f: &Function, input: Option<&Value>, env: &mut Env) -> Result<()> {
+        let Some(defaults) = self.program.generic_guards.get(&f.line) else {
+            return Ok(());
+        };
+        let Some(Value::Record(name, _)) = input else {
+            return Ok(());
+        };
+        if !self.program.custom_to_json(name) {
+            return Ok(());
+        }
+        let id = self
+            .program
+            .records
+            .keys()
+            .position(|k| k == name)
+            .ok_or("typed.unknown_record")?;
+        let key = (self.program.module_name(), f.line, id);
+        let sites = match self.guards.entry(key) {
+            std::collections::btree_map::Entry::Occupied(e) => Arc::clone(e.get()),
+            std::collections::btree_map::Entry::Vacant(e) => {
+                let mut sites = defaults.clone();
+                typed::check_body(self.program, f, &mut sites, Some(id))?;
+                Arc::clone(e.insert(Arc::new(sites)))
+            }
+        };
+        env.bound_guards = Some(sites);
+        Ok(())
+    }
+
+    pub(super) fn returns_result(&self, name: &str, env: &Env) -> bool {
         let owner = self.program.owner(name);
         owner.functions.get(name).is_some_and(|f| {
             let result = owner.resolve_alias(&f.result);
             result.starts_with("Result[")
-                || (result == "T" && self.program.generic_result_sites.contains(&self.line))
+                || (result == "T"
+                    && match env
+                        .bound_guards
+                        .as_ref()
+                        .and_then(|sites| sites.get(&self.line))
+                    {
+                        Some(mode) => *mode == check::EachMode::Propagate,
+                        None => self.program.generic_result_sites.contains(&self.line),
+                    })
         })
     }
 
@@ -323,6 +364,9 @@ impl<'a> Vm<'a> {
             }
             let p = &f.params[0];
             self.program.check_aggregate(f, &items)?;
+            if f.generic_item {
+                self.bind_guards(f, items.first(), &mut env)?;
+            }
             if let Some(item) = items.first() {
                 self.charge(item)?;
             }
@@ -338,6 +382,9 @@ impl<'a> Vm<'a> {
             }
             env.aggregate = Some((p.name.clone(), items));
         } else {
+            if f.generic_item {
+                self.bind_guards(f, args.first().map(|(_, v)| v), &mut env)?;
+            }
             self.bind(&f.params, args, &mut env, Some(name))?;
             self.program.check_items(f, env.vars.values())?;
         }

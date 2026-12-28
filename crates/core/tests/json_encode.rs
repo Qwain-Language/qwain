@@ -233,6 +233,69 @@ fn read(raw: str) -> Result[N, str] where result == N.from_json(raw):
     assert!(case.passed());
     assert_eq!(script.why_example(case.line).unwrap().actual, case.expected);
 }
+#[test]
+fn binding_a_method_result_changes_the_guard_only_in_its_own_frame() {
+    let source = r#"type Row:
+    n: int
+
+fn Row.to_json() -> Result[str, str]:
+    if self.n == 0:
+        return Ok("ok")
+    return Err("bad")
+
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+agg encode[T](item: T) -> str:
+    let x = first else return "0"
+    let p = x.to_json()
+    let a, b = each head in [[p], [p]] else return "0"
+    return "1"
+
+fn show(n: int) -> str:
+    examples:
+        2 => "101"
+        0 => "111"
+    let plain = encode([n])
+    let checked = encode([Row(n)])
+    return plain + checked + encode([n])"#;
+    let script = Script::parse(source).unwrap();
+    let cases = script.test_typed_all().unwrap();
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        assert!(case.passed(), "{case:?}");
+        assert_eq!(script.why_example(case.line).unwrap().actual, case.expected);
+    }
+}
+
+#[test]
+fn a_record_forwarded_by_generic_head_remains_a_dictionary_value() {
+    let source = r#"type Row:
+    n: int
+
+fn Row.to_json() -> int:
+    return self.n
+
+agg head[T](item: T) -> T:
+    let empty: List[T] = []
+    let value = first else empty[0]
+    return value
+
+fn lookup(n: int) -> int:
+    examples:
+        2 => 2
+    var d = {}
+    d["seed"] = 1
+    d["n"] = head([Row(n)]).to_json()
+    return d["n"]"#;
+    let script = Script::parse(source).unwrap();
+    assert_eq!(run(&script, "lookup", Int(2)).unwrap(), Int(2));
+    let inferred = source.replace("    d[\"seed\"] = 1", "");
+    let script = Script::parse(&inferred).unwrap();
+    assert_eq!(run(&script, "lookup", Int(2)).unwrap(), Int(2));
+}
 
 #[test]
 fn dictionary_writes_infer_the_result_of_decoding_and_encoding() {

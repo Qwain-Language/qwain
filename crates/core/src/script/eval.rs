@@ -1005,7 +1005,7 @@ impl Vm<'_> {
         if items.len() > MAX_ITEMS {
             return Err("limit.collection".into());
         }
-        let propagate = unwrap && self.returns_result(name);
+        let propagate = unwrap && self.returns_result(name, env);
         let mut out = Vec::with_capacity(items.len());
         for item in items {
             self.tick()?;

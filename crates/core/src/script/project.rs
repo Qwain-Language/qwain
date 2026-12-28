@@ -149,8 +149,12 @@ impl Script {
                 } else {
                     self.typed(name)
                 };
-                let slots = plan.map(|plan| {
-                    for generic in plan.local_generics() {
+                let slots = plan.and_then(|plan| {
+                    let examples = self.example_specializations(f)?;
+                    for generic in std::iter::once(&plan)
+                        .chain(examples.iter())
+                        .flat_map(|p| p.local_generics())
+                    {
                         let edges = bound.entry(generic.name()).or_default();
                         for target in generic.callees() {
                             let callee = target.name();
@@ -172,7 +176,8 @@ impl Script {
                             plan.omitted(callee).clone(),
                         );
                     }
-                    plan.slots()
+                    Ok(plan
+                        .slots()
                         .iter()
                         .map(|s| {
                             (
@@ -180,7 +185,7 @@ impl Script {
                                 s.declared.clone().unwrap_or_else(|| s.ty.to_string()),
                             )
                         })
-                        .collect()
+                        .collect())
                 });
                 FunctionInfo {
                     declaration,

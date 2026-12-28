@@ -296,6 +296,13 @@ fn show(n: int) -> str:
     assert!(affected
         .iter()
         .any(|a| a.chain == ["entry.show", "entry.encode", "entry.Box.to_json"]));
+    let alone = build(source.split("fn show").next().unwrap());
+    let index = alone.index();
+    assert!(index.complete());
+    let affected = index.impact("entry.Box.to_json", Some("prefix")).unwrap();
+    assert!(affected
+        .iter()
+        .any(|a| a.chain == ["entry.encode", "entry.Box.to_json"]));
     let mut session = TestSession::default();
     compare(&mut session, &before, (3, 0, 0));
     compare(&mut session, &before, (0, 3, 0));

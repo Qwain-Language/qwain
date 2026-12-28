@@ -249,13 +249,8 @@ impl Scope<'_> {
                     {
                         return Some("str".into());
                     }
-                    let ty = self
-                        .evidence(base)
-                        .or_else(|| self.hint(base).map(str::to_owned))?;
+                    let ty = self.evidence(base)?;
                     let ty = self.script.resolve_alias(&ty);
-                    if ty == "T" && self.function.is_some_and(|f| f.generic_item) {
-                        return None;
-                    }
                     if self.script.custom_to_json(ty) {
                         let f = self.script.functions.get(&format!("{ty}.to_json"))?;
                         return Some(self.canonical(&f.result).to_owned());
@@ -311,6 +306,23 @@ impl Scope<'_> {
             _ => {}
         }
         let ty = self.hint(value)?;
+        if ty == "T" {
+            if let Expr::Call(callee, args) = value.ungrouped() {
+                if let Expr::Name(name) = callee.as_ref() {
+                    let f = self.script.functions.get(name)?;
+                    if f.generic_item && f.aggregate {
+                        let source = self.evidence(args.first()?.value())?;
+                        let ("List", parts) = types::components(&source)? else {
+                            return None;
+                        };
+                        let [item] = parts.as_slice() else {
+                            return None;
+                        };
+                        return Some(self.canonical(item).to_owned());
+                    }
+                }
+            }
+        }
         // A generic result may depend on the arguments. Never treat T
         // as a concrete type or substitute a guessed element type.
         if ty

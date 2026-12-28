@@ -302,8 +302,13 @@ impl<'a> TypedFunction<'a> {
 
 // Use the same lexical inference for an aggregate returning T on both paths.
 // Only inspect this definition. Never link its callees or execute the source.
-pub(super) fn check_body(script: &Script, f: &Function, guards: &mut GuardSites) -> Result<()> {
-    let plan = Lower::function(script, f, Some(guards), None);
+pub(super) fn check_body(
+    script: &Script,
+    f: &Function,
+    guards: &mut GuardSites,
+    record: Option<usize>,
+) -> Result<()> {
+    let plan = Lower::function(script, f, Some(guards), record.map(Type::Record));
     // Field contracts require a complete proof. For other functions the
     // source interpreter also accepts bodies outside the typed subset.
     if f.constraint.is_some() {
@@ -313,6 +318,46 @@ pub(super) fn check_body(script: &Script, f: &Function, guards: &mut GuardSites)
 }
 
 impl Script {
+    // Analyze the input expression without running an example. A generic
+    // method dependency may exist only in an inline example.
+    pub(super) fn example_specializations<'a>(
+        &'a self,
+        f: &'a Function,
+    ) -> Result<Vec<TypedFunction<'a>>> {
+        if !f.generic_item
+            || f.examples.is_empty()
+            || !self.functions.keys().any(|key| key.ends_with(".to_json"))
+        {
+            return Ok(vec![]);
+        }
+        with_stack(|| {
+            let mut records = BTreeSet::new();
+            for case in &f.examples {
+                let arg = match case.args.ungrouped() {
+                    Expr::Tuple(args) => args.first().ok_or("example.arity")?,
+                    other => other,
+                };
+                let mut lower = Lower::new(self, f, None, None)?;
+                let input = lower.expr(arg).map_err(|e| located(case.line, e))?;
+                let ty = if f.aggregate {
+                    input.ty.element()?
+                } else {
+                    input.ty
+                };
+                if let Type::Record(id) = ty {
+                    let name = self.records.keys().nth(id).ok_or("typed.unknown_record")?;
+                    if self.custom_to_json(name) {
+                        records.insert(name);
+                    }
+                }
+            }
+            records
+                .into_iter()
+                .map(|name| link::compile_bound(self, &f.name, Some(name)))
+                .collect()
+        })
+    }
+
     /// Lower the selected function or method and all of its reachable callees.
     /// Unrelated declarations may use the rest of the script language.
     pub fn typed(&self, name: &str) -> Result<TypedFunction<'_>> {
@@ -539,14 +584,14 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn function(
+    fn new(
         script: &'a Script,
         f: &'a Function,
         generic_guards: Option<&'a mut GuardSites>,
         binding: Option<Type>,
-    ) -> Result<(Plan<'a>, BTreeSet<link::Target>)> {
+    ) -> Result<Self> {
         let type_parameter = f.generic_item.then(|| binding.unwrap_or(Type::Parameter));
-        let mut lower = Self {
+        Ok(Self {
             script,
             generic_guards,
             aggregate_item: f.aggregate.then(|| f.params[0].name.clone()),
@@ -560,7 +605,16 @@ impl<'a> Lower<'a> {
             dependencies: BTreeMap::new(),
             targets: BTreeSet::new(),
             pending_fields: BTreeSet::new(),
-        };
+        })
+    }
+
+    fn function(
+        script: &'a Script,
+        f: &'a Function,
+        generic_guards: Option<&'a mut GuardSites>,
+        binding: Option<Type>,
+    ) -> Result<(Plan<'a>, BTreeSet<link::Target>)> {
+        let mut lower = Self::new(script, f, generic_guards, binding)?;
         // Callers pass arguments by declaration index. Reserve that prefix
         // and the result before lowering defaults, since a comprehension
         // inside a default can allocate its own temporary slots.
