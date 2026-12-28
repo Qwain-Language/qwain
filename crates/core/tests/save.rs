@@ -1,6 +1,23 @@
 use qwain_core::script::{FileHost, Script};
 use std::io::{BufRead, Cursor};
 
+#[test]
+fn shipment_examples_and_ir_do_not_require_the_journal() {
+    let script = Script::parse(include_str!("../../../examples/orders/ship.qw")).unwrap();
+    let cases = script.test_typed_all().unwrap();
+    assert_eq!(cases.len(), 8);
+    assert!(cases.iter().all(|case| case.passed()), "{cases:?}");
+    let ir = script.typed_entry().unwrap().to_string();
+    assert!(
+        ir.contains("runtime.files.save") && ir.contains(".to_json()"),
+        "{ir}"
+    );
+    let conflict = &cases[2];
+    let why = script.why_example(conflict.line).unwrap();
+    assert!(!why.truncated);
+    assert_eq!(why.actual, conflict.expected);
+}
+
 const SAVE: &str = r#"fn main() -> Result[Unit, IoError] uses [files.read, files.save, console.write]:
     let text = runtime.files.read_text("state") else return
     let staged = runtime.files.save("state", text + "!") else return

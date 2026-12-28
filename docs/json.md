@@ -102,6 +102,34 @@ fn add_order(total: int, line: str) -> Result[int, str]:
 
 Each row must contain one complete value. A blank row is an error. The first line number in a stream error refers to the file. The coordinates after `at` refer to the JSON text passed to the decoder. Lines and columns start at one, columns count Unicode scalar values, and array indices start at zero.
 
+## Ship an order once
+
+The picking list counts five units. If someone sends the same batch again tomorrow, should the warehouse pack another five?
+
+The [shipment journal](../examples/orders/ship.qw) remembers the items in every paid order. Start in the root of the archive or repository, in a trusted directory where `shipped.json` does not yet exist.
+
+```sh
+qwain test examples/orders/ship.qw --typed
+qwain run examples/orders/ship.qw --allow-save shipped.json -- init
+qwain run examples/orders/ship.qw --allow-read shipped.json --allow-save shipped.json --allow-read examples/orders/paid.json -- examples/orders/paid.json
+```
+
+The last command prints `Ship 5 units`. Open `shipped.json`. Order B has no entry because it is still unpaid.
+
+```json
+{"A":[{"sku":"tea","qty":2},{"sku":"cup","qty":3}]}
+```
+
+Run the last command again. You get `No new shipments`. The replay works even if you remove `--allow-save shipped.json`. No write is needed.
+
+Try a conflict. In a copy of the input, change the tea quantity from 2 to 3. Use that copy's path in both places on the command line. The error says `Order 1: shipment conflict`. No order from the changed batch reaches the journal. You can also inspect the same decision without any files apart from the source.
+
+```sh
+qwain why examples/orders/ship.qw '@23' --view summary
+```
+
+The program compares item lists in order. A different sequence or a switch from paid to unpaid on a shipped order needs human review. For a separate journal, give its path as the second program argument and use that same path in the grants. The journal and batch are each bounded by the document and execution limits below.
+
 ## Save one file
 
 Declare `files.save` in `main` and grant `--allow-save PATH` on the command line. The path passed to `runtime.files.save(path, text)` must match that argument exactly. A positional argument, an import, `--out` or a read grant alone can never authorize a save. With `--allow-save`, grant every input explicitly.

@@ -267,10 +267,10 @@ def check_profile(budget):
                 raise SystemExit(f"Incorrect charges at {row}")
 
 
-def json_orders(binary, folder):
+def json_orders(binary, folder, examples):
     # The stream is larger than read_text's 1 MiB cap. Never print a
     # partial total or the input value when the very last record is bad.
-    program = Path(__file__).resolve().parents[1] / "examples/orders/pick.qw"
+    program = examples / "pick.qw"
     row = b'{"id":"A","paid":true,"items":[{"sku":"tea","qty":2}]}\n'
     path = folder / "orders.jsonl"
     count = 20_000
@@ -299,10 +299,64 @@ def json_orders(binary, folder):
     print(f"Both interpreters processed {count} orders and located the next invalid quantity.")
 
 
-def orders(binary, folder):
+def shipments(binary, folder, examples):
+    """Replay the same batch across processes. A rejected batch must leave no trace."""
+    app = examples / "ship.qw"
+    paid = (examples / "paid.json").read_bytes()
+    incoming = folder / "incoming.json"
+    state = folder / "shipped.json"
+    grants = ("--allow-read", state.name, "--allow-read", incoming.name)
+    write = ("--allow-save", state.name)
+    args = ("--", incoming.name)
+    reports = []
+    for typed in (False, True):
+        def reject(*flags, reason):
+            mode = ["--typed"] if typed else []
+            before = state.read_bytes()
+            bad = subprocess.run([binary, "run", app, *mode, *flags], cwd=folder,
+                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+            if (bad.returncode != 1 or bad.stdout or reason not in bad.stderr
+                    or state.read_bytes() != before or (folder / ".qwain-shipped.json.pending").exists()):
+                raise SystemExit(f"Unexpected shipment refusal: {bad!r}")
+
+        run(binary, folder, app, typed, *write, "--", "init")
+        if state.read_bytes() != b"{}":
+            raise SystemExit("Expected an empty shipment journal")
+        reject(*write, "--", "init", reason=b"save.read_required")
+        incoming.write_bytes(paid)
+        reject(*grants, *args, reason=b"effect.save_denied")
+        result = run(binary, folder, app, typed, "--budget", "--profile", *grants, *write, *args,
+                     expected=b"Ship 5 units\n")
+        report = json.loads(result.stderr)
+        check_profile(report)
+        reports.append(report)
+        first = state.read_bytes()
+        if first != b'{"A":[{"sku":"tea","qty":2},{"sku":"cup","qty":3}]}':
+            raise SystemExit(f"Incorrect first shipment: {first!r}")
+        # A replay succeeds without a save grant. A duplicate with different
+        # quantities must discard even a valid earlier item from this batch.
+        run(binary, folder, app, typed, *grants, *args, expected=b"No new shipments\n")
+        old, new = json.loads(paid)
+        new["paid"] = True
+        old["items"][0]["qty"] += 1
+        incoming.write_text(json.dumps([new, old]), encoding="utf-8")
+        reject(*grants, *write, *args, reason=b"Order 2: shipment conflict")
+        if state.read_bytes() != first:
+            raise SystemExit("A conflict changed the original shipment")
+        incoming.write_text(json.dumps([new, new]), encoding="utf-8")
+        run(binary, folder, app, typed, *grants, *write, *args, expected=b"Ship 4 units\n")
+        if json.loads(state.read_bytes()) != {**json.loads(first), "B": new["items"]}:
+            raise SystemExit("A repeated order in one batch must be shipped exactly once")
+        state.unlink()
+    if reports[0] != reports[1]:
+        raise SystemExit("Shipment budget or profile differed between interpreters")
+    print("Both interpreters agreed on atomic saves, shipment replays and conflicting orders.")
+
+
+def orders(binary, folder, examples):
     # Keep program output, budget accounting and line attribution connected.
     # The repeated call to std.stats.sum must point back to the user's loop.
-    root = Path(__file__).resolve().parents[1] / "examples/orders"
+    root = examples
     costs = []
     for version in ("before", "after"):
         source = root / f"{version}.qw"
@@ -511,7 +565,27 @@ os.execv(sys.argv[1], sys.argv[1:])
                     raise SystemExit("A short write changed a completed checkpoint or left a partial file")
             elif dest.exists():
                 raise SystemExit("A short first write left an output directory")
-    print("Short writes preserved complete checkpoints in both interpreters.")
+        for existing in (False, True):
+            state = folder / "saved.txt"
+            program = "fn main() -> Result[Unit, IoError] uses [files.read, files.save]:\n"
+            if existing:
+                state.write_bytes(b"keep")
+                program += '\tlet prior = runtime.files.read_text("saved.txt") else return\n'
+            program += '\treturn runtime.files.save("saved.txt", "abcdefghijklmnopqrstuvwxyz")\n'
+            (folder / "save.qw").write_bytes(program.encode())
+            p = subprocess.run(
+                [sys.executable, "-I", "-B", "-c", launcher, binary, "run", "save.qw",
+                 *mode, "--allow-save", state.name, "--allow-read", state.name],
+                cwd=folder, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                env=dict(os.environ, PATH="")
+            )
+            if (p.returncode != 1 or p.stdout or b"main.error save.write" not in p.stderr
+                    or state.exists() != existing or (existing and state.read_bytes() != b"keep")
+                    or (folder / ".qwain-saved.txt.pending").exists()):
+                raise SystemExit(f"Unexpected interrupted save: {p!r}")
+            if existing:
+                state.unlink()
+    print("Short writes preserved complete checkpoints and saved files in both interpreters.")
 
 
 def why(binary, folder):
@@ -535,8 +609,9 @@ fn add(xs: List[int]) -> int:
     print(f"Why explained the computed index in {report['recorded']} events.")
 
 
-def verify_workloads(binary):
+def verify_workloads(binary, orders_dir=None):
     binary = Path(binary).resolve()
+    examples = (orders_dir or Path(__file__).resolve().parents[1] / "examples/orders").resolve()
     if os.name == "nt" and not binary.suffix:
         binary = binary.with_suffix(".exe")
     if not binary.is_file():
@@ -545,8 +620,9 @@ def verify_workloads(binary):
         isolation(binary, Path(tmp))
         dictionaries(binary, Path(tmp))
         indices(binary, Path(tmp))
-        orders(binary, Path(tmp))
-        json_orders(binary, Path(tmp))
+        orders(binary, Path(tmp), examples)
+        json_orders(binary, Path(tmp), examples)
+        shipments(binary, Path(tmp), examples)
         cumulative_budget(binary, Path(tmp))
         text_growth(binary, Path(tmp))
         snapshots(binary, Path(tmp))
@@ -560,4 +636,6 @@ def verify_workloads(binary):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    verify_workloads(parser.parse_args().binary)
+    parser.add_argument("--orders-dir", type=Path, help="Test the orders examples from an unpacked kit")
+    args = parser.parse_args()
+    verify_workloads(args.binary, args.orders_dir)
