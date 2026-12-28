@@ -171,9 +171,12 @@ impl Scope<'_> {
         }
         if let Some(ty) = self.evidence(value) {
             let (kind, parts) = types::components(&ty)?;
-            return (matches!(kind, "Option" | "Result")
-                && self.canonical(parts.first()?) == "int")
-                .then(integer);
+            if !matches!(kind, "Option" | "Result") {
+                return None;
+            }
+            let payload = self.canonical(parts.first()?);
+            return (payload == "int" || payload.starts_with("List["))
+                .then(|| Evidence::Value(payload.to_owned()));
         }
         if matches!(value.ungrouped(), Expr::Cast(_, t) if t == "int") {
             return Some(integer());
@@ -250,6 +253,12 @@ impl Scope<'_> {
                     let result = format!("Result[{ty}, str]");
                     self.script.validate_type(&result).ok()?;
                     return Some(result);
+                }
+                // Sorting preserves all elements, including their declared bounds.
+                // A user-defined record method named sort has no such guarantee.
+                if method == "sort" && args.is_empty() {
+                    let ty = self.evidence(base)?;
+                    return self.canonical(&ty).starts_with("List[").then_some(ty);
                 }
                 if method == "to_json" && args.is_empty() {
                     if matches!(base.ungrouped(), Expr::Dict)

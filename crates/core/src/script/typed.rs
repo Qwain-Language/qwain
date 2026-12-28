@@ -914,7 +914,12 @@ impl<'a> Lower<'a> {
                 ty,
                 value,
                 fallback: Some(fallback),
-            } => self.guard(row.line, *mutable, names, ty.as_deref(), value, fallback)?,
+            } => {
+                let ty = self
+                    .script
+                    .binding_type(self.standard, row.line, value, ty.as_deref());
+                self.guard(row.line, *mutable, names, ty, value, fallback)?
+            }
             Stmt::Return(value, changes) => return Ok((self.returning(value, changes)?, true)),
             Stmt::Expr(e) => Action::Eval(self.expr(e)?),
             Stmt::Assign(Expr::Index(base, key), value) => self.write(base, key, value)?,

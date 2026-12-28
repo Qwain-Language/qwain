@@ -70,10 +70,21 @@ def build():
     ]
     if host.endswith("msvc"):
         flags.append("-Clink-arg=/PDBALTPATH:%_PDB%")
+    env = dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags))
+    # Exercise the exact Core and compiler flags that will go into the kit.
+    # A failed run writes its reduced pair outside the package and exits nonzero.
+    audit_args = []
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        audit_args = ["--out", str(ROOT / "target" / "generated")]
+    subprocess.run(
+        ["cargo", "run", "--frozen", "--release", "--target", host, "-p", "qwain-core",
+         "--example", "audit_programs", "--", "--seed", "14", "--cases", "100000", *audit_args],
+        cwd=ROOT, env=env, check=True,
+    )
     messages = subprocess.check_output(
         ["cargo", "build", "--frozen", "--release", "--target", host, "-p", "qwain",
          "--bin", "qwain", "--message-format=json-render-diagnostics"],
-        cwd=ROOT, env=dict(os.environ, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags)),
+        cwd=ROOT, env=env,
     )
     for msg in map(json.loads, messages.splitlines()):
         if (msg["reason"] == "compiler-artifact" and msg["package_id"] == cli["id"]

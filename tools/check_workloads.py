@@ -556,19 +556,23 @@ def list_constraints(binary, folder):
 """, ["check", "test", "run"], b"type.expected int")
 
     source = """type Score = int in 0..=9
+fn load() -> Option[List[Score]]:
+    return Some([1, 2])
 fn updated(n: int) -> int:
     examples:
         11 => 11
     let original: List[Score] = [1, 2]
-    var copyANNOTATION = original
+    var copyANNOTATION = SOURCE
     copy[1] = n
     return copy[1]
 
 fn main() -> Result[Unit, IoError] uses [console.write]:
     return runtime.out.write(updated(11) -> str)
 """
-    for annotation in ("", ": List[Score]"):
-        code = source.replace("ANNOTATION", annotation)
+    for annotation, origin in [("", "original"), (": List[Score]", "original"),
+                               ("", "original.sort()"), ("", "load() else original"),
+                               ("", "original.get(0..2) else return 0")]:
+        code = source.replace("ANNOTATION", annotation).replace("SOURCE", origin)
         reject(code, ["test", "run"], b"type.expected List[Score]")
         (folder / "items.qw").write_bytes(code.replace("11", "9").encode())
         for typed in (False, True):

@@ -73,6 +73,47 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn sorting_and_guarded_bindings_preserve_list_ranges() {
+    let source = r#"type Score = int in 0..=9
+type Row = List[Score]
+fn load() -> Result[Row, IoError]:
+    return Ok([1, 2])
+fn maybe() -> Option[Row]:
+    return Some([1, 2])
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let xs: Row = [1, 2]
+    let m: List[Row] = [xs]
+    var row = INIT
+    row[0] = 9
+    let a = xs[0]
+    let b = row[0]
+    return runtime.out.write("{a},{b}")"#;
+    for init in [
+        "xs.sort()",
+        "xs[0..2].sort()",
+        "m.get(0) else xs",
+        "m.get(1) else xs",
+        "xs.get(0..2) else return Err(\"missing\")",
+        "load() else return",
+        "maybe() else xs",
+    ] {
+        for binding in ["var row = INIT", "let part = INIT\n    var row = part"] {
+            let code = source
+                .replace("var row = INIT", binding)
+                .replace("INIT", init);
+            run(&code, "1,9");
+            let invalid = code.replace(" = 9\n", " = 10\n");
+            let (result, usage) = measured(&invalid);
+            assert!(
+                result.unwrap_err().contains("type.expected List[Score]"),
+                "{invalid}"
+            );
+            assert_eq!(usage.detach_bytes, 0);
+        }
+    }
+}
+
+#[test]
 fn rows_and_nested_writes_keep_the_declared_domain() {
     let source = r#"type Score = int in 0..=9
 type Row = List[Score]

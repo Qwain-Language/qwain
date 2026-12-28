@@ -831,18 +831,23 @@ impl Scope<'_> {
                         self.expected(value, ty)?;
                     }
                 }
-                // Retain a known list element type at the declaration, including
-                // aliases and ranges. Empty lists supply no evidence by themselves.
-                let list = if *mutable
-                    && ty.is_none()
-                    && fallback.is_none()
-                    && matches!(names.as_slice(), [Pattern::Bind(_)])
-                {
-                    self.evidence(value)
-                        .filter(|t| self.canonical(t).starts_with("List["))
-                } else {
-                    None
+                // A guard binds the success payload, not the Option or Result.
+                // Keep the same list constraints as a separate let and var.
+                let guarded = match (names.as_slice(), ty, fallback) {
+                    ([Pattern::Bind(_)], None, Some(recovery)) => self.guard_index(value, recovery),
+                    _ => None,
                 };
+                let list =
+                    if *mutable && ty.is_none() && matches!(names.as_slice(), [Pattern::Bind(_)]) {
+                        let inferred = match (&guarded, fallback) {
+                            (_, None) => self.evidence(value),
+                            (Some(dictionaries::Evidence::Value(t)), _) => Some(t.clone()),
+                            _ => None,
+                        };
+                        inferred.filter(|t| self.canonical(t).starts_with("List["))
+                    } else {
+                        None
+                    };
                 if let Some(t) = &list {
                     let module = self.function.and_then(|f| f.standard);
                     self.list_types
@@ -878,9 +883,7 @@ impl Scope<'_> {
                     ([Pattern::Bind(name)], None, None) => self
                         .dictionary_binding(value, *mutable, row.line, hint.is_some())
                         .map(|fact| (name, fact)),
-                    ([Pattern::Bind(name)], None, Some(recovery)) => {
-                        self.guard_index(value, recovery).map(|fact| (name, fact))
-                    }
+                    ([Pattern::Bind(name)], None, Some(_)) => guarded.map(|fact| (name, fact)),
                     _ => None,
                 };
                 for pat in names {
