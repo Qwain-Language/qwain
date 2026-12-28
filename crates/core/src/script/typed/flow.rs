@@ -187,6 +187,16 @@ impl Lower<'_> {
         Ok((ty, call))
     }
 
+    pub(super) fn encoded_item_type(&self) -> Result<Type> {
+        if let Some(Type::Record(id)) = self.type_parameter {
+            let owner = self.script.records.keys().nth(id).ok_or("typed.receiver")?;
+            if let Some(f) = self.script.functions.get(&format!("{owner}.to_json")) {
+                return Type::declared(self.script, &f.result);
+            }
+        }
+        Ok(Type::Str)
+    }
+
     pub(super) fn json_output(&mut self, base: &Expr) -> Result<(Type, Node)> {
         // There is no payload to inspect in a bare None, [] or {}. Choose
         // a private empty shape only for this direct serialization.
@@ -202,15 +212,6 @@ impl Lower<'_> {
             let name = self.script.records.keys().nth(id).ok_or("typed.receiver")?;
             if self.script.custom_to_json(name) {
                 return self.record_method(value, "to_json", &[]);
-            }
-        }
-        if value.ty == Type::Parameter {
-            // A generic aggregate has one plan for all instantiations.
-            // Link each possible override, including its default arguments.
-            for f in self.script.functions.values() {
-                if f.name.ends_with(".to_json") {
-                    self.dependency(&f.name, &f.params, std::iter::empty());
-                }
             }
         }
         Ok((Type::Str, Node::ToJson(Box::new(value))))

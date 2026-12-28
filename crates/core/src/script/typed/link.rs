@@ -8,28 +8,76 @@ use crate::script::{Param, MAX_CALL_DEPTH};
 mod tests;
 
 pub(super) fn compile<'a>(script: &'a Script, root: &str) -> Result<TypedFunction<'a>> {
+    compile_bound(script, root, None)
+}
+
+pub(super) fn compile_bound<'a>(
+    script: &'a Script,
+    root: &str,
+    record: Option<&str>,
+) -> Result<TypedFunction<'a>> {
     let mut linker = Linker::default();
-    let index = linker.function(script.owner(root), root, 0)?;
+    let index = linker.function(script.owner(root), root, record, 0)?;
     Ok(TypedFunction {
         graph: linker.plans.into(),
         index,
     })
 }
 
+// An override can return any declared type. Bind T at the call site so a
+// subsequent method call uses that type. Keep source names for diagnostics
+// and default arguments, even if a caller needs more than one plan.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+pub(super) struct Target {
+    name: String,
+    record: Option<String>,
+}
+
+impl Target {
+    pub(super) fn new(name: &str, record: Option<&str>) -> Self {
+        Self {
+            name: name.into(),
+            record: record.map(str::to_owned),
+        }
+    }
+
+    fn label(&self) -> String {
+        match &self.record {
+            Some(record) => format!("{}[{record}]", self.name),
+            None => self.name.clone(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Linker<'a> {
-    indices: BTreeMap<(&'a str, &'a str), usize>,
+    indices: BTreeMap<(&'a str, &'a str, Option<usize>), usize>,
     plans: Vec<Plan<'a>>,
 }
 
 impl<'a> Linker<'a> {
-    fn function(&mut self, script: &'a Script, name: &str, depth: usize) -> Result<usize> {
+    fn function(
+        &mut self,
+        script: &'a Script,
+        name: &str,
+        record: Option<&str>,
+        depth: usize,
+    ) -> Result<usize> {
         let function = if name == "main" && depth == 0 {
             script.functions.get(name).ok_or("name.no_main")?
         } else {
             script.local_function(name)?
         };
-        let key = (script.module_name(), function.name.as_str());
+        let binding = record
+            .map(|r| {
+                script
+                    .records
+                    .keys()
+                    .position(|k| k == r)
+                    .ok_or("typed.unknown_record")
+            })
+            .transpose()?;
+        let key = (script.module_name(), function.name.as_str(), binding);
         if let Some(&index) = self.indices.get(&key) {
             return Ok(index);
         }
@@ -38,22 +86,23 @@ impl<'a> Linker<'a> {
         }
         // Check the whole body before linking. Register the plan before visiting
         // its dependencies so even mutually recursive edges have a target.
-        let plan = Lower::function(script, function, None)
+        let (plan, callees) = Lower::function(script, function, None, binding.map(Type::Record))
             .map_err(|error| located(function.line, error))?;
-        let callees: Vec<_> = plan.omitted.keys().cloned().collect();
         let index = self.plans.len();
         self.indices.insert(key, index);
         self.plans.push(plan);
         let mut height = 1;
         for callee in callees {
-            let owner = script.owner(&callee);
-            let child = self.function(owner, &callee, depth + 1).map_err(|error| {
-                if owner.module_name() != script.module_name() {
-                    format!("{}:{error}", owner.module_name())
-                } else {
-                    error
-                }
-            })?;
+            let owner = script.owner(&callee.name);
+            let child = self
+                .function(owner, &callee.name, callee.record.as_deref(), depth + 1)
+                .map_err(|error| {
+                    if owner.module_name() != script.module_name() {
+                        format!("{}:{error}", owner.module_name())
+                    } else {
+                        error
+                    }
+                })?;
             // A zero height marks an edge to an active ancestor. Its actual
             // depth is checked on each call by the VM, like every other edge.
             let child_height = self.plans[child].call_depth;
@@ -61,7 +110,7 @@ impl<'a> Linker<'a> {
                 return Err(format!("{} limit.calls", function.line));
             }
             height = height.max(1 + child_height);
-            self.plans[index].callees.insert(callee, child);
+            self.plans[index].callees.insert(callee.label(), child);
         }
         self.plans[index].call_depth = height;
         Ok(index)
@@ -84,6 +133,29 @@ impl Type {
 }
 
 impl Lower<'_> {
+    fn generic_dependency(&mut self, name: &str, item: &Type) -> Result<String> {
+        let record = if let Type::Record(id) = item {
+            let key = self
+                .script
+                .records
+                .keys()
+                .nth(*id)
+                .ok_or("typed.unknown_record")?;
+            self.script
+                .owner(name)
+                .custom_to_json(key)
+                .then_some(key.as_str())
+        } else {
+            None
+        };
+        let target = Target::new(name, record);
+        let label = target.label();
+        self.targets.insert(target);
+        // Generic calls supply every parameter.
+        self.dependencies.entry(name.to_owned()).or_default();
+        Ok(label)
+    }
+
     fn check_constraint(&self, item: &Type, constraint: Option<&str>) -> Result<()> {
         let Some(key) = constraint else { return Ok(()) };
         match item {
@@ -131,7 +203,6 @@ impl Lower<'_> {
             }
             None => self.expr(input)?,
         };
-        self.dependency(name, &function.params, std::iter::once(0));
         if mapped {
             let input = if matches!(&input.kind, Node::List(items) if items.is_empty())
                 && input.ty == Type::IntList
@@ -142,11 +213,17 @@ impl Lower<'_> {
             };
             let item = input.ty.element()?.element()?;
             self.check_constraint(&item, function.constraint.as_deref())?;
-            Ok((shape(&item)?, Node::Each(name.into(), Box::new(input))))
+            Ok((
+                shape(&item)?,
+                Node::Each(self.generic_dependency(name, &item)?, Box::new(input)),
+            ))
         } else {
             let item = input.ty.element()?;
             self.check_constraint(&item, function.constraint.as_deref())?;
-            Ok((shape(&item)?, Node::Call(name.into(), vec![(0, input)])))
+            Ok((
+                shape(&item)?,
+                Node::Call(self.generic_dependency(name, &item)?, vec![(0, input)]),
+            ))
         }
     }
 
@@ -196,8 +273,8 @@ impl Lower<'_> {
             }
             self.check_constraint(item, function.constraint.as_deref())?;
             let result = Type::with_item(self.script, &function.result, Some(item))?;
-            self.dependency(name, &function.params, values.iter().map(|(i, _)| *i));
-            return Ok((result, Node::Call(name.into(), values)));
+            let target = self.generic_dependency(name, item)?;
+            return Ok((result, Node::Call(target, values)));
         }
         if function.generic_item {
             let [Arg::Pos(input)] = args else {

@@ -13,7 +13,34 @@ impl Script {
     /// Lower and execute one function. Unsupported code is an error.
     /// Retain the result of Script::typed to run the same function repeatedly.
     pub fn call_typed(&self, name: &str, args: Vec<Value>) -> Result<Value> {
-        with_stack(|| self.compile_local(name)?.invoke(args, None))
+        with_stack(|| self.compile_input(name, &args)?.invoke_bound(args, None))
+    }
+
+    pub(in crate::script) fn compile_input(
+        &self,
+        name: &str,
+        args: &[Value],
+    ) -> Result<TypedFunction<'_>> {
+        self.local_function(name)?;
+        let binding = self.owner(name).record_binding(name, args);
+        super::link::compile_bound(self, name, binding)
+    }
+
+    // A generic function called from Rust has no typed call site. Use the
+    // concrete input before choosing the plan, just as a Qwain caller does.
+    fn record_binding<'a>(&self, name: &str, args: &'a [Value]) -> Option<&'a str> {
+        let f = self.functions.get(name)?;
+        if !f.generic_item {
+            return None;
+        }
+        let value = match args.first()? {
+            Value::List(items) if f.aggregate => items.first()?,
+            value => value,
+        };
+        match value {
+            Value::Record(key, _) if self.custom_to_json(key) => Some(key),
+            _ => None,
+        }
     }
 
     /// Build the complete main call graph before accepting any host operation.
@@ -84,6 +111,19 @@ impl<'script> TypedFunction<'script> {
 
     // The public call APIs and the example runner already own a stack worker.
     pub(in crate::script) fn invoke(
+        &self,
+        args: Vec<Value>,
+        receiver: Option<&mut Value>,
+    ) -> Result<Value> {
+        let plan = self.plan();
+        if let Some(record) = plan.script.record_binding(plan.name, &args) {
+            return super::link::compile_bound(plan.script, plan.name, Some(record))?
+                .invoke_bound(args, receiver);
+        }
+        self.invoke_bound(args, receiver)
+    }
+
+    pub(in crate::script) fn invoke_bound(
         &self,
         args: Vec<Value>,
         receiver: Option<&mut Value>,
@@ -984,11 +1024,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
         }
         self.budget.eval_depth += 1;
-        let mut returned = matches!(
+        let returned = matches!(
             expr.kind,
             Node::Call(..) | Node::Method(..) | Node::ValueMethod(..)
         );
-        let value = self.node(&expr.kind, &mut returned);
+        let value = self.node(&expr.kind);
         self.budget.eval_depth -= 1;
         let value = value?;
         if returned {
@@ -1008,7 +1048,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         Ok(value)
     }
 
-    fn node(&mut self, node: &Node, returned: &mut bool) -> Result<Value> {
+    fn node(&mut self, node: &Node) -> Result<Value> {
         match node {
             Node::Spread(name, base, args) => self.construct(name, args, false, Some(base)),
             Node::Tuple(items) => items
@@ -1135,20 +1175,11 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 self.budget.decode_json(name, raw)
             }
             Node::ToJson(value) => {
-                let mut input = self.eval(value)?;
-                if value.ty == Type::Parameter {
-                    if let Value::Record(name, _) = &input {
-                        if self.plan.script.custom_to_json(name) {
-                            let target = self.target(&format!("{name}.to_json"))?;
-                            *returned = true;
-                            return target.execute(
-                                self.graph,
-                                vec![],
-                                self.budget,
-                                Some(&mut input),
-                            );
-                        }
-                    }
+                let input = self.eval(value)?;
+                // A heterogeneous host input must never silently use the
+                // built-in encoder for an override outside the linked plan.
+                if matches!(&input, Value::Record(key, _) if self.plan.script.custom_to_json(key)) {
+                    return Err("type.generic_mismatch".into());
                 }
                 self.budget.encode_json(&input)
             }

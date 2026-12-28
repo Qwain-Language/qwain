@@ -300,9 +300,16 @@ pub struct Script {
     // A site belongs to this module, including when called via an import.
     generic_result_sites: std::collections::BTreeSet<usize>,
     // Keyed by the declaration in this module, never by the local's spelling.
-    inferred_dicts: BTreeMap<usize, String>,
+    inferred_dicts: BTreeMap<usize, check::DictType>,
     // Checked once per module, shared by every row and both interpreters.
     json: json::Schemas,
+}
+
+// Usually every example shares one plan. A generic declaration has no
+// caller to supply T, so its examples may need different method signatures.
+struct ExamplePlan<'a> {
+    name: &'a str,
+    shared: Option<typed::TypedFunction<'a>>,
 }
 
 /// Script examples compare both the return value and the entire receiver.
@@ -380,7 +387,8 @@ impl Script {
     /// Execute the selected function or method's examples through both paths.
     /// A disagreement between interpreters is distinct from a wrong example.
     pub fn test_typed(&self, name: &str) -> Result<Vec<ExampleResult>> {
-        self.test_selected(Some(&self.typed(name)?), None)
+        let plan = with_stack(|| self.example_plan(name))?;
+        self.test_selected(Some(&plan), None)
     }
 
     /// Check every local example with both engines. An unsupported function
@@ -397,14 +405,30 @@ impl Script {
         })
     }
 
-    // Called on a stack worker. Lower once per function, then run each
-    // interpreter with a fresh VM and budget for each example.
+    fn example_plan(&self, name: &str) -> Result<ExamplePlan<'_>> {
+        let f = self.local_function(name)?;
+        let by_input = f.generic_item
+            && !f.examples.is_empty()
+            && self.functions.keys().any(|key| key.ends_with(".to_json"));
+        let shared = if by_input {
+            None
+        } else {
+            Some(self.compile_local(name)?)
+        };
+        Ok(ExamplePlan {
+            name: &f.name,
+            shared,
+        })
+    }
+
+    // Called on a stack worker. Run each interpreter with a fresh VM and
+    // budget for each example.
     fn visit_typed_examples(
         &self,
         mut visit: impl FnMut(ExampleResult) -> Result<()>,
     ) -> Result<()> {
         for f in self.local_functions().filter(|f| !f.examples.is_empty()) {
-            let plan = self.compile_local(&f.name)?;
+            let plan = self.example_plan(&f.name)?;
             for case in &f.examples {
                 let (row, _) = self.check_case(f, case, Some(&plan), false)?;
                 visit(row)?;
@@ -415,13 +439,13 @@ impl Script {
 
     fn test_selected(
         &self,
-        plan: Option<&typed::TypedFunction<'_>>,
+        plan: Option<&ExamplePlan<'_>>,
         line: Option<usize>,
     ) -> Result<Vec<ExampleResult>> {
         with_stack(|| {
             let mut rows = vec![];
             for f in self.local_functions() {
-                if plan.is_some_and(|p| p.name() != f.name) {
+                if plan.is_some_and(|p| p.name != f.name) {
                     continue;
                 }
                 for case in &f.examples {
@@ -441,7 +465,7 @@ impl Script {
         &self,
         f: &Function,
         case: &Example,
-        plan: Option<&typed::TypedFunction<'_>>,
+        plan: Option<&ExamplePlan<'_>>,
         track: bool,
     ) -> Result<(ExampleResult, Option<project::Dependencies>)> {
         let mut vm = Vm::new(self, &[], None);
@@ -452,7 +476,23 @@ impl Script {
             .map_err(|e| format!("{} {} {e}", vm.location(self), f.name))?;
         if let Some(plan) = plan {
             let mut receiver = row.receiver.clone();
-            let typed = plan.invoke(row.inputs.clone(), receiver.as_mut())?;
+            let bound;
+            let active = if let Some(shared) = &plan.shared {
+                shared
+            } else {
+                bound = self.compile_input(&f.name, &row.inputs)?;
+                // A per-example plan needs its own full static dependency
+                // closure, including branches skipped by the interpreter.
+                if vm
+                    .dependencies
+                    .as_mut()
+                    .is_some_and(|deps| !deps.plan(&bound))
+                {
+                    vm.dependencies = None;
+                }
+                &bound
+            };
+            let typed = active.invoke_bound(row.inputs.clone(), receiver.as_mut())?;
             if typed != row.actual || receiver != row.actual_receiver {
                 return Err(format!("{} typed.disagreement {}", case.line, f.name));
             }

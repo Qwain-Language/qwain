@@ -15,6 +15,7 @@ pub(super) enum Evidence {
 pub(super) enum Item {
     Known(String),
     Needs(&'static str),
+    Encoded,
 }
 
 impl Item {
@@ -22,6 +23,7 @@ impl Item {
         match self {
             Self::Known(ty) => types::components(ty).map_or(ty.as_str(), |(name, _)| name),
             Self::Needs(kind) => kind,
+            Self::Encoded => "T.to_json()",
         }
     }
 
@@ -29,11 +31,13 @@ impl Item {
         match self {
             Self::Known(ty) => ty,
             Self::Needs(kind) => kind,
+            Self::Encoded => "T.to_json()",
         }
     }
 
     fn compatible(&self, script: &Script, other: &Self) -> bool {
         match (self, other) {
+            (Self::Encoded, _) | (_, Self::Encoded) => true,
             (Self::Known(a), Self::Known(b)) => script.same_field_type(a, b, &mut BTreeSet::new()),
             _ => self.kind() == other.kind(),
         }
@@ -42,11 +46,18 @@ impl Item {
 
 pub(super) type Writes = BTreeMap<usize, (usize, Item)>;
 
-pub(super) fn finish(writes: Writes) -> BTreeMap<usize, String> {
+#[derive(Debug)]
+pub(in crate::script) enum DictType {
+    Known(String),
+    Encoded,
+}
+
+pub(super) fn finish(writes: Writes) -> BTreeMap<usize, DictType> {
     writes
         .into_iter()
         .filter_map(|(line, (_, item))| match item {
-            Item::Known(ty) => Some((line, format!("Dict[str, {ty}]"))),
+            Item::Known(ty) => Some((line, DictType::Known(format!("Dict[str, {ty}]")))),
+            Item::Encoded => Some((line, DictType::Encoded)),
             Item::Needs(_) => None,
         })
         .collect()
@@ -86,7 +97,10 @@ impl Script {
         declared: Option<&'a str>,
     ) -> Option<&'a str> {
         if declared.is_none() && matches!(value.ungrouped(), Expr::Dict) {
-            self.inferred_dicts.get(&line).map(String::as_str)
+            match self.inferred_dicts.get(&line)? {
+                DictType::Known(ty) => Some(ty),
+                DictType::Encoded => None,
+            }
         } else {
             declared
         }
@@ -229,11 +243,22 @@ impl Scope<'_> {
                     return Some(result);
                 }
                 if method == "to_json" && args.is_empty() {
-                    let ty = self.evidence(base)?;
+                    if matches!(base.ungrouped(), Expr::Dict)
+                        || matches!(base.ungrouped(), Expr::List(xs) if xs.is_empty())
+                        || matches!(base.ungrouped(), Expr::Name(n) if n=="None" && !self.locals.contains_key(n))
+                    {
+                        return Some("str".into());
+                    }
+                    let ty = self
+                        .evidence(base)
+                        .or_else(|| self.hint(base).map(str::to_owned))?;
                     let ty = self.script.resolve_alias(&ty);
+                    if ty == "T" && self.function.is_some_and(|f| f.generic_item) {
+                        return None;
+                    }
                     if self.script.custom_to_json(ty) {
                         let f = self.script.functions.get(&format!("{ty}.to_json"))?;
-                        return Some(f.result.clone());
+                        return Some(self.canonical(&f.result).to_owned());
                     }
                     return Some("str".into());
                 }
@@ -340,6 +365,16 @@ impl Scope<'_> {
             }
         }
         let item = match value.ungrouped() {
+            // The caller might supply a record whose method returns a
+            // different type. Leave that choice to the concrete typed plan.
+            Expr::Call(callee, args)
+                if args.is_empty()
+                    && self.function.is_some_and(|f| f.generic_item)
+                    && matches!(callee.as_ref(), Expr::Field(base, method)
+                    if method == "to_json" && self.hint(base) == Some("T")) =>
+            {
+                Item::Encoded
+            }
             Expr::List(xs) if xs.is_empty() => Item::Needs("List"),
             Expr::Dict => Item::Needs("Dict"),
             Expr::Name(n) if n == "None" && !self.locals.contains_key(n) => Item::Needs("Option"),
@@ -357,7 +392,7 @@ impl Scope<'_> {
                     expected.label()
                 ));
             }
-            if matches!(expected, Item::Known(_)) {
+            if matches!(expected, Item::Known(_)) || matches!(item, Item::Encoded) {
                 return Ok(());
             }
         }

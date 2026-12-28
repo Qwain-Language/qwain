@@ -379,6 +379,10 @@ impl<'a> Vm<'a> {
         let returned_line = self.line;
         self.program.ensure(&f.result, &value)?;
         if !f.contracts.is_empty() {
+            if f.aggregate {
+                env.vars.remove("first");
+                env.origins.remove("first");
+            }
             env.vars.insert("result".into(), value.clone());
         }
         if let Some(obj) = receiver {

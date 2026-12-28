@@ -116,6 +116,35 @@ fn a_failed_main_or_a_busy_destination_never_publishes_a_partial_answer() {
 }
 
 #[test]
+fn a_chain_of_custom_encoders_writes_the_same_bytes_in_both_engines() {
+    let source = r#"type Row:
+    qty: int
+type Payload:
+    qty: int
+
+fn Row.to_json() -> Payload:
+    return Payload(self.qty)
+
+fn Payload.to_json() -> str:
+    return self.qty -> str
+
+agg encode[T](item: T) -> str:
+    let x = first else return "null"
+    let payload = x.to_json()
+    return payload.to_json()
+
+fn main() -> Result[Unit, IoError] uses [files.save]:
+    return runtime.files.save("state.json", encode([Row(2)]))"#;
+    for typed in [false, true] {
+        let dir = common::temp_dir("save-custom");
+        let out = run(&dir, typed, source, &["--allow-save", "state.json"]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(fs::read(dir.join("state.json")).unwrap(), b"2");
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn an_override_inside_an_aggregate_publishes_the_same_bytes_in_both_engines() {
     let source = r#"type Item:
     qty: int

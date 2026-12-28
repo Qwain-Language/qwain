@@ -245,6 +245,24 @@ impl<'a> TypedFunction<'a> {
         &self.graph[self.index]
     }
 
+    pub(in crate::script) fn node_index(&self) -> usize {
+        self.index
+    }
+
+    pub(in crate::script) fn local_generics(&self) -> impl Iterator<Item = Self> + '_ {
+        self.graph
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| {
+                std::ptr::eq(p.script, self.plan().script)
+                    && p.script.functions[p.name].generic_item
+            })
+            .map(|(index, _)| Self {
+                graph: Arc::clone(&self.graph),
+                index,
+            })
+    }
+
     pub fn module_name(&self) -> &'a str {
         self.plan().script.module_name()
     }
@@ -285,7 +303,7 @@ impl<'a> TypedFunction<'a> {
 // Use the same lexical inference for an aggregate returning T on both paths.
 // Only inspect this definition. Never link its callees or execute the source.
 pub(super) fn check_body(script: &Script, f: &Function, guards: &mut GuardSites) -> Result<()> {
-    let plan = Lower::function(script, f, Some(guards));
+    let plan = Lower::function(script, f, Some(guards), None);
     // Field contracts require a complete proof. For other functions the
     // source interpreter also accepts bodies outside the typed subset.
     if f.constraint.is_some() {
@@ -311,7 +329,7 @@ impl Script {
         with_stack(|| link::compile(self, "main"))
     }
 
-    fn local_function(&self, name: &str) -> Result<&Function> {
+    pub(super) fn local_function(&self, name: &str) -> Result<&Function> {
         let function = self
             .functions
             .get(name)
@@ -503,11 +521,13 @@ struct Lower<'a> {
     slots: Vec<Slot>,
     scopes: Vec<BTreeMap<String, usize>>,
     dependencies: BTreeMap<String, BTreeSet<String>>,
+    targets: BTreeSet<link::Target>,
     pending_fields: BTreeSet<(String, usize)>,
 }
 
 impl<'a> Lower<'a> {
     fn dependency(&mut self, name: &str, params: &[Param], supplied: impl Iterator<Item = usize>) {
+        self.targets.insert(link::Target::new(name, None));
         let omitted = self.dependencies.entry(name.to_owned()).or_default();
         if params.iter().any(|p| p.default.is_some()) {
             let given: BTreeSet<_> = supplied.collect();
@@ -523,8 +543,9 @@ impl<'a> Lower<'a> {
         script: &'a Script,
         f: &'a Function,
         generic_guards: Option<&'a mut GuardSites>,
-    ) -> Result<Plan<'a>> {
-        let type_parameter = f.generic_item.then_some(Type::Parameter);
+        binding: Option<Type>,
+    ) -> Result<(Plan<'a>, BTreeSet<link::Target>)> {
+        let type_parameter = f.generic_item.then(|| binding.unwrap_or(Type::Parameter));
         let mut lower = Self {
             script,
             generic_guards,
@@ -537,6 +558,7 @@ impl<'a> Lower<'a> {
             slots: Vec::new(),
             scopes: vec![BTreeMap::new()],
             dependencies: BTreeMap::new(),
+            targets: BTreeSet::new(),
             pending_fields: BTreeSet::new(),
         };
         // Callers pass arguments by declaration index. Reserve that prefix
@@ -611,7 +633,7 @@ impl<'a> Lower<'a> {
         }
         let slots = std::mem::take(&mut lower.slots);
         let constructors = lower.field_defaults()?;
-        Ok(Plan {
+        let plan = Plan {
             script,
             name: &f.name,
             standard: f.standard,
@@ -627,7 +649,8 @@ impl<'a> Lower<'a> {
             callees: BTreeMap::new(),
             omitted: lower.dependencies,
             call_depth: 0,
-        })
+        };
+        Ok((plan, lower.targets))
     }
 
     fn annotation(&self, name: &str) -> Result<Type> {
@@ -776,6 +799,14 @@ impl<'a> Lower<'a> {
                 let ty = self.script.binding_type(row.line, value, ty.as_deref());
                 let init = if let Some(t) = ty {
                     self.expr_as(value, &self.annotation(t)?)?
+                } else if matches!(value.ungrouped(), Expr::Dict)
+                    && matches!(
+                        self.script.inferred_dicts.get(&row.line),
+                        Some(super::check::DictType::Encoded)
+                    )
+                {
+                    let item = self.encoded_item_type()?;
+                    self.expr_as(value, &Type::Dict(Box::new(item)))?
                 } else {
                     self.expr(value)?
                 };

@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 mod dictionaries;
+pub(super) use dictionaries::DictType;
 use dictionaries::Dictionaries;
 
 // A direct "each ... else" can either handle a failed call or a short list.
@@ -403,6 +404,11 @@ impl Scope<'_> {
                 if let Field(receiver, method) = base.as_ref() {
                     if method == "to_json" {
                         let owner = self.hint(receiver)?;
+                        // The caller supplies T. A record method may return
+                        // something other than the built-in encoder's str.
+                        if owner == "T" {
+                            return None;
+                        }
                         if !self.script.custom_to_json(owner) {
                             return Some("str");
                         }

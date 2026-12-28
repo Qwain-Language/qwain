@@ -255,3 +255,179 @@ fn emit(xs: List[int]) -> str:
     assert_eq!(cases.len(), 2);
     assert!(cases.iter().all(|case| case.passed()), "{cases:?}");
 }
+
+#[test]
+fn a_generic_call_preserves_the_result_and_dependencies_of_each_override() {
+    let source = r#"type Row:
+    qty: int
+type Payload:
+    qty: int
+type Legacy:
+    code: int
+
+fn Row.to_json() -> Payload:
+    return Payload(self.qty)
+
+fn Payload.to_json() -> str:
+    return self.qty -> str
+
+fn Legacy.to_json() -> str:
+    match self.code:
+        0 => return "null"
+        else => return "other"
+
+agg encode[T](item: T) -> str:
+    let x = first else return "null"
+    let payload = x.to_json()
+    return payload.to_json()
+
+fn show(n: int) -> str:
+    examples:
+        2 => "2"
+    return encode([Row(n)])
+
+fn all(n: int) -> List[str]:
+    examples:
+        2 => ["2", "3"]
+    return each encode in [[Row(n)], [Row(n + 1)]]
+
+agg direct[T](item: T) -> str:
+    let x = first else return "null"
+    return x.to_json()
+
+fn number(n: int) -> str:
+    examples:
+        2 => "2"
+    return direct([n])"#;
+    let script = Script::parse(source).unwrap();
+    let cases = script.test_typed_all().unwrap();
+    assert_eq!(cases.len(), 3);
+    assert!(cases.iter().all(|case| case.passed()), "{cases:?}");
+    let row = Record("Row".into(), vec![("qty".into(), Int(2))]);
+    let input = List(vec![row].into());
+    let expected = Str("2".into());
+    assert_eq!(run(&script, "encode", input.clone()).unwrap(), expected);
+    let plan = script.typed("encode").unwrap();
+    assert_eq!(plan.call(vec![input]).unwrap(), expected);
+    let bound = script.typed("show").unwrap().callees().next().unwrap();
+    assert_eq!(bound.name(), "encode");
+    assert_eq!(
+        bound.callees().map(|f| f.name()).collect::<Vec<_>>(),
+        ["Payload.to_json", "Row.to_json"]
+    );
+    let numeric = script.typed("number").unwrap().callees().next().unwrap();
+    assert_eq!(numeric.callees().count(), 0);
+    assert!(script.typed("Legacy.to_json").is_err());
+    let info = script.function_info();
+    assert!(info.iter().any(|entry| entry.declaration.name == "show"));
+}
+
+#[test]
+fn both_first_and_each_can_return_a_custom_result() {
+    let source = r#"type Row:
+    qty: int
+
+fn Row.to_json() -> Result[str, str]:
+    return Ok(self.qty -> str)
+
+agg direct[T](item: T) -> Result[str, str]:
+    examples:
+        [Row(2)] => Ok("2")
+    let x = first else return Err("none")
+    return x.to_json()
+
+agg looped[T](item: T) -> Result[str, str]:
+    examples:
+        [Row(2)] => Ok("2")
+    each:
+        return item.to_json()
+    return Err("none")
+
+fn show(rows: List[Row]) -> Result[str, str]:
+    examples:
+        [Row(2)] => Ok("2")
+        [] => Err("none")
+    return direct(rows)
+
+fn again(rows: List[Row]) -> Result[str, str]:
+    examples:
+        [Row(2)] => Ok("2")
+        [] => Err("none")
+    return looped(rows)"#;
+    let script = Script::parse(source).unwrap();
+    let cases = script.test_typed_all().unwrap();
+    assert_eq!(cases.len(), 6);
+    assert_eq!(script.test_typed("looped").unwrap().len(), 1);
+    assert!(cases.iter().all(|case| case.passed()), "{cases:?}");
+    let row = Record("Row".into(), vec![("qty".into(), Int(2))]);
+    let result = run(&script, "direct", List(vec![row].into())).unwrap();
+    assert_eq!(result, Variant("Ok".into(), vec![Str("2".into())]));
+}
+
+#[test]
+fn aliases_empty_literals_and_generic_values_can_supply_dictionary_evidence() {
+    let source = r#"type Key = str
+type Row:
+    key: str
+
+fn Row.to_json() -> Key:
+    return self.key
+
+type Units:
+    value: int
+
+fn Units.to_json() -> int:
+    return self.value
+
+fn lookup(row: Row) -> int:
+    examples:
+        Row("A") => 1
+    var d = {}
+    d[row.to_json()] = 1
+    return d["A"]
+
+agg last_json[T](item: T) -> Dict[str, str]:
+    var d = {}
+    each:
+        d["last"] = item.to_json()
+    return d
+
+fn show(n: int) -> str:
+    examples:
+        1 => "null/1"
+    var d = {}
+    d["empty"] = None.to_json()
+    return d["empty"] + "/" + last_json([n])["last"]
+
+agg last_value[T](item: T) -> Dict[str, int]:
+    var d = {}
+    each:
+        d["last"] = item.to_json()
+    return d
+
+fn units(n: int) -> int:
+    examples:
+        3 => 3
+    return last_value([Units(n)])["last"]"#;
+    let script = Script::parse(source).unwrap();
+    let cases = script.test_typed_all().unwrap();
+    assert_eq!(cases.len(), 3);
+    assert!(cases.iter().all(|case| case.passed()), "{cases:?}");
+}
+
+#[test]
+fn the_synthetic_first_is_out_of_scope_in_aggregate_contracts() {
+    let source = r#"type first = int
+
+agg read(item: int) -> Result[int, str] where result == first.from_json("1"):
+    return Ok(1)
+
+fn show(n: int) -> Result[int, str]:
+    examples:
+        1 => Ok(1)
+    return read([n])"#;
+    let script = Script::parse(source).unwrap();
+    let case = &script.test_typed_all().unwrap()[0];
+    assert!(case.passed());
+    assert_eq!(script.why_example(case.line).unwrap().actual, case.expected);
+}
