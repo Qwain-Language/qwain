@@ -274,7 +274,13 @@ fn function(
     let (ret, contracts, contract_text) = if let Some((ret, condition)) = ret.split_once(" where ")
     {
         let condition = condition.trim();
-        let checks = if condition.starts_with('(') && condition.ends_with(')') {
+        // In (a or b) and (c or d), the first and last brackets do not
+        // enclose a list. Find the matching close, ignoring quoted text.
+        let enclosed = condition
+            .strip_prefix('(')
+            .and_then(|inner| block::cut(inner, ")"))
+            .is_some_and(|(_, tail)| tail.is_empty());
+        let checks = if enclosed {
             tuple_items(condition)?
         } else {
             vec![condition]

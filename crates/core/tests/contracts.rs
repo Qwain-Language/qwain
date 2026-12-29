@@ -112,6 +112,32 @@ fn receive(s: Shipment) -> int where s.sender != Plant:
 }
 
 #[test]
+fn groups_on_both_sides_of_and_are_not_a_tuple_of_conditions() {
+    let src = "fn ship() -> int where (result < 3 or result > 7) and (result >= 1 and result < 10):
+    return 8
+fn take(n: int) -> int where (n in 1..=2 or n in 8..10):
+    return n
+fn request() -> int:
+    examples:
+        () => 8
+    return take(ship())";
+    assert_eq!(
+        compare_contracts(src, "ship", "take").unwrap().status,
+        Guaranteed
+    );
+    let s = Script::parse(src).unwrap();
+    assert!(s.test().unwrap()[0].passed());
+    assert!(s.test_typed_all().unwrap()[0].passed());
+    let bad = src.replace("return 8", "return 10");
+    let s = Script::parse(&bad).unwrap();
+    for run in [s.test(), s.test_typed_all()] {
+        assert!(run.unwrap_err().contains("contract.failed ship"));
+    }
+    Script::parse("fn text() -> str where (result == \")\", result != \"(\",):\n    return \")\"")
+        .unwrap();
+}
+
+#[test]
 fn intervals_include_extremes_without_overflow_or_sampling() {
     for (from, to, expected) in [
         ("int in 1..=10", "int in 11..", Impossible),
