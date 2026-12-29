@@ -13,6 +13,84 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn rest_checks_only_the_captured_fields_before_execution() {
+    let prefix =
+        "type Row = (bool, int, str, int)\nfn unpack(row: Row) -> int:\n    if false:\n        ";
+    for expr in [
+        "row",
+        "(true, 2, 'x', 7)",
+        "Some(row) else return 0",
+        "Ok((true, 2, 'x', 7)) else return 0",
+    ] {
+        for pattern in [
+            "first, ..items, last",
+            "_, .._, _",
+            "first, ..items, last: int",
+        ] {
+            let src = format!("{prefix}let {pattern} = {expr}\n    return 7");
+            let err = Script::parse(&src).unwrap_err();
+            assert_eq!(
+                err, "4 type.rest_type field 3 expected int got str",
+                "{src}"
+            );
+        }
+    }
+    for body in [
+        "let _, ..xs, _ = ('a', [], [1], true)",
+        "let _, ..xs, _ = ('a', [1], [], true)",
+        "let _, ..xs, _ = ('a', true)",
+        "let _, ..xs, _ = ('a', {}, {}, true)",
+        "let _, x, y, _ = ('a', 1, 's', true)",
+    ] {
+        let src = format!("fn unpack() -> int:\n    {body}\n    return 7");
+        same(&src, "unpack", vec![], Int(7));
+    }
+}
+
+#[test]
+fn dictionary_key_checks_follow_the_binding_across_reads_writes_and_snapshots() {
+    for body in [
+        "let x = d.get(n) else return 0",
+        "let x = (d)[false]",
+        "let x = d.get(if true: 'a' else: n) else return 0",
+        "let bad = n in d",
+        "let bad = n not in d",
+        "let bad = d.get(0..1) else return 0",
+        "let bad = d.get([]) else return 0",
+        "var copy = d\ncopy[n] = 2",
+        "let copy, v = (d, n)\nlet bad = copy.get(v) else return 0",
+        "let x = Some(d) else return 0\nlet bad = x.get(n) else return 0",
+        "let rows = [({}, n)]\nlet x, i = rows[0]\nlet bad = x.get(i) else return 0",
+        "let rows = [({}, n)]\nlet x, i = rows.get(0) else return 0\nlet bad = x[i]",
+        "let other: Dict[str, int] = {}\nlet rows = [({}, n), (other, n)]\nlet x, i = rows[0]\nlet bad = x[i]",
+        "let saved = if true: Some(d) else: None\nlet x = saved else return 0\nlet bad = x[n]",
+        "let rows = [d]\nfor x in rows:\n    let bad = x.get(n) else return 0",
+        "let rows = {for k in 0..3: last k => n}",
+    ] {
+        let src = format!(
+            "fn f(n: int) -> int:\n    let d = {{}}\n    if false:\n        {}\n    return n",
+            body.replace('\n', "\n        ")
+        );
+        let err = Script::parse(&src).unwrap_err();
+        assert!(err.contains("type.dict_key "), "{src}\n{err}");
+    }
+    let src = r#"type Data = Dict[str, int]
+fn f(n: int) -> int:
+    var d: Data = {}
+    d["x"] = n
+    if n > 0:
+        let d = [n]
+        let item = d.get(0) else return 0
+        if item != n:
+            return 0
+    let value = d.get("x") else return 0
+    return value"#;
+    same(src, "f", vec![Int(7)], Int(7));
+    let err = Script::parse(&src.replace("d.get(\"x\")", "d.get(0)")).unwrap_err();
+    assert_eq!(err, "10 type.dict_key d expected str got int");
+}
+
+#[test]
 fn tuple_leaves_can_take_context_without_retyping_their_neighbours() {
     let source = r#"fn labels(pair: (Dict[str, str], int)) -> int:
     let d, n = pair
@@ -958,7 +1036,7 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
         (
             STOCK.replace("items[product].held", "items[3].held"),
             "reserve",
-            "typed.expected Str",
+            "type.dict_key items expected str got int",
         ),
         (
             STOCK.replace("name, item in items", "item in items"),

@@ -111,6 +111,7 @@ async function explain(binary, source, edit, signal) {
     if (msg.startsWith('syntax.')) return syntaxHint(msg, edit.replacement);
     if (msg.startsWith('type.dict_conflict ')) return 'Use the same value type as the other writes to this dictionary.';
     if (msg.startsWith('type.dict_key ')) return 'Use a string key for a Qwain dictionary.';
+    if (msg.startsWith('type.rest_type ')) return 'Give fields of different types separate names. Each item in the rest list must have the same type.';
     if (/^type\.arithmetic(?: |$)/.test(msg)) return 'Use matching numeric types for arithmetic or add two strings. Convert each term explicitly for mixed inputs.';
     if (/^type\.comparison(?: |$)/.test(msg)) return 'Compare values of the same type. Booleans support == and !=.';
     if (/^type\.membership(?: |$)/.test(msg)) return 'Put a collection or range on the right of in.';

@@ -75,7 +75,7 @@ Both modes check conversions and string templates before running your code. For 
 
 Both `run` and `host` start `main` once. With `--typed`, Qwain builds a plan for every reachable function before the program can read a file or send a message. If the plan fails or the program stops with an error, Qwain never retries it in source mode.
 
-The typed plan still needs a single element type for a list. For example, `let a, ..middle, b = (1, 2, "x", 3)` would put an integer and a string in `middle`. Use separate names for those two fields. If `test --typed` reports `typed.disagreement`, the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
+If `test --typed` reports `typed.disagreement`, the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
 Upgrading? Check the changes since [preview.11](#moving-a-program-from-preview11), [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
@@ -492,7 +492,15 @@ The program prints `[4,3]`. Change the 4 on the assignment line to 5. Both inter
 
 A method that returns `Err` cannot attach field changes to that return. A successful call commits its changes after the result and the contract pass. A later failed call leaves those earlier changes in place.
 
-**Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches. A tuple rest also produces a list, so the captured fields must share one item type in typed mode.
+**Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches.
+
+**Which tuple fields need the same type?** Only the fields captured by `..` go into the list.
+
+```qwain
+let label, ..prices, active = ("tea", 2, 4, true)
+```
+
+Here `prices` is `[2, 4]`. Change `4` to `"large"` and both modes report `type.rest_type` at field 3 before running the program. If that field describes a size, write `let label, price, size, active = ("tea", 2, "large", true)`.
 
 If you also need a first element, write an explicit fallback such as `let first, ..items = input else return None`. A successful `Some([])` contains no failure to propagate. When the payload is a known list, `qwain check` reports `type.pattern_fallback` on this pattern with a bare `else return`. The same rule applies to `Ok([])`. For a `Result`, you can write `else return Err("empty list")` if the error type is `str`.
 
@@ -571,6 +579,8 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 ```
 
 Both modes print `open 0 7`. Try adding `counts["y"] = "closed"` after the first write. Qwain reports `type.dict_conflict` before it runs the program.
+
+Dictionary keys are strings. For a dictionary named `counts`, `counts.get("7")` can return `None` if the key is missing. With `counts.get(7)`, Qwain reports `type.dict_key` before execution, even in a branch the program would skip. Use `counts.get(n -> str)` if your keys are decimal text. The same rule applies to indexing, writes, membership and keys in dictionary comprehensions.
 
 Use `var prices: Dict[str, int] = {}` to specify the value type directly. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
 

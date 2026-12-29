@@ -1292,7 +1292,7 @@ impl<'a> Lower<'a> {
             Expr::Cast(raw, t) => self.cast(raw, t)?,
             Expr::DictFor(names, sources, key, value) => {
                 let (slots, sources) = self.iteration(names, sources)?;
-                let key = self.checked(key, Str)?;
+                let key = Box::new(self.dictionary_key(key)?);
                 let value = self.expr(value)?;
                 self.scopes.pop();
                 (
@@ -1503,18 +1503,14 @@ impl<'a> Lower<'a> {
                 if tail.len() == 1 && matches!(tail[0].0.as_str(), "in" | "not in") =>
             {
                 let right = self.expr(&tail[0].1)?;
-                let ty = match &right.ty {
-                    Type::Dict(_) | Type::EmptyDict => Str,
-                    Type::Range | Type::Bytes => Int,
-                    t => t.read_element()?,
+                let key = match &right.ty {
+                    Type::Dict(_) | Type::EmptyDict => Box::new(self.dictionary_key(first)?),
+                    Type::Range | Type::Bytes => self.checked(first, Int)?,
+                    t => self.checked(first, t.read_element()?)?,
                 };
                 (
                     Bool,
-                    Node::Contains(
-                        self.checked(first, ty)?,
-                        Box::new(right),
-                        tail[0].0 == "not in",
-                    ),
+                    Node::Contains(key, Box::new(right), tail[0].0 == "not in"),
                 )
             }
             Expr::Compare(first, tail) => {

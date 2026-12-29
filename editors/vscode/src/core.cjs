@@ -716,6 +716,11 @@ function explainError(message) {
     case 'type.arithmetic':
     case 'type.comparison': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
     case 'type.membership': return field || 'Expected a collection for membership testing.';
+    case 'type.rest_type': {
+      const problem = /^field (\d+) expected (.+) got (.+)$/.exec(field);
+      return problem ? 'Tuple field ' + problem[1] + ' has type ' + problem[3] +
+        '. The rest list expects ' + problem[2] + '. Give this field a separate name.' : message;
+    }
     case 'type.cast':
       if (field === 'Bytes -> str') return 'Cannot convert Bytes -> str directly. Use .to_hex() for hex or .to_utf8() for checked text.';
       return field ? 'Cannot convert ' + field : 'Invalid conversion.';

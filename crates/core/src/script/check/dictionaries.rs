@@ -3,23 +3,68 @@
 use super::bindings::{Inferences, Inferred, Site, Vacant};
 use super::{types, BTreeMap, BTreeSet, ByteOp, Expr, Fallback, RefCell, Result, Scope, Script};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) enum Evidence {
     Empty(Site),
     EmptyList(Site),
+    // The value type may still be unknown, but its keys must be strings.
+    Dictionary,
+    // A snapshot of rows whose element type is only partially known.
+    Rows(Box<Evidence>),
     // An immutable empty literal has no writes. Its uses can supply a type.
     Literal(Site, &'static str),
     PartialTuple(Vec<Projection>),
     Value(String),
     Scalar(String, usize),
     Range,
-    WrappedRange,
+    Wrapped(Box<Evidence>),
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Projection {
-    pub ty: Option<String>,
-    pub vacant: Option<Vacant>,
+#[derive(Clone, Default, PartialEq)]
+pub(super) enum Projection {
+    #[default]
+    Unknown,
+    Known(String),
+    Vacant(Vacant),
+    // Knows the key domain, but cannot promise an empty value.
+    Dictionary,
+}
+
+impl Projection {
+    pub fn declared(&self) -> Option<&str> {
+        match self {
+            Self::Known(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
+    // Two rows can agree on the key domain without sharing a value type.
+    fn retain_common(&mut self, other: &Self, scope: &Scope<'_>) {
+        if self == other {
+            return;
+        }
+        let dict = |p: &Self| {
+            matches!(p, Self::Dictionary | Self::Vacant(Vacant::Dict))
+                || p.declared()
+                    .is_some_and(|t| scope.canonical(t).starts_with("Dict["))
+        };
+        *self = if dict(self) && dict(other) {
+            Self::Dictionary
+        } else {
+            Self::Unknown
+        };
+    }
+
+    pub fn shape(&self, script: &Script) -> Option<super::typed::Type> {
+        use super::typed::Type;
+        match self {
+            Self::Known(ty) => Type::declared(script, ty).ok(),
+            Self::Vacant(shape) => Type::vacant(shape).ok(),
+            // Only used to check compatibility, never to authorize writes.
+            Self::Dictionary => Some(Type::EmptyDict),
+            Self::Unknown => None,
+        }
+    }
 }
 
 // An empty list reveals the outer kind, but guessing its element type
@@ -160,6 +205,99 @@ impl<'a> Dictionaries<'a> {
 }
 
 impl Scope<'_> {
+    // Only keep facts common to every row of an immutable list. Never
+    // propagate the source's write site through an index or a loop.
+    fn row_evidence(&self, source: &Expr) -> Option<Evidence> {
+        match source.ungrouped() {
+            Expr::Name(name) => match self.dictionaries.locals.get(name)? {
+                Evidence::Rows(row) => Some(*row.clone()),
+                _ => None,
+            },
+            Expr::List(rows) => {
+                let mut facts = rows.iter().map(|row| {
+                    if let Expr::Index(base, key) = row.ungrouped() {
+                        self.indexed_row(base, key)
+                    } else if self.dictionary_shape(row) {
+                        Some(Evidence::Dictionary)
+                    } else {
+                        self.partial_tuple(row).map(Evidence::PartialTuple)
+                    }
+                });
+                let mut first = facts.next()??;
+                for other in facts {
+                    match (&mut first, other?) {
+                        (Evidence::Dictionary, Evidence::Dictionary) => {}
+                        (Evidence::PartialTuple(a), Evidence::PartialTuple(b))
+                            if a.len() == b.len() =>
+                        {
+                            for (left, right) in a.iter_mut().zip(b) {
+                                left.retain_common(&right, self);
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                Some(first)
+            }
+            _ => None,
+        }
+    }
+
+    fn indexed_row(&self, base: &Expr, index: &Expr) -> Option<Evidence> {
+        if self.evidence(index)?.as_str() == "int" {
+            self.row_evidence(base)
+        } else {
+            None
+        }
+    }
+
+    // A copy of a dictionary keeps the key domain without sharing the
+    // original's write site. No lookup is needed to establish that fact.
+    fn dictionary_shape(&self, expr: &Expr) -> bool {
+        match expr.ungrouped() {
+            Expr::Dict | Expr::DictFor(..) => true,
+            Expr::Name(name) => matches!(
+                self.dictionaries.locals.get(name),
+                Some(Evidence::Empty(_) | Evidence::Literal(_, "Dict[") | Evidence::Dictionary)
+            ),
+            Expr::If(_, a, b) => self.dictionary_shape(a) && self.dictionary_shape(b),
+            Expr::Index(base, key) => {
+                matches!(self.indexed_row(base, key), Some(Evidence::Dictionary))
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn check_dictionary_index(&self, base: &Expr, key: &Expr) -> Result<()> {
+        if self.dictionary_shape(base)
+            || self
+                .evidence(base)
+                .is_some_and(|ty| self.canonical(&ty).starts_with("Dict["))
+        {
+            self.check_dictionary_key(Some(base), key)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_dictionary_key(&self, base: Option<&Expr>, key: &Expr) -> Result<()> {
+        // Check both arms even if only one of them has a known type.
+        if let Expr::If(_, yes, no) = key.ungrouped() {
+            self.check_dictionary_key(base, yes)?;
+            return self.check_dictionary_key(base, no);
+        }
+        if let Some(ty) = self.evidence(key) {
+            return super::dict_key(base, self.canonical(&ty));
+        }
+        if self.is_range(key) {
+            return super::dict_key(base, "Range[int]");
+        }
+        if self.dictionary_shape(key) || self.scalar_input(key).is_some() {
+            return super::dict_key(base, "non-string");
+        }
+        // An opaque generic key is checked once the caller supplies T.
+        Ok(())
+    }
+
     // Ranges can name slices, but the language has no range annotation.
     // Keep this fact separate from the types allowed in Dict[str, T].
     pub(super) fn is_range(&self, value: &Expr) -> bool {
@@ -171,16 +309,47 @@ impl Scope<'_> {
         }
     }
 
-    fn wrapped_range(&self, value: &Expr) -> bool {
+    // Keep an incomplete success payload through a saved Option or Result.
+    // None contributes no values, so it cannot change the success type.
+    fn wrapped_payload(&self, value: &Expr) -> Option<Evidence> {
         match value.ungrouped() {
-            Expr::Name(n) => matches!(
-                self.dictionaries.locals.get(n),
-                Some(Evidence::WrappedRange)
-            ),
-            Expr::Call(base, args) if matches!(base.as_ref(), Expr::Name(n) if n == "Some" || n == "Ok") => {
-                args.first().is_some_and(|arg| self.is_range(arg.value()))
+            Expr::Name(n) => match self.dictionaries.locals.get(n)? {
+                Evidence::Wrapped(item) => Some(*item.clone()),
+                _ => None,
+            },
+            Expr::If(_, yes, no) => {
+                let absent = |e: &Expr| {
+                    matches!(e.ungrouped(), Expr::Name(n) if n=="None") && self.untyped_absence(e)
+                };
+                if absent(yes) {
+                    return self.wrapped_payload(no);
+                }
+                if absent(no) {
+                    return self.wrapped_payload(yes);
+                }
+                let item = self.wrapped_payload(yes)?;
+                (self.wrapped_payload(no)? == item).then_some(item)
             }
-            _ => false,
+            Expr::Call(base, args) if args.len() == 1 => {
+                let arg = args[0].value();
+                match base.as_ref() {
+                    Expr::Field(list, method) if method == "get" => self.indexed_row(list, arg),
+                    Expr::Name(n) if n == "Some" || n == "Ok" => {
+                        if self.is_range(arg) {
+                            return Some(Evidence::Range);
+                        }
+                        if self.dictionary_shape(arg) {
+                            return Some(Evidence::Dictionary);
+                        }
+                        if let Some(ty) = self.evidence(arg) {
+                            return Some(Evidence::Value(ty));
+                        }
+                        self.partial_tuple(arg).map(Evidence::PartialTuple)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -219,8 +388,8 @@ impl Scope<'_> {
     // leaves only the payload, so the return expression is never evidence.
     pub(super) fn guard_payload(&self, value: &Expr, recovery: &Fallback) -> Option<Evidence> {
         let integer = || Evidence::Value("int".to_owned());
-        if self.wrapped_range(value) {
-            return Some(Evidence::Range);
+        if let Some(item) = self.wrapped_payload(value) {
+            return Some(item);
         }
         if let Some(ty) = self.evidence(value) {
             let (kind, parts) = types::components(&ty)?;
@@ -247,20 +416,17 @@ impl Scope<'_> {
         field: Projection,
         mutable: bool,
     ) -> Option<Evidence> {
-        if let Some(ty) = field.ty {
-            if matches!(self.canonical(&ty), "int" | "str" | "bool" | "Bytes") {
-                return Some(if mutable {
-                    Evidence::Scalar(ty, site.line)
-                } else {
-                    Evidence::Value(ty)
-                });
+        match field {
+            Projection::Known(ty) if !mutable => Some(Evidence::Value(ty)),
+            Projection::Known(ty)
+                if matches!(self.canonical(&ty), "int" | "str" | "bool" | "Bytes") =>
+            {
+                Some(Evidence::Scalar(ty, site.line))
             }
-            return None;
-        }
-        match field.vacant? {
-            shape if mutable => self.mutable_shape(site, shape),
-            Vacant::List => Some(Evidence::Literal(site, "List[")),
-            Vacant::Dict => Some(Evidence::Literal(site, "Dict[")),
+            Projection::Dictionary => Some(Evidence::Dictionary),
+            Projection::Vacant(shape) if mutable => self.mutable_shape(site, shape),
+            Projection::Vacant(Vacant::List) => Some(Evidence::Literal(site, "List[")),
+            Projection::Vacant(Vacant::Dict) => Some(Evidence::Literal(site, "Dict[")),
             _ => None,
         }
     }
@@ -312,15 +478,26 @@ impl Scope<'_> {
         if self.is_range(value) {
             return Some(Evidence::Range);
         }
-        if self.wrapped_range(value) {
-            return Some(Evidence::WrappedRange);
-        }
         match self.evidence(value) {
             Some(ty) if !mutable => Some(Evidence::Value(ty)),
             Some(ty) if matches!(self.canonical(&ty), "int" | "str" | "bool" | "Bytes") => {
                 Some(Evidence::Scalar(ty, line))
             }
-            None if !mutable => self.partial_tuple(value).map(Evidence::PartialTuple),
+            None if self.dictionary_shape(value) => Some(Evidence::Dictionary),
+            None if mutable && matches!(self.wrapped_payload(value), Some(Evidence::Range)) => {
+                Some(Evidence::Wrapped(Box::new(Evidence::Range)))
+            }
+            None if !mutable => self
+                .partial_tuple(value)
+                .map(Evidence::PartialTuple)
+                .or_else(|| {
+                    self.wrapped_payload(value)
+                        .map(|item| Evidence::Wrapped(Box::new(item)))
+                })
+                .or_else(|| {
+                    self.row_evidence(value)
+                        .map(|row| Evidence::Rows(Box::new(row)))
+                }),
             _ => None,
         }
     }
@@ -362,6 +539,10 @@ impl Scope<'_> {
     // One unknown field (e.g. []) must not erase a sibling's domain.
     pub(super) fn partial_tuple(&self, value: &Expr) -> Option<Vec<Projection>> {
         match value.ungrouped() {
+            Expr::Index(base, key) => match self.indexed_row(base, key)? {
+                Evidence::PartialTuple(fields) => Some(fields),
+                _ => None,
+            },
             Expr::Name(name) => match self.dictionaries.locals.get(name)? {
                 Evidence::PartialTuple(fields) => Some(fields.clone()),
                 _ => None,
@@ -370,9 +551,19 @@ impl Scope<'_> {
                 self.tuple_fields(items)?
                     .into_iter()
                     .zip(items)
-                    .map(|(ty, item)| Projection {
-                        ty,
-                        vacant: Vacant::literal(item),
+                    .map(|(ty, item)| {
+                        if let Some(ty) = ty {
+                            Projection::Known(ty)
+                        } else if let Some(shape) = match item.ungrouped() {
+                            Expr::Name(_) => self.vacant_value(item),
+                            _ => Vacant::literal(item),
+                        } {
+                            Projection::Vacant(shape)
+                        } else if self.dictionary_shape(item) {
+                            Projection::Dictionary
+                        } else {
+                            Projection::Unknown
+                        }
                     })
                     .collect(),
             ),
@@ -628,29 +819,35 @@ impl Scope<'_> {
         let mut types = Vec::new();
         for src in sources {
             if self.is_range(src) {
-                types.push("int".to_owned());
+                types.push(Evidence::Value("int".to_owned()));
                 continue;
             }
-            let Some(ty) = self.evidence(src) else { return };
+            let Some(ty) = self.evidence(src) else {
+                let Some(row) = self.row_evidence(src) else {
+                    return;
+                };
+                types.push(row);
+                continue;
+            };
             if self.canonical(&ty) == "Bytes" {
-                types.push("int".to_owned());
+                types.push(Evidence::Value("int".to_owned()));
                 continue;
             }
             let Some((kind, parts)) = types::components(&ty) else {
                 return;
             };
             match (kind, parts.as_slice()) {
-                ("List", [item]) => types.push(self.canonical(item).to_owned()),
+                ("List", [item]) => types.push(Evidence::Value(self.canonical(item).to_owned())),
                 ("Dict", ["str", item]) => {
-                    types.push("str".to_owned());
-                    types.push(self.canonical(item).to_owned());
+                    types.push(Evidence::Value("str".to_owned()));
+                    types.push(Evidence::Value(self.canonical(item).to_owned()));
                 }
                 _ => return,
             }
         }
         if types.len() == names.len() {
             for (name, ty) in names.iter().zip(types) {
-                inner.dictionaries.insert(name, Evidence::Value(ty));
+                inner.dictionaries.insert(name, ty);
             }
         }
     }
@@ -877,7 +1074,7 @@ impl Scope<'_> {
     }
 
     pub(super) fn dictionary_write(&self, place: &Expr, value: &Expr, line: usize) -> Result<()> {
-        let Expr::Index(base, key) = place else {
+        let Expr::Index(base, _) = place else {
             return Ok(());
         };
         let Expr::Name(name) = base.as_ref() else {
@@ -886,11 +1083,6 @@ impl Scope<'_> {
         let Some(&Evidence::Empty(site)) = self.dictionaries.locals.get(name) else {
             return Ok(());
         };
-        if let Some(ty) = self.evidence(key) {
-            if ty != "str" {
-                return Err(format!("type.dict_key {name} expected str got {ty}"));
-            }
-        }
         self.vacant_item(site, value, true);
         let item = match value.ungrouped() {
             Expr::List(xs) if xs.is_empty() => Item::Needs("List"),

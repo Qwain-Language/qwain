@@ -954,6 +954,8 @@ test('core diagnostics point to the same invalid operation in a file and an unsa
     ['"A".bytes().push!(n)\n\treturn n', 'edit.immutable', 'Bytes.from_list()'],
     ['let bad = n < true\n\treturn n', 'type.comparison', 'int < bool'],
     ['let bad = n in 2\n\treturn n', 'type.membership', 'collection'],
+    ['let a, ..middle, b = (n, 2, "x", n)\n\treturn n', 'type.rest_type', 'Tuple field 3 has type str'],
+    ['let x = {}.get(n) else return n\n\treturn n', 'type.dict_key', 'keys must be strings'],
     ['let x, _ = (n, None)\n\treturn x', 'type.option_annotation', 'Option[int]'],
     ['let x, ..xs = Some([n]) else return\n\treturn x', 'type.pattern_fallback', 'explicit fallback']
   ]) {

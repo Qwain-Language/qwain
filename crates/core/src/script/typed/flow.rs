@@ -239,25 +239,36 @@ impl Lower<'_> {
         Ok((Type::Str, Node::ToJson(Box::new(value))))
     }
 
+    // A concrete generic instantiation can reveal a key that was opaque
+    // to the lexical pass. Apply the same rule before starting the VM.
+    pub(super) fn dictionary_key(&mut self, key: &Expr) -> Result<TypedExpr> {
+        let key = self.expr(key)?;
+        if !key.ty.fits(&Type::Str) {
+            crate::script::check::dict_key(None, &key.ty.to_string())?;
+        }
+        key.expect(Type::Str)
+    }
+
     pub(super) fn read_index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
         // Even a guaranteed miss must evaluate and charge the key. Keep
         // writes on index(), which requires a concrete destination.
         match base {
             Type::EmptyList => self.index(&Type::IntList, key),
-            Type::EmptyDict => Ok((self.expr_as(key, &Type::Str)?, Type::Never)),
+            Type::EmptyDict => Ok((self.dictionary_key(key)?, Type::Never)),
             Type::Never => Ok((self.expr(key)?, Type::Never)),
             _ => self.index(base, key),
         }
     }
 
     fn index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
+        if let Type::Dict(item) = base {
+            return Ok((self.dictionary_key(key)?, *item.clone()));
+        }
         let key = self.expr(key)?;
         let item = match (base, &key.ty) {
             (Type::Bytes, Type::Range) => Type::Bytes,
             (Type::Bytes, Type::Int) => Type::Int,
             (Type::EmptyDict, _) => return Err("typed.dict_annotation".into()),
-            (Type::Dict(t), Type::Str) => *t.clone(),
-            (Type::Dict(_), _) => return Err("typed.expected Str".into()),
             (_, Type::Range) => {
                 base.element()?;
                 base.clone()
@@ -479,13 +490,8 @@ fn tuple_items(bindings: Bindings<'_>, fields: &[Type]) -> Result<Vec<Type>> {
         let middle = &fields[span.clone()];
         // Only the captured fields form a list and need a common type.
         // An empty rest uses the same default item type as [].
-        let item = middle.iter().skip(1).try_fold(
-            middle.first().cloned().unwrap_or(Type::Int),
-            |ty, field| {
-                ty.common(field)
-                    .ok_or("typed.rest_type (the captured tuple fields have different types)")
-            },
-        )?;
+        let item = crate::script::check::rest_item(i, middle.iter().cloned().map(Some))?
+            .unwrap_or(Type::Int);
         items.splice(span, [item.list()?]);
     }
     if items.len() != names.len() {

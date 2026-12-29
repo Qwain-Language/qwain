@@ -655,12 +655,8 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         ),
         "prices 6",
     );
-    let mixed = Script::parse(&src.replace("2, 4", r#"2, "4""#)).unwrap();
-    assert!(mixed
-        .typed_entry()
-        .err()
-        .unwrap()
-        .contains("typed.rest_type"));
+    let mixed = Script::parse(&src.replace("2, 4", r#"2, "4""#)).unwrap_err();
+    assert_eq!(mixed, "3 type.rest_type field 3 expected int got str");
 }
 
 #[test]

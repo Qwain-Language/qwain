@@ -14,6 +14,39 @@ pub(super) const MISSING_OPTION: &str =
 use bindings::{Inferences, Inferred, Site};
 use dictionaries::{Dictionaries, Projection};
 
+pub(super) fn dict_key(base: Option<&Expr>, actual: &str) -> Result<()> {
+    if actual == "str" {
+        return Ok(());
+    }
+    let name = match base.map(Expr::ungrouped) {
+        Some(Expr::Name(n)) => n.as_str(),
+        _ => "dictionary",
+    };
+    Err(format!("type.dict_key {name} expected str got {actual}"))
+}
+
+// The lexical pass may only know some of the captured fields. Keep
+// their original positions and join them by the same rule as lowering.
+pub(super) fn rest_item(
+    start: usize,
+    fields: impl Iterator<Item = Option<typed::Type>>,
+) -> Result<Option<typed::Type>> {
+    let mut item: Option<typed::Type> = None;
+    for (offset, field) in fields.enumerate() {
+        let Some(field) = field else { continue };
+        item = Some(match item {
+            None => field,
+            Some(prior) => prior.common(&field).ok_or_else(|| {
+                format!(
+                    "type.rest_type field {} expected {prior} got {field}",
+                    start + offset + 1
+                )
+            })?,
+        });
+    }
+    Ok(item)
+}
+
 // A direct "each ... else" can either handle a failed call or a short list.
 // For an aggregate returning T the answer depends on the caller's element type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -722,6 +755,7 @@ impl Scope<'_> {
         };
         positional(args, arity)?;
         match method {
+            "get" => self.check_dictionary_index(base, args[0].value()),
             "push!" => self.expect_list_item(base, args[0].value()),
             "insert!" => self.expect_list_item(base, args[1].value()),
             _ => Ok(()),
@@ -829,6 +863,9 @@ impl Scope<'_> {
     }
 
     fn comparison(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
+        if matches!(op, "in" | "not in") {
+            self.check_dictionary_index(b, a)?;
+        }
         let side = |operand| match self.scalar_input(operand) {
             Some(eval::ScalarInput::Other) if matches!(op, "<" | "<=" | ">" | ">=") => {
                 Err("type.comparison".to_owned())
@@ -916,6 +953,8 @@ impl Scope<'_> {
                 self.value(b)?;
                 if self.is_bytes(a) {
                     self.byte_index(b)?;
+                } else {
+                    self.check_dictionary_index(a, b)?;
                 }
             }
             Compare(first, tail) => {
@@ -966,6 +1005,7 @@ impl Scope<'_> {
             DictFor(names, sources, k, v) => {
                 let inner = self.iteration(names, sources)?;
                 inner.value(k)?;
+                inner.check_dictionary_key(None, k)?;
                 inner.value(v)?;
             }
             Call(callee, args) => {
@@ -1054,58 +1094,68 @@ impl Scope<'_> {
         &self,
         names: &[Pattern],
         value: &Expr,
-        ty: Option<&str>,
-    ) -> Option<Vec<Projection>> {
-        let known = ty.map(|t| self.canonical(t));
-        let mut projected = match known.and_then(types::components) {
-            Some(("List", fields)) if fields.len() == 1 => names
+        guarded: Option<&dictionaries::Evidence>,
+    ) -> Result<Option<Vec<Projection>>> {
+        let ty = match guarded {
+            Some(dictionaries::Evidence::Value(t)) => Some(t.clone()),
+            Some(dictionaries::Evidence::PartialTuple(_)) => None,
+            _ => self.evidence(value),
+        };
+        let known = ty.as_deref().map(|t| self.canonical(t));
+        let mut projected = match (known, known.and_then(types::components)) {
+            (Some(list), Some(("List", fields))) if fields.len() == 1 => names
                 .iter()
-                .map(|pat| Projection {
-                    ty: match pat {
-                        Pattern::Rest(_) => known.map(str::to_owned),
-                        _ => self.collection(fields[0]),
-                    },
-                    vacant: None,
+                .map(|pat| match pat {
+                    Pattern::Rest(_) => Projection::Known(list.to_owned()),
+                    _ => Projection::Known(fields[0].to_owned()),
                 })
                 .collect(),
-            Some(("Tuple", fields)) => self.tuple_slots(
-                names,
+            (_, shape) => {
+                let mut fields = match (guarded, shape) {
+                    (Some(dictionaries::Evidence::PartialTuple(fields)), _) => fields.clone(),
+                    (_, Some(("Tuple", fields))) => fields
+                        .into_iter()
+                        .map(|t| Projection::Known(t.to_owned()))
+                        .collect(),
+                    (_, None) => {
+                        let Some(fields) = self.partial_tuple(value) else {
+                            return Ok(None);
+                        };
+                        fields
+                    }
+                    _ => return Ok(None),
+                };
+                self.tuple_slots(names, &mut fields)?;
+                if fields.len() != names.len() {
+                    return Ok(None);
+                }
                 fields
-                    .into_iter()
-                    .map(|t| Projection {
-                        ty: Some(t.to_owned()),
-                        vacant: None,
-                    })
-                    .collect(),
-            )?,
-            None => self.tuple_slots(names, self.partial_tuple(value)?)?,
-            _ => return None,
+            }
         };
         for (pat, slot) in names.iter().zip(&mut projected) {
             if matches!(pat, Pattern::Wild) || matches!(pat, Pattern::Rest(n) if n == "_") {
                 *slot = Projection::default();
             }
         }
-        projected
+        Ok(projected
             .iter()
-            .any(|slot| slot.ty.is_some() || slot.vacant.is_some())
-            .then_some(projected)
+            .any(|slot| !matches!(slot, Projection::Unknown))
+            .then_some(projected))
     }
 
-    fn tuple_slots(
-        &self,
-        names: &[Pattern],
-        mut fields: Vec<Projection>,
-    ) -> Option<Vec<Projection>> {
+    fn tuple_slots(&self, names: &[Pattern], fields: &mut Vec<Projection>) -> Result<()> {
         if let Some(i) = names.iter().position(|p| matches!(p, Pattern::Rest(_))) {
-            let span = bindings::rest_span(names.len(), i, fields.len())?;
+            let Some(span) = bindings::rest_span(names.len(), i, fields.len()) else {
+                return Ok(());
+            };
             let middle = &fields[span.clone()];
+            rest_item(i, middle.iter().map(|field| field.shape(self.script)))?;
             let rest = middle
                 .first()
-                .and_then(|p| p.ty.as_deref())
+                .and_then(Projection::declared)
                 .and_then(|first| {
                     if !middle.iter().all(|t| {
-                        t.ty.as_deref().is_some_and(|t| {
+                        t.declared().is_some_and(|t| {
                             self.script.same_field_type(first, t, &mut BTreeSet::new())
                         })
                     }) {
@@ -1115,15 +1165,9 @@ impl Scope<'_> {
                     self.script.validate_type(&list).ok()?;
                     Some(list)
                 });
-            fields.splice(
-                span,
-                [Projection {
-                    ty: rest,
-                    vacant: None,
-                }],
-            );
+            fields.splice(span, [rest.map_or(Projection::Unknown, Projection::Known)]);
         }
-        (fields.len() == names.len()).then_some(fields)
+        Ok(())
     }
 
     // A tuple does not constrain one field from the type of its neighbour.
@@ -1255,14 +1299,11 @@ impl Scope<'_> {
                 if matches!(fallback, Some(Fallback::Return(None))) {
                     self.propagation(value)?;
                 }
-                if ty.is_none() && !matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]) {
-                    let source = match &guarded {
-                        Some(dictionaries::Evidence::Value(t)) => Some(t.clone()),
-                        _ => self.evidence(value),
-                    };
-                    if let Some(slots) = self.projections(names, value, source.as_deref()) {
+                if !matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]) {
+                    let slots = self.projections(names, value, guarded.as_ref())?;
+                    if let (None, Some(slots)) = (ty, slots) {
                         for (index, (pat, slot)) in names.iter().zip(slots).enumerate() {
-                            let collection = slot.ty.as_deref().and_then(|ty| self.collection(ty));
+                            let collection = slot.declared().and_then(|ty| self.collection(ty));
                             self.pattern(pat, *mutable, collection.as_deref())?;
                             let site = Site {
                                 index,
@@ -1274,7 +1315,7 @@ impl Scope<'_> {
                                         .borrow_mut()
                                         .insert(site, Inferred::Collection(ty));
                                 }
-                            } else if let (Pattern::Bind(name), None) = (pat, fallback) {
+                            } else if let Pattern::Bind(name) = pat {
                                 if let Some(fact) = self.projected_binding(site, slot, *mutable) {
                                     self.dictionaries.insert(name, fact);
                                 }
@@ -1373,6 +1414,7 @@ impl Scope<'_> {
                             return Err("edit.immutable Bytes".into());
                         }
                         self.value(column)?;
+                        self.check_dictionary_index(row, column)?;
                     }
                     _ => self.place(place)?,
                 }

@@ -61,6 +61,32 @@ async function check(temp) {
   }
   assert.equal(emitted, 0);
 
+  // The program would send before reaching the invalid statement. Even a
+  // successful exit in an unvisited branch must not mask a type error.
+  const invalidSource = join(temp, 'invalid.qw');
+  for (const [body, reason] of [
+    ['let a, ..middle, b = (1, 2, "x", 3)', '5 type.rest_type field 3 expected int got str'],
+    ['let d, n = ({}, 1)\n\t\tlet x = d.get(n) else return Ok(())', '6 type.dict_key d expected str got int'],
+  ]) {
+    for (const take of ['true', 'false']) {
+      fs.writeFileSync(invalidSource, [
+        'fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:',
+        '\tlet data = runtime.channel.receive() else return',
+        '\tlet sent = runtime.channel.send(data) else return',
+        '\tif ' + take + ':',
+        '\t\t' + body,
+        '\treturn Ok(())',
+      ].join('\n'));
+      for (const mode of [[], ['--typed']]) {
+        const check = spawnSync(cli, ['host', invalidSource, ...mode, '--channel-read', '--channel-write'],
+          { input: Buffer.alloc(0), timeout: 5000 });
+        assert.equal(check.status, 2);
+        assert.equal(check.stdout.length, 0);
+        assert.equal(check.stderr.toString().trim(), reason);
+      }
+    }
+  }
+
   // A late refusal cannot retract a live send. The comparison adapter
   // must defer that same send and replay reads without touching the parent.
   const late = join(temp, 'late.qw');
