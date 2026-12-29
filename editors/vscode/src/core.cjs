@@ -716,6 +716,18 @@ function explainError(message) {
     case 'type.arithmetic':
     case 'type.comparison': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
     case 'type.membership': return field || 'Expected a collection for membership testing.';
+    case 'type.list_index': {
+      const actual = field.match(/^expected int or range got (.+)$/);
+      return 'Use an integer for one list item or a range for a slice.' +
+        (actual ? ' This index has type ' + actual[1] + '.' : '');
+    }
+    case 'type.index_mismatch': return 'Use two integer positions or two ranges in the branches of this index.';
+    case 'type.index': return 'Check the value before the brackets. To read a list inside an Option or Result, unwrap it with else first.';
+    case 'type.list_item': {
+      const item = /^(\d+) expected (.+) got (.+)$/.exec(field);
+      return item ? 'List item ' + item[1] + ' has type ' + item[3] + '. Expected ' +
+        item[2] + '. Use a tuple if the fields need different types.' : message;
+    }
     case 'type.rest_type': {
       const problem = /^field (\d+) expected (.+) got (.+)$/.exec(field);
       return problem ? 'Tuple field ' + problem[1] + ' has type ' + problem[3] +

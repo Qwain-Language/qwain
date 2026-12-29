@@ -281,6 +281,10 @@ Both `text = text + part` and `text = "{text}{part}"` can reuse the existing str
 
 ## Inspect a list update
 
+With `let scores = [8, 5, 3]`, `scores[1]` gives `5` and `scores[1..2]` gives `[5]`. If the position might be missing, use `scores.get(9) else 0`. A string such as `"1"` is an invalid index in both forms. `qwain check` catches it even in a branch the examples skip.
+
+All items in a list share one type. In `[8, [false][0]]`, the second item is a `bool`. Taking a slice later cannot fix the mismatch. Use a tuple such as `(8, false)` to keep both values. An empty row is fine in `[[], [8]]` because the second row supplies the missing element type.
+
 After `let before = m`, writes to `m` leave `before` unchanged, even if two rows started as copies of the same list. A direct assignment such as `m[y][x] = 8` checks both indices. Use `edit m[y] as row:` with an `else:` branch when the row might be missing. See [eight examples](../examples/list-values.qw) and [compare the cost of list operations](benchmarks.md).
 
 Use `n // 2` for integer division. When Qwain knows both operands are integers, `qwain check` flags `n / 2` before the program runs. For negative inputs, `-3 // 2` gives `-2` and `-3 % 2` gives `1`.

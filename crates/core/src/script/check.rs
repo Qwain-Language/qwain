@@ -531,30 +531,28 @@ impl Scope<'_> {
             }
             _ => {}
         }
-        if matches!(expected, "int" | "str" | "bool" | "Bytes")
-            && matches!(
-                e,
-                Expr::List(_) | Expr::Tuple(_) | Expr::Dict | Expr::DictFor(..) | Expr::Range(..)
-            )
-        {
-            return Err(format!("type.expected {ty}"));
+        // Indexing, a successful get and a loop binding carry the same
+        // evidence here as they do in a list literal or binary expression.
+        if expected == "T" {
+            return Ok(());
         }
-        self.check_known_scalar(e, ty)
-    }
-
-    // A neighbouring scalar in an unannotated list is weaker evidence
-    // than a declared item type. It only rules out a different scalar.
-    fn check_known_scalar(&self, e: &Expr, ty: &str) -> Result<()> {
-        if let Expr::If(_, yes, no) = e.ungrouped() {
-            self.check_known_scalar(yes, ty)?;
-            return self.check_known_scalar(no, ty);
-        }
-        let expected = self.canonical(ty);
-        let actual = self.hint(e);
-        if matches!(actual, Some("int" | "str" | "bool" | "Bytes"))
-            && expected != "T"
-            && actual != Some(expected)
-        {
+        let mismatch = if matches!(expected, "int" | "str" | "bool" | "Bytes") {
+            self.scalar_input(e)
+                .is_some_and(|input| input.name() != Some(expected))
+        } else if let Some(actual) = self.evidence(e) {
+            let actual = self.canonical(&actual);
+            if actual == expected {
+                false
+            } else if matches!(actual, "int" | "str" | "bool" | "Bytes") {
+                true
+            } else {
+                let declared = |ty| typed::Type::declared(self.script, ty);
+                matches!((declared(actual), declared(expected)), (Ok(a), Ok(b)) if !a.fits(&b))
+            }
+        } else {
+            false
+        };
+        if mismatch {
             return Err(format!("type.expected {ty}"));
         }
         Ok(())
@@ -579,7 +577,9 @@ impl Scope<'_> {
 
     fn direct(&self, name: &str, args: &[Arg]) -> Result<()> {
         if name == "split" {
-            return positional(args, 2);
+            positional(args, 2)?;
+            self.expected(args[0].value(), "str")?;
+            return self.expected(args[1].value(), "str");
         }
         if let Some(n) = variant_arity(name) {
             return positional(args, n);
@@ -588,8 +588,18 @@ impl Scope<'_> {
         if let Some(f) = self.script.functions.get(name).filter(|f| f.aggregate) {
             positional(args, 1)?;
             // Even an empty list with a declared element type carries a bound.
-            if let (Some(key), Some(ty)) = (&f.constraint, self.hint(args[0].value())) {
-                if let Some(("List", items)) = types::components(self.script.resolve_alias(ty)) {
+            let source = args[0].value();
+            if f.generic_item {
+                // A generic aggregate takes its item type from the caller.
+                // Its T cannot supply a type to an empty local.
+                if self.scalar(source).is_some() {
+                    return Err("type.expected List[T]".into());
+                }
+            } else {
+                self.expected(source, &format!("List[{}]", f.params[0].ty))?;
+            }
+            if let (Some(key), Some(ty)) = (&f.constraint, self.evidence(source)) {
+                if let Some(("List", items)) = types::components(self.script.resolve_alias(&ty)) {
                     if let [item] = items.as_slice() {
                         let item = self.script.resolve_alias(item);
                         if item != "T" {
@@ -623,20 +633,7 @@ impl Scope<'_> {
     // shallow checker knows a literal's outer shape even without an item
     // type. Leave genuinely dynamic values for the interpreter to check.
     fn text_argument(&self, value: &Expr) -> Result<()> {
-        match value.ungrouped() {
-            Expr::If(_, yes, no) => {
-                self.text_argument(yes)?;
-                self.text_argument(no)
-            }
-            Expr::Dict | Expr::List(_) | Expr::Tuple(_) | Expr::Range(..) => {
-                Err("type.expected str".into())
-            }
-            e => match self.hint(e) {
-                None if self.is_bytes(e) => Err("type.expected str".into()),
-                Some("str" | "T") | None => Ok(()),
-                Some(_) => Err("type.expected str".into()),
-            },
-        }
+        self.expected(value, "str")
     }
 
     fn method(&self, base: &Expr, method: &str, args: &[Arg]) -> Result<()> {
@@ -714,7 +711,7 @@ impl Scope<'_> {
         if self.is_bytes(base) {
             if method == "get" {
                 positional(args, 1)?;
-                return self.byte_index(args[0].value());
+                return self.sequence_index(args[0].value(), true);
             }
             if method.ends_with('!') {
                 return Err("edit.immutable Bytes".into());
@@ -725,8 +722,8 @@ impl Scope<'_> {
             self.writable(base)?;
         }
         if let Some(owner) = self
-            .hint(base)
-            .filter(|ty| self.script.records.contains_key(*ty))
+            .evidence(base)
+            .filter(|ty| self.script.records.contains_key(ty))
         {
             let name = format!("{owner}.{method}");
             let f = self
@@ -755,9 +752,12 @@ impl Scope<'_> {
         };
         positional(args, arity)?;
         match method {
-            "get" => self.check_dictionary_index(base, args[0].value()),
+            "get" => self.check_index(base, args[0].value()),
             "push!" => self.expect_list_item(base, args[0].value()),
-            "insert!" => self.expect_list_item(base, args[1].value()),
+            "insert!" => {
+                self.expected(args[0].value(), "int")?;
+                self.expect_list_item(base, args[1].value())
+            }
             _ => Ok(()),
         }
     }
@@ -834,13 +834,30 @@ impl Scope<'_> {
             .is_some_and(|ty| self.canonical(&ty) == "Bytes")
     }
 
-    fn byte_index(&self, key: &Expr) -> Result<()> {
-        if !self.is_range(key)
-            && self
-                .evidence(key)
-                .is_some_and(|ty| self.canonical(&ty) != "int")
-        {
-            return Err("type.expected int or range".into());
+    fn sequence_index(&self, key: &Expr, bytes: bool) -> Result<()> {
+        if let Expr::If(_, yes, no) = key.ungrouped() {
+            self.sequence_index(yes, bytes)?;
+            self.sequence_index(no, bytes)?;
+            if self.is_range(yes) && self.scalar(no) == Some("int")
+                || self.is_range(no) && self.scalar(yes) == Some("int")
+            {
+                return Err("type.index_mismatch".into());
+            }
+            return Ok(());
+        }
+        if self.is_range(key) {
+            return Ok(());
+        }
+        if let Some(input) = self.scalar_input(key) {
+            if input.name() != Some("int") {
+                if bytes {
+                    return Err("type.expected int or range".into());
+                }
+                let actual = self.evidence(key).unwrap_or_else(|| "non-integer".into());
+                return Err(format!(
+                    "type.list_index expected int or range got {actual}"
+                ));
+            }
         }
         Ok(())
     }
@@ -852,7 +869,11 @@ impl Scope<'_> {
     }
 
     fn arithmetic(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
-        let (Some(left), Some(right)) = (self.scalar(a), self.scalar(b)) else {
+        let operand = |value| match self.scalar_input(value) {
+            Some(eval::ScalarInput::Other) => Err(format!("type.arithmetic {op}")),
+            input => Ok(input.and_then(eval::ScalarInput::name)),
+        };
+        let (Some(left), Some(right)) = (operand(a)?, operand(b)?) else {
             return Ok(());
         };
         match (left, op, right) {
@@ -864,7 +885,7 @@ impl Scope<'_> {
 
     fn comparison(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
         if matches!(op, "in" | "not in") {
-            self.check_dictionary_index(b, a)?;
+            self.membership(b, a)?;
         }
         let side = |operand| match self.scalar_input(operand) {
             Some(eval::ScalarInput::Other) if matches!(op, "<" | "<=" | ">" | ">=") => {
@@ -908,7 +929,7 @@ impl Scope<'_> {
             Field(..) if value.is_runtime_args() => self.effect("")?,
             Field(e, key) => {
                 self.value(e)?;
-                if let Some(fields) = self.hint(e).and_then(|ty| self.script.records.get(ty)) {
+                if let Some(fields) = self.evidence(e).and_then(|ty| self.script.records.get(&ty)) {
                     if !fields.iter().any(|p| p.name == *key) {
                         return Err(format!("name.unknown_field {key}"));
                     }
@@ -951,11 +972,7 @@ impl Scope<'_> {
             Index(a, b) => {
                 self.value(a)?;
                 self.value(b)?;
-                if self.is_bytes(a) {
-                    self.byte_index(b)?;
-                } else {
-                    self.check_dictionary_index(a, b)?;
-                }
+                self.check_index(a, b)?;
             }
             Compare(first, tail) => {
                 self.value(first)?;
@@ -968,8 +985,10 @@ impl Scope<'_> {
             }
             Range(start, end, _) => {
                 self.value(start)?;
+                self.expected(start, "int")?;
                 if let Some(e) = end {
                     self.value(e)?;
+                    self.expected(e, "int")?;
                 }
             }
             If(test, yes, no) => {
@@ -979,19 +998,11 @@ impl Scope<'_> {
                 self.value(no)?;
             }
             List(items) | Tuple(items) => {
-                let mut scalar = None;
                 for e in items {
                     self.value(e)?;
-                    if matches!(value, List(_)) {
-                        if let Some(ty) = scalar {
-                            self.check_known_scalar(e, ty)?;
-                        } else if let Some(ty @ ("int" | "str" | "bool")) = self.hint(e) {
-                            scalar = Some(ty);
-                        }
-                    }
                 }
                 if matches!(value, List(_)) && items.len() > 1 {
-                    self.check_tuple_rows(items)?;
+                    self.check_list_items(items)?;
                 }
             }
             Each(name, source) => {
@@ -999,7 +1010,15 @@ impl Scope<'_> {
                 match variant_arity(name) {
                     Some(1) => (),
                     Some(_) => return Err("call.arity".into()),
-                    None => arity(self.parameters(name)?, 1)?,
+                    None => {
+                        let params = self.parameters(name)?;
+                        arity(params, 1)?;
+                        if let Some(f) = self.script.functions.get(name).filter(|f| !f.generic_item)
+                        {
+                            let item = &f.typed_params()[0].ty;
+                            self.expected(source, &format!("List[{item}]"))?;
+                        }
+                    }
                 }
             }
             DictFor(names, sources, k, v) => {
@@ -1414,7 +1433,12 @@ impl Scope<'_> {
                             return Err("edit.immutable Bytes".into());
                         }
                         self.value(column)?;
-                        self.check_dictionary_index(row, column)?;
+                        self.check_index(row, column)?;
+                        if let Expr::Index(_, index) = row.as_ref() {
+                            if self.is_range(index) || self.is_range(column) {
+                                return Err("type.expected int".into());
+                            }
+                        }
                     }
                     _ => self.place(place)?,
                 }
@@ -1425,6 +1449,12 @@ impl Scope<'_> {
                 if let Expr::Index(base, index) = place {
                     if self.evidence(index).as_deref() == Some("int") {
                         self.expect_list_item(base, value)?;
+                    } else if self.is_range(index) {
+                        if let Some(ty) = self.evidence(base) {
+                            if self.canonical(&ty).starts_with("List[") {
+                                self.expected(value, &ty)?;
+                            }
+                        }
                     }
                 }
                 self.dictionary_write(place, value, row.line)?;

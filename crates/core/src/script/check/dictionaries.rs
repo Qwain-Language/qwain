@@ -9,6 +9,8 @@ pub(super) enum Evidence {
     EmptyList(Site),
     // The value type may still be unknown, but its keys must be strings.
     Dictionary,
+    // A copy or slice can keep its index domain without an element type.
+    List,
     // A snapshot of rows whose element type is only partially known.
     Rows(Box<Evidence>),
     // An immutable empty literal has no writes. Its uses can supply a type.
@@ -268,13 +270,62 @@ impl Scope<'_> {
         }
     }
 
-    pub(super) fn check_dictionary_index(&self, base: &Expr, key: &Expr) -> Result<()> {
-        if self.dictionary_shape(base)
-            || self
-                .evidence(base)
-                .is_some_and(|ty| self.canonical(&ty).starts_with("Dict["))
-        {
-            self.check_dictionary_key(Some(base), key)?;
+    fn list_shape(&self, expr: &Expr) -> bool {
+        match expr.ungrouped() {
+            Expr::List(_) | Expr::Each(..) => true,
+            Expr::Name(name) => {
+                matches!(
+                    self.dictionaries.locals.get(name),
+                    Some(
+                        Evidence::List
+                            | Evidence::EmptyList(_)
+                            | Evidence::Literal(_, "List[")
+                            | Evidence::Rows(_)
+                    )
+                ) || self.hint(expr).is_some_and(|ty| ty.starts_with("List["))
+            }
+            Expr::Index(base, key) if self.is_range(key) => self.list_shape(base),
+            Expr::If(_, a, b) => self.list_shape(a) && self.list_shape(b),
+            e => e.is_runtime_args(),
+        }
+    }
+
+    pub(super) fn check_index(&self, base: &Expr, key: &Expr) -> Result<()> {
+        let ty = self.evidence(base);
+        match ty.as_deref().map(|t| self.canonical(t)) {
+            Some("Bytes") => self.sequence_index(key, true),
+            Some(t) if t.starts_with("List[") => self.sequence_index(key, false),
+            Some(t) if t.starts_with("Dict[") => self.check_dictionary_key(Some(base), key),
+            Some("int" | "str" | "bool" | "Unit") => Err("type.index".into()),
+            Some(t) if t.starts_with("Option[") || t.starts_with("Result[") => {
+                Err("type.index".into())
+            }
+            _ if matches!(base.ungrouped(), Expr::Call(f, _) if matches!(f.as_ref(), Expr::Name(n) if n == "split")) => {
+                Err("type.index".into())
+            }
+            _ if self.list_shape(base) => self.sequence_index(key, false),
+            _ if self.dictionary_shape(base) => self.check_dictionary_key(Some(base), key),
+            _ if self.is_range(base) => Err("type.index".into()),
+            _ => Ok(()),
+        }
+    }
+
+    // Membership tests the element, never the position. It cannot supply
+    // a write constraint for an empty list.
+    pub(super) fn membership(&self, base: &Expr, key: &Expr) -> Result<()> {
+        if self.is_range(base) {
+            return self.expected(key, "int");
+        }
+        if let Some(ty) = self.evidence(base) {
+            match types::components(self.canonical(&ty)) {
+                Some(("Dict", _)) => return self.check_dictionary_key(Some(base), key),
+                Some(("List", fields)) if fields.len() == 1 => {
+                    return self.expected(key, fields[0])
+                }
+                _ => {}
+            }
+        } else if self.dictionary_shape(base) {
+            return self.check_dictionary_key(Some(base), key);
         }
         Ok(())
     }
@@ -313,6 +364,9 @@ impl Scope<'_> {
     // None contributes no values, so it cannot change the success type.
     fn wrapped_payload(&self, value: &Expr) -> Option<Evidence> {
         match value.ungrouped() {
+            Expr::Call(f, _) if matches!(f.as_ref(), Expr::Name(n) if n == "split") => {
+                Some(Evidence::Value("List[str]".into()))
+            }
             Expr::Name(n) => match self.dictionaries.locals.get(n)? {
                 Evidence::Wrapped(item) => Some(*item.clone()),
                 _ => None,
@@ -344,6 +398,9 @@ impl Scope<'_> {
                         if let Some(ty) = self.evidence(arg) {
                             return Some(Evidence::Value(ty));
                         }
+                        if self.list_shape(arg) {
+                            return Some(Evidence::List);
+                        }
                         self.partial_tuple(arg).map(Evidence::PartialTuple)
                     }
                     _ => None,
@@ -355,7 +412,7 @@ impl Scope<'_> {
 
     // Both xs[i] and xs.get(i) preserve the list type for slices.
     // Only a known integer index identifies a single list element.
-    fn indexed_type(&self, base: &Expr, idx: &Expr) -> Option<String> {
+    fn indexed_type(&self, base: &Expr, idx: &Expr, receiver: Option<String>) -> Option<String> {
         // A preceding write already tells us the value type even though
         // the complete dictionary constraint is installed after this pass.
         if let Expr::Name(name) = base.ungrouped() {
@@ -366,7 +423,7 @@ impl Scope<'_> {
                 }
             }
         }
-        let ty = self.evidence(base)?;
+        let ty = receiver?;
         if self.canonical(&ty) == "Bytes" {
             return if self.is_range(idx) {
                 Some("Bytes".into())
@@ -497,7 +554,8 @@ impl Scope<'_> {
                 .or_else(|| {
                     self.row_evidence(value)
                         .map(|row| Evidence::Rows(Box::new(row)))
-                }),
+                })
+                .or_else(|| self.list_shape(value).then_some(Evidence::List)),
             _ => None,
         }
     }
@@ -571,9 +629,64 @@ impl Scope<'_> {
         }
     }
 
+    fn item_type(&self, value: &Expr) -> Result<Option<super::typed::Type>> {
+        use super::typed::Type;
+        if let Some(shape) = Vacant::literal(value) {
+            return Type::vacant(&shape).map(Some);
+        }
+        if self.is_range(value) {
+            return Ok(Some(Type::Range));
+        }
+        if matches!(value.ungrouped(), Expr::Name(_)) && self.untyped_absence(value) {
+            return Ok(Some(Type::Option(Box::new(Type::Never))));
+        }
+        Ok(self
+            .evidence(value)
+            .and_then(|ty| Type::declared(self.script, &ty).ok()))
+    }
+
+    // An unknown item is not evidence for its neighbours. Keep looking
+    // for conflicts, including in either arm of a conditional element.
+    fn join_item(
+        &self,
+        prior: &mut Option<super::typed::Type>,
+        value: &Expr,
+        position: usize,
+    ) -> Result<()> {
+        if let Expr::If(_, yes, no) = value.ungrouped() {
+            self.join_item(prior, yes, position)?;
+            return self.join_item(prior, no, position);
+        }
+        if let Some(actual) = self.item_type(value)? {
+            *prior = Some(match prior {
+                None => actual,
+                Some(expected) => expected.common(&actual).ok_or_else(|| {
+                    use super::typed::Type::{Bool, Bytes, Int, Str};
+                    // Keep the same diagnostic as push!, insert! and xs[i] = v.
+                    if matches!(expected, Int | Str | Bool | Bytes)
+                        && matches!(actual, Int | Str | Bool | Bytes)
+                    {
+                        return format!("type.expected {expected}");
+                    }
+                    format!("type.list_item {position} expected {expected} got {actual}")
+                })?,
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_list_items(&self, items: &[Expr]) -> Result<()> {
+        self.check_tuple_rows(items)?;
+        let mut prior = None;
+        for (i, item) in items.iter().enumerate() {
+            self.join_item(&mut prior, item, i + 1)?;
+        }
+        Ok(())
+    }
+
     // Check literal rows column by column. Seeing [] in the first row
     // must not conceal a conflict between two later populated rows.
-    pub(super) fn check_tuple_rows(&self, rows: &[Expr]) -> Result<()> {
+    fn check_tuple_rows(&self, rows: &[Expr]) -> Result<()> {
         use super::typed::Type;
         let Expr::Tuple(first) = rows[0].ungrouped() else {
             return Ok(());
@@ -587,14 +700,7 @@ impl Scope<'_> {
                 return Err("type.collection_shape incompatible tuple widths".into());
             }
             for (i, (column, field)) in columns.iter_mut().zip(fields).enumerate() {
-                let ty = if let Some(shape) = Vacant::literal(field) {
-                    Type::vacant(&shape)?
-                } else if let Some(ty) = self
-                    .evidence(field)
-                    .and_then(|name| Type::declared(self.script, &name).ok())
-                {
-                    ty
-                } else {
+                let Some(ty) = self.item_type(field)? else {
                     continue;
                 };
                 *column = Some(match column {
@@ -655,6 +761,9 @@ impl Scope<'_> {
     // Only use facts independent of evaluation order. A bare [], None or
     // {} can consume context from another write but cannot supply it.
     pub(super) fn evidence(&self, value: &Expr) -> Option<String> {
+        if value.ungrouped().is_runtime_args() {
+            return Some("List[str]".into());
+        }
         if let Expr::Call(callee, args) = value.ungrouped() {
             if let Expr::Field(base, method) = callee.as_ref() {
                 if let Expr::Field(root, service) = base.as_ref() {
@@ -670,23 +779,27 @@ impl Scope<'_> {
                 {
                     return Some(op.output().into());
                 }
-                if matches!(method.as_str(), "to_utf8" | "bytes" | "to_hex" | "len") {
-                    if let Some(op) = self
-                        .evidence(base)
-                        .and_then(|ty| ByteOp::method(self.canonical(&ty), method))
-                    {
-                        return Some(op.output().into());
-                    }
-                }
                 if let Some(ty) = base.json_receiver(method, |n| self.locals.contains_key(n)) {
                     let result = format!("Result[{ty}, str]");
                     self.script.validate_type(&result).ok()?;
                     return Some(result);
                 }
+                // Resolve the receiver once, including for chains of calls.
+                let receiver = self.evidence(base);
+                if let Some(owner) = receiver.as_deref().map(|t| self.canonical(t)) {
+                    if let Some(op) = ByteOp::method(owner, method) {
+                        return Some(op.output().into());
+                    }
+                    if self.script.records.contains_key(owner) {
+                        if let Some(f) = self.script.functions.get(&format!("{owner}.{method}")) {
+                            return Some(self.canonical(&f.result).to_owned());
+                        }
+                    }
+                }
                 // Retain the payload before an else clause, even when the
                 // Option is saved in a local or passed through a tuple first.
                 if method == "get" && args.len() == 1 {
-                    let item = self.indexed_type(base, args[0].value())?;
+                    let item = self.indexed_type(base, args[0].value(), receiver)?;
                     let option = format!("Option[{item}]");
                     self.script.validate_type(&option).ok()?;
                     return Some(option);
@@ -694,7 +807,7 @@ impl Scope<'_> {
                 // Sorting preserves all elements, including their declared bounds.
                 // A user-defined record method named sort has no such guarantee.
                 if method == "sort" && args.is_empty() {
-                    let ty = self.evidence(base)?;
+                    let ty = receiver?;
                     return self.canonical(&ty).starts_with("List[").then_some(ty);
                 }
                 if method == "to_json" && args.is_empty() {
@@ -704,17 +817,28 @@ impl Scope<'_> {
                     {
                         return Some("str".into());
                     }
-                    let ty = self.evidence(base)?;
-                    let ty = self.script.resolve_alias(&ty);
-                    if self.script.custom_to_json(ty) {
-                        let f = self.script.functions.get(&format!("{ty}.to_json"))?;
-                        return Some(self.canonical(&f.result).to_owned());
-                    }
+                    receiver?;
                     return Some("str".into());
                 }
             }
         }
         match value.ungrouped() {
+            Expr::Each(name, _) => {
+                let f = self
+                    .script
+                    .functions
+                    .get(name)
+                    .filter(|f| !f.generic_item)?;
+                let list = format!("List[{}]", f.result);
+                self.script.validate_type(&list).ok()?;
+                return Some(list);
+            }
+            Expr::Field(base, key) => {
+                let owner = self.evidence(base)?;
+                let fields = self.script.records.get(&owner)?;
+                let field = fields.iter().find(|field| field.name == *key)?;
+                return Some(self.canonical(&field.ty).to_owned());
+            }
             Expr::Name(name) => {
                 match self.dictionaries.locals.get(name) {
                     Some(Evidence::Value(ty) | Evidence::Scalar(ty, _)) => return Some(ty.clone()),
@@ -782,7 +906,7 @@ impl Scope<'_> {
                 let left = self.evidence(a)?;
                 return (self.evidence(b)? == left).then_some(left);
             }
-            Expr::Index(base, idx) => return self.indexed_type(base, idx),
+            Expr::Index(base, idx) => return self.indexed_type(base, idx, self.evidence(base)),
             Expr::Cast(_, t) if t == "str" => return Some(t.clone()),
             _ => {}
         }
@@ -920,7 +1044,8 @@ impl Scope<'_> {
         body: &super::Block,
     ) -> Result<()> {
         let mut inner = self.nested();
-        inner.bind(key, true, None)?;
+        let item = self.evidence(place);
+        inner.bind(key, true, item.as_deref())?;
         let Expr::Index(base, _) = place else {
             return Err("edit.target".into());
         };

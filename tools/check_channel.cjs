@@ -67,6 +67,12 @@ async function check(temp) {
   for (const [body, reason] of [
     ['let a, ..middle, b = (1, 2, "x", 3)', '5 type.rest_type field 3 expected int got str'],
     ['let d, n = ({}, 1)\n\t\tlet x = d.get(n) else return Ok(())', '6 type.dict_key d expected str got int'],
+    ['let x = [1]["x"]', '5 type.list_index expected int or range got str'],
+    ['let xs = [1, [false][0]]', '5 type.expected int'],
+    ['let rows = [[], [1], [false]]', '5 type.list_item 3 expected List[int] got List[bool]'],
+    ['let x = [1].get([false][0])', '5 type.list_index expected int or range got bool'],
+    ['var m = [[0]]\n\t\tm[0][true] = 3', '6 type.list_index expected int or range got bool'],
+    ['let x = -[true][0]', '5 type.expected int'],
   ]) {
     for (const take of ['true', 'false']) {
       fs.writeFileSync(invalidSource, [

@@ -45,11 +45,11 @@ fn link_defaults_and_check_even_dead_recursive_branches() {
     let g = script.typed("f").unwrap().callees().next().unwrap();
     assert_eq!(g.call(vec![]).unwrap(), Value::Int(0));
     assert_eq!(g.callees().next().unwrap().name(), "f");
-    reject(
-        &source.replace("f(0)", "f(0) + [true]"),
-        "typed.expected Int",
+    assert_eq!(
+        Script::parse(&source.replace("f(0)", "f(0) + [true]")).unwrap_err(),
+        "5 type.arithmetic +",
     );
-    reject("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, [false][0]]\n\treturn n", "5 typed.expected Int");
+    assert_eq!(Script::parse("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, [false][0]]\n\treturn n").unwrap_err(), "5 type.expected int");
 }
 
 #[test]
@@ -132,9 +132,10 @@ fn nominal_records_and_nested_lists_have_distinct_shapes() {
         "fn f(xs: List[First]) -> List[First]:\n\treturn [xs[0], Second(x: 0)]",
         "fn f(items: List[First]) -> int:\n\tfor item in items:\n\t\tlet other: Second = item\n\treturn 0",
     ] {
-        reject(&format!("{declarations}{body}"), "typed.expected");
+        let err = Script::parse(&format!("{declarations}{body}")).unwrap_err();
+        assert!(err.contains("type.expected ") || err.contains("type.list_item "), "{err}");
     }
-    reject(&format!("{declarations}fn f(items: List[First]) -> int:\n\tfor item in items:\n\t\treturn item.unknown\n\treturn 0"), "name.unknown_field unknown");
+    assert_eq!(Script::parse(&format!("{declarations}fn f(items: List[First]) -> int:\n\tfor item in items:\n\t\treturn item.unknown\n\treturn 0")).unwrap_err(), "7 name.unknown_field unknown");
 }
 
 #[test]

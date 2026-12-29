@@ -291,6 +291,106 @@ fn inferred_list_item_mismatches_are_rejected_even_on_an_untaken_path() {
 }
 
 #[test]
+fn list_indices_are_checked_before_reading_any_element() {
+    for (body, error) in [
+        (
+            "let a: Row = [1]\nlet x = a['0']",
+            "type.list_index expected int or range got str",
+        ),
+        (
+            "let a = []\nlet copy = a\nlet x = copy[false]",
+            "type.list_index expected int or range got bool",
+        ),
+        (
+            "let x = [1].get([false][0])",
+            "type.list_index expected int or range got bool",
+        ),
+        (
+            "let x = [1][if true: 0 else: 'x']",
+            "type.list_index expected int or range got str",
+        ),
+        ("let x = [1][if true: 0 else: 0..1]", "type.index_mismatch"),
+        (
+            "let x = [1][0..1][true]",
+            "type.list_index expected int or range got bool",
+        ),
+        (
+            "let i = [true].get(0) else return 0\nlet x = [1][i]",
+            "type.list_index expected int or range got bool",
+        ),
+        ("var xs = [1]\nxs.insert!(0..1, 2)", "type.expected int"),
+        ("var xs = [1]\nxs[0..1] = [true]", "type.expected int"),
+        (
+            "var m = [[1]]\nm[0][false] = 2",
+            "type.list_index expected int or range got bool",
+        ),
+        (
+            "var m = [[1]]\nedit m[0] as row:\n\trow['x'] = 1\nelse:\n\treturn 0",
+            "type.list_index expected int or range got str",
+        ),
+    ] {
+        let body = body.replace('\n', "\n\t\t");
+        let source =
+            format!("type Row = List[int]\nfn f() -> int:\n\tif false:\n\t\t{body}\n\treturn 0");
+        let err = Script::parse(&source).unwrap_err();
+        assert!(err.ends_with(error), "{body}: {err}");
+    }
+}
+
+#[test]
+fn computed_items_keep_their_types_in_calls_and_operators() {
+    for (body, reason) in [
+        ("let x = [n, [false][0]]", "type.expected int"),
+        ("let x = [[false][0], n]", "type.expected bool"),
+        (
+            "let x = [[], [n], [false]]",
+            "type.list_item 3 expected List[int] got List[bool]",
+        ),
+        (
+            "let x = [Some(n), Some([false][0])]",
+            "type.list_item 2 expected Option[int] got Option[bool]",
+        ),
+        (
+            "let x = [n, if true: n else: [false][0]]",
+            "type.expected int",
+        ),
+        ("let x = f(n: [false][0])", "type.expected int"),
+        ("let x = f([n][0..1])", "type.expected int"),
+        ("let x = each f in [false]", "type.expected int"),
+        ("let x = -[true][0]", "type.expected int"),
+        ("let x = [1][0] and true", "type.expected bool"),
+        ("let x = 1 + [true]", "type.arithmetic +"),
+        ("let x = false in [n]", "type.expected int"),
+        ("let x = 1..[true][0]", "type.expected int"),
+    ] {
+        let src = format!("fn f(n: int) -> int:\n\tif false:\n\t\t{body}\n\treturn n");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("3 {reason}"),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_range_keeps_the_list_and_a_missing_position_stays_a_runtime_choice() {
+    run(
+        r#"type Row = List[int]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs: Row = [8, 5, 3]
+    let slice = 1..2
+    let before = xs.get(slice) else return Err("slice")
+    xs[slice] = [7]
+    let missing = xs.get(9) else 0
+    let head = if false: xs[9] else: xs[0]
+    let hit = "x" in ["x"]
+    let data = [before[0], xs[1], missing, head]
+    return runtime.out.write(data.to_json())"#,
+        "[5,7,0,8]",
+    );
+}
+
+#[test]
 fn scalar_list_conflicts_are_caught_before_lowering() {
     for (source, error) in [
         ("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, false]\n\treturn n", "5 type.expected int"),

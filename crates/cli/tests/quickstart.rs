@@ -96,6 +96,18 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
         ("let d = {}\n\t", None),
         ("let unused = ({}, 1)\n\t", None),
         (
+            "if false:\n\t\tlet values = [n, [false][0]]\n\t",
+            Some("5 type.expected int"),
+        ),
+        (
+            "if false:\n\t\treturn [n]['x']\n\t",
+            Some("5 type.list_index expected int or range got str"),
+        ),
+        (
+            "let rows = [[n], [false]]\n\t",
+            Some("4 type.list_item 2 expected List[int] got List[bool]"),
+        ),
+        (
             "let a, ..middle, b = (n, 2, 'x', n)\n\t",
             Some("4 type.rest_type field 3 expected int got str"),
         ),
@@ -133,7 +145,7 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
     // passing source run after the explicit typed check fails.
     fs::write(
         &file,
-        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif false:\n\t\tlet values = [n, [false][0]]\n\treturn n\n",
+        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif false:\n\t\tlet a, b = (1, 2, 3)\n\treturn n\n",
     )
     .unwrap();
     assert!(run(&["test", "--json"]).status.success());
@@ -141,7 +153,7 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
     assert_eq!(err.status.code(), Some(2));
     assert!(String::from_utf8(err.stdout)
         .unwrap()
-        .contains("5 typed.expected Int got Bool"));
+        .contains("5 pattern.arity"));
 }
 
 #[test]

@@ -956,6 +956,10 @@ test('core diagnostics point to the same invalid operation in a file and an unsa
     ['let bad = n in 2\n\treturn n', 'type.membership', 'collection'],
     ['let a, ..middle, b = (n, 2, "x", n)\n\treturn n', 'type.rest_type', 'Tuple field 3 has type str'],
     ['let x = {}.get(n) else return n\n\treturn n', 'type.dict_key', 'keys must be strings'],
+    ['return [n]["x"]', 'type.list_index', 'index has type str'],
+    ['let x = [n, [false][0]]\n\treturn n', 'type.expected', 'type int'],
+    ['let x = [[], [n], [false]]\n\treturn n', 'type.list_item', 'List item 3 has type List[bool]'],
+    ['let x = [n][if true: 0 else: 0..1]\n\treturn n', 'type.index_mismatch', 'two ranges'],
     ['let x, _ = (n, None)\n\treturn x', 'type.option_annotation', 'Option[int]'],
     ['let x, ..xs = Some([n]) else return\n\treturn x', 'type.pattern_fallback', 'explicit fallback']
   ]) {

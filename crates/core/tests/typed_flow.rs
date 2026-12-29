@@ -511,12 +511,14 @@ fn sliced_literals_distinguish_empty_items_from_missing_type_information() {
             .replace("0, []", &format!("0, {item}"))
             .replace("[[1]]", seed)
             .replace("return d[\"b\"][0][0]", "return 1");
-        let script = Script::parse(&case).unwrap();
-        assert_eq!(script.call("pick", vec![]).unwrap(), Int(1));
-        assert!(script.typed("pick").is_err());
+        assert!(Script::parse(&case)
+            .unwrap_err()
+            .starts_with("2 type.list_item 2 expected int got "));
     }
-    let script = Script::parse(src).unwrap();
-    assert_eq!(script.call("pick", vec![]).unwrap(), Int(1));
+    assert_eq!(
+        Script::parse(src).unwrap_err(),
+        "2 type.list_item 2 expected int got []"
+    );
     let nested = r#"fn pick() -> int:
     var d = {}
     d["a"] = [[[1]], [[]], []]
@@ -545,7 +547,7 @@ fn conditional_list_items_pass_context_to_both_branches() {
 }
 
 #[test]
-fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
+fn slicing_does_not_hide_a_differently_typed_first_item() {
     let src = r#"fn pick() -> str:
     let xs = [0, "a", "b"]
     var groups = {}
@@ -553,12 +555,8 @@ fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
     groups["a"] = xs[1..3]
     return groups["a"][1]"#;
     assert_eq!(Script::parse(src).unwrap_err(), "2 type.expected int");
-    // The common checker cannot see through every expression. The slice
-    // must not acquire an int constraint from a discarded dynamic value.
     let dynamic = src.replace("[0,", "[[0][0],");
-    let script = Script::parse(&dynamic).unwrap();
-    assert_eq!(script.call("pick", vec![]).unwrap(), Str("b".into()));
-    assert!(script.typed("pick").is_err());
+    assert_eq!(Script::parse(&dynamic).unwrap_err(), "2 type.expected int");
     let homogeneous = src.replace("[0,", r#"["zero","#);
     same(&homogeneous, "pick", vec![], Str("b".into()));
 }

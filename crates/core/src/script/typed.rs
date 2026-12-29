@@ -409,7 +409,7 @@ impl Script {
 const AGGREGATE_INPUT: &str = "$items";
 
 impl Function {
-    fn typed_params(&self) -> std::borrow::Cow<'_, [Param]> {
+    pub(super) fn typed_params(&self) -> std::borrow::Cow<'_, [Param]> {
         if self.aggregate {
             std::borrow::Cow::Owned(vec![Param {
                 name: AGGREGATE_INPUT.into(),
@@ -1594,24 +1594,22 @@ mod tests {
         for (src, reason) in [
             (
                 "fn f(a: List[int]) -> int:\n\tif false:\n\t\treturn a['x']\n\treturn 2",
-                "3 typed.expected Int",
+                "3 type.list_index expected int or range got str",
             ),
-            // The common checker already catches plain mixed literals.
-            // Indexed values still require the typed lowering pass.
             (
                 "fn f() -> int:\n\treturn 1\n\tlet a = [1, [false][0]]",
-                "3 typed.expected Int",
+                "3 type.expected int",
             ),
             (
                 "fn f(x: List[int] = [1, [true][0]]) -> int:\n\treturn x[0]",
-                "1 typed.expected Int",
+                "1 type.expected int",
             ),
             (
                 "fn f(a: List[int]) -> int:\n\treturn a.sort()",
-                "2 typed.expected Int",
+                "2 type.expected int",
             ),
         ] {
-            reject(src, reason);
+            assert_eq!(Script::parse(src).unwrap_err(), reason);
         }
     }
 
@@ -1679,9 +1677,9 @@ mod tests {
             "fn f(xs: Dict[int, str]) -> int:\n\treturn 0",
             "typed.unsupported_type",
         );
-        reject(
-            "fn f(x: int) -> int:\n\treturn f(x) + [false]",
-            "typed.expected Int",
+        assert_eq!(
+            Script::parse("fn f(x: int) -> int:\n\treturn f(x) + [false]").unwrap_err(),
+            "2 type.arithmetic +",
         );
         let script = Script::parse("fn count(xs: List[int]) -> int:\n\treturn 999\nfn f(xs: List[int]) -> int:\n\treturn count(xs)").unwrap();
         let plan = script.typed("f").unwrap();
