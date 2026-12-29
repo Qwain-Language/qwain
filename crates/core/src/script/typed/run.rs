@@ -777,6 +777,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         use super::Test;
         match pattern {
             Test::Any => Ok(true),
+            Test::Literal(expr) => Ok(self.eval(expr)? == *v),
             Test::Bind(i) => {
                 self.budget.charge(v)?;
                 self.store(*i, v.clone())?;
@@ -1037,17 +1038,6 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             Node::Select(subject, arms) => {
                 self.select(subject, arms, |s, branch| s.initializer(branch))
             }
-            Node::Match(input, arms, fallback) => {
-                let key = self.eval(input)?;
-                for (pattern, branch) in arms {
-                    self.budget.expression_step()?;
-                    self.budget.charge(pattern)?;
-                    if *pattern == key {
-                        return self.initializer(branch);
-                    }
-                }
-                self.initializer(fallback)
-            }
             // A statement if has initializer branches. An inline if has
             // expression operands and pays for a read of the selected value.
             Node::If(test, yes, no) if yes.is_initializer() => {
@@ -1187,8 +1177,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             | Node::Collect(..)
             | Node::Statements(..)
             | Node::While(..)
-            | Node::Select(..)
-            | Node::Match(..) => {
+            | Node::Select(..) => {
                 unreachable!("block expressions are handled by initializer")
             }
             Node::Constant(value) => Ok(value.clone()),

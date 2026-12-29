@@ -429,6 +429,9 @@ fn Legacy.to_json() -> str:
         0 => return "null"
         else => return "other"
 
+fn legacy_text(code: int) -> str:
+    return Legacy(code).to_json()
+
 agg encode[T](item: T) -> str:
     let x = first else return "null"
     let payload = x.to_json()
@@ -470,7 +473,16 @@ fn number(n: int) -> str:
     );
     let numeric = script.typed("number").unwrap().callees().next().unwrap();
     assert_eq!(numeric.callees().count(), 0);
-    assert!(script.typed("Legacy.to_json").is_err());
+    for (code, expected) in [(0, "null"), (7, "other")] {
+        assert_eq!(
+            script.call("legacy_text", vec![Int(code)]).unwrap(),
+            Str(expected.into())
+        );
+        assert_eq!(
+            script.call_typed("legacy_text", vec![Int(code)]).unwrap(),
+            Str(expected.into())
+        );
+    }
     let info = script.function_info();
     assert!(info.iter().any(|entry| entry.declaration.name == "show"));
 }

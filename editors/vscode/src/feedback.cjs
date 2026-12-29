@@ -113,6 +113,9 @@ async function explain(binary, source, edit, signal) {
     if (msg.startsWith('type.dict_key ')) return 'Use a string key for a Qwain dictionary.';
     if (msg.startsWith('type.list_index ')) return 'Use xs[0] for one item or xs[0..2] for a slice.';
     if (msg.startsWith('type.branch ')) return 'Make both branches of the if expression produce the same type.';
+    if (msg.startsWith('loop.arity ')) return 'Count one name per list, range or Bytes input and two per dictionary.';
+    if (msg === 'match.else' || msg.startsWith('match.missing ')) return 'Cover the remaining patterns without a guard or add an else arm.';
+    if (msg === 'if.missing_else') return 'Supply the value for the false branch or exit that path.';
     if (msg === 'type.tuple_index') return 'Select a tuple field with a literal index or unpack the tuple.';
     if (msg === 'pattern.arity') return 'Match the number of fields or collect the extra items with ..rest.';
     if (msg.startsWith('return.missing ')) return 'Check the path where the condition is false or the loop runs zero times.';

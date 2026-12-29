@@ -33,15 +33,7 @@ impl Lower<'_> {
                 body,
             });
         }
-        let guaranteed = cases
-            .iter()
-            .filter(|a| a.guard.is_none())
-            .map(|a| &a.pattern)
-            .collect::<Vec<_>>();
-        let missing = self.missing(ty, &guaranteed)?;
-        if !missing.is_empty() {
-            return Err(format!("typed.match_missing {}", missing.join(", ")));
-        }
+        ty.check_match(self.script, arms)?;
         Ok(cases)
     }
 
@@ -317,19 +309,18 @@ impl Lower<'_> {
     ) -> Result<(Vec<usize>, Vec<TypedExpr>)> {
         let sources = inputs
             .iter()
-            .map(|e| self.expr(e))
+            .map(|e| self.expr_or_empty_dict(e))
             .collect::<Result<Vec<_>>>()?;
         let mut types = vec![];
         for source in &sources {
             match &source.ty {
                 Type::Range | Type::Bytes => types.push(Type::Int),
                 Type::Dict(t) => types.extend([Type::Str, *t.clone()]),
+                Type::EmptyDict => types.extend([Type::Str, Type::Never]),
                 t => types.push(t.read_element()?),
             }
         }
-        if types.len() != names.len() || names.is_empty() {
-            return Err("typed.loop_arity".into());
-        }
+        crate::script::check::loop_arity(names.len(), types.len())?;
         if sources
             .iter()
             .all(|e| matches!(e.kind, Node::Range(_, None, _)))

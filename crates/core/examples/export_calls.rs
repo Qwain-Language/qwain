@@ -127,11 +127,11 @@ fn unused() -> int:
         );
         let invalid = source.replace(
             "return looped()",
-            "for i, j in 0..0:\n\t\treturn i\n\treturn looped()",
+            "let invalid = 1 == Some(1)\n\treturn looped()",
         );
         assert!(rows(&Script::parse(&invalid).unwrap())
             .unwrap_err()
-            .contains("typed.loop_arity"));
+            .contains("typed.expected Int got Option(Int)"));
     }
 
     #[test]

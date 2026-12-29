@@ -187,6 +187,28 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
     Ok(())
 }
 
+// Only the final statement contributes to a binding. A collecting loop can
+// skip a row on paths where a single-value binding would need a fallback.
+#[derive(Clone, Copy)]
+enum Output<T> {
+    Statement,
+    Value(T),
+    Item(T),
+}
+
+impl<'a> Output<&'a str> {
+    fn ty(self) -> Option<&'a str> {
+        match self {
+            Self::Statement => None,
+            Self::Value(ty) | Self::Item(ty) => Some(ty),
+        }
+    }
+
+    fn required(self) -> bool {
+        matches!(self, Self::Value(ty) if ty != "Unit")
+    }
+}
+
 // Keep a receiver hint for declarations and direct record constructors. A loop
 // element or a pattern binding can still require dynamic method dispatch.
 #[derive(Clone)]
@@ -198,7 +220,7 @@ struct Scope<'a> {
     json: &'a RefCell<json::Schemas>,
     // Only the function body can access runtime, never defaults, examples or contracts.
     function: Option<&'a Function>,
-    loop_value: Option<bool>,
+    loop_value: Option<Output<String>>,
     locals: BTreeMap<String, (bool, Option<String>)>,
     here: BTreeSet<String>,
 }
@@ -289,6 +311,14 @@ fn arguments(
     Ok(())
 }
 
+pub(super) fn loop_arity(names: usize, width: usize) -> Result<()> {
+    if names == width && names != 0 {
+        Ok(())
+    } else {
+        Err(format!("loop.arity expected {width} got {names}"))
+    }
+}
+
 fn variant_arity(tag: &str) -> Option<usize> {
     match tag {
         "Ok" | "Err" | "Some" => Some(1),
@@ -298,24 +328,32 @@ fn variant_arity(tag: &str) -> Option<usize> {
 }
 
 impl Scope<'_> {
-    fn while_loop(&self, spec: &While, value: bool) -> Result<()> {
+    fn while_loop(&self, spec: &While, output: Output<&str>) -> Result<()> {
         if let Some(limit) = &spec.limit {
             self.value(limit)?;
             self.expected(limit, "int")?;
         }
         self.value(&spec.test)?;
         let mut inner = self.nested();
-        inner.loop_value = Some(value);
+        inner.loop_value = Some(match output {
+            Output::Value(ty) => Output::Value(ty.to_owned()),
+            Output::Item(ty) => Output::Item(ty.to_owned()),
+            Output::Statement => Output::Statement,
+        });
         if let Some(pat) = &spec.pattern {
-            inner.pattern(pat, false, None)?;
+            if let Some(ty) = self.item_type(&spec.test)? {
+                inner.match_pattern(pat, &ty)?;
+            } else {
+                inner.pattern(pat, false, None)?;
+            }
         } else {
             self.expected(&spec.test, "bool")?;
         }
         inner.block(&spec.body)?;
-        if value && spec.otherwise.is_empty() {
+        if matches!(output, Output::Value(_)) && spec.otherwise.is_empty() {
             return Err("loop.missing_else".into());
         }
-        self.nested().block(&spec.otherwise)
+        self.nested().block_result(&spec.otherwise, output)
     }
 
     fn nested(&self) -> Self {
@@ -891,7 +929,13 @@ impl Scope<'_> {
         for n in names {
             inner.bind(n, false, None)?;
         }
-        self.loop_evidence(&mut inner, names, sources);
+        self.loop_evidence(&mut inner, names, sources)?;
+        if sources
+            .iter()
+            .all(|e| matches!(e.ungrouped(), Expr::Range(_, None, _)))
+        {
+            return Err("loop.unbounded".into());
+        }
         Ok(inner)
     }
 
@@ -1128,8 +1172,17 @@ impl Scope<'_> {
     }
 
     fn block(&mut self, body: &Block) -> Result<()> {
-        for row in body {
-            self.statement(row).map_err(|e| {
+        self.block_result(body, Output::Statement)
+    }
+
+    fn block_result(&mut self, body: &Block, output: Output<&str>) -> Result<()> {
+        for (i, row) in body.iter().enumerate() {
+            let result = if i + 1 == body.len() {
+                output
+            } else {
+                Output::Statement
+            };
+            self.statement(row, result).map_err(|e| {
                 if e.starts_with(|c: char| c.is_ascii_digit()) {
                     e
                 } else {
@@ -1322,7 +1375,48 @@ impl Scope<'_> {
         Ok(())
     }
 
-    fn statement(&mut self, row: &Statement) -> Result<()> {
+    fn match_pattern(&mut self, pat: &Pattern, ty: &typed::Type) -> Result<()> {
+        match pat {
+            Pattern::Literal(expr) => {
+                self.value(expr)?;
+                self.expected(expr, &ty.to_string())
+            }
+            Pattern::Variant(tag, fields) => {
+                let tags = ty.constructors(self.script)?;
+                let types = tags
+                    .get(tag)
+                    .ok_or_else(|| format!("match.pattern {tag}"))?;
+                if fields.len() != types.len() {
+                    return Err(format!("pattern.arity {tag}"));
+                }
+                for (field, t) in fields.iter().zip(types) {
+                    self.match_pattern(field, t)?;
+                }
+                Ok(())
+            }
+            Pattern::Bind(n) => {
+                let name = ty.to_string();
+                // IR record numbers and uninhabited fields are not type names.
+                let known = typed::Type::declared(self.script, &name).ok().as_ref() == Some(ty);
+                self.bind(n, false, known.then_some(&name))
+            }
+            _ => self.pattern(pat, false, None),
+        }
+    }
+
+    fn statement(&mut self, row: &Statement, output: Output<&str>) -> Result<()> {
+        if output.required()
+            && matches!(
+                row.kind,
+                Stmt::Assign(..)
+                    | Stmt::Let { .. }
+                    | Stmt::BindBlock(..)
+                    | Stmt::Edit(..)
+                    | Stmt::Each(..)
+            )
+        {
+            return Err("block.missing_value".into());
+        }
         match &row.kind {
             Stmt::Let {
                 mutable,
@@ -1471,14 +1565,9 @@ impl Scope<'_> {
                     for arg in fields {
                         self.value(arg.value()).map_err(|e| arg.located(e))?;
                     }
-                } else if let [Statement {
-                    kind: Stmt::While(spec),
-                    ..
-                }] = init.as_slice()
-                {
-                    self.while_loop(spec, true)?;
                 } else {
-                    self.nested().block(init)?;
+                    self.nested()
+                        .block_result(init, Output::Value(self.canonical(ty)))?;
                 }
                 self.bind(n, false, Some(ty))?;
             }
@@ -1544,41 +1633,62 @@ impl Scope<'_> {
                 }
             }
             Stmt::Fields(_) => return Err("syntax.fields".into()),
-            Stmt::Expr(e) => self.value(e)?,
+            Stmt::Expr(e) => {
+                self.value(e)?;
+                if let Some(ty) = output.ty() {
+                    self.expected(e, ty)?;
+                }
+            }
             Stmt::If(test, yes, no) => {
                 self.value(test)?;
                 self.expected(test, "bool")?;
-                self.nested().block(yes)?;
-                self.nested().block(no)?;
-            }
-            Stmt::While(spec) => self.while_loop(spec, false)?,
-            Stmt::Break(expr) => {
-                let needs_value = self.loop_value.ok_or("loop.outside")?;
-                if needs_value != expr.is_some() {
-                    return Err("loop.break_value".into());
+                if output.required() && no.is_empty() {
+                    return Err("if.missing_else".into());
                 }
-                if let Some(value) = expr {
+                self.nested().block_result(yes, output)?;
+                self.nested().block_result(no, output)?;
+            }
+            Stmt::While(spec) => self.while_loop(spec, output)?,
+            Stmt::Break(expr) => match (self.loop_value.as_ref().ok_or("loop.outside")?, expr) {
+                (Output::Statement | Output::Item(_), None) => {}
+                (Output::Value(ty) | Output::Item(ty), Some(value)) => {
                     self.value(value)?;
+                    self.expected(value, ty)?;
                 }
-            }
+                _ => return Err("loop.break_value".into()),
+            },
             Stmt::Continue => {
-                self.loop_value.ok_or("loop.outside")?;
+                self.loop_value.as_ref().ok_or("loop.outside")?;
             }
             Stmt::For(names, sources, body) => {
                 let mut inner = self.iteration(names, sources)?;
-                inner.loop_value = Some(false);
-                inner.block(body)?;
+                inner.loop_value = Some(Output::Statement);
+                let item = match output.ty().and_then(types::components) {
+                    Some(("List", parts)) if parts.len() == 1 => {
+                        Output::Item(self.canonical(parts[0]))
+                    }
+                    _ => Output::Statement,
+                };
+                inner.block_result(body, item)?;
             }
             Stmt::Match(value, arms) => {
                 self.value(value)?;
+                let subject = self.item_type(value)?;
                 for (pat, guard, body) in arms {
                     let mut inner = self.nested();
-                    inner.pattern(pat, false, None)?;
+                    if let Some(ty) = &subject {
+                        inner.match_pattern(pat, ty)?;
+                    } else {
+                        inner.pattern(pat, false, None)?;
+                    }
                     if let Some(e) = guard {
                         inner.value(&e.expr)?;
                         inner.expected(&e.expr, "bool")?;
                     }
-                    inner.block(body)?;
+                    inner.block_result(body, output)?;
+                }
+                if let Some(ty) = subject {
+                    ty.check_match(self.script, arms)?;
                 }
             }
             Stmt::Each(body) => {
@@ -1588,7 +1698,7 @@ impl Scope<'_> {
                     .and_then(|f| f.params.first())
                     .ok_or("agg.outside")?;
                 let mut inner = self.nested();
-                inner.loop_value = Some(false);
+                inner.loop_value = Some(Output::Statement);
                 inner.bind(&p.name, false, Some(&p.ty))?;
                 inner.block(body)?;
             }

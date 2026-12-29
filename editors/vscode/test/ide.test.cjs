@@ -977,6 +977,25 @@ test('core diagnostics point to the same invalid operation in a file and an unsa
   }
 });
 
+test('loop and match errors point to the header inside a skipped branch', { skip: !cli }, async () => {
+  for (const [body, line, code, advice] of [
+    ['for a, b in 0..0:\n\t\t\treturn a', 3, 'loop.arity', 'Expected 1 name in for, got 2'],
+    ['for k in {}:\n\t\t\treturn n', 3, 'loop.arity', 'key and value'],
+    ['let x: int\n\t\t\tmatch n:\n\t\t\t\t0 => 2', 4, 'match.else', 'else arm'],
+    ['match true:\n\t\t\ttrue => return n', 3, 'match.missing', 'false'],
+    ['let x: int\n\t\t\tif true:\n\t\t\t\t1', 4, 'if.missing_else', 'condition is false']
+  ]) {
+    const source = 'fn f(n: int) -> int:\n\tif false:\n\t\t' + body + '\n\treturn n\n';
+    await assert.rejects(core.request(cli, source, 'inspect'), error => {
+      const problem = core.diagnostic(error.message);
+      assert.equal(problem.line, line);
+      assert.equal(problem.code, code);
+      assert.ok(problem.message.includes(advice), problem.message);
+      return true;
+    });
+  }
+});
+
 test('a missing return points to the function even when its example passes', { skip: !cli }, async () => {
   const source = 'fn choose(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif n > 0:\n\t\treturn n\n';
   await assert.rejects(core.request(cli, source, 'inspect'), error => {

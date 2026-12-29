@@ -59,8 +59,6 @@ pub(super) fn inspect(
                             | "typed.expected_list"
                             | "typed.comparison"
                             | "typed.uninitialized"
-                            | "typed.loop_arity"
-                            | "typed.match_missing"
                             | "typed.predicate_result"
                             | "type.propagation"
                             | "type.pattern_fallback"

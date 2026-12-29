@@ -722,6 +722,18 @@ function explainError(message) {
         (actual ? ' This index has type ' + actual[1] + '.' : '');
     }
     case 'type.index_mismatch': return 'Use two integer positions or two ranges in the branches of this index.';
+    case 'loop.arity': {
+      const count = /^expected (\d+(?:\.\.\d+)?) got (\d+)$/.exec(field);
+      const detail = count ? 'Expected ' + count[1] + (count[1] === '1' ? ' name' : ' names') + ' in for, got ' + count[2] + '. ' : '';
+      return detail + 'Use one name per list, range or Bytes input. A dictionary needs two names for its key and value.';
+    }
+    case 'loop.unbounded': return 'Give one range an end or pair it with a finite collection.';
+    case 'type.iterable': return 'A for loop needs a list, a range, Bytes or a dictionary.' + (field ? ' This input has type ' + field + '.' : '');
+    case 'match.else': return 'Add an else arm for values that do not match any pattern. A guard can be false.';
+    case 'match.missing': return 'Cover ' + field + ' without a guard or add an else arm.';
+    case 'match.pattern': return 'Use a pattern that belongs to the type of the matched value.';
+    case 'if.missing_else': return 'This binding needs a value when the condition is false. Add an else branch that gives a value or exits.';
+    case 'block.missing_value': return 'End this branch with a value for the binding or exit the enclosing function.';
     case 'type.branch': {
       const types = field.split(' vs ');
       return types.length === 2 ? 'The if branch gives ' + types[0] + ' and the else branch gives ' +

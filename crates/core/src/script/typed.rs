@@ -105,6 +105,7 @@ pub struct Arm<T> {
 #[derive(Debug)]
 pub enum Test {
     Any,
+    Literal(Box<TypedExpr>),
     Bind(usize),
     Variant(String, Vec<Test>),
 }
@@ -191,7 +192,6 @@ pub enum Node {
     Logic(Logic, Box<TypedExpr>, Box<TypedExpr>),
     Compare(Box<TypedExpr>, Vec<(Operator, TypedExpr)>),
     If(Box<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>),
-    Match(Box<TypedExpr>, Vec<(Value, TypedExpr)>, Box<TypedExpr>),
 }
 
 /// A handle to one definition in an immutable graph. Edges are indices, so
@@ -1187,38 +1187,13 @@ impl<'a> Lower<'a> {
             ),
             Stmt::Match(subject, arms) => {
                 let subject = self.expr(subject)?;
-                if matches!(
-                    subject.ty,
-                    Type::Result(..) | Type::Option(_) | Type::Enum(_)
-                ) {
-                    let cases = self.cases(&subject.ty, arms, |this, b| {
-                        this.initializer(b, ty.clone(), collecting)
-                    })?;
-                    return Ok(TypedExpr {
-                        ty,
-                        line: None,
-                        kind: Node::Select(Box::new(subject), cases),
-                    });
-                }
-                let Some(((Pattern::Wild, None, fallback), branches)) = arms.split_last() else {
-                    return Err("typed.match_else".into());
-                };
-                let fallback = self.initializer(fallback, ty.clone(), collecting)?;
-                let mut cases = Vec::with_capacity(branches.len());
-                for branch in branches {
-                    let (Pattern::Literal(key), None, body) = branch else {
-                        return Err("typed.match_pattern".into());
-                    };
-                    let Node::Constant(key) = self.expr(key)?.expect(subject.ty.clone())?.kind
-                    else {
-                        return Err("typed.match_pattern".into());
-                    };
-                    cases.push((key, self.initializer(body, ty.clone(), collecting)?));
-                }
+                let cases = self.cases(&subject.ty, arms, |this, b| {
+                    this.initializer(b, ty.clone(), collecting)
+                })?;
                 Ok(TypedExpr {
                     ty,
                     line: None,
-                    kind: Node::Match(Box::new(subject), cases, Box::new(fallback)),
+                    kind: Node::Select(Box::new(subject), cases),
                 })
             }
             _ => Err("typed.initializer".into()),
@@ -1244,7 +1219,7 @@ impl<'a> Lower<'a> {
         })
     }
 
-    fn branch(&mut self, e: &Expr) -> Result<TypedExpr> {
+    fn expr_or_empty_dict(&mut self, e: &Expr) -> Result<TypedExpr> {
         match e.ungrouped() {
             Expr::Dict => self.expr_as(e, &Type::EmptyDict),
             _ => self.expr(e),
@@ -1535,14 +1510,14 @@ impl<'a> Lower<'a> {
             Expr::If(test, yes, no) => {
                 let test = self.expr(test)?;
                 let (yes, no) = if self.needs_option_context(yes) {
-                    let no = self.branch(no)?;
+                    let no = self.expr_or_empty_dict(no)?;
                     (self.expr_as(yes, &no.ty)?, no)
                 } else {
-                    let yes = self.branch(yes)?;
+                    let yes = self.expr_or_empty_dict(yes)?;
                     let no = if self.needs_option_context(no) {
                         self.expr_as(no, &yes.ty)?
                     } else {
-                        self.branch(no)?
+                        self.expr_or_empty_dict(no)?
                     };
                     (yes, no)
                 };
@@ -1619,14 +1594,20 @@ mod tests {
             Script::parse("fn f(n: int) -> int:\n\tif n > 0:\n\t\treturn n").unwrap_err(),
             "1 return.missing f",
         );
-        reject("fn f(n: int) -> str:\n\tlet y: str\n\t\tmatch n:\n\t\t\t0 => 2\n\t\t\telse => 'x'\n\treturn y", "4 typed.expected Str");
-        reject(
-            "fn f(n: int) -> str:\n\tlet y: str\n\t\tmatch n:\n\t\t\t0 => 'x'\n\treturn y",
-            "typed.match_else",
+        assert_eq!(Script::parse("fn f(n: int) -> str:\n\tlet y: str\n\t\tmatch n:\n\t\t\t0 => 2\n\t\t\telse => 'x'\n\treturn y").unwrap_err(), "4 type.expected str");
+        assert_eq!(
+            Script::parse(
+                "fn f(n: int) -> str:\n\tlet y: str\n\t\tmatch n:\n\t\t\t0 => 'x'\n\treturn y"
+            )
+            .unwrap_err(),
+            "3 match.else",
         );
-        reject(
-            "fn f() -> int:\n\tlet y: int\n\t\ttrue => 1\n\t\telse => 'x'\n\treturn y",
-            "4 typed.expected Int",
+        assert_eq!(
+            Script::parse(
+                "fn f() -> int:\n\tlet y: int\n\t\ttrue => 1\n\t\telse => 'x'\n\treturn y"
+            )
+            .unwrap_err(),
+            "4 type.expected int",
         );
         let s =
             Script::parse("fn f(n: int) -> int:\n\tif n > 0:\n\t\treturn 1\n\telse:\n\t\treturn 0")

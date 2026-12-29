@@ -527,6 +527,41 @@ If you also need a first element, write an explicit fallback such as `let first,
 
 Every function needs a return on every path. A loop can run zero times. If you return from inside the loop, add a fallback after it for the empty input. A missing return points to the function declaration.
 
+**How many names does a loop need?** Each list, range or `Bytes` input gives you one value per step. A dictionary gives you its key and its value. This loop numbers the entries and stops when the dictionary runs out.
+
+```qwain
+fn numbered() -> List[str]:
+	examples:
+		() => ["1. tea = 4", "2. coffee = 7"]
+	var prices: Dict[str, int] = {}
+	prices["tea"] = 4
+	prices["coffee"] = 7
+	let lines: List[str]
+		for i, key, price in 1.., prices:
+			"{i}. {key} = {price}"
+	return lines
+```
+
+The header needs three names. With just `for i, price in 1.., prices:`, `qwain check` reports `loop.arity expected 3 got 2`, even if the dictionary is empty. A list of pairs still gives you one pair per step. Unpack it inside the loop.
+
+**When does a match need an else?** For an integer, a few literal patterns leave other numbers unhandled. A guard can also fail. Here the last arm covers all positive scores.
+
+```qwain
+fn rating(score: int) -> str:
+	examples:
+		-1 => "invalid"
+		0 => "unrated"
+		4 => "rated"
+	let label: str
+		match score:
+			let n if n < 0 => "invalid"
+			0 => "unrated"
+			else => "rated"
+	return label
+```
+
+Remove the last arm and both modes report `match.else` on the `match` line. For a boolean, `true` and `false` cover both outcomes. For an option, `Some(let value)` and `None` cover both cases. Add a guard to `Some` and you need another arm for values that fail the guard.
+
 **Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
 
 | Binding | What happens |

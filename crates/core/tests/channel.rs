@@ -114,12 +114,12 @@ fn a_send_is_never_replayed_after_a_timeout_an_err_or_a_trap() {
 fn an_unsupported_callee_stops_before_even_opening_the_host() {
     let src = SEND.replace("return Ok(())", "let x = helper()\n    return Ok(())");
     let script = Script::parse(&format!(
-        "{src}\nfn helper() -> int:\n    if false:\n        for a, b in 0..0:\n            return a\n    return 1"
+        "{src}\nfn helper() -> int:\n    if false:\n        let invalid = 1 == Some(1)\n    return 1"
     ))
     .unwrap();
     let mut host = Delivery::default();
     let err = script.run_main(Engine::Typed, &[], &mut host).unwrap_err();
-    assert!(err.contains("typed.loop_arity"), "{err}");
+    assert!(err.contains("typed.expected Int got Option(Int)"), "{err}");
     assert!(host.events.is_empty());
     assert_eq!(script.run_main(Engine::Source, &[], &mut host).unwrap(), "");
     assert_eq!(host.events, ["start", "receive", "send", "finish"]);

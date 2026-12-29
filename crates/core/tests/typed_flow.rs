@@ -13,6 +13,147 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn zip_width_counts_dictionary_fields_even_for_empty_inputs() {
+    for (header, expected) in [
+        ("a, b in 0..0", "1 got 2"),
+        ("a, b in [(1, 2)]", "1 got 2"),
+        ("k in {}", "2 got 1"),
+        ("k in prices", "2 got 1"),
+        ("i, k in 0.., prices", "3 got 2"),
+        ("i, x, y in prices, prices", "4 got 3"),
+        ("i, x in xs", "1 got 2"),
+        ("x, y in raw", "1 got 2"),
+    ] {
+        let source = format!("type Prices = Dict[str, int]\ntype Row = List[int]\nfn f(xs: Row, prices: Prices, raw: Bytes) -> int:\n\tif false:\n\t\tfor {header}:\n\t\t\treturn 1\n\treturn 0");
+        assert_eq!(
+            Script::parse(&source).unwrap_err(),
+            format!("5 loop.arity expected {expected}"),
+            "{header}"
+        );
+    }
+    for (stmt, line) in [
+        ("let d = {for a, b in []: last 'x' => a}", 2),
+        ("let ys: List[int]\n\t\tfor a, b in [1]:\n\t\t\ta", 3),
+    ] {
+        let src = format!("fn f() -> int:\n\t{stmt}\n\treturn 0");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("{line} loop.arity expected 1 got 2")
+        );
+    }
+}
+
+#[test]
+fn a_finite_source_bounds_a_zip_and_a_filter_can_skip_rows() {
+    let src = "fn f() -> List[int]:
+\tvar prices: Dict[str, int] = {}
+\tprices['a'] = 5
+\tprices['b'] = 7
+\tfor k, v in {}:
+\t\treturn []
+\tlet out: List[int]
+\t\tfor i, k, v, n in 0.., prices, [2, 3]:
+\t\t\tif i > 0:
+\t\t\t\tv + n
+\treturn out";
+    same(src, "f", vec![], List(vec![Int(10)].into()));
+}
+
+#[test]
+fn match_guards_do_not_cover_the_other_outcome() {
+    for (ty, arms, error) in [
+        ("int", "0 => 2", "match.else"),
+        ("int", "let x if x > 0 => x", "match.else"),
+        (
+            "bool",
+            "true => 1\nfalse if true => 0",
+            "match.missing false",
+        ),
+        (
+            "Option[int]",
+            "Some(let x) if x > 0 => x\nNone => 0",
+            "match.missing Some",
+        ),
+        (
+            "Option[bool]",
+            "Some(true) => 1\nNone => 0",
+            "match.missing Some",
+        ),
+        (
+            "Result[Option[int], str]",
+            "Ok(None) => 1\nErr(_) => 2",
+            "match.missing Ok",
+        ),
+    ] {
+        let arms = arms.replace('\n', "\n\t\t\t\t");
+        let src=format!("fn f(n: {ty}) -> int:\n\tif false:\n\t\tlet x: int\n\t\t\tmatch n:\n\t\t\t\t{arms}\n\treturn 1");
+        assert_eq!(Script::parse(&src).unwrap_err(), format!("4 {error}"));
+    }
+}
+
+#[test]
+fn literal_statements_and_value_matches_share_selection_and_scope() {
+    let src = "fn f(n: int) -> int:
+\tmatch n:
+\t\t-1 => return 7
+\t\telse:
+\t\t\tlet x: int
+\t\t\t\tmatch n:
+\t\t\t\t\t0 => 0
+\t\t\t\t\tlet m if m > 2 => m + 3
+\t\t\t\t\tlet m => m + 1
+\t\t\treturn x";
+    for (n, v) in [(-1, 7), (0, 0), (1, 2), (4, 7)] {
+        same(src, "f", vec![Int(n)], Int(v));
+    }
+    let src = "fn f(flag: bool) -> int:
+\tlet out: int
+\t\tmatch Some(flag):
+\t\t\tSome(true) => 1
+\t\t\tSome(false) => 0
+\t\t\tNone => 1 // 0
+\treturn out";
+    for b in [true, false] {
+        same(src, "f", vec![Bool(b)], Int(i64::from(b)));
+    }
+}
+
+#[test]
+fn terminal_values_are_checked_in_context_before_a_skipped_branch_can_run() {
+    for (body, reason) in [
+        (
+            "let x: int\n\tmatch n:\n\t\t0 => false\n\t\telse => n",
+            "6 type.expected int",
+        ),
+        (
+            "let x: int\n\tif true:\n\t\t1\n\telse:\n\t\tlet b = 0",
+            "8 block.missing_value",
+        ),
+        (
+            "let x: int\n\twhile false:\n\t\tbreak true\n\telse: 1",
+            "6 type.expected int",
+        ),
+        (
+            "let x: int\n\twhile true:\n\t\tbreak 2\n\telse: false",
+            "7 type.expected int",
+        ),
+        (
+            "let xs: List[int]\n\tfor i in 0..0:\n\t\tfalse",
+            "6 type.expected int",
+        ),
+        ("while Some(let a) = n:\n\tbreak", "4 match.pattern"),
+        (
+            "while Some(let a) = Some(2):\n\tfor i in a:\n\t\tbreak",
+            "5 type.iterable int",
+        ),
+    ] {
+        let body = body.replace('\n', "\n\t\t");
+        let src = format!("fn f(n: int) -> int:\n\tlet z = n\n\tif false:\n\t\t{body}\n\treturn n");
+        assert_eq!(Script::parse(&src).unwrap_err(), reason, "{body}");
+    }
+}
+
+#[test]
 fn conditional_arms_use_the_same_type_even_when_one_arm_is_unreachable() {
     for (expr, reason) in [
         (
@@ -1163,11 +1304,9 @@ fn status(n: int) -> int:
         same(&source, name, vec![Int(input)], Int(expected));
     }
     let incomplete = source.replace("\n\t\tErr(let error) => return error", "");
-    let s = Script::parse(&incomplete).unwrap();
-    assert!(s
-        .typed("status")
+    assert!(Script::parse(&incomplete)
         .unwrap_err()
-        .contains("typed.match_missing Err"));
+        .contains("match.missing Err"));
 }
 
 #[test]
@@ -1186,7 +1325,7 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
         (
             STOCK.replace("name, item in items", "item in items"),
             "reserve",
-            "typed.loop_arity",
+            "loop.arity expected 2 got 1",
         ),
         (
             STOCK.replace("return Ok(reserved)", "return Ok(false)"),

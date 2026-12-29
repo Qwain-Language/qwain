@@ -690,7 +690,7 @@ impl Scope<'_> {
         }
     }
 
-    fn item_type(&self, value: &Expr) -> Result<Option<super::typed::Type>> {
+    pub(super) fn item_type(&self, value: &Expr) -> Result<Option<super::typed::Type>> {
         use super::typed::Type;
         if let Some(shape) = Vacant::literal(value) {
             return Type::vacant(&shape).map(Some);
@@ -1030,41 +1030,65 @@ impl Scope<'_> {
         Some(ty.to_owned())
     }
 
-    pub(super) fn loop_evidence(&self, inner: &mut Self, names: &[String], sources: &[Expr]) {
-        let mut types = Vec::new();
+    // Width and element types are separate facts. Even an empty dictionary
+    // needs a key and a value slot. A list of tuples still gives one slot.
+    pub(super) fn loop_evidence(
+        &self,
+        inner: &mut Self,
+        names: &[String],
+        sources: &[Expr],
+    ) -> Result<()> {
+        let mut slots = Vec::new();
+        let mut unknown = 0;
         for src in sources {
             if self.is_range(src) {
-                types.push(Evidence::Value("int".to_owned()));
+                slots.push(Some(Evidence::Value("int".into())));
                 continue;
             }
-            let Some(ty) = self.evidence(src) else {
-                let Some(row) = self.row_evidence(src) else {
-                    return;
-                };
-                types.push(row);
-                continue;
-            };
-            if self.canonical(&ty) == "Bytes" {
-                types.push(Evidence::Value("int".to_owned()));
-                continue;
-            }
-            let Some((kind, parts)) = types::components(&ty) else {
-                return;
-            };
-            match (kind, parts.as_slice()) {
-                ("List", [item]) => types.push(Evidence::Value(self.canonical(item).to_owned())),
-                ("Dict", ["str", item]) => {
-                    types.push(Evidence::Value("str".to_owned()));
-                    types.push(Evidence::Value(self.canonical(item).to_owned()));
+            if let Some(ty) = self.evidence(src) {
+                let ty = self.canonical(&ty);
+                if ty == "Bytes" {
+                    slots.push(Some(Evidence::Value("int".into())));
+                    continue;
                 }
-                _ => return,
+                match types::components(ty) {
+                    Some(("List", parts)) if parts.len() == 1 => {
+                        slots.push(Some(Evidence::Value(self.canonical(parts[0]).to_owned())));
+                    }
+                    Some(("Dict", parts)) if parts.len() == 2 => {
+                        slots.push(Some(Evidence::Value("str".into())));
+                        slots.push(Some(Evidence::Value(self.canonical(parts[1]).to_owned())));
+                    }
+                    _ => return Err(format!("type.iterable {ty}")),
+                }
+            } else if self.dictionary_shape(src) {
+                slots.extend([Some(Evidence::Value("str".into())), None]);
+            } else if self.list_shape(src) {
+                slots.push(self.row_evidence(src));
+            } else {
+                // A generic source may contribute one or two values. Never
+                // shift later bindings by guessing which kind it is.
+                unknown += 1;
             }
         }
-        if types.len() == names.len() {
-            for (name, ty) in names.iter().zip(types) {
+        if unknown != 0 {
+            let min = slots.len() + unknown;
+            let max = min + unknown;
+            if !(min..=max).contains(&names.len()) {
+                return Err(format!(
+                    "loop.arity expected {min}..{max} got {}",
+                    names.len()
+                ));
+            }
+            return Ok(());
+        }
+        super::loop_arity(names.len(), slots.len())?;
+        for (name, ty) in names.iter().zip(slots) {
+            if let Some(ty) = ty {
                 inner.dictionaries.insert(name, ty);
             }
         }
+        Ok(())
     }
 
     // An empty initializer can take its element type from a concrete write.
