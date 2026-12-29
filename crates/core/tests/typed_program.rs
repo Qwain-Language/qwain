@@ -105,7 +105,7 @@ fn lowering_is_complete_before_any_effect() {
         .contains("type.comparison int != Option[int]"));
     let wrong = CUP.replace(
         "if old != place:",
-        "let invalid = {}.get('key') else 0\n\t\t\t\tif old != place:",
+        "let invalid = {}.get('key') else {}\n\t\t\t\tif old != place:",
     );
     let source = Script::parse(&wrong).unwrap();
     let error = source

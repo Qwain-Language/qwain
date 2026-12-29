@@ -135,7 +135,7 @@ fn enable_path(bin: &Path) -> Result<()> {
     Ok(())
 }
 
-const EDITOR_VERSION: &str = "0.16.0";
+const EDITOR_VERSION: &str = "0.17.0";
 
 fn reported_version(list: &str) -> Option<&str> {
     let mut matches = list.lines().filter_map(|line| {
@@ -239,17 +239,17 @@ mod tests {
     #[test]
     fn report_only_one_unambiguous_qwain_extension() {
         assert_eq!(
-            reported_version("other.qwain@0.16.0\nQwain-Language.Qwain@0.15.0\r\n"),
-            Some("0.15.0")
+            reported_version("other.qwain@0.17.0\nQwain-Language.Qwain@0.16.0\r\n"),
+            Some("0.16.0")
         );
         for list in [
             "",
-            "qwain-language.qwain-test@0.16.0",
-            "qwain-language.qwain@0.16.0\nqwain-language.qwain@0.15.0",
-            "qwain-language.qwain@0.16.0\u{1b}[0m",
-            "qwain-language.qwain@.16.0",
-            "qwain-language.qwain@0.16",
-            "qwain-language.qwain@0.16.0.1",
+            "qwain-language.qwain-test@0.17.0",
+            "qwain-language.qwain@0.17.0\nqwain-language.qwain@0.16.0",
+            "qwain-language.qwain@0.17.0\u{1b}[0m",
+            "qwain-language.qwain@.17.0",
+            "qwain-language.qwain@0.17",
+            "qwain-language.qwain@0.17.0.1",
         ] {
             assert_eq!(reported_version(list), None);
         }

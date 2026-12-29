@@ -1449,8 +1449,15 @@ impl<'a> Lower<'a> {
                     self.runtime(base, method, args)?
                 }
                 (Expr::Field(base, method), [Arg::Pos(key)]) if method == "get" => {
-                    let base = self.expr(base)?;
+                    let base = self.expr_or_vacant(base)?;
                     let (index, ty) = self.read_index(&base.ty, key)?;
+                    // A missing item has no payload to constrain the fallback.
+                    // Keep the index expression so errors and charges still occur.
+                    let ty = if base.ty == Type::EmptyList && index.ty == Type::Int {
+                        Type::Never
+                    } else {
+                        ty
+                    };
                     let call = match base.kind {
                         Node::Load(slot)
                             if matches!(base.ty, Type::Dict(_) | Type::EmptyDict)

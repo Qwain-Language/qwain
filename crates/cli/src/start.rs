@@ -93,6 +93,9 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
         if !found {
             return Err(format!("Unknown command {name:?}. Try qwain --help.").into());
         }
+        if name == "compare" {
+            println!("{}", super::compare::HELP);
+        }
         if name == "contracts" {
             println!("Compare a local function's output with a single input. Bodies are ignored.\nExit 0 for Guaranteed, 1 for Impossible, Conditional or Unknown, 2 for errors.");
         }

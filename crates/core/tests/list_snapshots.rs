@@ -677,6 +677,25 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn empty_get_uses_the_fallback_type_but_still_evaluates_the_key() {
+    let source = r#"fn index(i: int) -> int:
+    let keys = [0]
+    return keys[i]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let empty = []
+    let text = empty.get(index(0)) else "missing"
+    let flag = [].get(0) else false
+    let count = {}.get("x") else 7
+    if flag:
+        return Err("unexpected value")
+    return runtime.out.write("{text} {count}")"#;
+    run(source, "missing 7");
+    run(&source.replace("empty.get", "[].get"), "missing 7");
+    let bad = source.replace("index(0)", "index(1)");
+    assert!(measured(&bad).0.unwrap_err().contains("bounds.index"));
+}
+
+#[test]
 fn empty_dict_get_keeps_the_key_and_takes_its_type_from_the_caller() {
     let source = r#"fn key(i: int) -> str:
     let keys = ["missing"]
