@@ -103,6 +103,31 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn indexed_writes_keep_the_whole_value_type_after_the_first_comma() {
+    let source = r#"type Quantity = int in 0..=42
+type Code = int in 1..=3
+type Results = Dict[ str , Result[Quantity, Code] ]
+
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var results: Results = {}
+    for i in 0..40:
+        results[i -> str] = Ok(i)
+    results["1"] = Err(1)
+    results["new"] = Ok(42)
+    return runtime.out.write("done")"#;
+    assert_eq!(both(source).0.unwrap(), "done");
+    for invalid in [
+        source.replace("Ok(42)", "Ok(43)"),
+        source.replace("Err(1)", "Err(4)"),
+    ] {
+        assert!(both(&invalid)
+            .0
+            .unwrap_err()
+            .ends_with("type.expected Results"));
+    }
+}
+
+#[test]
 fn computed_keys_preserve_order_trace_and_the_single_evaluation_rule() {
     let source = r#"type Cursor:
     calls: int
