@@ -253,6 +253,7 @@ struct Vm<'a> {
     memory_failure: Option<MemoryFailure>,
     profile: Option<Box<profile::Collector<'a>>>,
     in_main: bool,
+    main_return_line: Option<usize>,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,
     // Per-run specialization, keyed by module, declaration and record.
@@ -574,11 +575,24 @@ impl Script {
 }
 
 impl Vm<'_> {
+    fn note_return(&mut self, line: usize) {
+        if self.in_main && self.depth == 1 {
+            self.main_return_line = Some(line);
+        }
+    }
+
     // Both interpreters keep stdout and the save private until the final
     // return, including the contract check and the last budget charge.
     fn finish_run(mut self, root: &Script, result: Result<Value>) -> Result<String> {
         self.report_usage();
         let value = result.map_err(|e| format!("{} {e}", self.location(root)))?;
+        // Only a completed Err from main has a refusal site. In particular
+        // a failed contract, resource limit or transport trap is not one.
+        if matches!(&value, Value::Variant(tag, _) if tag == "Err") {
+            if let (Some(host), Some(line)) = (&mut self.host, self.main_return_line) {
+                host.report_refusal(line);
+            }
+        }
         let output = finish_main(value, self.output)?;
         if let Some((path, payload)) = self.pending_save {
             let host = self.host.ok_or("effect.save_denied")?;

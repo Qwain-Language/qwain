@@ -13,6 +13,257 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn empty_literals_use_the_declared_context_at_their_own_binding() {
+    let source = r#"type Labels = Dict[str, List[str]]
+
+fn take(items: List[str]) -> List[str]:
+    return items
+
+fn labels(flag: bool) -> Labels:
+    let data = ({})
+    if flag:
+        let data = []
+        let words = take(data)
+        let names: List[str] = data
+    return data
+
+fn words() -> List[str]:
+    let empty = []
+    return (empty)"#;
+    for flag in [true, false] {
+        same(source, "labels", vec![Bool(flag)], Dict(Default::default()));
+    }
+    same(source, "words", vec![], List(Default::default()));
+    let program = Script::parse(source).unwrap();
+    let plan = program.typed("labels").unwrap();
+    let slots: Vec<_> = plan
+        .slots()
+        .iter()
+        .filter(|s| s.name == "data")
+        .map(|s| s.ty.to_string())
+        .collect();
+    assert_eq!(slots, ["Dict[str, List[str]]", "List[str]"]);
+}
+
+#[test]
+fn an_immutable_empty_value_can_satisfy_distinct_uses_in_either_order() {
+    let src = r#"fn f(flag: bool) -> int:
+    examples:
+        true => 1
+        false => 1
+    let d = {}
+    if flag:
+        let yes: Dict[str, int] = d
+    else:
+        let no: Dict[str, str] = d
+    let again: Dict[str, int] = d
+    return 1"#;
+    for src in [
+        src.to_owned(),
+        src.replace("int] = d", "swap] = d")
+            .replace("str] = d", "int] = d")
+            .replace("swap] = d", "str] = d"),
+    ] {
+        let p = Script::parse(&src).unwrap();
+        assert!(p.test().unwrap().iter().all(|e| e.passed()));
+        let rows = p.test_typed_all().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|e| e.passed()));
+        let list = src.replace("= {}", "= []").replace("Dict[str, ", "List[");
+        let p = Script::parse(&list).unwrap();
+        let rows = p.test_typed_all().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|e| e.passed()));
+    }
+}
+
+#[test]
+fn empty_mutable_collections_can_take_context_from_a_return_or_parameter() {
+    let source = r#"type Tags = Dict[str, List[str]]
+fn pass(d: Tags) -> Tags:
+    return d
+
+fn tags(flag: bool) -> Tags:
+    var labels = {}
+    if flag:
+        var labels = {}
+        labels["used"] = true
+        if not labels["used"]:
+            return {}
+    return pass(labels)
+
+fn names() -> List[str]:
+    var empty = []
+    return empty"#;
+    for flag in [true, false] {
+        same(source, "tags", vec![Bool(flag)], Dict(Default::default()));
+        same(
+            &source.replace("return pass(labels)", "return labels"),
+            "tags",
+            vec![Bool(flag)],
+            Dict(Default::default()),
+        );
+    }
+    same(source, "names", vec![], List(Default::default()));
+}
+
+#[test]
+fn incompatible_assignments_are_checked_across_branches_without_running_them() {
+    let base =
+        "fn f() -> int:\n    var seen = 0\n    if false:\n        seen = 'bad'\n    return seen";
+    for src in [
+        base.to_owned(),
+        base.replace("if false:", "for n in 0..0:"),
+        base.replace("if false:", "while false:"),
+    ] {
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            "4 type.assignment seen expected int got str (line 2)"
+        );
+    }
+    let shadow = base.replace("seen = 'bad'", "var seen = 'ok'\n        seen = 'fine'");
+    same(&shadow, "f", vec![], Int(0));
+    let wrong = shadow.replace("seen = 'fine'", "seen = true");
+    assert_eq!(
+        Script::parse(&wrong).unwrap_err(),
+        "5 type.assignment seen expected str got bool (line 4)"
+    );
+    let template =
+        "fn f() -> int:\n    var d = {}\n    if false:\n        let msg = '{d}'\n    return 0";
+    assert_eq!(
+        Script::parse(template).unwrap_err(),
+        "4 type.expected_scalar"
+    );
+}
+
+#[test]
+fn whole_variable_and_item_writes_share_a_declaration() {
+    let source = r#"fn lookup(items: Dict[str, int], take: bool) -> int:
+    var d = {}
+    if take:
+        d = items
+    else:
+        d["x"] = 1
+    return d["x"]
+
+fn f(flag: bool) -> int:
+    var data = {}
+    data["x"] = 12
+    return lookup(data, flag)"#;
+    same(source, "f", vec![Bool(true)], Int(12));
+    same(source, "f", vec![Bool(false)], Int(1));
+    let bad = source.replace("] = 1\n", "] = true\n");
+    assert_eq!(
+        Script::parse(&bad).unwrap_err(),
+        "6 type.dict_conflict d got bool (line 4 wrote int)"
+    );
+    let reverse = bad
+        .replace("d = items", "d[\"other\"] = true")
+        .replace("d[\"x\"] = true", "d = items");
+    assert_eq!(
+        Script::parse(&reverse).unwrap_err(),
+        "6 type.dict_conflict d got int (line 4 wrote bool)"
+    );
+    let list = "fn f() -> str:\n    var xs = []\n    xs = ['abc']\n    return xs[0]";
+    same(list, "f", vec![], Str("abc".into()));
+}
+
+#[test]
+fn replacing_a_dictionary_preserves_the_declared_domain_across_writes() {
+    let source = r#"type Digit = int in 0..=9
+fn change(seed: Dict[str, Digit], n: int) -> int:
+    var d = {}
+    d = seed
+    d["x"] = n
+    return d["x"]"#;
+    let inputs = |n| vec![Dict(Default::default()), Int(n)];
+    same(source, "change", inputs(7), Int(7));
+    let p = Script::parse(source).unwrap();
+    let err = p.call("change", inputs(10)).unwrap_err();
+    assert_eq!(err, "5 type.expected Dict[str, Digit]");
+    assert_eq!(p.call_typed("change", inputs(10)).unwrap_err(), err);
+}
+
+#[test]
+fn an_expected_return_type_never_restricts_an_earlier_temporary_value() {
+    let source = r#"type Digit = int in 0..=9
+fn digits(flag: bool) -> Dict[str, Digit]:
+    var d = {}
+    if flag:
+        return d
+    d["n"] = 42
+    d["n"] = 8
+    return d
+
+fn f() -> int:
+    return digits(false)["n"]"#;
+    same(source, "f", vec![], Int(8));
+    let bad = source.replace("d[\"n\"] = 8", "d[\"n\"] = 10");
+    let script = Script::parse(&bad).unwrap();
+    assert!(script.call("f", vec![]).is_err());
+    assert!(script.call_typed("f", vec![]).is_err());
+}
+
+#[test]
+fn nested_literals_take_context_from_a_signature_but_never_a_sibling() {
+    let source = r#"fn labels() -> (List[Dict[str, int]], List[str]):
+    let refs = {}
+    let names = []
+    return ([refs], names)"#;
+    same(
+        source,
+        "labels",
+        vec![],
+        Tuple(vec![
+            List(vec![Dict(Default::default())].into()),
+            List(Default::default()),
+        ]),
+    );
+    for (expr, expected) in [
+        ("([{}], [false])", "str"),
+        ("([true], [])", "Dict[str, int]"),
+    ] {
+        let bad = source.replace("([refs], names)", expr);
+        assert_eq!(
+            Script::parse(&bad).unwrap_err(),
+            format!("4 type.expected {expected}")
+        );
+    }
+}
+
+#[test]
+fn check_conversions_and_templates_before_selecting_a_branch() {
+    for (expr, code) in [
+        ("v -> str", "type.expected_scalar"),
+        ("v -> int", "type.cast"),
+        ("1 + v -> str", "type.expected_scalar"),
+        ("[] -> int", "type.cast"),
+        ("None -> int", "type.cast"),
+        ("[1] - 1 -> str", "type.expected int"),
+        ("1 - [1] -> str", "type.expected int"),
+        ("{} -> str", "type.expected_scalar"),
+        ("(1, true) -> int", "type.cast"),
+        ("1 -> str -> int", "type.cast"),
+        ("1 -> other", "type.cast"),
+        (r#""{v}""#, "type.expected_scalar"),
+        (r#""{row.values}""#, "type.expected_scalar"),
+        (r#""{row.missing}""#, "name.unknown_field missing"),
+        (r#""{v[0]}""#, "syntax.interpolation"),
+    ] {
+        let src = format!("type Row:\n    values: List[int]\nfn f(v: List[int], row: Row) -> int:\n    if false:\n        let x = {expr}\n    return 0");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("5 {code}"),
+            "{expr}"
+        );
+    }
+    let source = r#"fn f(v: int) -> str:
+    let text = true + v + (v + 1) -> str
+    return "{{v}} = {v} / {text}""#;
+    same(source, "f", vec![Int(2)], Str("{v} = 2 / true23".into()));
+}
+
+#[test]
 fn dictionaries_collect_evidence_from_both_paths_before_execution() {
     let src = r#"fn price(flag: bool, n: int) -> int:
     var prices = {}
@@ -218,10 +469,15 @@ fn writes_to_shadowing_names_never_supply_an_outer_type() {
     let unused = src.replace("    d[\"a\"] = n\n    return d[\"a\"]", "    return n");
     let program = Script::parse(&unused).unwrap();
     assert_eq!(program.call("price", vec![Int(12)]).unwrap(), Int(12));
-    assert_eq!(
-        program.typed("price").unwrap_err(),
-        "2 typed.dict_annotation"
-    );
+    assert_eq!(program.call_typed("price", vec![Int(12)]).unwrap(), Int(12));
+    let plan = program.typed("price").unwrap();
+    let slots: Vec<_> = plan
+        .slots()
+        .iter()
+        .filter(|s| s.name == "d")
+        .map(|s| s.ty.to_string())
+        .collect();
+    assert_eq!(slots, ["{}", "Dict[str, bool]"]);
 }
 
 #[test]
@@ -398,16 +654,9 @@ fn every_embedded_example_uses_both_engines() {
     assert!(increment.test().unwrap()[0].passed());
     assert!(increment.test_typed_all().unwrap()[0].passed());
 
-    // The example skips a bad conversion. Lowering still checks both branches.
-    let unsupported = Script::parse(
-        "fn bad(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tif x == 1:\n\t\treturn 2\n\treturn [true] -> int",
-    )
-    .unwrap();
-    assert!(unsupported.test().unwrap()[0].passed());
-    assert!(unsupported
-        .test_typed_all()
-        .unwrap_err()
-        .contains("type.cast"));
+    // Even examples that skip the conversion see the same error.
+    let bad = "fn bad(x: int) -> int:\n\texamples:\n\t\t1 => 2\n\tif x == 1:\n\t\treturn 2\n\treturn [true] -> int";
+    assert_eq!(Script::parse(bad).unwrap_err(), "6 type.cast");
 }
 
 #[test]
@@ -698,7 +947,7 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
         (
             EACH.replace("Result[List[int], int]", "Result[List[int], str]"),
             "guarded",
-            "typed.propagation",
+            "type.propagation",
         ),
         (
             STOCK.replace(
@@ -748,5 +997,156 @@ fn explicit_string_conversion_keeps_groups_and_numeric_subtraction() {
             vec![],
             Str(expected.into()),
         );
+    }
+}
+
+#[test]
+fn empty_rows_get_types_from_their_siblings_without_changing_evaluation_order() {
+    for rows in [r#"[[], ["a"]]"#, r#"[["a"], []]"#] {
+        let src = format!("fn rows() -> str:\n    let xs = {rows}\n    return xs.to_json()");
+        same(&src, "rows", vec![], Str(rows.replace(", ", ",")));
+    }
+    let source = r#"fn empty() -> str:
+    var d = {}
+    d["rows"] = []
+    d["matrix"] = [[]]
+    let xs = [[], [[]]]
+    var pairs = []
+    pairs.push!(([], {}))
+    return d["matrix"].to_json() + xs.to_json()
+"#;
+    same(source, "empty", vec![], Str("[[]][[],[[]]]".into()));
+    let reversed = source.replace(
+        "d[\"rows\"] = []\n    d[\"matrix\"] = [[]]",
+        "d[\"matrix\"] = [[]]\n    d[\"rows\"] = []",
+    );
+    same(&reversed, "empty", vec![], Str("[[]][[],[[]]]".into()));
+    let alias = r#"fn read(xs: List[str]) -> int:
+    return 3
+fn f() -> int:
+    let empty = []
+    var data = {}
+    data["pending"] = empty
+    var other = empty
+    other.push!(7)
+    return read(empty) + other[0]"#;
+    same(alias, "f", vec![], Int(10));
+}
+
+#[test]
+fn nested_edits_refine_only_the_target_and_preserve_earlier_snapshots() {
+    let source = r#"fn append(n: int) -> int:
+    var data = {}
+    data["a"] = {}
+    edit data["a"] as row:
+        row["v"] = []
+        edit row["v"] as items:
+            items.push!(n)
+        else:
+            return -1
+    else:
+        return -2
+    return data["a"]["v"][0]"#;
+    same(source, "append", vec![Int(37)], Int(37));
+    for init in ["var m = [[]]", "var m = []\n    m.push!([])"] {
+        let src = format!(
+            r#"fn f() -> int:
+    {init}
+    let snapshot = m
+    edit m[0] as m:
+        m.push!(8)
+    else:
+        return -1
+    if snapshot[0] != []:
+        return -2
+    return m[0][0]"#
+        );
+        same(&src, "f", vec![], Int(8));
+    }
+    let copy = r#"fn f() -> str:
+    var d = {}
+    d["pending"] = []
+    var full = {}
+    full["a"] = ["ok"]
+    d = full
+    return d["a"][0]"#;
+    same(copy, "f", vec![], Str("ok".into()));
+}
+
+#[test]
+fn a_bare_guard_must_preserve_the_failure_type_even_in_a_skipped_branch() {
+    let prefix = r#"fn read(n: int) -> Result[int, str]:
+    if n < 0:
+        return Err("negative")
+    return Ok(n)
+
+fn f(n: int) -> Result[int, int]:
+    if n < 0:
+        let saved = read(n)
+        let item = "#;
+    for expr in ["read(n)", "saved", "each read in [n]", "[n].get(0)"] {
+        let src = format!("{prefix}{expr} else return\n    return Ok(n)");
+        assert_eq!(Script::parse(&src).unwrap_err(), "9 type.propagation");
+        let mapped = src.replace("else return", "else return Err(4)");
+        same(
+            &mapped,
+            "f",
+            vec![Int(1)],
+            Variant("Ok".into(), vec![Int(1)]),
+        );
+        if expr != "[n].get(0)" {
+            same(
+                &mapped,
+                "f",
+                vec![Int(-1)],
+                Variant("Err".into(), vec![Int(4)]),
+            );
+        }
+    }
+}
+
+#[test]
+fn explicit_error_cannot_patch_a_receiver_even_before_a_call() {
+    let src = r#"type Box:
+    n: int
+fn Box.add!(delta: int) -> Result[int, str]:
+    if delta < 0:
+        return Err("negative")
+            n: 0
+    return Ok(self.n)"#;
+    assert_eq!(Script::parse(src).unwrap_err(), "5 edit.invalid_return");
+    let safe = src.replace("            n: 0\n", "").replace(
+        "return Ok(self.n)",
+        "return Ok(self.n + delta)\n        n: self.n + delta",
+    );
+    let script = Script::parse(&safe).unwrap();
+    let method = script.typed("Box.add!").unwrap();
+    let mut receiver = Record("Box".into(), vec![("n".into(), Int(3))]);
+    assert_eq!(
+        method.call_method(&mut receiver, vec![Int(4)]).unwrap(),
+        Variant("Ok".into(), vec![Int(7)])
+    );
+    let committed = receiver.clone();
+    assert_eq!(
+        method.call_method(&mut receiver, vec![Int(-2)]).unwrap(),
+        Variant("Err".into(), vec![Str("negative".into())])
+    );
+    assert_eq!(receiver, committed);
+    assert_eq!(receiver, Record("Box".into(), vec![("n".into(), Int(7))]));
+}
+
+#[test]
+fn incompatible_empty_shapes_do_not_depend_on_the_order_of_writes() {
+    for (a, b) in [("[[]]", "[{}]"), ("[[]]", "[1]"), ("[]", "7")] {
+        for (first, last) in [(a, b), (b, a)] {
+            for body in [
+                format!("var rows = []\n    rows.push!({first})\n    if false:\n        rows.push!({last})"),
+                format!("var rows = {{}}\n    rows['a'] = {first}\n    if false:\n        rows['b'] = {last}"),
+            ] {
+                let src = format!("fn f() -> int:\n    {body}\n    return 0");
+                let err = Script::parse(&src).unwrap_err();
+                assert!(["type.collection_shape", "type.dict_conflict", "type.expected"].iter().any(|key| err.contains(key)), "{src}\n{err}");
+            }
+        }
     }
 }

@@ -134,15 +134,19 @@ async function serve(child, { receive, send, verifier }, signal) {
   }
 }
 
-async function run({ cli, source, typed = false, receive, send, verifier, timeoutMs = 5000, signal }) {
+async function run({ cli, source, entry, refusalLine = false, typed = false, receive, send, verifier, timeoutMs = 5000, signal }) {
   if (signal !== undefined && !(signal instanceof AbortSignal)) throw Error('host.options');
   if (signal?.aborted) throw Error('host.cancelled');
   if (!isAbsolute(cli) || !isAbsolute(source) || typeof typed !== 'boolean' || !Number.isInteger(timeoutMs) ||
-      timeoutMs < 1 || timeoutMs > 30000 ||
+      timeoutMs < 1 || timeoutMs > 30000 || typeof refusalLine !== 'boolean' ||
+      (entry !== undefined && (typeof entry !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9_-]{0,127}$/.test(entry))) ||
       [receive, send, verifier].some(fn => fn !== undefined && typeof fn !== 'function')) {
     throw Error('host.options');
   }
-  const args = ['host', source, '--budget'];
+  const args = ['host', source];
+  if (entry !== undefined) args.push('--entry', entry);
+  args.push('--budget');
+  if (refusalLine) args.push('--refusal-line');
   if (typed) args.push('--typed');
   if (receive) args.push('--channel-read');
   if (send) args.push('--channel-write');
@@ -152,7 +156,7 @@ async function run({ cli, source, typed = false, receive, send, verifier, timeou
   const closed = once(child, 'close');
   let diagnostic = '', timer, cancel;
   child.stderr.setEncoding('utf8').on('data', chunk => {
-    if (diagnostic.length < 4096) diagnostic += chunk.slice(0, 4096);
+    if (diagnostic.length <= 4096) diagnostic += chunk.slice(0, 4097 - diagnostic.length);
   });
   // An early child exit can close its input independently of the write callback.
   child.stdin.on('error', () => child.kill());
@@ -169,8 +173,21 @@ async function run({ cli, source, typed = false, receive, send, verifier, timeou
     ]);
     if (failure) throw Error(failure);
     if (code !== 0 && code !== 1) throw Error('host.execution');
-    const budget = JSON.parse(diagnostic);
-    if (budget.schema !== 'qwain.budget.v1') throw Error('host.budget');
+    const declined = refusalLine && code === 1;
+    let records;
+    try {
+      if (diagnostic.length > 4096) throw Error();
+      records = diagnostic.trimEnd().split(/\r?\n/).map(line => JSON.parse(line));
+    } catch {
+      throw Error('host.diagnostic');
+    }
+    const [budget, refusal] = records;
+    if (records.length !== (declined ? 2 : 1) || budget?.schema !== 'qwain.budget.v1') throw Error('host.budget');
+    if (declined) {
+      if (refusal?.schema !== 'qwain.host.refusal.v1' ||
+          !Number.isSafeInteger(refusal.line) || refusal.line < 1) throw Error('host.refusal');
+      return { code, budget, refusalLine: refusal.line };
+    }
     return { code, budget };
   } finally {
     clearTimeout(timer);
@@ -183,11 +200,11 @@ async function run({ cli, source, typed = false, receive, send, verifier, timeou
 
 // Batch mode. Record reads and verdicts in bounded memory, replay them once,
 // and withhold all outgoing bytes until the complete interaction agrees.
-async function compare({ cli, source, receive, verifier, allowWrite = false, timeoutMs, signal }) {
+async function compare({ cli, source, entry, refusalLine, receive, verifier, allowWrite = false, timeoutMs, signal }) {
   if (typeof allowWrite !== 'boolean') throw Error('host.options');
   const events = [];
   const output = [];
-  const base = { cli, source, timeoutMs, signal };
+  const base = { cli, source, entry, refusalLine, timeoutMs, signal };
   const first = await run({
     ...base,
     receive: receive && (async signal => {
@@ -221,7 +238,8 @@ async function compare({ cli, source, receive, verifier, allowWrite = false, tim
     verifier: verifier && ((data, sig) => replay('V', data, sig).valid),
     send: allowWrite ? data => replay('W', data) : undefined,
   });
-  if (index !== events.length || first.code !== second.code) throw Error('host.disagreement');
+  if (index !== events.length || first.code !== second.code ||
+      first.refusalLine !== second.refusalLine) throw Error('host.disagreement');
   return { ...first, typedBudget: second.budget, output: first.code === 0 ? output : [] };
 }
 

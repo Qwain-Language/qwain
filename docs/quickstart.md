@@ -47,7 +47,11 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.15.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.16.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+
+After `install --vscode`, look for `VS Code reports Qwain 0.16.0.` The installer checks the profile that the `code` command uses. If it reports another version or cannot confirm the installation, the CLI stays installed and the command exits with an error. Check the version in the Extensions view of the profile you use and reload any open windows.
+
+**Rolling back to preview.15?** Move the new executable aside and restore the old one. From the unpacked preview.15 editor kit, run `code --install-extension qwain-vscode-0.15.0.vsix --force` to replace the extension. Run `code --list-extensions --show-versions` and look for `qwain-language.qwain@0.15.0`. Reload VS Code and select the restored CLI.
 
 To remove Qwain, uninstall the extension, clear `qwain.cliPath` and remove the installed executable. On Windows remove the Qwain directory from your user Path if the installer added it.
 
@@ -67,7 +71,9 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | Find an input the examples missed | `qwain gaps FILE FUNCTION` | Probes one trusted function and [asks for the expected result](repair.md#which-examples-are-missing). |
 | Run the typed plan alone | `qwain run FILE --typed` | Checks reachable code and runs `main` once. An unsupported construct can stop the run before the first instruction. |
 
-The typed interpreter checks both branches, even if a particular input takes only one. A feature outside its subset can fail there while a source run succeeds. A `typed.disagreement` means the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
+Both modes check conversions and string templates before running your code. For example, `[true] -> int` now fails at `qwain check`, even in a branch that no example visits. The same check runs before `main` can open a file.
+
+The typed interpreter also builds a plan for every reachable function. It can still reject a script that runs in source mode. One remaining case is `let pair = ({}, 1)`. To supply the missing dictionary type, write `let pair: (Dict[str, int], int) = ({}, 1)`. A `typed.disagreement` means the two interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
 Upgrading? Check the changes since [preview.11](#moving-a-program-from-preview11), [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
@@ -425,7 +431,7 @@ For a project with two entry points, open [the league example](projects.md). The
 
 Projects without a `[dependencies]` section need no new files. When you [pin a local library](dependencies.md#pin-your-own-package), keep `qwain.lock` and the package sources with `qwain.toml`. Qwain reserves `vendor/` for the installed copies in that project. Move any of your own modules out of that directory before adding the section.
 
-To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.15 CLI or **Qwain: Review Dependency Update…** in extension 0.15.0. The comparison runs local code. Review both libraries first.
+To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.16 CLI or **Qwain: Review Dependency Update…** in extension 0.16.0. The comparison runs local code. Review both libraries first.
 
 If you parse diagnostics, match the `save.access` or `save.replace` token. The message can now include the OS error number and a hint. Close readers before replacing a file on Windows and reopen it to read the new contents. [Check what was saved](json.md#save-one-file) before repeating a run.
 
@@ -480,6 +486,10 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 
 The program prints `[4,3]`. Change the 4 on the assignment line to 5. Both interpreters report `type.expected List[Score]` at that line. A row taken from a matrix or a tuple keeps its own list bounds too. A mutable copy of a `Dict[str, Score]` still checks every new score.
 
+**Which errors can I forward?** With `let value = read(n) else return`, the caller forwards the original `Err`. The caller must return a `Result` with the same error type. It may have a different success type. For example, to turn a text error into an integer code, write `let value = read(n) else return Err(4)`. To forward `None`, the caller must return an `Option`. Qwain reports `type.propagation` when it can prove that the two types disagree, even in a branch the examples skip.
+
+A method that returns `Err` cannot attach field changes to that return. A successful call commits its changes after the result and the contract pass. A later failed call leaves those earlier changes in place.
+
 **Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches. A tuple rest also produces a list, so the captured fields must share one item type in typed mode.
 
 If you also need a first element, write an explicit fallback such as `let first, ..items = input else return None`. A successful `Some([])` contains no failure to propagate. When the payload is a known list, `qwain check` reports `type.pattern_fallback` on this pattern with a bare `else return`. The same rule applies to `Ok([])`. For a `Result`, you can write `else return Err("empty list")` if the error type is `str`.
@@ -513,7 +523,37 @@ fn price(drink: str) -> int:
 
 Both writes tell Qwain that `prices` holds integers under string keys. Change `90` on line 7 to `"90"`. Both modes report `type.dict_conflict` on line 7 and point back to the integer on line 6. Writes in separate branches must agree, even when the examples take only one branch. A nested declaration with the same name starts a separate dictionary.
 
-Use `var prices: Dict[str, int] = {}` when no write establishes the value type. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
+An immutable empty dictionary can take its type from the function that returns it.
+
+```qwain
+fn labels() -> Dict[str, List[str]]:
+	let data = {}
+	return data
+```
+
+The same rule works for `let data = []` in a function returning `List[str]`. A parameter or a local with a declared type can also supply the missing type. An empty `let` can supply both `Dict[str, int]` and `Dict[str, str]`. Each use gets an empty value. No existing elements change type.
+
+For `var data = {}` or `var data = []`, Qwain checks writes in all branches, including whole-variable assignments. When the writes leave the element type open, the return type or a parameter can supply it. For example, the function above also works with `var data = {}`. A new declaration inside a branch has its own type. If you start with `var count = 0` and later assign `count = "one"`, the checker points to both lines, even in a branch the examples skip.
+
+An empty row can wait for its first item. The following code returns `["oak"]`. The copy taken before the edit still contains an empty list.
+
+```qwain
+fn first_label() -> List[str]:
+	var data = {}
+	data["items"] = []
+	let saved = data
+	edit data["items"] as row:
+		row.push!("oak")
+	else:
+		return []
+	if saved["items"] != []:
+		return []
+	return data["items"]
+```
+
+An empty list and an empty dictionary have different shapes. When another row supplies a type, all the empty rows must fit it. For instance, both `[[], ["oak"]]` and `[["oak"], []]` are lists of string lists.
+
+Use `var prices: Dict[str, int] = {}` to specify the value type directly. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
 
 Rust tools that inspect the typed plan should read the rest position from `Action::Unpack`. Statement loops use `Action::While`. A value loop now appears as `Node::While` inside its initializer, with the binding in `Action::Store`. `Loop::otherwise` holds the matching kind of fallback and the old `destination` field is gone. `Node::Statements` represents a branch that ends without a value or transfers control.
 

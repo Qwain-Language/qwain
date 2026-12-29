@@ -136,3 +136,73 @@ fn no_implicit_grant_or_example_io() {
         .unwrap_err()
         .contains("type.expected Bytes"));
 }
+
+#[test]
+fn a_batch_can_stop_before_reading_an_item_it_cannot_acknowledge() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:
+    let first = runtime.channel.receive() else return
+    let second = runtime.channel.receive() else return
+    let ready = runtime.channel.send(second) else return
+    while runtime.channel.remaining() >= 2:
+        let item = runtime.channel.receive() else return
+        let sent = runtime.channel.send(item) else return
+    if runtime.channel.remaining() != 1:
+        return Err("unbalanced")
+    return Ok(())"#;
+    let mut previous = None;
+    for typed in [false, true] {
+        let mut host = Host {
+            frames: (0..9).rev().map(|n| vec![n]).collect(),
+            ..Host::default()
+        };
+        assert_eq!(run(source, typed, &mut host).unwrap(), "");
+        assert_eq!(host.frames, [vec![8]]);
+        assert_eq!(host.outgoing, (1..8).map(|n| vec![n]).collect::<Vec<_>>());
+        assert_eq!(
+            (host.usage.channel_reads, host.usage.channel_writes),
+            (8, 7)
+        );
+        assert_eq!(host.usage.channel_bytes, 15);
+        if let Some(usage) = previous {
+            assert_eq!(host.usage, usage);
+        }
+        previous = Some(host.usage);
+    }
+}
+
+#[test]
+fn even_failed_calls_count_but_a_local_query_is_not_a_grant() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [channel.read]:
+    if runtime.channel.remaining() != 16:
+        return Err("start")
+    for i in 0..16:
+        let data = runtime.channel.receive() else "".bytes()
+        if runtime.channel.remaining() != 15 - i:
+            return Err("wrong count")
+    return Ok(())"#;
+    for typed in [false, true] {
+        let mut host = Host::default();
+        assert_eq!(run(source, typed, &mut host).unwrap(), "");
+        assert_eq!(host.usage.channel_reads, 16);
+        assert_eq!(host.usage.channel_bytes, 0);
+        let unguarded = source.replace("0..16", "0..17");
+        assert!(run(&unguarded, typed, &mut host)
+            .unwrap_err()
+            .ends_with("limit.channel"));
+        assert_eq!(host.usage.channel_reads, 16);
+    }
+    for (bad, expected) in [
+        (
+            source.replace(" uses [channel.read]", ""),
+            "effect.denied channel.read",
+        ),
+        (source.replace("remaining()", "remaining(1)"), "call.arity"),
+        (
+            "fn f() -> int:\n    return runtime.channel.remaining()".into(),
+            "effect.runtime_scope",
+        ),
+    ] {
+        let err = Script::parse(&bad).unwrap_err();
+        assert!(err.contains(expected), "{err}");
+    }
+}

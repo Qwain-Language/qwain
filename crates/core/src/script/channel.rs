@@ -40,9 +40,13 @@ impl Script {
 }
 
 impl Vm<'_> {
+    pub(super) fn frames_left(&self) -> u64 {
+        FRAME_CALLS.saturating_sub(self.usage.channel_reads + self.usage.channel_writes)
+    }
+
     fn reserve_frame(&mut self, length: usize) -> Result<()> {
         // Both directions share a per-run bound of 16 frames (at most 1 MiB).
-        if self.usage.channel_reads + self.usage.channel_writes >= FRAME_CALLS {
+        if self.frames_left() == 0 {
             return Err("limit.channel".into());
         }
         self.spend_steps(64 + length, "channel")

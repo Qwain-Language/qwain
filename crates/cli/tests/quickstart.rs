@@ -52,7 +52,7 @@ fn invoke(dir: &Path, args: &[&str], input: &str, status: i32) -> String {
 }
 
 #[test]
-fn typed_json_compares_both_engines_and_reports_lowering_errors() {
+fn json_test_reports_the_same_values_and_conversion_errors() {
     let Scratch(ref root) = Scratch::new();
     let file = root.join("main.qw");
     let run = |args: &[&str]| {
@@ -78,17 +78,93 @@ fn typed_json_compares_both_engines_and_reports_lowering_errors() {
         }
     }
 
-    fs::write(file,
+    fs::write(&file,
         "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif n == 1:\n\t\treturn 1\n\treturn [true] -> int\n"
     ).unwrap();
-    assert!(run(&["test", "--json"]).status.success());
+    let reference = run(&["test", "--json"]);
+    assert_eq!(reference.status.code(), Some(2));
     let err = run(&["test", "--typed", "--json"]);
     assert_eq!(err.status.code(), Some(2));
+    assert_eq!(err.stdout, reference.stdout);
     let report = String::from_utf8(err.stdout).unwrap();
     assert!(
         report.contains(r#""schema":"qwain.examples.v1","error":"6 type.cast""#),
         "{report}"
     );
+
+    for (body, error) in [
+        ("let d = {}\n\t", None),
+        ("var d = {}\n\td['x'] = []\n\t", None),
+        (
+            "var d = {}\n\tif false:\n\t\tlet msg = '{d}'\n\t",
+            Some("6 type.expected_scalar"),
+        ),
+        (
+            "var x = 1\n\tif false:\n\t\tx = 'no'\n\t",
+            Some("6 type.assignment x expected int got str (line 4)"),
+        ),
+    ] {
+        fs::write(
+            &file,
+            format!("fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\t{body}return n\n"),
+        )
+        .unwrap();
+        let plain = run(&["test", "--json"]);
+        let typed = run(&["test", "--typed", "--json"]);
+        let code = if error.is_some() { 2 } else { 0 };
+        assert_eq!(plain.status.code(), Some(code));
+        assert_eq!(typed.status.code(), Some(code));
+        assert_eq!(plain.stdout, typed.stdout);
+        if let Some(reason) = error {
+            assert!(String::from_utf8(plain.stdout).unwrap().contains(reason));
+        }
+    }
+
+    // A genuine gap remains visible to tools. Never fall back to a
+    // passing source run after the explicit typed check fails.
+    fs::write(
+        &file,
+        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tlet unused = ({}, 1)\n\treturn n\n",
+    )
+    .unwrap();
+    assert!(run(&["test", "--json"]).status.success());
+    let err = run(&["test", "--typed", "--json"]);
+    assert_eq!(err.status.code(), Some(2));
+    assert!(String::from_utf8(err.stdout)
+        .unwrap()
+        .contains("4 typed.dict_annotation"));
+}
+
+#[test]
+fn a_hidden_bad_conversion_stops_both_runs_before_any_host_call() {
+    let Scratch(ref root) = Scratch::new();
+    fs::write(
+        root.join("main.qw"),
+        r#"fn main() -> Result[Unit, IoError] uses [files.create, console.write]:
+    let saved = runtime.files.create("note.txt", "created") else return
+    if false:
+        let value = [true] -> int
+    return runtime.out.write("ok")"#,
+    )
+    .unwrap();
+    for args in [
+        &["check", "main.qw"][..],
+        &["run", "main.qw", "--budget", "--out", "out"],
+        &["run", "main.qw", "--typed", "--budget", "--out", "out"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_qwain"))
+            .current_dir(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{result:?}");
+        assert!(result.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(result.stderr).unwrap().trim(),
+            "main.qw:4 type.cast"
+        );
+        assert!(!root.join("out").exists());
+    }
 }
 
 #[test]
@@ -310,7 +386,7 @@ fn installer_is_idempotent_and_refuses_to_replace_other_files() {
             .unwrap()
     };
     // A similarly named VSIX in the current folder cannot be installed.
-    fs::write(root.join("qwain-vscode-0.15.0.vsix"), b"other").unwrap();
+    fs::write(root.join("qwain-vscode-0.16.0.vsix"), b"other").unwrap();
     for invalid in [&["--vscode"], &["--no-path"], &["--force"]] {
         assert!(!run(invalid).status.success());
         assert!(!profile.exists());

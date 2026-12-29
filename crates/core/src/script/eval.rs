@@ -38,9 +38,53 @@ pub(super) fn decimal(raw: &str) -> std::result::Result<i64, &'static str> {
     raw.parse::<i64>().map_err(|_| "OutOfRange")
 }
 
+// A known non-scalar is distinct from a missing type in the checker.
+#[derive(Clone, Copy)]
+pub(super) enum ScalarInput {
+    Int,
+    Str,
+    Bool,
+    Bytes,
+    Other,
+}
+
+impl ScalarInput {
+    pub(super) fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Int => Some("int"),
+            Self::Str => Some("str"),
+            Self::Bool => Some("bool"),
+            Self::Bytes => Some("Bytes"),
+            Self::Other => None,
+        }
+    }
+
+    pub(super) fn text(self) -> Result<()> {
+        match self {
+            Self::Int | Self::Str | Self::Bool => Ok(()),
+            _ => Err("type.expected_scalar".into()),
+        }
+    }
+
+    pub(super) fn cast(self, target: &str) -> Result<()> {
+        match (self, target) {
+            (Self::Bytes, _) => Err(format!("type.cast Bytes -> {target}")),
+            (value, "str") => value.text(),
+            (Self::Int | Self::Str, "int") => Ok(()),
+            (Self::Bool, "int") => Err("type.cast bool -> int".into()),
+            _ => Err("type.cast".into()),
+        }
+    }
+}
+
+type Term<'a> = (&'a Expr, Vec<&'a Expr>);
+
 /// Split an outer conversion once. Each '+' starts a new summand, each
 /// '-' stays numeric inside its summand. Parentheses are ordinary operands.
-pub(super) fn cast_terms(mut expr: &Expr) -> Vec<(&Expr, Vec<&Expr>)> {
+pub(super) fn cast_terms<'a>(mut expr: &'a Expr, target: &str) -> Result<Vec<Term<'a>>> {
+    if !matches!(target, "int" | "str") || matches!(expr, Expr::Cast(..)) {
+        return Err("type.cast".into());
+    }
     let mut terms = Vec::new();
     let mut subtract = Vec::new();
     while let Expr::Binary(left, op, right) = expr {
@@ -57,7 +101,7 @@ pub(super) fn cast_terms(mut expr: &Expr) -> Vec<(&Expr, Vec<&Expr>)> {
     subtract.reverse();
     terms.push((expr, subtract));
     terms.reverse();
-    terms
+    Ok(terms)
 }
 
 // Both execution paths produce terms lazily. A conversion error must prevent
@@ -790,10 +834,7 @@ impl Vm<'_> {
     }
 
     fn cast(&mut self, first: &Expr, target: &str, env: &mut Env) -> Result<Value> {
-        if !matches!(target, "int" | "str") || matches!(first, Expr::Cast(..)) {
-            return Err("type.cast".into());
-        }
-        let terms = cast_terms(first);
+        let terms = cast_terms(first, target)?;
         for _ in 1..terms.len() {
             self.tick()?;
         }

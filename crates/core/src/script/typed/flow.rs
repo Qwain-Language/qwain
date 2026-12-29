@@ -77,7 +77,10 @@ impl Lower<'_> {
                 };
                 Node::Present(Box::new(self.expr_as(v, inner)?))
             }
-            (Expr::Dict, Type::Dict(_)) => Node::Constant(Value::Dict(Default::default())),
+            (Expr::List(items), Type::EmptyList) if items.is_empty() => Node::List(vec![]),
+            (Expr::Dict, Type::Dict(_) | Type::EmptyDict) => {
+                Node::Constant(Value::Dict(Default::default()))
+            }
             (Expr::Call(callee, args), Type::Result(ok, err)) if matches!(&**callee,Expr::Name(n) if n=="Ok" || n=="Err") =>
             {
                 let [Arg::Pos(v)] = args.as_slice() else {
@@ -241,6 +244,7 @@ impl Lower<'_> {
         let item = match (base, &key.ty) {
             (Type::Bytes, Type::Range) => Type::Bytes,
             (Type::Bytes, Type::Int) => Type::Int,
+            (Type::EmptyDict, _) => return Err("typed.dict_annotation".into()),
             (Type::Dict(t), Type::Str) => *t.clone(),
             (Type::Dict(_), _) => return Err("typed.expected Str".into()),
             (_, Type::Range) => {
@@ -388,11 +392,7 @@ impl Lower<'_> {
                 if bindings.names.len() > 1 && !matches!(ty, Type::Tuple(_)) {
                     return Err(bindings::SHORT_LIST.into());
                 }
-                match (&init.ty, &self.result) {
-                    (Type::Result(_, a), Type::Result(_, b)) if a == b => (),
-                    (Type::Option(_), Type::Option(_)) => (),
-                    _ => return Err("typed.propagation".into()),
-                }
+                init.ty.check_propagation(&self.result)?;
                 Recovery::Propagate
             }
             Fallback::Return(Some(e)) => Recovery::Return(self.expr_as(e, &self.result.clone())?),

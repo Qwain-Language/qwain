@@ -6,6 +6,8 @@ impl Display for Type {
     fn fmt(&self, out: &mut Formatter<'_>) -> fmt::Result {
         out.write_str(match self {
             Self::Unit => "Unit",
+            Self::EmptyDict => "{}",
+            Self::EmptyList => "[]",
             Self::Parameter => "T",
             Self::Tuple(ts) => {
                 return write!(

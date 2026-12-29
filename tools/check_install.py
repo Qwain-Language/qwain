@@ -100,6 +100,41 @@ def check_editor_pair(kit, executable, vsix, home, env):
     expect(b"Add the VS Code command")
 
 
+def check_reported_version(executable, vsix, home, env, version):
+    # Simulate a successful VSIX command that leaves a different version installed.
+    folder = home / "editor commands"
+    folder.mkdir()
+    if os.name == "nt":
+        launcher = folder / "code.cmd"
+        launcher.write_text(
+            '@echo off\nif "%~1"=="--install-extension" exit /b 0\n'
+            'if not "%~1 %~2"=="--list-extensions --show-versions" exit /b 1\n'
+            'echo other.private@9.0.0\necho qwain-language.qwain@%REPORTED%\nexit /b %LIST_STATUS%\n',
+            encoding="ascii")
+    else:
+        launcher = folder / "code"
+        launcher.write_text(
+            '#!/bin/sh\n[ "$1" = "--install-extension" ] && exit 0\n'
+            '[ "$*" = "--list-extensions --show-versions" ] || exit 1\n'
+            'echo other.private@9.0.0\necho "qwain-language.qwain@$REPORTED"\nexit "$LIST_STATUS"\n',
+            encoding="ascii")
+        launcher.chmod(0o700)
+    for reported, status, expected, message in [
+        (version, 0, 0, f"VS Code reports Qwain {version}."),
+        ("0.0.1", 0, 2, f"VS Code reports Qwain 0.0.1, expected {version}"),
+        (version, 1, 2, "Could not confirm Qwain"),
+        ("unknown", 0, 2, "Could not confirm Qwain"),
+    ]:
+        result = subprocess.run([executable, "install", "--vscode", "--no-path"],
+                                cwd=home, capture_output=True, timeout=30,
+                                env=dict(env, PATH=str(folder), REPORTED=reported, LIST_STATUS=str(status)))
+        output = result.stdout + result.stderr
+        if result.returncode != expected or message.encode() not in output or b"other.private" in output:
+            raise ValueError(f"Incorrect editor status for {reported} (list exit {status})")
+        if reported == "0.0.1" and vsix.name.encode() not in output:
+            raise ValueError("Missing recovery instructions for the local VSIX")
+
+
 def unpack(archive, dest):
     # These are build artifacts from this workflow. Refuse paths or links
     # that could put files outside the temporary install directory.
@@ -160,6 +195,7 @@ def install(root, commit):
                         or digest(kit / vsix.name) != digest(vsix)):
                     raise ValueError("Unexpected editor revision")
                 check_editor_pair(kit, executable, vsix, home, env)
+                check_reported_version(executable, vsix, home, env, extension)
             for _ in range(2):
                 subprocess.run([executable, "install", "--no-path"], cwd=home, env=env, check=True, timeout=30)
                 if digest(installed) != digest(executable):

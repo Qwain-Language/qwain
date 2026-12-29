@@ -32,6 +32,10 @@ pub enum Type {
     Tuple(Vec<Type>),
     List(Box<Type>),
     Dict(Box<Type>),
+    /// A statically empty value needs no guessed element type. A slot of
+    /// either type cannot accept a nonempty value or an element write.
+    EmptyDict,
+    EmptyList,
     Result(Box<Type>, Box<Type>),
     Option(Box<Type>),
     Enum(String),
@@ -425,7 +429,7 @@ fn located(line: usize, error: String) -> String {
 
 impl Type {
     // Ranges affect runtime membership, not the set of available operations.
-    fn declared(script: &Script, name: &str) -> Result<Self> {
+    pub(super) fn declared(script: &Script, name: &str) -> Result<Self> {
         Self::with_item(script, name, None)
     }
 
@@ -504,6 +508,42 @@ impl Type {
         }
     }
 
+    pub(super) fn check_propagation(&self, destination: &Type) -> Result<()> {
+        match (self, destination) {
+            (Self::Result(_, a), Self::Result(_, b)) if a == b => Ok(()),
+            (Self::Option(_), Self::Option(_)) => Ok(()),
+            _ => Err("type.propagation".into()),
+        }
+    }
+
+    pub(super) fn vacant(shape: &bindings::Vacant) -> Result<Self> {
+        use bindings::Vacant;
+        Ok(match shape {
+            Vacant::List => Self::EmptyList,
+            Vacant::Dict => Self::EmptyDict,
+            Vacant::Rows(item) => Self::vacant(item)?.list()?,
+            Vacant::Table(item) => Self::Dict(Box::new(Self::vacant(item)?)),
+            Vacant::Tuple(fields) => {
+                Self::Tuple(fields.iter().map(Self::vacant).collect::<Result<_>>()?)
+            }
+        })
+    }
+
+    // Widen only a proven empty leaf. An element already present in
+    // a list, tuple or dictionary must retain its original type.
+    pub(super) fn fits(&self, expected: &Self) -> bool {
+        match (self, expected) {
+            (Self::EmptyList, ty) => matches!(ty, Self::EmptyList) || ty.element().is_ok(),
+            (Self::EmptyDict, Self::Dict(_)) => true,
+            (Self::Dict(a), Self::Dict(b)) | (Self::List(a), Self::List(b)) => a.fits(b),
+            (Self::List(a), b) => b.element().is_ok_and(|item| a.fits(&item)),
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
+                a.iter().zip(b).all(|(item, ty)| item.fits(ty))
+            }
+            _ => self == expected,
+        }
+    }
+
     fn list(self) -> Result<Self> {
         match self {
             Type::Int => Ok(Type::IntList),
@@ -530,12 +570,11 @@ impl TypedExpr {
     }
 
     fn expect(mut self, ty: Type) -> Result<Self> {
-        if matches!(&self.kind, Node::List(items) if items.is_empty()) && ty.element().is_ok() {
-            self.ty = ty.clone();
-        }
-        if self.ty != ty {
+        let empty_list = matches!(&self.kind, Node::List(items) if items.is_empty());
+        if !(self.ty.fits(&ty) || empty_list && ty.element().is_ok()) {
             return Err(format!("typed.expected {ty:?} got {:?}", self.ty));
         }
+        self.ty = ty;
         Ok(self)
     }
 
@@ -868,9 +907,26 @@ impl<'a> Lower<'a> {
                 let declared = bindings.constraint(0);
                 let init = if let Some(t) = declared {
                     self.expr_as(value, &self.annotation(t)?)?
+                } else if let Some(shape) = bindings.vacant() {
+                    self.expr_as(value, &Type::vacant(shape)?)?
                 } else if bindings.encoded() {
                     let item = self.encoded_item_type()?;
                     self.expr_as(value, &Type::Dict(Box::new(item)))?
+                } else if matches!(value.ungrouped(), Expr::Dict) {
+                    TypedExpr {
+                        ty: Type::EmptyDict,
+                        kind: Node::Constant(Value::Dict(Default::default())),
+                        line: None,
+                    }
+                } else if !mutable
+                    && bindings.ambiguous()
+                    && matches!(value.ungrouped(), Expr::List(xs) if xs.is_empty())
+                {
+                    TypedExpr {
+                        ty: Type::EmptyList,
+                        kind: Node::List(vec![]),
+                        line: None,
+                    }
                 } else {
                     self.expr(value)?
                 };
@@ -1175,7 +1231,7 @@ impl<'a> Lower<'a> {
             Expr::Name(n) if self.script.variants.contains_key(n) && self.resolve(n).is_err() => {
                 self.call(n, &[], None)?
             }
-            Expr::Cast(raw, t) if matches!(t.as_str(), "int" | "str") => self.cast(raw, t)?,
+            Expr::Cast(raw, t) => self.cast(raw, t)?,
             Expr::DictFor(names, sources, key, value) => {
                 let (slots, sources) = self.iteration(names, sources)?;
                 let key = self.checked(key, Str)?;
@@ -1195,13 +1251,19 @@ impl<'a> Lower<'a> {
             }
             Expr::List(items) => {
                 let mut values = Vec::with_capacity(items.len());
-                // Leading None literals have no effects. Take the item type
-                // from the first present value and keep the original order.
+                // Infer from a populated sibling first. Lowering may look
+                // ahead but runtime evaluation stays in source order.
+                if !items.is_empty() {
+                    if let Some(shape) = bindings::Vacant::literal(e) {
+                        return self.expr_as(e, &Type::vacant(&shape)?);
+                    }
+                }
                 let mut item_ty = Int;
                 if !items.is_empty() {
                     let i = items
                         .iter()
-                        .position(|x| !self.absent(x))
+                        .position(|x| !self.absent(x) && bindings::Vacant::literal(x).is_none())
+                        .or_else(|| items.iter().position(|x| !self.absent(x)))
                         .ok_or(super::check::MISSING_OPTION)?;
                     let first = self.expr(&items[i])?;
                     item_ty = first.ty.clone();
@@ -1396,7 +1458,7 @@ impl<'a> Lower<'a> {
                 return TypedExpr::conditional(test, yes, no);
             }
             Expr::Dict => return Err("typed.dict_annotation".into()),
-            Expr::Cast(..) | Expr::Unary(..) => return Err("typed.expression".into()),
+            Expr::Unary(..) => return Err("typed.expression".into()),
         };
         Ok(TypedExpr {
             ty,
@@ -1429,15 +1491,16 @@ mod tests {
 
     #[test]
     fn rejects_inconsistent_types_even_on_unvisited_paths() {
+        assert_eq!(
+            Script::parse("fn f() -> bool:\n\treturn false and [0] < [1]").unwrap_err(),
+            "2 type.comparison"
+        );
+        assert_eq!(
+            Script::parse("fn f() -> int:\n\tvar n = 0\n\tif false:\n\t\tn = 'x'\n\treturn n")
+                .unwrap_err(),
+            "4 type.assignment n expected int got str (line 2)"
+        );
         for (src, reason) in [
-            (
-                "fn f() -> bool:\n\treturn false and [0] < [1]",
-                "2 typed.comparison",
-            ),
-            (
-                "fn f() -> int:\n\tvar n = 0\n\tif false:\n\t\tn = 'x'\n\treturn n",
-                "4 typed.expected Int",
-            ),
             (
                 "fn f(a: List[int]) -> int:\n\tif false:\n\t\treturn a['x']\n\treturn 2",
                 "3 typed.expected Int",
@@ -1524,10 +1587,6 @@ mod tests {
         reject(
             "fn f(xs: Dict[int, str]) -> int:\n\treturn 0",
             "typed.unsupported_type",
-        );
-        reject(
-            "fn f(x: List[int]) -> str:\n\treturn x -> str",
-            "type.expected_scalar",
         );
         reject(
             "fn f(x: int) -> int:\n\treturn f(x) + [false]",

@@ -61,6 +61,87 @@ async function check(temp) {
   }
   assert.equal(emitted, 0);
 
+  // Two roles share a pure rule. Only the receiver gets a verifier.
+  fs.writeFileSync(join(temp, 'qwain.toml'), [
+    '[project]', "entry = 'sender.qw'", "modules = ['shared.qw']",
+    '[entries]', "receiver = 'receiver.qw'",
+  ].join('\n'));
+  fs.writeFileSync(join(temp, 'shared.qw'), [
+    'pub fn allowed(data: Bytes) -> bool:',
+    '\treturn data != "".bytes()',
+  ].join('\n'));
+  const checkFrame = [
+    '\tlet message = runtime.channel.receive() else return',
+    '\tif not allowed(message):',
+    '\t\treturn Err("private reason")',
+  ].join('\n');
+  fs.writeFileSync(join(temp, 'sender.qw'), [
+    'import shared.allowed',
+    'fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:',
+    checkFrame,
+    '\treturn runtime.channel.send(message)',
+  ].join('\n'));
+  const receiver = 'import shared.allowed\n' + fs.readFileSync(source, 'utf8')
+    .replace('\tlet message = runtime.channel.receive() else return', checkFrame);
+  fs.writeFileSync(join(temp, 'receiver.qw'), receiver);
+  const roles = { cli, source: temp, allowWrite: true, refusalLine: true };
+  for (const entry of ['', '../receiver', '--typed', 1]) {
+    await assert.rejects(compare({ ...roles, entry }), /host.options/);
+  }
+  await assert.rejects(run({ ...roles, refusalLine: 'false' }), /host.options/);
+  let liveReads = 0;
+  const sender = { ...roles, entry: 'default', receive: () => { liveReads++; return message; } };
+  const sent = await compare(sender);
+  assert.deepEqual(sent.output, [message]);
+  assert.equal(liveReads, 1);
+  assert.equal(sent.budget.verification_calls, 0);
+  assert.ok(!('refusalLine' in sent));
+  await assert.rejects(compare({ ...sender, entry: 'receiver' }), /host.execution/);
+  assert.equal(liveReads, 1);
+  const received = await compare({ ...roles, entry: 'receiver', receive: again(), verifier });
+  assert.deepEqual(received.output, [message]);
+  assert.equal(received.budget.verification_calls, 1);
+  const refused = await compare({ ...sender, receive: () => Buffer.alloc(0) });
+  assert.equal(refused.code, 1);
+  assert.equal(refused.refusalLine, 5);
+  assert.deepEqual(refused.output, []);
+  assert.deepEqual(refused.budget, refused.typedBudget);
+  const invalid = await compare({ ...roles, entry: 'receiver', receive: again(), verifier: () => false });
+  assert.equal(invalid.refusalLine, receiver.split('\n').findIndex(line => line.includes('return Err("Invalid signature")')) + 1);
+  assert.deepEqual(invalid.output, []);
+  assert.ok(!('refusalLine' in bad));
+
+  // A changed file can move the refusal without changing the transcript.
+  await assert.rejects(compare({ ...sender, receive() {
+    const path = join(temp, 'sender.qw');
+    fs.writeFileSync(path, '\n' + fs.readFileSync(path, 'utf8'));
+    return Buffer.alloc(0);
+  } }), /host.disagreement/);
+
+  // Three setup frames leave room for six complete read/ack pairs.
+  // Stop before taking ownership of the next item.
+  const batch = join(temp, 'batch.qw');
+  fs.writeFileSync(batch, [
+    'fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:',
+    '\tlet id = runtime.channel.receive() else return',
+    '\tlet header = runtime.channel.receive() else return',
+    '\tlet ready = runtime.channel.send(id) else return',
+    '\twhile runtime.channel.remaining() >= 2:',
+    '\t\tlet item = runtime.channel.receive() else return',
+    '\t\tlet ack = runtime.channel.send(item) else return',
+    '\treturn Ok(())',
+  ].join('\n'));
+  const pending = Array.from({ length: 9 }, (_, i) => Buffer.from([i]));
+  const resultBatch = await compare({
+    cli, source: batch, allowWrite: true, receive: () => pending.shift(),
+  });
+  assert.equal(resultBatch.code, 0);
+  assert.deepEqual(resultBatch.output.map(data => data[0]), [0, 2, 3, 4, 5, 6, 7]);
+  assert.deepEqual(pending, [Buffer.from([8])]);
+  assert.equal(resultBatch.budget.channel_reads, 8);
+  assert.equal(resultBatch.budget.channel_writes, 7);
+  assert.deepEqual(resultBatch.budget, resultBatch.typedBudget);
+
   const echo = join(temp, 'echo.qw');
   fs.writeFileSync(echo, [
     'fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:',
@@ -95,7 +176,7 @@ async function check(temp) {
     assert.deepEqual(fail.stdout, Buffer.from('QH1R\0\0\0\0'));
     assert.equal(fail.stderr.length, 0);
   }
-  console.log('ML-DSA-65, denial, replay, fragmentation, limits, timeout and two local Qwain processes passed.');
+  console.log('ML-DSA-65, roles, refusal lines, batch limits, denial, replay, fragmentation, limits, timeout and two local Qwain processes passed.');
 }
 
 const tmp = fs.mkdtempSync(join(os.tmpdir(), 'qwain-host-'));

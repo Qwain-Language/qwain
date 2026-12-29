@@ -10,6 +10,7 @@ struct Bridge {
     verify: bool,
     closed: bool,
     budget: bool,
+    refusal_line: bool,
 }
 
 impl Bridge {
@@ -90,6 +91,12 @@ impl FileHost for Bridge {
         Ok(self.request(b'V', msg, sig)?[0] == 1)
     }
 
+    fn report_refusal(&mut self, line: usize) {
+        if self.refusal_line {
+            eprintln!(r#"{{"schema":"qwain.host.refusal.v1","line":{line}}}"#);
+        }
+    }
+
     fn report_run(&mut self, usage: Usage, failure: Option<qwain_core::script::MemoryFailure>) {
         if self.budget {
             eprintln!("{}", super::budget::json(usage, failure, None));
@@ -101,6 +108,7 @@ pub(super) fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     let [file, rest @ ..] = args else {
         return Err("host.options".into());
     };
+    let (entry, rest) = super::manifest::select(rest)?;
     let mut typed = false;
     let mut bridge = Bridge::default();
     for flag in rest {
@@ -110,6 +118,7 @@ pub(super) fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
             "--verify-ml-dsa-65" => &mut bridge.verify,
             "--typed" => &mut typed,
             "--budget" => &mut bridge.budget,
+            "--refusal-line" => &mut bridge.refusal_line,
             _ => return Err("host.options".into()),
         };
         if *slot {
@@ -117,7 +126,21 @@ pub(super) fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
         }
         *slot = true;
     }
-    let script = Script::parse(&super::read_source(file)?)?;
+    // The parent chooses a role before the first frame. A standalone file
+    // must never start resolving modules from a neighbouring project.
+    let script = match (super::manifest::root(file), entry) {
+        (Some(root), Some(name)) => {
+            let files = super::manifest::Project::open(root)?.sources(Some(name))?;
+            let snapshot: Vec<_> = files
+                .iter()
+                .map(|(p, s)| (p.as_str(), s.as_str()))
+                .collect();
+            Script::parse_project(snapshot[0].0, &snapshot)?
+        }
+        (Some(_), None) => return Err("manifest.entry_required".into()),
+        (None, Some(_)) => return Err("host.project_required".into()),
+        (None, None) => Script::parse(&super::read_source(file)?)?,
+    };
     for effect in script.main_effects()? {
         let granted = match effect.as_str() {
             "channel.read" => bridge.read,

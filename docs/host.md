@@ -30,9 +30,45 @@ The parent chooses the trusted public key, context, code and peer. Keep its priv
 | `runtime.channel.send(data)` | `channel.write` | `send(data, signal)` | `Result[Unit, IoError]` |
 | `runtime.crypto.verify_ml_dsa_65(data, signature)` | `crypto.verify` | `verifier` from `mlDsa65` | `Result[bool, IoError]` |
 
-Only `main` can use these calls. Ordinary `qwain run` denies them. Neither a project manifest nor a test, editor request or audit grants access. The parent starts `qwain host FILE` with a separate flag for each supplied callback. This command accepts one self-contained source file. File and console effects are unavailable. The adapter requires absolute paths to the CLI and the program.
+Only `main` can use these calls. Ordinary `qwain run` denies them. The parent starts `qwain host FILE` for a standalone source or `qwain host DIR --entry NAME` for a project. It grants each callback separately. File and console effects stay unavailable. The adapter requires absolute paths to the CLI and the program.
 
 A successful check gives `Ok(true)` or `Ok(false)`. A wrong signature size gives `Err("crypto.signature_length")` before calling the verifier. A provider failure gives `Err("crypto.provider")` and the Node adapter rejects the run. The adapter reports a closed or truncated channel separately from a length error. A broken exchange closes the bridge. No automatic retry occurs.
+
+## Give each role its own permissions
+
+The parent chooses the role before the first read. Put the two `main` functions in separate files. Both can import pure functions from `shared.qw`. For example, a sender can forward frames while only the receiver checks signatures.
+
+```toml
+[project]
+entry = "sender.qw"
+modules = ["shared.qw"]
+
+[entries]
+receiver = "receiver.qw"
+```
+
+These are the commands the trusted parent starts on private pipes.
+
+```sh
+qwain host . --entry default --channel-read --channel-write
+qwain host . --entry receiver --channel-read --channel-write --verify-ml-dsa-65
+```
+
+Put `--entry` immediately after the project directory or `qwain.toml`. Use `default` for the file under `[project]`. In the Node adapter, set `source` to the project directory and pass `entry: 'default'` or `entry: 'receiver'` to `run` or `compare`.
+
+Each process checks every effect declared by its selected `main`. A missing grant stops it with exit code 2 before it reads any frame. Choosing a branch inside a single `main` still requires all its declared grants. The manifest selects source files and grants no callbacks.
+
+## Locate a refusal
+
+When `main` returns `Err`, the child exits with code 1 and keeps the error text private. Add `--refusal-line` to get one JSON record on the parent's stderr pipe. With `--budget` the counters appear first, on their own line.
+
+```json
+{"schema":"qwain.host.refusal.v1","line":8}
+```
+
+The line counts from 1 in the selected entry file. It points to the `return` or propagating `else return` in `main`. If two failures leave through the same statement they share a line. Success and execution traps produce no refusal record. The diagnostic uses no channel operation.
+
+Pass `refusalLine: true` to `run` or `compare` to read `result.refusalLine` on refusal. With that option, `compare` also checks that the two runs declined at the same line. Keep the line local to the trusted parent. It can reveal a branch and can move between revisions.
 
 ## Run once or compare
 
@@ -41,6 +77,27 @@ Use `run({cli, source, receive, send, verifier})` to execute once. Add `typed: t
 Use `compare({cli, source, receive, verifier, allowWrite: true})` for a bounded batch with deferred output. It records reads, writes and verification requests in memory, then checks the typed interpreter against that transcript. The second pass never calls the live receiver or the verifier. It must request the same operations on the same bytes and return the same exit status. Only a successful pair returns frames in `output`. Deliver them once from the parent. Keep the source unchanged for both calls. This mode cannot handle a peer waiting for a reply before sending its next message.
 
 `frames(stream)` reads a four-byte unsigned big-endian size followed by exactly that many bytes. Zero means an empty message. The largest frame is 65,536 bytes. Each run allows 16 reads and writes combined, plus 16 verification attempts. These limits include failed host calls. The VM also charges steps against the program's existing budget. The adapter sets a five-second deadline per run by default (`timeoutMs`, 1–30,000). A timeout stops the child. Keep callbacks asynchronous and handle cancellation. The deadline cannot interrupt a blocked parent event loop.
+
+## Leave room for an acknowledgement
+
+`runtime.channel.remaining()` returns the number of reads and writes left in this run as an `int`. Check it **before** receiving the next item. This loop handles one frame per item and sends one receipt. It leaves the next frame with the parent when fewer than two operations remain.
+
+```qwain
+fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:
+	let batch = runtime.channel.receive() else return
+	let plan = runtime.channel.receive() else return
+	let ready = runtime.channel.send(batch) else return
+	for i in 0..plan.len():
+		if runtime.channel.remaining() < 2:
+			break
+		let item = runtime.channel.receive() else return
+		let ack = runtime.channel.send(item) else return
+	return Ok(())
+```
+
+Here each byte of `plan` requests one item. Setup costs three operations. Six items use twelve more. With one operation left, the seventh item waits for another run. The parent can count receipts and supply the unsent items with a fresh plan. In an interactive exchange use `run` and wait for each callback to finish. A receipt in this example only echoes the frame. If the receipt promises durable storage, persist the item before acknowledging it.
+
+The query reads a local counter in `main`. It sends no request, grants no access and uses no frame. A failed read or write still counts. Verification has its own counter. If an item spans multiple frames, include all its reads and the receipt in the check. The query cannot reserve capacity or predict other limits, cancellation or a transport failure. A seventeenth operation still fails with `limit.channel`.
 
 ## Embedding
 

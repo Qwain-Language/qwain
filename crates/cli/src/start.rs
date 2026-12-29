@@ -11,7 +11,7 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain demo [--out NEW_DIR]           Review one change to a checkout rule.
   qwain new DIR [--project]            Add --project to create qwain.toml.
   qwain run [FILE|DIR] [--entry NAME] [--typed] [--profile] [--budget]
-  qwain host FILE [--typed] [--budget] [--channel-read] [--channel-write] [--verify-ml-dsa-65]
+  qwain host (FILE | DIR --entry NAME) [--typed] [--budget] [--refusal-line] [--channel-read] [--channel-write] [--verify-ml-dsa-65]
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
   qwain check FILE --json              Include conflicting example rows and their property.
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
@@ -113,6 +113,8 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
             println!(
                 "Use only with a trusted parent on private binary pipes. See docs/host.md.\n\
                 The parent supplies the public key, verifier, context, channel and deadline.\n\
+                Select a project role with --entry NAME or --entry default before any flags.\n\
+                Add --refusal-line to report the failing return in main on stderr.\n\
                 File and console effects are unavailable. No network connection is opened."
             );
         }

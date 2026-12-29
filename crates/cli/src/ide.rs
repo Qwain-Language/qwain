@@ -63,7 +63,7 @@ pub(super) fn inspect(
                             | "typed.loop_arity"
                             | "typed.match_missing"
                             | "typed.predicate_result"
-                            | "typed.propagation"
+                            | "type.propagation"
                             | "type.pattern_fallback"
                             | "type.option_annotation"
                             | "operator.unsupported"
