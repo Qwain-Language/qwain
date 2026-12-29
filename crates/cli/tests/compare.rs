@@ -44,6 +44,29 @@ fn report_locates_a_new_behavioral_difference_without_changing_files() {
 }
 
 #[test]
+fn integer_return_points_to_the_script_comparison_without_writing() {
+    let dir = common::temp_dir("compare-return");
+    let file = dir.join("predicate.qw");
+    let path = file.to_str().unwrap();
+    let source = "fn strict(a: int, b: int) -> int:\n\treturn if a != b: 1 else: 0\n";
+    fs::write(&file, source).unwrap();
+    for pair in [[path, B], [A, path]] {
+        let message = run(&[pair[0], pair[1], "strict"], 2);
+        assert!(message.contains(":1:30 syntax.expected_bool_return"));
+        assert!(message.contains("-> bool"));
+        assert!(message.contains("qwain distinguish A B FUNCTION --out NEW_DIR"));
+    }
+    assert_eq!(fs::read_to_string(&file).unwrap(), source);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    fs::write(&file, "fn strict(a: int) bool:\n").unwrap();
+    let message = run(&[path, B, "strict"], 2);
+    assert!(message.contains("syntax.expected_token"));
+    assert!(!message.contains("distinguish"));
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn invalid_options_drafts_and_limits_cannot_be_mistaken_for_agreement() {
     let partial = run(
         &[A, B, "valid_ballot", "--steps", "1000", "--limit", "21"],

@@ -103,6 +103,7 @@ impl Snapshot {
                 continue;
             }
             if script.aliases != prev.aliases
+                || script.rules != prev.rules
                 || script.field_contracts != prev.field_contracts
                 || script.implements != prev.implements
                 || script.records != prev.records

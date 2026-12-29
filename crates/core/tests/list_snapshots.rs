@@ -291,6 +291,106 @@ fn inferred_list_item_mismatches_are_rejected_even_on_an_untaken_path() {
 }
 
 #[test]
+fn list_indices_are_checked_before_reading_any_element() {
+    for (body, error) in [
+        (
+            "let a: Row = [1]\nlet x = a['0']",
+            "type.list_index expected int or range got str",
+        ),
+        (
+            "let a = []\nlet copy = a\nlet x = copy[false]",
+            "type.list_index expected int or range got bool",
+        ),
+        (
+            "let x = [1].get([false][0])",
+            "type.list_index expected int or range got bool",
+        ),
+        (
+            "let x = [1][if true: 0 else: 'x']",
+            "type.list_index expected int or range got str",
+        ),
+        ("let x = [1][if true: 0 else: 0..1]", "type.index_mismatch"),
+        (
+            "let x = [1][0..1][true]",
+            "type.list_index expected int or range got bool",
+        ),
+        (
+            "let i = [true].get(0) else return 0\nlet x = [1][i]",
+            "type.list_index expected int or range got bool",
+        ),
+        ("var xs = [1]\nxs.insert!(0..1, 2)", "type.expected int"),
+        ("var xs = [1]\nxs[0..1] = [true]", "type.expected int"),
+        (
+            "var m = [[1]]\nm[0][false] = 2",
+            "type.list_index expected int or range got bool",
+        ),
+        (
+            "var m = [[1]]\nedit m[0] as row:\n\trow['x'] = 1\nelse:\n\treturn 0",
+            "type.list_index expected int or range got str",
+        ),
+    ] {
+        let body = body.replace('\n', "\n\t\t");
+        let source =
+            format!("type Row = List[int]\nfn f() -> int:\n\tif false:\n\t\t{body}\n\treturn 0");
+        let err = Script::parse(&source).unwrap_err();
+        assert!(err.ends_with(error), "{body}: {err}");
+    }
+}
+
+#[test]
+fn computed_items_keep_their_types_in_calls_and_operators() {
+    for (body, reason) in [
+        ("let x = [n, [false][0]]", "type.expected int"),
+        ("let x = [[false][0], n]", "type.expected bool"),
+        (
+            "let x = [[], [n], [false]]",
+            "type.list_item 3 expected List[int] got List[bool]",
+        ),
+        (
+            "let x = [Some(n), Some([false][0])]",
+            "type.list_item 2 expected Option[int] got Option[bool]",
+        ),
+        (
+            "let x = [n, if true: n else: [false][0]]",
+            "type.expected int",
+        ),
+        ("let x = f(n: [false][0])", "type.expected int"),
+        ("let x = f([n][0..1])", "type.expected int"),
+        ("let x = each f in [false]", "type.expected int"),
+        ("let x = -[true][0]", "type.expected int"),
+        ("let x = [1][0] and true", "type.expected bool"),
+        ("let x = 1 + [true]", "type.arithmetic +"),
+        ("let x = false in [n]", "type.expected int"),
+        ("let x = 1..[true][0]", "type.expected int"),
+    ] {
+        let src = format!("fn f(n: int) -> int:\n\tif false:\n\t\t{body}\n\treturn n");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("3 {reason}"),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn a_range_keeps_the_list_and_a_missing_position_stays_a_runtime_choice() {
+    run(
+        r#"type Row = List[int]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    var xs: Row = [8, 5, 3]
+    let slice = 1..2
+    let before = xs.get(slice) else return Err("slice")
+    xs[slice] = [7]
+    let missing = xs.get(9) else 0
+    let head = if false: xs[9] else: xs[0]
+    let hit = "x" in ["x"]
+    let data = [before[0], xs[1], missing, head]
+    return runtime.out.write(data.to_json())"#,
+        "[5,7,0,8]",
+    );
+}
+
+#[test]
 fn scalar_list_conflicts_are_caught_before_lowering() {
     for (source, error) in [
         ("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, false]\n\treturn n", "5 type.expected int"),
@@ -530,6 +630,133 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn tuple_destinations_infer_distinct_writes_without_changing_the_original() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let original = ({}, [], 7, {}, [])
+    let snapshot = original
+    var counts, words, n, names, ids = snapshot
+    counts["x"] = n
+    words.push!("open")
+    names["x"] = words[0]
+    ids.push!(counts["x"])
+    let old, saved, _, other, empty = original
+    if "x" in old or "x" in other or saved != [] or empty != []:
+        return Err("snapshot changed")
+    let word = names["x"]
+    let number = ids[0]
+    return runtime.out.write("{word} {number}")"#;
+    run(source, "open 7");
+    run(
+        &source.replace(" = snapshot", " = ({}, [], 7, {}, [])"),
+        "open 7",
+    );
+    let conflict = source.replace(
+        "ids.push!",
+        "if false:\n        counts[\"x\"] = \"bad\"\n    ids.push!",
+    );
+    let err = Script::parse(&conflict).err().unwrap();
+    assert!(err.contains("type.dict_conflict counts"), "{err}");
+}
+
+#[test]
+fn unpacked_empty_lists_preserve_zero_trip_reads_and_can_seed_a_copy() {
+    run(
+        r#"import std.stats.count
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let items, label = ([], "still empty")
+    var other = items
+    other.push!("x")
+    for item in items:
+        return Err("loop")
+    if 1 in items or count(items.sort()) != 0:
+        return Err("read")
+    let value = items.get(0) else return runtime.out.write(label)
+    return Err("present")"#,
+        "still empty",
+    );
+}
+
+#[test]
+fn empty_get_uses_the_fallback_type_but_still_evaluates_the_key() {
+    let source = r#"fn index(i: int) -> int:
+    let keys = [0]
+    return keys[i]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let empty = []
+    let text = empty.get(index(0)) else "missing"
+    let flag = [].get(0) else false
+    let count = {}.get("x") else 7
+    if flag:
+        return Err("unexpected value")
+    return runtime.out.write("{text} {count}")"#;
+    run(source, "missing 7");
+    run(&source.replace("empty.get", "[].get"), "missing 7");
+    let bad = source.replace("index(0)", "index(1)");
+    assert!(measured(&bad).0.unwrap_err().contains("bounds.index"));
+}
+
+#[test]
+fn empty_dict_get_keeps_the_key_and_takes_its_type_from_the_caller() {
+    let source = r#"fn key(i: int) -> str:
+    let keys = ["missing"]
+    return keys[i]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let d, i = ({}, 0)
+    let option: Option[int] = d.get("a")
+    let n = option else 7
+    let text = d.get(key(i)) else "missing"
+    let value = d.get("b") else return runtime.out.write("{text} {n}")
+    return Err("present")"#;
+    run(source, "missing 7");
+    for pair in [r#"d.get("a"), Some(7)"#, r#"Some(7), d.get("a")"#] {
+        let rows = source.replace(
+            "let n = option",
+            &format!("let rows = [{pair}]\n    let n = rows[0]"),
+        );
+        run(&rows, "missing 7");
+    }
+    let bad_key = source.replace("key(i)", "key(1)");
+    assert!(measured(&bad_key).0.is_err());
+    let direct = source.replace(r#"d.get("a")"#, r#"d["a"]"#);
+    assert!(measured(&direct).0.unwrap_err().contains("bounds.index"));
+    let guarded = source.replace(
+        r#"return Err("present")"#,
+        r#"if value[0] + 1 > 0:
+        return Err("unreachable")
+    return Err("present")"#,
+    );
+    run(&guarded, "missing 7");
+}
+
+#[test]
+fn tuple_rows_take_context_from_both_sides_and_keep_order() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var values = {}
+    values["key"] = 9
+    let rows = [({}, ["word"]), (values, [])]
+    let a, b = rows[0]
+    let c, d = rows[1]
+    let selected = if "key" in a: (a, b) else: (c, d)
+    let data, labels = selected
+    if labels != []:
+        return Err("bad order")
+    let n = data["key"]
+    let word = b[0]
+    return runtime.out.write("{word} {n}")"#;
+    run(source, "word 9");
+    run(
+        &source
+            .replace(
+                r#"({}, ["word"]), (values, [])"#,
+                r#"(values, []), ({}, ["word"])"#,
+            )
+            .replace("a, b = rows[0]", "a, b = rows[1]")
+            .replace("c, d = rows[1]", "c, d = rows[0]"),
+        "word 9",
+    );
+}
+
+#[test]
 fn tuple_rest_only_requires_the_middle_fields_to_share_a_type() {
     let src = r#"import std.stats.sum
 fn main() -> Result[Unit, IoError] uses [console.write]:
@@ -547,12 +774,8 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         ),
         "prices 6",
     );
-    let mixed = Script::parse(&src.replace("2, 4", r#"2, "4""#)).unwrap();
-    assert!(mixed
-        .typed_entry()
-        .err()
-        .unwrap()
-        .contains("typed.rest_type"));
+    let mixed = Script::parse(&src.replace("2, 4", r#"2, "4""#)).unwrap_err();
+    assert_eq!(mixed, "3 type.rest_type field 3 expected int got str");
 }
 
 #[test]
@@ -639,15 +862,9 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         "let rows = each",
         "let unused = ({}, 1)\n    let rows = each",
     );
-    let program = Script::parse(&dynamic).unwrap();
-    assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
-    assert!(program
-        .run_typed(&[], |_| unreachable!())
-        .unwrap_err()
-        .contains("typed.dict_annotation"));
+    run(&dynamic, "220");
     let explicit = dynamic.replace("let rows = each", "let rows: List[List[Outcome]] = each");
-    let program = Script::parse(&explicit).unwrap();
-    assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
+    run(&explicit, "220");
 }
 
 #[test]

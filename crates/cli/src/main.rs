@@ -4,6 +4,7 @@ mod audit;
 mod behavior;
 mod budget;
 mod compare;
+mod contracts;
 mod deps;
 mod diagnose;
 mod digest;
@@ -69,6 +70,7 @@ fn run() -> Result<bool, Box<dyn std::error::Error>> {
         "audit" => return audit::run(rest),
         "gaps" => return gaps::run(rest),
         "compare" => return compare::files(rest),
+        "contracts" => return contracts::run(rest),
         "session" => return session::run(rest),
         _ => {}
     }

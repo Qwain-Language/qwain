@@ -47,9 +47,9 @@ Windows installs `qwain.exe` in `%LOCALAPPDATA%\Qwain\bin` and appends the folde
 
 Open `examples/shop/boundary.qw` in a trusted VS Code window. Select **Use installed Qwain…** and confirm the executable path. If you already selected a CLI from an older kit, run **Qwain: Select CLI…** to switch to the new executable. The file has one failing example. Click **Run all examples**, then **Why?** to see how the order at $50 took the paid shipping branch.
 
-For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.16.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
+For a portable setup, use **Extensions: Install from VSIX…** to select `qwain-vscode-0.17.0.vsix` and then **Qwain: Select CLI…** to select the executable in the same folder.
 
-After `install --vscode`, look for `VS Code reports Qwain 0.16.0.` The installer checks the profile that the `code` command uses. If it reports another version or cannot confirm the installation, the CLI stays installed and the command exits with an error. Check the version in the Extensions view of the profile you use and reload any open windows.
+After `install --vscode`, look for `VS Code reports Qwain 0.17.0.` The installer checks the profile that the `code` command uses. If it reports another version or cannot confirm the installation, the CLI stays installed and the command exits with an error. Check the version in the Extensions view of the profile you use and reload any open windows.
 
 **Rolling back to preview.15?** Move the new executable aside and restore the old one. From the unpacked preview.15 editor kit, run `code --install-extension qwain-vscode-0.15.0.vsix --force` to replace the extension. Run `code --list-extensions --show-versions` and look for `qwain-language.qwain@0.15.0`. Reload VS Code and select the restored CLI.
 
@@ -62,6 +62,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | Goal | Command | What it does |
 | --- | --- | --- |
 | Check a file without running its examples or entry point | `qwain check FILE` | Parses declarations and checks names and supported rules. |
+| Can one function accept what another promises? | `qwain contracts FILE PRODUCER CONSUMER` | [Compare their declarations](repair.md#can-this-factory-fill-the-order) even before writing their bodies. |
 | Find conflicting requirements in one script | `qwain check FILE --json` | Checks [example properties](repair.md#can-two-passing-examples-contradict-each-other) without running code. |
 | Find counterexamples | `qwain audit .` | [Probe contracts and example properties](repair.md#find-a-counterexample-to-a-rule) in both interpreters. |
 | Run a program | `qwain run FILE` | Runs `main` in the source interpreter. |
@@ -73,7 +74,9 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 Both modes check conversions and string templates before running your code. For example, `[true] -> int` now fails at `qwain check`, even in a branch that no example visits. The same check runs before `main` can open a file.
 
-The typed interpreter also builds a plan for every reachable function. It can still reject a script that runs in source mode. One remaining case is `let pair = ({}, 1)`. To supply the missing dictionary type, write `let pair: (Dict[str, int], int) = ({}, 1)`. A `typed.disagreement` means the two interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
+Both `run` and `host` start `main` once. With `--typed`, Qwain builds a plan for every reachable function before the program can read a file or send a message. If the plan fails or the program stops with an error, Qwain never retries it in source mode.
+
+If `test --typed` reports `typed.disagreement`, the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
 Upgrading? Check the changes since [preview.11](#moving-a-program-from-preview11), [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
@@ -124,7 +127,7 @@ What if the shipping rule lives in a library? In the [shop project](dependencies
 
 With `shipping`, Qwain can try the literal `50` in the condition. Now imagine the only example is `0 => 0` and the two versions differ inside `if n * n == 49:`. The search tries nearby integers and the literal `49`. It can miss both `7` and `-7`.
 
-The search considers up to 256 probes. `behavior.no_witness` means it found no distinguishing input in that search. The versions can still disagree. Add an example at `7` and test each version directly.
+Qwain also reads comparisons returned directly, such as `return x + y >= 33`. For functions with two bounded integer inputs, it can vary both together. The search considers up to 256 probes. `behavior.no_witness` means it found no distinguishing input in that search. The versions can still disagree. Add an example at `7` and test each version directly.
 
 ## Create a program
 
@@ -156,6 +159,15 @@ The arrow in `fn greeting(name: str) -> str:` declares the result type. Inside a
 Change `greeting("Qwain")` in `main` to `greeting("Ada")` and run the program again. You'll see `Hello, Ada!`. The example still passes because it calls `greeting` with its own input. Now change the greeting itself and run `qwain test` to see the difference.
 
 `qwain new` only creates a fresh directory. In your current directory, `run`, `check`, `test` and `why` look for `main.qw` or `main.qwain`. If both exist, choose one explicitly, for example `qwain run main.qwain`. Use `qwain --help` for the command list or `qwain help run` for one command.
+
+## Can we ship ten bottles at 20 °C?
+
+```sh
+qwain test examples/shop/supply.qw --typed
+qwain contracts examples/shop/supply.qw ambient from_warehouse
+```
+
+The order allows milk or juice. At this temperature the rules leave one possibility, `Order(Juice, 10, 20, Warehouse)`. [Follow the rules for each sender](repair.md#which-orders-can-we-ship) or try `chilled` in place of `ambient` to see two possible orders.
 
 ## Trace a wrong answer
 
@@ -278,6 +290,10 @@ Each row gets up to two million steps and 64 MiB of cumulative value charges. Al
 Both `text = text + part` and `text = "{text}{part}"` can reuse the existing string buffer. See [what an append costs](benchmarks.md#what-does-an-append-cost) for the exact rule and a runnable example.
 
 ## Inspect a list update
+
+With `let scores = [8, 5, 3]`, `scores[1]` gives `5` and `scores[1..2]` gives `[5]`. If the position might be missing, use `scores.get(9) else 0`. A string such as `"1"` is an invalid index in both forms. `qwain check` catches it even in a branch the examples skip.
+
+All items in a list share one type. In `[8, [false][0]]`, the second item is a `bool`. Taking a slice later cannot fix the mismatch. Use a tuple such as `(8, false)` to keep both values. An empty row is fine in `[[], [8]]` because the second row supplies the missing element type.
 
 After `let before = m`, writes to `m` leave `before` unchanged, even if two rows started as copies of the same list. A direct assignment such as `m[y][x] = 8` checks both indices. Use `edit m[y] as row:` with an `else:` branch when the row might be missing. See [eight examples](../examples/list-values.qw) and [compare the cost of list operations](benchmarks.md).
 
@@ -431,7 +447,7 @@ For a project with two entry points, open [the league example](projects.md). The
 
 Projects without a `[dependencies]` section need no new files. When you [pin a local library](dependencies.md#pin-your-own-package), keep `qwain.lock` and the package sources with `qwain.toml`. Qwain reserves `vendor/` for the installed copies in that project. Move any of your own modules out of that directory before adding the section.
 
-To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.16 CLI or **Qwain: Review Dependency Update…** in extension 0.16.0. The comparison runs local code. Review both libraries first.
+To try an update, open `examples/postage` and run `qwain deps restore`. Both versions pass all four examples. [Ask the shop which order changes](dependencies.md#what-if-both-versions-pass) with the preview.17 CLI or **Qwain: Review Dependency Update…** in extension 0.17.0. The comparison runs local code. Review both libraries first.
 
 If you parse diagnostics, match the `save.access` or `save.replace` token. The message can now include the OS error number and a hint. Close readers before replacing a file on Windows and reopen it to read the new contents. [Check what was saved](json.md#save-one-file) before repeating a run.
 
@@ -490,9 +506,107 @@ The program prints `[4,3]`. Change the 4 on the assignment line to 5. Both inter
 
 A method that returns `Err` cannot attach field changes to that return. A successful call commits its changes after the result and the contract pass. A later failed call leaves those earlier changes in place.
 
-**Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches. A tuple rest also produces a list, so the captured fields must share one item type in typed mode.
+**Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches.
+
+**Can I read a tuple by position?** With `let order = (42, "tea")`, `order[0]` gives `42` and `order[1]` gives `"tea"`. A literal index tells Qwain which field type to use. For a computed index such as `pair[i]`, the fields must share a type. Use `let id, drink = order` if you want to name two different types. To change a field, build a new tuple.
+
+```qwain
+fn score(i: int) -> int:
+	examples:
+		0 => 8
+		1 => 5
+		2 => 0
+	let pair = (8, 5)
+	let value = pair.get(i) else 0
+	return value
+```
+
+The third example reads past the end. `get` returns `None`, so the fallback supplies zero. A direct read of `pair[2]` raises `bounds.index` when it runs. The number of fields is fixed, so `let a, b, c = pair` fails during `qwain check`, even inside a skipped branch.
+
+**Which tuple fields need the same type when unpacking?** Only the fields captured by `..` go into the list.
+
+```qwain
+let label, ..prices, active = ("tea", 2, 4, true)
+```
+
+Here `prices` is `[2, 4]`. Change `4` to `"large"` and both modes report `type.rest_type` at field 3 before running the program. If that field describes a size, write `let label, price, size, active = ("tea", 2, "large", true)`.
 
 If you also need a first element, write an explicit fallback such as `let first, ..items = input else return None`. A successful `Some([])` contains no failure to propagate. When the payload is a known list, `qwain check` reports `type.pattern_fallback` on this pattern with a bare `else return`. The same rule applies to `Ok([])`. For a `Result`, you can write `else return Err("empty list")` if the error type is `str`.
+
+**What if my examples cover only one branch?** In `let scores = if ready: [8] else: []`, the first branch supplies the element type for the empty list. Replacing `[]` with `[false]` gives `type.branch`. Only the selected branch runs.
+
+Every function needs a return on every path. A loop can run zero times. If you return from inside the loop, add a fallback after it for the empty input. A missing return points to the function declaration.
+
+**How many names does a loop need?** Each list, range or `Bytes` input gives you one value per step. A dictionary gives you its key and its value. This loop numbers the entries and stops when the dictionary runs out.
+
+```qwain
+fn numbered() -> List[str]:
+	examples:
+		() => ["1. tea = 4", "2. coffee = 7"]
+	var prices: Dict[str, int] = {}
+	prices["tea"] = 4
+	prices["coffee"] = 7
+	let lines: List[str]
+		for i, key, price in 1.., prices:
+			"{i}. {key} = {price}"
+	return lines
+```
+
+The header needs three names. With just `for i, price in 1.., prices:`, `qwain check` reports `loop.arity expected 3 got 2`, even if the dictionary is empty. A list of pairs still gives you one pair per step. Unpack it inside the loop.
+
+**When does a match need an else?** For an integer, a few literal patterns leave other numbers unhandled. A guard can also fail. Here the last arm covers all positive scores.
+
+```qwain
+fn rating(score: int) -> str:
+	examples:
+		-1 => "invalid"
+		0 => "unrated"
+		4 => "rated"
+	let label: str
+		match score:
+			let n if n < 0 => "invalid"
+			0 => "unrated"
+			else => "rated"
+	return label
+```
+
+Remove the last arm and both modes report `match.else` on the `match` line. For a boolean, `true` and `false` cover both outcomes. For an option, `Some(let value)` and `None` cover both cases. Add a guard to `Some` and you need another arm for values that fail the guard.
+
+**How does Qwain know the error type of `Ok(7)`?** On its own, `Ok(7)` tells Qwain only that the success value is an integer. Here the other branch supplies the error type. Swapping the branches and reversing the condition gives the same `Result[int, str]`.
+
+```qwain
+fn quote(stock: int) -> Result[int, str]:
+	examples:
+		3 => Ok(9)
+		0 => Err("sold out")
+	let price = Ok(7)
+	let offer = if stock > 0: price else: Err("sold out")
+	let amount = offer else return
+	return Ok(amount + 2)
+```
+
+`else return` passes the original error to the caller. The function must accept that error type. With an `Option`, the same clause forwards `None` to a function that returns an `Option`. To handle the missing value locally, write a fallback such as `let amount = offer else 0`.
+
+Compare values at the same level. Use `offer == Ok(7)` or `amount == 7`. Both `7 == Some(7)` and `Some(7) == 7` fail during checking. The same rule applies inside a list or a nested result.
+
+If a variable starts with `Ok(7)` and a later assignment can store an error, declare both types up front with `var offer: Result[int, str] = Ok(7)`. A standalone `None` also needs a type, as in `let missing: Option[int] = None`.
+
+**Does the order of the items matter?** Yes. Two lists match when they have the same length and the same values at each position.
+
+```qwain
+fn matches_order(items: List[str]) -> bool:
+	examples:
+		[] => false
+		["tea", "coffee"] => true
+		["coffee", "tea"] => false
+	return items == ["tea", "coffee"]
+```
+
+For a single item, write `"tea" in items`. Comparing `"tea" == items` fails during checking, even if the list has one element.
+
+An empty list can take its element type from either side. Both `[] == ["tea"]` and `["tea"] == []` are false. In a chain, the type must work for every pair. In `[1] == [] == [false]` the empty list cannot reconcile integers and booleans.
+
+Tuples need the same number of fields and compatible types at each position. Dictionaries compare entries in insertion order. Two empty dictionary literals compare equal, so `{} == {}` is true. An empty list and an empty dictionary have different types. Qwain rejects `[] == {}`.
 
 **Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
 
@@ -552,6 +666,25 @@ fn first_label() -> List[str]:
 ```
 
 An empty list and an empty dictionary have different shapes. When another row supplies a type, all the empty rows must fit it. For instance, both `[[], ["oak"]]` and `[["oak"], []]` are lists of string lists.
+
+When you unpack a tuple, each empty collection gets its own type from what you put into it. The original keeps its empty collections.
+
+```qwain
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let original = ({}, [], 7)
+	var counts, words, n = original
+	counts["x"] = n
+	words.push!("open")
+	let saved, _, _ = original
+	let before = saved.get("x") else 0
+	let after = counts["x"]
+	let word = words[0]
+	return runtime.out.write("{word} {before} {after}")
+```
+
+Both modes print `open 0 7`. Try adding `counts["y"] = "closed"` after the first write. Qwain reports `type.dict_conflict` before it runs the program.
+
+Dictionary keys are strings. For a dictionary named `counts`, `counts.get("7")` can return `None` if the key is missing. With `counts.get(7)`, Qwain reports `type.dict_key` before execution, even in a branch the program would skip. Use `counts.get(n -> str)` if your keys are decimal text. The same rule applies to indexing, writes, membership and keys in dictionary comprehensions.
 
 Use `var prices: Dict[str, int] = {}` to specify the value type directly. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
 

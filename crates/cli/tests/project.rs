@@ -231,7 +231,7 @@ fn deltas_track_the_import_closure_and_reset_after_entry_changes_or_errors() {
     ) + &frame("lib/leaf.qwain", "pub fn value() -> int:\n\treturn 1")
         + &frame(
             "spare.qw",
-            "pub fn offset() -> int:\n\treturn 0\nfn broken() -> int:\n\treturn broken() + [false]",
+            "pub fn offset() -> int:\n\treturn 0\nfn broken() -> int:\n\tlet invalid = {}.get('key') else {}\n\treturn broken()",
         );
     let initial = frame("app.qw", app) + &modules;
     let edited = initial.replace("return 1", "return 2");

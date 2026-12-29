@@ -8,7 +8,13 @@ pub(super) const SHORT_LIST: &str =
 
 // Each imported script owns its table. Bundled modules can share a Script
 // and use the same line numbers as the caller.
-pub(super) type Site = (Option<&'static str>, usize);
+// Several independently mutable destinations can share one source line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Site {
+    pub module: Option<&'static str>,
+    pub line: usize,
+    pub index: usize,
+}
 pub(super) type Inferences = BTreeMap<Site, Inferred>;
 
 // A literal can describe a whole tree of empty collections without
@@ -83,7 +89,6 @@ pub(super) enum Inferred {
     Collection(String),
     // Conflicting contexts cannot fix an empty literal's element type.
     Ambiguous,
-    Unpack(Vec<Option<String>>),
     // A generic encoder can only be resolved at specialization time.
     Encoded,
 }
@@ -93,13 +98,14 @@ pub(super) struct Bindings<'a> {
     pub names: &'a [Pattern],
     pub rest: Option<usize>,
     declared: Option<&'a str>,
-    inferred: Option<&'a Inferred>,
+    site: Site,
+    inferred: &'a Inferences,
 }
 
 impl Script {
     pub(super) fn bindings<'a>(
         &'a self,
-        site: Site,
+        (module, line): (Option<&'static str>, usize),
         names: &'a [Pattern],
         declared: Option<&'a str>,
     ) -> Bindings<'a> {
@@ -107,11 +113,12 @@ impl Script {
             names,
             rest: names.iter().position(|p| matches!(p, Pattern::Rest(_))),
             declared,
-            inferred: if declared.is_none() {
-                self.inferred.get(&site)
-            } else {
-                None
+            site: Site {
+                module,
+                line,
+                index: 0,
             },
+            inferred: &self.inferred,
         }
     }
 }
@@ -125,25 +132,27 @@ impl<'a> Bindings<'a> {
         self.declared
     }
 
-    pub fn vacant(self) -> Option<&'a Vacant> {
-        match self.inferred {
+    fn inference(self, index: usize) -> Option<&'a Inferred> {
+        if self.declared.is_some() {
+            return None;
+        }
+        self.inferred.get(&Site { index, ..self.site })
+    }
+
+    pub fn vacant(self, index: usize) -> Option<&'a Vacant> {
+        match self.inference(index) {
             Some(Inferred::Vacant(shape)) => Some(shape),
             _ => None,
         }
     }
 
-    pub fn ambiguous(self) -> bool {
-        matches!(self.inferred, Some(Inferred::Ambiguous))
-    }
-
     pub fn encoded(self) -> bool {
-        matches!(self.inferred, Some(Inferred::Encoded))
+        matches!(self.inference(0), Some(Inferred::Encoded))
     }
 
     pub fn constraint(self, index: usize) -> Option<&'a str> {
-        match self.inferred {
+        match self.inference(index) {
             Some(Inferred::Collection(ty)) => Some(ty),
-            Some(Inferred::Unpack(items)) => items[index].as_deref(),
             _ => self.declared,
         }
     }

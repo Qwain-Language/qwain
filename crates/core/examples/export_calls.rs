@@ -125,10 +125,13 @@ fn unused() -> int:
             Script::parse(&scalar).err().unwrap(),
             "4 type.arithmetic int + bool"
         );
-        let invalid = format!("{source} + [false]");
+        let invalid = source.replace(
+            "return looped()",
+            "let invalid = {}.get('key') else {}\n\treturn looped()",
+        );
         assert!(rows(&Script::parse(&invalid).unwrap())
             .unwrap_err()
-            .contains("typed.expected Int"));
+            .contains("typed.dict_annotation"));
     }
 
     #[test]

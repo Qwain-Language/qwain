@@ -36,6 +36,8 @@ function expectToken(line, text, scope, state = textmate.INITIAL) {
 }
 
 test('both suffixes share the same grammar, snippets and indentation rules', () => {
+  expectToken('rules Supply for Order:', 'rules', 'storage.type');
+  expectToken('rules Supply for Order:', 'Supply', 'entity.name.type');
   expectToken('let packet: Bytes = text.bytes()', 'Bytes', 'support.type');
   expectToken('examples where symmetric(x, y):', 'examples', 'keyword.control.examples');
   const [language] = manifest.contributes.languages;

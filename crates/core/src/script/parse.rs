@@ -194,11 +194,18 @@ fn examples(mut rows: &[Line], receiver: Option<&Expr>) -> Result<Vec<Example>> 
     Ok(out)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Program,
+    Signatures,
+}
+
 fn function(
     header: &str,
     line: usize,
-    mut body: &[Line],
+    body: &[Line],
     standard: Option<&'static str>,
+    mode: Mode,
 ) -> Result<Function> {
     let (sig, aggregate) = if let Some(sig) = header.strip_prefix("agg ") {
         (sig, true)
@@ -264,9 +271,16 @@ fn function(
     } else {
         (result, vec![])
     };
-    let (ret, contracts) = if let Some((ret, condition)) = ret.split_once(" where ") {
+    let (ret, contracts, contract_text) = if let Some((ret, condition)) = ret.split_once(" where ")
+    {
         let condition = condition.trim();
-        let checks = if condition.starts_with('(') && condition.ends_with(')') {
+        // In (a or b) and (c or d), the first and last brackets do not
+        // enclose a list. Find the matching close, ignoring quoted text.
+        let enclosed = condition
+            .strip_prefix('(')
+            .and_then(|inner| block::cut(inner, ")"))
+            .is_some_and(|(_, tail)| tail.is_empty());
+        let checks = if enclosed {
             tuple_items(condition)?
         } else {
             vec![condition]
@@ -280,39 +294,17 @@ fn function(
                 .into_iter()
                 .map(|s| expr(s, line))
                 .collect::<Result<Vec<_>>>()?,
+            Some(condition.to_owned()),
         )
     } else {
-        (ret, vec![])
+        (ret, vec![], None)
     };
-    if body.first().is_none_or(|r| r.depth != 1) {
-        return Err("syntax.body".into());
-    }
     let (ret, empty_none) = match ret.trim().strip_suffix(" else None") {
         Some(ty) if aggregate => (format!("Option[{}]", ty.trim()), true),
         Some(_) => return Err("agg.outside".into()),
         None => (ret.trim().to_owned(), false),
     };
-    let mut cases = vec![];
-    let mut example_where = None;
-    let header = &body[0];
-    if let Some(text) = header.text.strip_prefix("examples where ") {
-        let condition = text.strip_suffix(':').ok_or("syntax.colon")?;
-        example_where = Some(Box::new(LocatedExpr {
-            line: header.no,
-            expr: expr(condition, header.no)?,
-        }));
-    }
-    if header.text == "examples:" || example_where.is_some() {
-        let example_lines = take_nested(&mut body);
-        cases = examples(&example_lines[1..], None)?;
-        if cases.is_empty() {
-            return Err("example.empty".into());
-        }
-    }
-    if body.first().is_none_or(|r| r.depth != 1) {
-        return Err("syntax.body".into());
-    }
-    Ok(Function {
+    let mut f = Function {
         line,
         name: fname.into(),
         generic_item: generic,
@@ -322,13 +314,44 @@ fn function(
         result: ret,
         effects,
         contracts,
-        example_where,
-        examples: cases,
-        body: block::block(body)?,
+        contract_text,
+        example_where: None,
+        examples: vec![],
+        body: vec![],
         aggregate,
         standard,
         exported: false,
-    })
+    };
+    if mode == Mode::Program {
+        function_body(&mut f, body)?;
+    }
+    Ok(f)
+}
+
+fn function_body(f: &mut Function, mut body: &[Line]) -> Result<()> {
+    if body.first().is_none_or(|r| r.depth != 1) {
+        return Err("syntax.body".into());
+    }
+    let header = &body[0];
+    if let Some(text) = header.text.strip_prefix("examples where ") {
+        let condition = text.strip_suffix(':').ok_or("syntax.colon")?;
+        f.example_where = Some(Box::new(LocatedExpr {
+            line: header.no,
+            expr: expr(condition, header.no)?,
+        }));
+    }
+    if header.text == "examples:" || f.example_where.is_some() {
+        let example_lines = take_nested(&mut body);
+        f.examples = examples(&example_lines[1..], None)?;
+        if f.examples.is_empty() {
+            return Err("example.empty".into());
+        }
+    }
+    if body.first().is_none_or(|r| r.depth != 1) {
+        return Err("syntax.body".into());
+    }
+    f.body = block::block(body)?;
+    Ok(())
 }
 
 // Calls and field defaults use the unqualified constructor name. Option and
@@ -497,6 +520,29 @@ pub(super) fn module_with_conflict(
     project: &mut modules::Project<'_>,
     conflict: &mut Option<ExampleConflict>,
 ) -> Result<Script> {
+    let script = declarations(source, module, project, Mode::Program)?;
+    properties::check(&script, conflict)?;
+    Ok(script)
+}
+
+// A draft may have no implementations yet. Never return an executable
+// Script from the signature-only path.
+pub(super) fn compare(source: &str, from: &str, to: &str) -> Result<ContractComparison> {
+    let script = declarations(
+        source,
+        "",
+        &mut modules::Project::default(),
+        Mode::Signatures,
+    )?;
+    contracts::report(&script, from, to)
+}
+
+fn declarations(
+    source: &str,
+    module: &str,
+    project: &mut modules::Project<'_>,
+    mode: Mode,
+) -> Result<Script> {
     let mut script = Script {
         source: source.to_owned(),
         module: module.to_owned(),
@@ -515,6 +561,7 @@ pub(super) fn module_with_conflict(
     }
     let input = lines(source)?;
     let mut rows = input.as_slice();
+    let mut pending_rules = Vec::new();
     while !rows.is_empty() {
         let group = take_nested(&mut rows);
         let row = &group[0];
@@ -522,6 +569,34 @@ pub(super) fn module_with_conflict(
             return Err(format!("{} syntax.indent", row.no));
         }
         let header = row.text.strip_prefix("pub ").unwrap_or(&row.text);
+        if let Some(header_text) = header.strip_prefix("rules ") {
+            if library || header != row.text {
+                return Err(format!("{} module.unsupported_rules", row.no));
+            }
+            let Some((key, target)) = header_text
+                .strip_suffix(':')
+                .and_then(|s| s.split_once(" for "))
+            else {
+                return Err(format!("{} syntax.rules", row.no));
+            };
+            let (key, target) = (name(key.trim())?, name(target.trim())?);
+            let body = &group[1..];
+            if body.is_empty() || body.iter().any(|r| r.depth != 1) {
+                return Err(format!("{} syntax.rules", row.no));
+            }
+            if body.len() > 64 {
+                return Err(format!("{} limit.rules", row.no));
+            }
+            if script
+                .rules
+                .insert(key.clone(), contracts::Rule::declare(target))
+                .is_some()
+            {
+                return Err(format!("{} name.duplicate_rules {key}", row.no));
+            }
+            pending_rules.push((key, row.no, body));
+            continue;
+        }
         if let Some(c) = header.strip_prefix("contract ") {
             if library || header != row.text {
                 return Err(format!("{} module.unsupported_contract", row.no));
@@ -596,7 +671,7 @@ pub(super) fn module_with_conflict(
                 f
             }
         } else {
-            let mut f = function(header, row.no, &group[1..], None)
+            let mut f = function(header, row.no, &group[1..], None, mode)
                 .map_err(|e| format!("{} {e}", row.no))?;
             if library
                 && (f.name.contains('.')
@@ -621,12 +696,42 @@ pub(super) fn module_with_conflict(
     }
     script.validate_imports()?;
     script.validate_types()?;
+    for (key, line, body) in pending_rules {
+        let mut rule = script.rules.remove(&key).unwrap();
+        if type_declared(&script, &key)
+            || script.variants.contains_key(&key)
+            || script.functions.contains_key(&key)
+            || script.field_contracts.contains_key(&key)
+            || matches!(
+                key.as_str(),
+                "Ok" | "Err"
+                    | "Some"
+                    | "None"
+                    | "split"
+                    | "Bytes"
+                    | "Unit"
+                    | "int"
+                    | "str"
+                    | "bool"
+                    | "T"
+                    | "IoError"
+                    | "true"
+                    | "false"
+            )
+        {
+            return Err(format!("{line} name.duplicate_rules {key}"));
+        }
+        if !script.records.contains_key(&rule.target) {
+            return Err(format!("{line} rule.record {}", rule.target));
+        }
+        rule.compile(&script, &key, body)?;
+        script.rules.insert(key, rule);
+    }
     if library {
         script.validate_exports()?;
     }
     check_function_names(&script)?;
-    check::check(&mut script)?;
-    properties::check(&script, conflict)?;
+    check::check(&mut script, mode)?;
     Ok(script)
 }
 
@@ -651,5 +756,11 @@ fn standard(path: &str, line: usize) -> Result<Function> {
         .position(|l| l.depth == 0 && l.text.starts_with(signature))
         .ok_or("import.missing")?;
     let group = take_nested(&mut &imported[pos..]);
-    function(&group[0].text[4..], group[0].no, &group[1..], Some(module))
+    function(
+        &group[0].text[4..],
+        group[0].no,
+        &group[1..],
+        Some(module),
+        Mode::Program,
+    )
 }

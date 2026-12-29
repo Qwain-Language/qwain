@@ -59,6 +59,21 @@ function host(t, extra = [], setup) {
   return { child, write, next, start, stop, exit };
 }
 
+test('a contract conflict links both declarations and clears on a compatible edit', { timeout: 10000 }, async t => {
+  const { write, next, start, stop } = host(t);
+  const source = 'fn make() -> int where result == 10:\n\treturn 10\n' +
+    'fn take(n: int) -> int where n > 10:\n\treturn n\nfn request() -> int:\n\treturn take(make())';
+  await start({ textDocument: { publishDiagnostics: { relatedInformation: true } } });
+  write(open(source));
+  const [d] = (await next()).params.diagnostics;
+  assert.equal(d.code, 'contract.incompatible');
+  assert.equal(d.range.start.line, 5);
+  assert.deepEqual(d.relatedInformation.map(i => i.location.range.start.line), [0, 2]);
+  write(change(2, source.replace('n > 10', 'n >= 10')));
+  assert.deepEqual((await next()).params.diagnostics, []);
+  await stop();
+});
+
 test('example conflicts link the earlier row and property and clear on edit', { timeout: 10000 }, async t => {
   const { write, next, start, stop } = host(t);
   const source = 'fn fee(total: int) -> int:\n\texamples where nonincreasing(total):\n' +

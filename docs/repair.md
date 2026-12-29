@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the preview.16 CLI with version 0.16.0 of the VS Code extension. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the preview.17 CLI with version 0.17.0 of the VS Code extension. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -299,6 +299,86 @@ The static check compares every written pair against each property independently
 
 Single-file `check --json` (`qwain.check.v1`), `test --json`, `gaps --json` and `ide inspect` include a `conflict` object on this error (exit 2). It gives the function, property, one-based `propertyLine`, both `lines`, the corresponding `examples` and a reason. A changed property counts as a requirement change when comparing implementations.
 
+## Can this factory fill the order?
+
+Two orders ask for ten bottles each. The factory only bottles juice.
+
+```sh
+qwain test examples/shop/factory.qw --typed
+qwain contracts examples/shop/factory.qw order_a fill
+```
+
+All six examples pass. The second command exits with 1.
+
+```text
+Impossible  order_a -> fill
+  L10  order_a returns Order where (result.product == Milk, result.bottles == 10)
+  L26  fill requires order: Order where order.product == Juice
+  Rejected by fill    Order(Milk, 10)
+```
+
+In [factory.qw](../examples/shop/factory.qw), change the last line to `return fill(order_a())`. Run `qwain check examples/shop/factory.qw`. The diagnostic `contract.incompatible` points to the call and names both declarations. In VS Code, expand the problem to jump to either declaration. The same check runs before either interpreter can send a message or write output. Restore `order_b()` to get a working program.
+
+Try `qwain contracts examples/shop/factory.qw choose fill --json`. The report gives two values allowed by the output contract. The factory accepts `Order(Juice, 10)` and rejects `Order(Milk, 10)`. These are examples derived from the declarations. The command never calls `choose`.
+
+| Status | Meaning | Exit |
+| --- | --- | --- |
+| `Guaranteed` | Every value admitted by the output contract meets the input contract. | 0 |
+| `Impossible` | The output contract admits values, but the input contract rejects every one of them. | 1 |
+| `Conditional` | At least one value fits and at least one fails. | 1 |
+| `Unknown` | The rules exceed the supported subset or the output contract admits no values. See `reason`. | 1 |
+
+Use `--json` for `qwain.contracts.v1`. The `accepted` and `rejected` fields hold Qwain literals or `null`. Invalid declarations and command errors exit with 2. The command reads a single file, checks signatures and skips bodies and examples. A draft can have an indented `?` in each body. Use `check` on the complete program and `test` to check what the functions actually do.
+
+The comparison covers a local function's `result` and another local function's single parameter. Use `int` with optional ranges, `bool`, enums with no payloads, aliases and flat records of these types. Compare a field or scalar against a literal, combine clauses with `and`, `or`, `not` or comma-separated conditions, or use a chain such as `2 <= result.temperature <= 6`. Integer membership supports `in` and `not in`. A predicate involving arithmetic, a helper call or a relationship between the input and result yields `Unknown`.
+
+The checker splits integer ranges at each boundary where a comparison can change. One value represents each part because all supported predicates have the same truth value throughout that part. It combines the parts across fields, up to 16 fields and 4,096 combinations per pair. A pair that exceeds the analysis limits yields `Unknown`. Exhausting the shared module budget stops checking with `limit.contract_analysis`.
+
+For example, the clause `result.sender != Plant or result.product == Concentrate` says that every shipment from Plant carries concentrate. Add `result.product == Milk` and the sender must differ from Plant. A shipment of concentrate alone leaves the sender open. This describes valid records. Authenticating the sender is a separate step.
+
+In function bodies, `check` rejects proven impossible direct calls, including those through plain immutable `let` bindings and in unvisited branches. It does not track reassignment, reason from branch conditions or follow the value through other functions. A successful `check` alone leaves compatibility open. Runtime checks still run, even for a guaranteed pair.
+
+## Which orders can we ship?
+
+An order for ten bottles can be well formed and still be too warm for milk. In [supply.qw](../examples/shop/supply.qw), `Order` describes what a customer can send. `Supply` names the subset we can ship.
+
+```qwain
+rules Supply for Order:
+	product == Milk => temperature in 2..=6
+	product == Juice => temperature in 4..=25
+	sender == ConcentratePlant => product == Concentrate
+	sender == Dairy => product == Milk
+
+type Shipment = Order in Supply
+```
+
+Every line must hold. Read `=>` as “if the left side holds, require the right side”. The dairy only sends milk. A warehouse can send milk too.
+
+```qwain
+fn receive(order: Order) -> int where Supply(order):
+	return order.bottles
+
+fn accept(order: Order) -> Result[Shipment, str]:
+	if order not in Supply:
+		return Err("Check product, temperature and sender")
+	return Ok(order)
+```
+
+Use `order: Shipment` or `order: Order in Supply` when the caller must provide a valid shipment. The same constraint works on a return type or an annotated local. Assignments and mutating methods must preserve it. For a raw order, `Supply(order)` and `order in Supply` return the same boolean.
+
+A standalone `where Supply(order)`, `where order in Supply` or `where order not in Supply` on a parameter runs before the body. This also applies to a separate entry in a comma-separated list. Other `where` conditions, including `Supply(result)` and compound expressions, run after the body.
+
+```sh
+qwain test examples/shop/supply.qw --typed
+qwain contracts examples/shop/supply.qw chilled fill_juice
+qwain contracts examples/shop/supply.qw ambient fill_milk
+qwain contracts examples/shop/supply.qw ambient from_warehouse
+```
+
+At 5 °C either milk or juice fits. At 20 °C only juice fits **because both declarations exclude concentrate**. The sender field must then say `Warehouse`. Remove the product choice from `ambient` and the conclusion changes. Try changing the final call to `fill_milk(order)` and run `qwain check` to see the conflicting declarations.
+
+Declare rules in the entry file on a concrete flat record of up to 16 fields. Use integer fields, booleans and enums without payloads. Each of up to 64 lines holds a predicate or one implication. Use the same literal comparisons and boolean operators as the contract checker. A definition outside this subset fails at declaration time. Combining valid rules can still exceed the proof budget and yield `Unknown`.
+
 ## What if the inputs trade places?
 
 Both scores must reach 3, and at least one must reach 7. This proposed fix passes all four examples.
@@ -317,7 +397,9 @@ The first question from `qwain gaps examples/shop/gaps.qw vote` is `(3, 7) => ?`
 
 A passing repair can suggest `(3, 7) => ?` in its trace as `missing_swap`. The hint uses two distinct integer arguments from an example when both values occur in conditions and the reverse order is missing. It runs no extra code. You supply the answer. Many functions depend on argument order.
 
-When comparing versions, `distinguish` and the editor's group review try these reversals first, then local neighbors, other reversed integer pairs and guard literals. All share the 256-probe limit. A question requires an actual difference on a valid input. The original receiver stays in place.
+When comparing versions, `distinguish` and the editor's group review try these reversals first, then local neighbors, other reversed integer pairs and guard literals. A comparison in a return value or local binding supplies boundaries just like a condition in an `if`. For example, changing `return x + y >= 33` to `return x + y > 33` can prompt a question at `(33, 0)` even when the only example is `(0, 0)`.
+
+For functions whose inputs all have explicit lower and upper integer bounds, Qwain also tries joint inputs. It enumerates small domains of up to 256 combinations. For larger domains with one or two inputs it samples the interior in a deterministic order. These extra probes share the original 256-probe limit. A question requires an actual difference on a valid input. Methods keep their original receiver and skip the joint search.
 
 ## What if two fixes pass?
 

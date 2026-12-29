@@ -83,7 +83,7 @@ fn fixed() -> int:\n\treturn fee(1, 2, 3)\n";
 
 #[test]
 fn partial_index_never_suggests_that_a_change_is_safe() {
-    let source = "fn fee() -> int:\n\treturn fee() + [false]";
+    let source = "fn fee() -> int:\n\tlet invalid = {}.get('key') else {}\n\treturn fee()";
     let snap = Snapshot::parse("main.qw", &[("main.qw", source)]).unwrap();
     assert!(!snap.index().complete());
     assert!(snap
@@ -244,7 +244,10 @@ fn a_recursive_callee_in_a_skipped_branch_is_rechecked_before_reuse() {
     let report = session.check(&recursive).unwrap();
     assert_eq!(report[0].checked, ["sign"]);
     assert_eq!(report[0].reused.len(), 1);
-    let broken = build(&src.replace("x + 1", "plus(x) + [false]"));
+    let broken = build(&src.replace(
+        "return x + 1",
+        "let invalid = {}.get('key') else {}\n\treturn plus(x)",
+    ));
     assert!(broken.file("entry.qw").unwrap().test_typed_all().is_err());
     assert!(session.check(&broken).is_err());
     compare(&mut session, &original, (0, 1, 0));
@@ -308,7 +311,10 @@ fn show(n: int) -> str:
     compare(&mut session, &before, (0, 3, 0));
     let changed = build(&source.replace(" = \"v\"", " = \"x\""));
     compare(&mut session, &changed, (1, 2, 1));
-    let broken = build(&source.replace("return \"{prefix}{self.n}\"", "return 1 + [false]"));
+    let broken = build(&source.replace(
+        "return \"{prefix}{self.n}\"",
+        "let invalid = {}.get('key') else {}\n    return \"{prefix}{self.n}\"",
+    ));
     assert!(session.check(&broken).is_err());
     compare(&mut session, &before, (1, 2, 0));
 }

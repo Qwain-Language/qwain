@@ -33,15 +33,7 @@ impl Lower<'_> {
                 body,
             });
         }
-        let guaranteed = cases
-            .iter()
-            .filter(|a| a.guard.is_none())
-            .map(|a| &a.pattern)
-            .collect::<Vec<_>>();
-        let missing = self.missing(ty, &guaranteed)?;
-        if !missing.is_empty() {
-            return Err(format!("typed.match_missing {}", missing.join(", ")));
-        }
+        ty.check_match(self.script, arms)?;
         Ok(cases)
     }
 
@@ -239,14 +231,47 @@ impl Lower<'_> {
         Ok((Type::Str, Node::ToJson(Box::new(value))))
     }
 
-    pub(super) fn index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
+    // A concrete generic instantiation can reveal a key that was opaque
+    // to the lexical pass. Apply the same rule before starting the VM.
+    pub(super) fn dictionary_key(&mut self, key: &Expr) -> Result<TypedExpr> {
+        let key = self.expr(key)?;
+        if !key.ty.fits(&Type::Str) {
+            crate::script::check::dict_key(None, &key.ty.to_string())?;
+        }
+        key.expect(Type::Str)
+    }
+
+    pub(super) fn read_index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
+        // Even a guaranteed miss must evaluate and charge the key. Keep
+        // writes on index(), which requires a concrete destination.
+        match base {
+            Type::Tuple(fields) => {
+                use crate::script::check::{tuple_element, tuple_position};
+                let index = self.expr_as(key, &Type::Int)?;
+                let item = match tuple_position(key) {
+                    Some(i) => usize::try_from(i).ok().and_then(|i| fields.get(i)).cloned(),
+                    None => tuple_element(fields.iter().cloned())?,
+                };
+                // A constant miss is still lazy. The read fails at runtime
+                // and get returns None, just as on an empty dictionary.
+                Ok((index, item.unwrap_or(Type::Never)))
+            }
+            Type::EmptyList => self.index(&Type::IntList, key),
+            Type::EmptyDict => Ok((self.dictionary_key(key)?, Type::Never)),
+            Type::Never => Ok((self.expr(key)?, Type::Never)),
+            _ => self.index(base, key),
+        }
+    }
+
+    fn index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
+        if let Type::Dict(item) = base {
+            return Ok((self.dictionary_key(key)?, *item.clone()));
+        }
         let key = self.expr(key)?;
         let item = match (base, &key.ty) {
             (Type::Bytes, Type::Range) => Type::Bytes,
             (Type::Bytes, Type::Int) => Type::Int,
             (Type::EmptyDict, _) => return Err("typed.dict_annotation".into()),
-            (Type::Dict(t), Type::Str) => *t.clone(),
-            (Type::Dict(_), _) => return Err("typed.expected Str".into()),
             (_, Type::Range) => {
                 base.element()?;
                 base.clone()
@@ -284,19 +309,18 @@ impl Lower<'_> {
     ) -> Result<(Vec<usize>, Vec<TypedExpr>)> {
         let sources = inputs
             .iter()
-            .map(|e| self.expr(e))
+            .map(|e| self.expr_or_vacant(e))
             .collect::<Result<Vec<_>>>()?;
         let mut types = vec![];
         for source in &sources {
             match &source.ty {
                 Type::Range | Type::Bytes => types.push(Type::Int),
                 Type::Dict(t) => types.extend([Type::Str, *t.clone()]),
-                t => types.push(t.element()?),
+                Type::EmptyDict => types.extend([Type::Str, Type::Never]),
+                t => types.push(t.read_element()?),
             }
         }
-        if types.len() != names.len() || names.is_empty() {
-            return Err("typed.loop_arity".into());
-        }
+        crate::script::check::loop_arity(names.len(), types.len())?;
         if sources
             .iter()
             .all(|e| matches!(e.kind, Node::Range(_, None, _)))
@@ -396,6 +420,22 @@ impl Lower<'_> {
                 Recovery::Propagate
             }
             Fallback::Return(Some(e)) => Recovery::Return(self.expr_as(e, &self.result.clone())?),
+            Fallback::Value(e) if ty.has_empty() => {
+                let value = match bindings.annotation().filter(|_| !unpack) {
+                    Some(t) => self.expr_as(e, &self.annotation(t)?)?,
+                    None => self.expr(e)?,
+                };
+                let joined = ty
+                    .common(&value.ty)
+                    .ok_or_else(|| format!("type.expected {ty}"))?;
+                let slots = self.pattern_slots(bindings, &joined, mutable)?;
+                return Ok(Action::Guard(
+                    slots,
+                    bindings.rest,
+                    init,
+                    Recovery::Value(value),
+                ));
+            }
             Fallback::Value(e) => Recovery::Value(self.expr_as(e, ty)?),
         };
         let slots = self.pattern_slots(bindings, ty, mutable)?;
@@ -412,7 +452,7 @@ impl Lower<'_> {
         let items: Vec<Type> = match (bindings.unpacks(), ty) {
             (true, Type::Tuple(fields)) => tuple_items(bindings, fields)?,
             (true, list) => {
-                let element = list.element()?;
+                let element = list.read_element()?;
                 names
                     .iter()
                     .map(|pattern| match pattern {
@@ -424,16 +464,22 @@ impl Lower<'_> {
             (false, item) => vec![item.clone()],
         };
         let mut slots = Vec::with_capacity(names.len());
-        for (i, (pat, item)) in names.iter().zip(items).enumerate() {
+        for (i, (pat, mut item)) in names.iter().zip(items).enumerate() {
             let declared = bindings.constraint(i);
             let name = match pat {
                 Pattern::Rest(n) => n.as_str(),
                 _ => binding(pat)?,
             };
-            if let Some(annotation) = declared {
-                if self.annotation(annotation)? != item {
+            let target = if let Some(annotation) = declared {
+                Some(self.annotation(annotation)?)
+            } else {
+                bindings.vacant(i).map(Type::vacant).transpose()?
+            };
+            if let Some(ty) = target {
+                if !item.fits(&ty) {
                     return Err("typed.binding".into());
                 }
+                item = ty;
             }
             slots.push(self.bind(name, item, declared, mutable)?);
         }
@@ -449,10 +495,8 @@ fn tuple_items(bindings: Bindings<'_>, fields: &[Type]) -> Result<Vec<Type>> {
         let middle = &fields[span.clone()];
         // Only the captured fields form a list and need a common type.
         // An empty rest uses the same default item type as [].
-        let item = middle.first().cloned().unwrap_or(Type::Int);
-        if middle.iter().any(|field| field != &item) {
-            return Err("typed.rest_type (the captured tuple fields have different types)".into());
-        }
+        let item = crate::script::check::rest_item(i, middle.iter().cloned().map(Some))?
+            .unwrap_or(Type::Int);
         items.splice(span, [item.list()?]);
     }
     if items.len() != names.len() {

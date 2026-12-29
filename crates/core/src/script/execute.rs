@@ -232,7 +232,12 @@ impl Vm<'_> {
         Ok(())
     }
 
-    pub(super) fn loop_inputs(&mut self, sources: &[Expr], env: &mut Env) -> Result<Vec<Value>> {
+    pub(super) fn loop_inputs(
+        &mut self,
+        names: &[String],
+        sources: &[Expr],
+        env: &mut Env,
+    ) -> Result<Vec<Value>> {
         let mut items = Vec::with_capacity(sources.len());
         for e in sources {
             let item = self.eval(e, env)?;
@@ -245,6 +250,8 @@ impl Vm<'_> {
             }
             items.push(item);
         }
+        // Binding a row is too late when the shortest source is empty.
+        check::loop_arity(names.len(), row_width(&items))?;
         Ok(items)
     }
 
@@ -279,7 +286,7 @@ impl Vm<'_> {
             return Err("limit.collection".into());
         }
         let count = count as usize;
-        let width = items.len() + items.iter().filter(|v| matches!(v, Value::Dict(_))).count();
+        let width = row_width(items);
         // Up to 65,536 rows. Compute the charge in u64 even on a 32-bit host.
         let storage = (count as u64)
             .saturating_mul(width as u64)
@@ -794,7 +801,7 @@ impl Vm<'_> {
                     self.tick()?;
                     self.expression_step()?;
                     let record = self.expression_frame(true, |vm| {
-                        let target = vm.program.resolve_alias(ty);
+                        let target = vm.program.base_type(ty);
                         let args = vm.arguments(fields, Some(target), env)?;
                         vm.call(target, args, None)
                     })?;
@@ -892,7 +899,7 @@ impl Vm<'_> {
             Stmt::For(names, sources, body) => {
                 let header = self.line;
                 let mut out = Vec::new();
-                let inputs = self.loop_inputs(sources, env)?;
+                let inputs = self.loop_inputs(names, sources, env)?;
                 let mut rows = self.zip_rows(&inputs)?;
                 if !needs_value
                     && self
@@ -1096,4 +1103,8 @@ impl Vm<'_> {
         }
         Ok(Flow::Next(None))
     }
+}
+
+fn row_width(items: &[Value]) -> usize {
+    items.len() + items.iter().filter(|v| matches!(v, Value::Dict(_))).count()
 }

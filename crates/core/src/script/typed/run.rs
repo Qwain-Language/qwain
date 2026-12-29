@@ -5,7 +5,7 @@ use super::{
 use crate::script::{
     aggregate_first, eval,
     execute::{truth, Guarded},
-    option_value, with_stack, Fields, Result, Script, Value, Vm, MAX_CALL_DEPTH,
+    option_value, with_stack, Engine, Fields, FileHost, Result, Script, Value, Vm, MAX_CALL_DEPTH,
 };
 use crate::Logic;
 use std::ops::ControlFlow;
@@ -56,13 +56,32 @@ impl Script {
     pub fn run_typed_with_host(
         &self,
         args: &[String],
-        mut host: impl crate::script::FileHost + Send,
+        host: impl FileHost + Send,
+    ) -> Result<String> {
+        self.run_main(Engine::Typed, args, host)
+    }
+
+    /// One host, one VM and one finalization for either evaluator. Preparing
+    /// the typed call graph must finish before even querying the host profile.
+    pub fn run_main(
+        &self,
+        engine: Engine,
+        args: &[String],
+        mut host: impl FileHost + Send,
     ) -> Result<String> {
         with_stack(move || {
-            let plan = super::link::compile(self, "main")?;
+            let plan = match engine {
+                Engine::Source => None,
+                Engine::Typed => Some(super::link::compile(self, "main")?),
+            };
             let mut vm = Vm::new(self, args, Some(&mut host));
-            vm.in_main = true;
-            let value = plan.execute(vec![], &mut vm, None);
+            let value = match plan {
+                Some(plan) => {
+                    vm.in_main = true;
+                    plan.execute(vec![], &mut vm, None)
+                }
+                None => vm.call("main", vec![], None),
+            };
             vm.finish_run(self, value)
         })
     }
@@ -279,6 +298,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             plan.script
                 .check_items(f, self.slots[..plan.result_slot].iter().flatten())?;
         }
+        self.conditions(f, true)?;
         let result = if skip {
             option_value(None)
         } else {
@@ -304,12 +324,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 .patch_fields(&mut after, std::mem::take(&mut self.changes))?;
             self.store(slots.after, after)?;
         }
-        for condition in &plan.contracts {
-            self.budget.line = plan.line;
-            if !self.condition(condition)? {
-                return Err(format!("contract.failed {}", plan.name));
-            }
-        }
+        self.conditions(f, false)?;
         if let (Some(slots), Some(obj)) = (plan.receiver, receiver) {
             *obj = self.slots[slots.after]
                 .take()
@@ -318,6 +333,19 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         self.slots[plan.result_slot]
             .take()
             .ok_or_else(|| "return.missing".into())
+    }
+
+    fn conditions(&mut self, f: &crate::script::Function, entry: bool) -> Result<()> {
+        let plan = self.plan;
+        for (raw, condition) in f.contracts.iter().zip(&plan.contracts) {
+            if plan.script.entry_rule(f, raw) == entry {
+                self.budget.line = plan.line;
+                if !self.condition(condition)? {
+                    return Err(format!("contract.failed {}", plan.name));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn store(&mut self, index: usize, value: Value) -> Result<()> {
@@ -758,6 +786,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         use super::Test;
         match pattern {
             Test::Any => Ok(true),
+            Test::Literal(expr) => Ok(self.eval(expr)? == *v),
             Test::Bind(i) => {
                 self.budget.charge(v)?;
                 self.store(*i, v.clone())?;
@@ -1018,17 +1047,6 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             Node::Select(subject, arms) => {
                 self.select(subject, arms, |s, branch| s.initializer(branch))
             }
-            Node::Match(input, arms, fallback) => {
-                let key = self.eval(input)?;
-                for (pattern, branch) in arms {
-                    self.budget.expression_step()?;
-                    self.budget.charge(pattern)?;
-                    if *pattern == key {
-                        return self.initializer(branch);
-                    }
-                }
-                self.initializer(fallback)
-            }
             // A statement if has initializer branches. An inline if has
             // expression operands and pays for a read of the selected value.
             Node::If(test, yes, no) if yes.is_initializer() => {
@@ -1168,8 +1186,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             | Node::Collect(..)
             | Node::Statements(..)
             | Node::While(..)
-            | Node::Select(..)
-            | Node::Match(..) => {
+            | Node::Select(..) => {
                 unreachable!("block expressions are handled by initializer")
             }
             Node::Constant(value) => Ok(value.clone()),
@@ -1408,6 +1425,12 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
             Node::Logic(Logic::Or, a, b) => {
                 Ok(Value::Bool(self.condition(a)? || self.condition(b)?))
+            }
+            Node::Rule(name, arg, negate) => {
+                let value = self.eval(arg)?;
+                Ok(Value::Bool(
+                    self.plan.script.rule_matches(name, &value)? ^ negate,
+                ))
             }
             Node::Compare(first, rest) => {
                 let mut left = self.eval(first)?;

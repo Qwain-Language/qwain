@@ -96,11 +96,22 @@ fn the_complete_tournament_uses_the_host_only_for_the_permitted_read() {
 #[test]
 fn lowering_is_complete_before_any_effect() {
     let wrong = CUP.replace("if old != place:", "if old != false:");
+    assert!(Script::parse(&wrong)
+        .unwrap_err()
+        .contains("type.comparison int != bool"));
+    let wrong = CUP.replace("if old != place:", "if old != Some(place):");
+    assert!(Script::parse(&wrong)
+        .unwrap_err()
+        .contains("type.comparison int != Option[int]"));
+    let wrong = CUP.replace(
+        "if old != place:",
+        "let invalid = {}.get('key') else {}\n\t\t\t\tif old != place:",
+    );
     let source = Script::parse(&wrong).unwrap();
     let error = source
         .run_typed(&[], |_| panic!("executed before validation"))
         .unwrap_err();
-    assert!(error.contains("typed.expected"), "{error}");
+    assert!(error.contains("typed.dict_annotation"), "{error}");
 }
 
 #[test]
@@ -121,20 +132,16 @@ fn inserted_text_never_becomes_another_interpolation() {
 #[test]
 fn guarded_cases_do_not_prove_exhaustiveness_and_nested_cases_check_all_payloads() {
     let missing = CUP.replace("BadScore(.raw) =>", "BadScore(.raw) if raw != \"\" =>");
-    let script = Script::parse(&missing).unwrap();
-    assert!(script
-        .typed("problem")
+    assert!(Script::parse(&missing)
         .unwrap_err()
-        .contains("typed.match_missing BadScore"));
+        .contains("match.missing BadScore"));
     let missing = CUP.replace(
         "\t\t\tErr(NoGain) => \"сумма не выросла, попытка сохранена\"\n",
         "",
     );
     assert!(Script::parse(&missing)
-        .unwrap()
-        .typed("decision_text")
         .unwrap_err()
-        .contains("typed.match_missing Err"));
+        .contains("match.missing Err"));
     let src = Script::parse(CUP).unwrap();
     for raw in ["", "{raw}", "{{", "10001"] {
         let v = vec![Variant("BadScore".into(), vec![Str(raw.into())])];

@@ -13,6 +13,647 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn collection_equality_infers_both_operands_without_reordering_evaluation() {
+    let src = r#"fn compare(n: int) -> bool:
+    let empty = []
+    let numbers: List[int] = empty
+    let blank = {}
+    let copy = blank
+    var labels: Dict[str, List[str]] = {}
+    labels["item"] = ["tea"]
+    let rows = [[], [n]]
+    return EXPR"#;
+    for (expr, expected) in [
+        ("{} == {}", true),
+        ("{} != {}", false),
+        ("{} == copy != labels", true),
+        ("labels == {}", false),
+        ("[] == ['tea']", false),
+        ("['tea'] != empty", true),
+        ("numbers == []", true),
+        ("[] == [] != [true]", true),
+        ("[{}] == [copy]", true),
+        ("[{}] == [labels]", false),
+        ("([], labels) == (['tea'], {})", false),
+        ("(Some([]), Ok({})) != (Some(['tea']), Ok(labels))", true),
+        ("[[], [n]] == rows", true),
+        ("[n] == [] == [rows[20][0]]", false),
+        ("'item' not in {}", true),
+        ("{} in [blank, labels]", true),
+        ("[n] in rows", true),
+        ("[n] in [[]]", false),
+        ("[] in [['tea']]", false),
+    ] {
+        same(
+            &src.replace("EXPR", expr),
+            "compare",
+            vec![Int(7)],
+            Bool(expected),
+        );
+    }
+}
+
+#[test]
+fn dictionary_equality_preserves_key_order_and_value_types() {
+    let src = r#"fn compare() -> bool:
+    var left = {}
+    left["a"] = 1
+    left["b"] = 2
+    var right = {}
+    right["b"] = 2
+    right["a"] = 1
+    return left == right"#;
+    same(src, "compare", vec![], Bool(false));
+    same(
+        &src.replace("return left == right", "return left == left"),
+        "compare",
+        vec![],
+        Bool(true),
+    );
+}
+
+#[test]
+fn collection_comparisons_reject_conflicts_on_skipped_paths_in_either_order() {
+    let src = "fn pair() -> bool:\n\treturn 1 in (1, 2)";
+    assert_eq!(
+        Script::parse(src).unwrap_err(),
+        "2 type.membership expected a collection, got (int, int)"
+    );
+    for (expr, reason) in [
+        ("n == [n]", "int == List[int]"),
+        ("[n] == n", "List[int] == int"),
+        ("n == (n, n)", "int == (int, int)"),
+        ("[n] != (n, n)", "List[int] != (int, int)"),
+        ("(n, n) == (n, true)", "(int, int) == (int, bool)"),
+        ("(n, n, n) == (n, n)", "(int, int, int) == (int, int)"),
+        ("{} == []", "{} == []"),
+        ("[n] == [] == [false]", "List[int] == List[bool]"),
+        (
+            "[([], n)] == [([n], 'x')]",
+            "List[([], int)] == List[(List[int], str)]",
+        ),
+        ("saved == n", "{} == int"),
+        ("[{}] == [[]]", "List[{}] == List[[]]"),
+        ("n == 0 == [n]", "int == List[int]"),
+    ] {
+        let src = format!("fn compare(n: int) -> bool:\n\tlet blank = {{}}\n\tlet saved = blank\n\tif false:\n\t\treturn {expr}\n\treturn true");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("5 type.comparison {reason}"),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn later_writes_resolve_the_original_comparison_in_its_own_scope() {
+    for (init, other, write, reason) in [
+        ("[]", "['a']", "items.push!(1)", "List[int] == List[str]"),
+        (
+            "{}",
+            "words",
+            "items['x'] = 1",
+            "Dict[str, int] == Dict[str, str]",
+        ),
+    ] {
+        let src = format!("fn f() -> bool:\n\tlet words: Dict[str, str] = {{}}\n\tvar items = {init}\n\tlet saved = items\n\tlet ok = saved == {other}\n\tif false:\n\t\t{write}\n\treturn ok");
+        for case in [src.clone(), src.replace("saved ==", "items ==")] {
+            assert_eq!(
+                Script::parse(&case).unwrap_err(),
+                format!("5 type.comparison {reason}")
+            );
+        }
+        same(
+            &src.replace(write, &format!("let items = {init}")),
+            "f",
+            vec![],
+            Bool(init == "{}"),
+        );
+    }
+}
+
+#[test]
+fn complementary_constructors_preserve_the_taken_value_and_propagate_only_errors() {
+    let src = r#"type Reply = Result[int, str]
+fn choose(n: int) -> Reply:
+    let hit = Ok(n)
+    let miss = Err("missing")
+    let reply = if n > 0: hit else: miss
+    let rows = [miss, reply, hit]
+    let value = rows[1] else return
+    return Ok(value + 1)"#;
+    for program in [
+        src.to_owned(),
+        src.replace("n > 0: hit else: miss", "n <= 0: miss else: hit")
+            .replace("[miss, reply, hit]", "[hit, reply, miss]"),
+    ] {
+        same(
+            &program,
+            "choose",
+            vec![Int(7)],
+            Variant("Ok".into(), vec![Int(8)]),
+        );
+        same(
+            &program,
+            "choose",
+            vec![Int(0)],
+            Variant("Err".into(), vec![Str("missing".into())]),
+        );
+    }
+}
+
+#[test]
+fn nested_wrappers_join_at_each_level_without_implicit_unwrapping() {
+    let src = r#"fn check(n: int) -> bool:
+    let first = Some(Ok(n)) else Err("missing")
+    let second = Ok(Some(n)) else return false
+    let pair = if n > 0: (None, Some(n)) else: (Some(true), None)
+    let value = pair[1] else 0
+    let rows = [Err("bad"), Ok(None), Ok(Some(n))]
+    let last = rows.get(2) else return false
+    return first == Ok(n) and second == Some(n) and last == Ok(Some(n)) and value == n and Ok(n) != Err("bad") and None != Some(n) and Ok(n) in [Err("bad"), first]"#;
+    for n in [0, 7] {
+        same(src, "check", vec![Int(n)], Bool(true));
+    }
+    let src = r#"fn change() -> Result[int, str]:
+    var reply: Result[int, str] = Ok(7)
+    reply = Err("later")
+    return reply"#;
+    same(
+        src,
+        "change",
+        vec![],
+        Variant("Err".into(), vec![Str("later".into())]),
+    );
+}
+
+#[test]
+fn a_missing_payload_never_erases_evidence_or_changes_the_wrapper_kind() {
+    for (body, reason) in [
+        ("let b = n == Some(n)", "type.comparison"),
+        ("let b = Ok(()) == Ok(n)", "type.comparison"),
+        (
+            "let a, b = (Ok(n), Err('x'))\nlet c = a == Some(n)",
+            "type.comparison",
+        ),
+        (
+            "var xs = [Ok(n), Err('x')]\nxs[0] = Ok(false)",
+            "type.expected Result[int, str]",
+        ),
+        (
+            "var xs = [Ok(n), Err('x')]\nxs.push!(Err(n))",
+            "type.expected Result[int, str]",
+        ),
+        (
+            "let xs = [Ok(n), Err('x')]\nlet b = xs.get(0) else Err(n)",
+            "type.expected Result[int, str]",
+        ),
+        (
+            "for x in [Ok(n), Err('x')]:\n\tlet b = x == n",
+            "type.comparison",
+        ),
+        ("let b = Some(n) != n", "type.comparison"),
+        ("let b = Ok(n) >= Ok(2)", "type.comparison"),
+        ("let b = Ok(n) == Err('') == Ok(false)", "type.comparison"),
+        ("let b = None == Some(n) == Some(false)", "type.comparison"),
+        ("let b = Err(n) in [Ok(1), Err('')]", "type.comparison"),
+        (
+            "let b = if true: Some(Ok(n)) else: Some(Ok(false))",
+            "type.branch",
+        ),
+        ("let b = [Err(n), Ok(n), Err(false)]", "type.list_item"),
+        ("let b = Ok(n) else false", "type.expected int"),
+        ("let b = Some(n) else return", "type.propagation"),
+        ("let x = Err(n)\nlet b = x else return", "type.propagation"),
+        ("let x = Ok(false)\nreturn x", "type.expected Reply"),
+        ("var r = Ok(n)\nr = Err('bad')", "type.result_annotation r"),
+    ] {
+        let body = body.replace('\n', "\n\t\t");
+        let src = format!("type Reply = Result[int, str]\nfn f(n: int) -> Reply:\n\tif false:\n\t\t{body}\n\treturn Ok(n)");
+        let err = Script::parse(&src).unwrap_err();
+        assert!(err.contains(reason), "{body}: {err}");
+    }
+}
+
+#[test]
+fn nested_constructor_inference_respects_scope_and_type_limits() {
+    let src = r#"fn check(n: int) -> bool:
+    let a = Ok(n)
+    if true:
+        let a = Some(n)
+        if a != Some(n):
+            return false
+    return a == Ok(n) and a not in []"#;
+    same(src, "check", vec![Int(2)], Bool(true));
+
+    let mut source = String::from("fn f(n: int) -> int:\n\tlet x0 = Ok(n)\n");
+    for i in 1..=42 {
+        source.push_str(&format!("\tlet x{i} = Some(x{})\n", i - 1));
+    }
+    source.push_str("\treturn n");
+    assert!(Script::parse(&source)
+        .unwrap_err()
+        .contains("limit.type_depth"));
+}
+
+#[test]
+fn zip_width_counts_dictionary_fields_even_for_empty_inputs() {
+    for (header, expected) in [
+        ("a, b in 0..0", "1 got 2"),
+        ("a, b in [(1, 2)]", "1 got 2"),
+        ("k in {}", "2 got 1"),
+        ("k in prices", "2 got 1"),
+        ("i, k in 0.., prices", "3 got 2"),
+        ("i, x, y in prices, prices", "4 got 3"),
+        ("i, x in xs", "1 got 2"),
+        ("x, y in raw", "1 got 2"),
+    ] {
+        let source = format!("type Prices = Dict[str, int]\ntype Row = List[int]\nfn f(xs: Row, prices: Prices, raw: Bytes) -> int:\n\tif false:\n\t\tfor {header}:\n\t\t\treturn 1\n\treturn 0");
+        assert_eq!(
+            Script::parse(&source).unwrap_err(),
+            format!("5 loop.arity expected {expected}"),
+            "{header}"
+        );
+    }
+    for (stmt, line) in [
+        ("let d = {for a, b in []: last 'x' => a}", 2),
+        ("let ys: List[int]\n\t\tfor a, b in [1]:\n\t\t\ta", 3),
+    ] {
+        let src = format!("fn f() -> int:\n\t{stmt}\n\treturn 0");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("{line} loop.arity expected 1 got 2")
+        );
+    }
+}
+
+#[test]
+fn a_finite_source_bounds_a_zip_and_a_filter_can_skip_rows() {
+    let src = "fn f() -> List[int]:
+\tvar prices: Dict[str, int] = {}
+\tprices['a'] = 5
+\tprices['b'] = 7
+\tfor k, v in {}:
+\t\treturn []
+\tlet out: List[int]
+\t\tfor i, k, v, n in 0.., prices, [2, 3]:
+\t\t\tif i > 0:
+\t\t\t\tv + n
+\treturn out";
+    same(src, "f", vec![], List(vec![Int(10)].into()));
+}
+
+#[test]
+fn match_guards_do_not_cover_the_other_outcome() {
+    for (ty, arms, error) in [
+        ("int", "0 => 2", "match.else"),
+        ("int", "let x if x > 0 => x", "match.else"),
+        (
+            "bool",
+            "true => 1\nfalse if true => 0",
+            "match.missing false",
+        ),
+        (
+            "Option[int]",
+            "Some(let x) if x > 0 => x\nNone => 0",
+            "match.missing Some",
+        ),
+        (
+            "Option[bool]",
+            "Some(true) => 1\nNone => 0",
+            "match.missing Some",
+        ),
+        (
+            "Result[Option[int], str]",
+            "Ok(None) => 1\nErr(_) => 2",
+            "match.missing Ok",
+        ),
+    ] {
+        let arms = arms.replace('\n', "\n\t\t\t\t");
+        let src=format!("fn f(n: {ty}) -> int:\n\tif false:\n\t\tlet x: int\n\t\t\tmatch n:\n\t\t\t\t{arms}\n\treturn 1");
+        assert_eq!(Script::parse(&src).unwrap_err(), format!("4 {error}"));
+    }
+}
+
+#[test]
+fn literal_statements_and_value_matches_share_selection_and_scope() {
+    let src = "fn f(n: int) -> int:
+\tmatch n:
+\t\t-1 => return 7
+\t\telse:
+\t\t\tlet x: int
+\t\t\t\tmatch n:
+\t\t\t\t\t0 => 0
+\t\t\t\t\tlet m if m > 2 => m + 3
+\t\t\t\t\tlet m => m + 1
+\t\t\treturn x";
+    for (n, v) in [(-1, 7), (0, 0), (1, 2), (4, 7)] {
+        same(src, "f", vec![Int(n)], Int(v));
+    }
+    let src = "fn f(flag: bool) -> int:
+\tlet out: int
+\t\tmatch Some(flag):
+\t\t\tSome(true) => 1
+\t\t\tSome(false) => 0
+\t\t\tNone => 1 // 0
+\treturn out";
+    for b in [true, false] {
+        same(src, "f", vec![Bool(b)], Int(i64::from(b)));
+    }
+}
+
+#[test]
+fn terminal_values_are_checked_in_context_before_a_skipped_branch_can_run() {
+    for (body, reason) in [
+        (
+            "let x: int\n\tmatch n:\n\t\t0 => false\n\t\telse => n",
+            "6 type.expected int",
+        ),
+        (
+            "let x: int\n\tif true:\n\t\t1\n\telse:\n\t\tlet b = 0",
+            "8 block.missing_value",
+        ),
+        (
+            "let x: int\n\twhile false:\n\t\tbreak true\n\telse: 1",
+            "6 type.expected int",
+        ),
+        (
+            "let x: int\n\twhile true:\n\t\tbreak 2\n\telse: false",
+            "7 type.expected int",
+        ),
+        (
+            "let xs: List[int]\n\tfor i in 0..0:\n\t\tfalse",
+            "6 type.expected int",
+        ),
+        ("while Some(let a) = n:\n\tbreak", "4 match.pattern"),
+        (
+            "while Some(let a) = Some(2):\n\tfor i in a:\n\t\tbreak",
+            "5 type.iterable int",
+        ),
+    ] {
+        let body = body.replace('\n', "\n\t\t");
+        let src = format!("fn f(n: int) -> int:\n\tlet z = n\n\tif false:\n\t\t{body}\n\treturn n");
+        assert_eq!(Script::parse(&src).unwrap_err(), reason, "{body}");
+    }
+}
+
+#[test]
+fn conditional_arms_use_the_same_type_even_when_one_arm_is_unreachable() {
+    for (expr, reason) in [
+        (
+            "if true: [1] else: [false]",
+            "type.branch List[int] vs List[bool]",
+        ),
+        (
+            "if false: [false] else: [1]",
+            "type.branch List[bool] vs List[int]",
+        ),
+        ("if true: [] else: 0", "type.branch [] vs int"),
+        (
+            "if true: (None, 1) else: (Some(1), false)",
+            "type.branch (Option[Never], int) vs (Option[int], bool)",
+        ),
+        (
+            "if true: (1, []) else: ('x', [false])",
+            "type.branch (int, []) vs (str, List[bool])",
+        ),
+        (
+            "if true: [None] else: [1]",
+            "type.branch List[Option[Never]] vs List[int]",
+        ),
+        (
+            "if true: Some(1) else: Some(false)",
+            "type.branch Option[int] vs Option[bool]",
+        ),
+    ] {
+        let src = format!("fn f() -> int:\n\tlet a = {expr}\n\treturn 1");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("2 {reason}"),
+            "{expr}"
+        );
+    }
+    for expr in [
+        "if flag: [] else: [false]",
+        "if flag: [false] else: []",
+        "if flag: [[]] else: [[false]]",
+        "if flag: {} else: {}",
+        "if flag: [None] else: [Some(true)]",
+        "if flag: (None, false) else: (Some(1), true)",
+        "if flag: ([], [1]) else: ([true], [])",
+    ] {
+        let src = format!("fn f(flag: bool) -> int:\n\tlet a = {expr}\n\treturn 1");
+        for flag in [true, false] {
+            same(&src, "f", vec![Bool(flag)], Int(1));
+        }
+    }
+}
+
+#[test]
+fn a_tuple_position_selects_its_own_type_and_bounds_stay_lazy() {
+    let src = r#"type Row = (int, str)
+fn name(row: Row) -> str:
+    return row[(1)]
+fn choose(i: int) -> int:
+    let pair = (5, 9)
+    let x = pair.get(i) else -1
+    return x
+fn first(n: int) -> int:
+    return (n, 2)[0]
+fn lazy(take: bool) -> int:
+    return if take: (1, "x")[2] else: 7
+fn absent() -> str:
+    let text = (1, "x").get(9) else "none"
+    return text"#;
+    same(
+        src,
+        "name",
+        vec![Tuple(vec![Int(7), Str("tea".into())])],
+        Str("tea".into()),
+    );
+    same(src, "first", vec![Int(6)], Int(6));
+    for (i, answer) in [(-1, -1), (0, 5), (1, 9), (2, -1)] {
+        same(src, "choose", vec![Int(i)], Int(answer));
+    }
+    same(src, "absent", vec![], Str("none".into()));
+    same(src, "lazy", vec![Bool(false)], Int(7));
+    let program = Script::parse(src).unwrap();
+    let err = program.call("lazy", vec![Bool(true)]).unwrap_err();
+    assert!(err.contains("bounds.index"), "{err}");
+    assert_eq!(
+        err,
+        program.call_typed("lazy", vec![Bool(true)]).unwrap_err()
+    );
+}
+
+#[test]
+fn tuple_shape_errors_are_shared_but_list_length_is_checked_on_read() {
+    for (body, error) in [
+        ("let a, b = (1, 2, 3)", "pattern.arity"),
+        ("let a, b = Some((1, 2, 3)) else return 0", "pattern.arity"),
+        ("let a, b, ..mid, c = (1, 2)", "pattern.arity"),
+        (
+            "let a, b = if true: (1, [], 2) else: (3, [], 4)",
+            "pattern.arity",
+        ),
+        ("let a, b = (1, 2, 3) else return 0", "pattern.arity"),
+        ("let a, b, c = row", "pattern.arity"),
+        ("let x = row[false]", "type.expected int"),
+        ("let x = row[0..1]", "type.expected int"),
+        ("let x = row[n]", "type.tuple_index"),
+        ("let x = row.get(n)", "type.tuple_index"),
+        ("let x = (1, false)[0 + 1]", "type.tuple_index"),
+        ("let x: int = row[1]", "type.expected int"),
+        ("var copy = row\ncopy[0] = 4", "edit.immutable Tuple"),
+    ] {
+        let body = body.replace('\n', "\n\t\t");
+        let src = format!("type Row = (int, str)\nfn f(n: int, row: Row) -> int:\n\tif false:\n\t\t{body}\n\treturn n");
+        let err = Script::parse(&src).unwrap_err();
+        assert!(err.ends_with(error), "{body}: {err}");
+    }
+    same(
+        "fn f() -> int:\n\tlet a, b = [1] else return 8\n\treturn a + b",
+        "f",
+        vec![],
+        Int(8),
+    );
+}
+
+#[test]
+fn return_coverage_requires_both_paths_and_preserves_a_final_fallback() {
+    for body in [
+        "if n > 0:\n\treturn n",
+        "if n > 0:\n\treturn n\nelse:\n\tif n < 0:\n\t\treturn 0",
+        "for i in 0..n:\n\treturn i",
+        "while n > 0:\n\treturn n",
+        "let x = [n].get(0) else return n",
+        "var xs = [n]\nedit xs[0] as x:\n\treturn n\nelse:\n\tlet x = n",
+    ] {
+        let src = format!("fn f(n: int) -> int:\n\t{}", body.replace('\n', "\n\t"));
+        assert_eq!(Script::parse(&src).unwrap_err(), "1 return.missing f");
+        Script::parse(&format!("{src}\n\treturn 0"))
+            .unwrap()
+            .typed("f")
+            .unwrap();
+    }
+    same(
+        "fn f(n: int) -> int:\n\tif n > 0:\n\t\treturn n\n\telse:\n\t\treturn 0",
+        "f",
+        vec![Int(0)],
+        Int(0),
+    );
+}
+
+#[test]
+fn rest_checks_only_the_captured_fields_before_execution() {
+    let prefix =
+        "type Row = (bool, int, str, int)\nfn unpack(row: Row) -> int:\n    if false:\n        ";
+    for expr in [
+        "row",
+        "(true, 2, 'x', 7)",
+        "Some(row) else return 0",
+        "Ok((true, 2, 'x', 7)) else return 0",
+    ] {
+        for pattern in [
+            "first, ..items, last",
+            "_, .._, _",
+            "first, ..items, last: int",
+        ] {
+            let src = format!("{prefix}let {pattern} = {expr}\n    return 7");
+            let err = Script::parse(&src).unwrap_err();
+            assert_eq!(
+                err, "4 type.rest_type field 3 expected int got str",
+                "{src}"
+            );
+        }
+    }
+    for body in [
+        "let _, ..xs, _ = ('a', [], [1], true)",
+        "let _, ..xs, _ = ('a', [1], [], true)",
+        "let _, ..xs, _ = ('a', true)",
+        "let _, ..xs, _ = ('a', {}, {}, true)",
+        "let _, x, y, _ = ('a', 1, 's', true)",
+    ] {
+        let src = format!("fn unpack() -> int:\n    {body}\n    return 7");
+        same(&src, "unpack", vec![], Int(7));
+    }
+}
+
+#[test]
+fn dictionary_key_checks_follow_the_binding_across_reads_writes_and_snapshots() {
+    for body in [
+        "let x = d.get(n) else return 0",
+        "let x = (d)[false]",
+        "let x = d.get(if true: 'a' else: n) else return 0",
+        "let bad = n in d",
+        "let bad = n not in d",
+        "let bad = d.get(0..1) else return 0",
+        "let bad = d.get([]) else return 0",
+        "var copy = d\ncopy[n] = 2",
+        "let copy, v = (d, n)\nlet bad = copy.get(v) else return 0",
+        "let x = Some(d) else return 0\nlet bad = x.get(n) else return 0",
+        "let rows = [({}, n)]\nlet x, i = rows[0]\nlet bad = x.get(i) else return 0",
+        "let rows = [({}, n)]\nlet x, i = rows.get(0) else return 0\nlet bad = x[i]",
+        "let other: Dict[str, int] = {}\nlet rows = [({}, n), (other, n)]\nlet x, i = rows[0]\nlet bad = x[i]",
+        "let saved = if true: Some(d) else: None\nlet x = saved else return 0\nlet bad = x[n]",
+        "let rows = [d]\nfor x in rows:\n    let bad = x.get(n) else return 0",
+        "let rows = {for k in 0..3: last k => n}",
+    ] {
+        let src = format!(
+            "fn f(n: int) -> int:\n    let d = {{}}\n    if false:\n        {}\n    return n",
+            body.replace('\n', "\n        ")
+        );
+        let err = Script::parse(&src).unwrap_err();
+        assert!(err.contains("type.dict_key "), "{src}\n{err}");
+    }
+    let src = r#"type Data = Dict[str, int]
+fn f(n: int) -> int:
+    var d: Data = {}
+    d["x"] = n
+    if n > 0:
+        let d = [n]
+        let item = d.get(0) else return 0
+        if item != n:
+            return 0
+    let value = d.get("x") else return 0
+    return value"#;
+    same(src, "f", vec![Int(7)], Int(7));
+    let err = Script::parse(&src.replace("d.get(\"x\")", "d.get(0)")).unwrap_err();
+    assert_eq!(err, "10 type.dict_key d expected str got int");
+}
+
+#[test]
+fn tuple_leaves_can_take_context_without_retyping_their_neighbours() {
+    let source = r#"fn labels(pair: (Dict[str, str], int)) -> int:
+    let d, n = pair
+    return n
+fn prices(pair: (Dict[str, int], int)) -> int:
+    let d, n = pair
+    return n
+fn test(n: int) -> int:
+    let pair = ({}, n)
+    let nested = (pair, ([], true))
+    let saved, _ = nested
+    let result, flag = Some((saved, true)) else return 0
+    return labels(result) + prices(saved)"#;
+    same(source, "test", vec![Int(3)], Int(6));
+    for rows in [
+        r#"[(1, []), (2, [1]), (3, ["text"])]"#,
+        r#"[(1, ["text"]), (2, [1]), (3, [])]"#,
+        r#"[(1, []), (2, {})]"#,
+        r#"[(1, {}), (2, [])]"#,
+    ] {
+        let bad =
+            format!("fn test() -> int:\n    if false:\n        let rows = {rows}\n    return 1");
+        let error = Script::parse(&bad).err().unwrap();
+        assert!(
+            error.contains("3 type.collection_shape incompatible tuple field 2"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn empty_literals_use_the_declared_context_at_their_own_binding() {
     let source = r#"type Labels = Dict[str, List[str]]
 
@@ -383,10 +1024,9 @@ fn get_and_subscript_agree_on_slice_types_in_dictionary_writes() {
         "let part = xs.get(span) else return 0",
         "let saved = Some(span)\n    let i = saved else 0\n    let part = xs[i]",
     );
-    let script = Script::parse(&wrapped).unwrap();
-    assert_eq!(script.call("pick", vec![]).unwrap(), Int(3));
-    // The fallback is an integer, so it cannot replace a range in typed code.
-    assert!(script.typed("pick").is_err());
+    assert!(Script::parse(&wrapped)
+        .unwrap_err()
+        .contains("type.expected Range[int]"));
 }
 
 #[test]
@@ -402,12 +1042,14 @@ fn sliced_literals_distinguish_empty_items_from_missing_type_information() {
             .replace("0, []", &format!("0, {item}"))
             .replace("[[1]]", seed)
             .replace("return d[\"b\"][0][0]", "return 1");
-        let script = Script::parse(&case).unwrap();
-        assert_eq!(script.call("pick", vec![]).unwrap(), Int(1));
-        assert!(script.typed("pick").is_err());
+        assert!(Script::parse(&case)
+            .unwrap_err()
+            .starts_with("2 type.list_item 2 expected int got "));
     }
-    let script = Script::parse(src).unwrap();
-    assert_eq!(script.call("pick", vec![]).unwrap(), Int(1));
+    assert_eq!(
+        Script::parse(src).unwrap_err(),
+        "2 type.list_item 2 expected int got []"
+    );
     let nested = r#"fn pick() -> int:
     var d = {}
     d["a"] = [[[1]], [[]], []]
@@ -436,7 +1078,7 @@ fn conditional_list_items_pass_context_to_both_branches() {
 }
 
 #[test]
-fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
+fn slicing_does_not_hide_a_differently_typed_first_item() {
     let src = r#"fn pick() -> str:
     let xs = [0, "a", "b"]
     var groups = {}
@@ -444,12 +1086,8 @@ fn a_slice_can_exclude_a_differently_typed_first_item_in_source_mode() {
     groups["a"] = xs[1..3]
     return groups["a"][1]"#;
     assert_eq!(Script::parse(src).unwrap_err(), "2 type.expected int");
-    // The common checker cannot see through every expression. The slice
-    // must not acquire an int constraint from a discarded dynamic value.
     let dynamic = src.replace("[0,", "[[0][0],");
-    let script = Script::parse(&dynamic).unwrap();
-    assert_eq!(script.call("pick", vec![]).unwrap(), Str("b".into()));
-    assert!(script.typed("pick").is_err());
+    assert_eq!(Script::parse(&dynamic).unwrap_err(), "2 type.expected int");
     let homogeneous = src.replace("[0,", r#"["zero","#);
     same(&homogeneous, "pick", vec![], Str("b".into()));
 }
@@ -909,11 +1547,9 @@ fn status(n: int) -> int:
         same(&source, name, vec![Int(input)], Int(expected));
     }
     let incomplete = source.replace("\n\t\tErr(let error) => return error", "");
-    let s = Script::parse(&incomplete).unwrap();
-    assert!(s
-        .typed("status")
+    assert!(Script::parse(&incomplete)
         .unwrap_err()
-        .contains("typed.match_missing Err"));
+        .contains("match.missing Err"));
 }
 
 #[test]
@@ -927,17 +1563,17 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
         (
             STOCK.replace("items[product].held", "items[3].held"),
             "reserve",
-            "typed.expected Str",
+            "type.dict_key items expected str got int",
         ),
         (
             STOCK.replace("name, item in items", "item in items"),
             "reserve",
-            "typed.loop_arity",
+            "loop.arity expected 2 got 1",
         ),
         (
             STOCK.replace("return Ok(reserved)", "return Ok(false)"),
             "Stock.reserve!",
-            "typed.expected Int",
+            "type.expected Result[int, Failure]",
         ),
         (
             STOCK.replace("return Ok(reserved)", "return Err(InvalidAmount)"),
@@ -955,7 +1591,7 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
                 "let _ = stock.reserve!(amount) else 'bad'",
             ),
             "reserve",
-            "typed.expected Int",
+            "type.expected int",
         ),
     ] {
         let e = match Script::parse(&src) {

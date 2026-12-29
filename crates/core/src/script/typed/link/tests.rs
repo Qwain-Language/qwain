@@ -45,11 +45,11 @@ fn link_defaults_and_check_even_dead_recursive_branches() {
     let g = script.typed("f").unwrap().callees().next().unwrap();
     assert_eq!(g.call(vec![]).unwrap(), Value::Int(0));
     assert_eq!(g.callees().next().unwrap().name(), "f");
-    reject(
-        &source.replace("f(0)", "f(0) + [true]"),
-        "typed.expected Int",
+    assert_eq!(
+        Script::parse(&source.replace("f(0)", "f(0) + [true]")).unwrap_err(),
+        "5 type.arithmetic +",
     );
-    reject("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, [false][0]]\n\treturn n", "5 typed.expected Int");
+    assert_eq!(Script::parse("fn f(n: int) -> int:\n\treturn g(n)\nfn g(n: int) -> int:\n\tif false:\n\t\tlet ys = [n, [false][0]]\n\treturn n").unwrap_err(), "5 type.expected int");
 }
 
 #[test]
@@ -132,9 +132,10 @@ fn nominal_records_and_nested_lists_have_distinct_shapes() {
         "fn f(xs: List[First]) -> List[First]:\n\treturn [xs[0], Second(x: 0)]",
         "fn f(items: List[First]) -> int:\n\tfor item in items:\n\t\tlet other: Second = item\n\treturn 0",
     ] {
-        reject(&format!("{declarations}{body}"), "typed.expected");
+        let err = Script::parse(&format!("{declarations}{body}")).unwrap_err();
+        assert!(err.contains("type.expected ") || err.contains("type.list_item "), "{err}");
     }
-    reject(&format!("{declarations}fn f(items: List[First]) -> int:\n\tfor item in items:\n\t\treturn item.unknown\n\treturn 0"), "name.unknown_field unknown");
+    assert_eq!(Script::parse(&format!("{declarations}fn f(items: List[First]) -> int:\n\tfor item in items:\n\t\treturn item.unknown\n\treturn 0")).unwrap_err(), "7 name.unknown_field unknown");
 }
 
 #[test]
@@ -162,24 +163,22 @@ fn empty_lists_receive_context_and_records_support_block_construction() {
 
 #[test]
 fn loop_lowering_checks_even_unvisited_bodies_and_iteration_shapes() {
-    reject(
-        "fn f(n: int) -> int:\n\tfor i in 0..n:\n\t\treturn i",
-        "typed.missing_return",
+    assert_eq!(
+        Script::parse("fn f(n: int) -> int:\n\tfor i in 0..n:\n\t\treturn i").unwrap_err(),
+        "1 return.missing f",
     );
     assert_eq!(
         Script::parse("fn f() -> int:\n\tfor i in 0..0:\n\t\treturn [i]\n\treturn 0").unwrap_err(),
         "3 type.expected int",
     );
-    reject(
-        "fn f() -> int:\n\tfor i in 0..:\n\t\treturn i\n\treturn 0",
-        "loop.unbounded",
-    );
-    reject(
-        "fn f(n: int) -> int:\n\tfor i in n:\n\t\treturn i\n\treturn 0",
-        "typed.expected_list",
-    );
-    reject(
-        "fn f(xs: List[int]) -> int:\n\tfor i, j in xs:\n\t\treturn j\n\treturn 0",
-        "typed.loop_arity",
-    );
+    for (header, expected) in [
+        ("i in 0..", "2 loop.unbounded"),
+        ("i in n", "2 type.iterable int"),
+        ("i, j in xs", "2 loop.arity expected 1 got 2"),
+    ] {
+        let source = format!(
+            "fn f(n: int, xs: List[int]) -> int:\n\tfor {header}:\n\t\treturn i\n\treturn 0"
+        );
+        assert_eq!(Script::parse(&source).unwrap_err(), expected);
+    }
 }

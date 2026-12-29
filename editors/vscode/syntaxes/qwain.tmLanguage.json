@@ -68,7 +68,7 @@
           }
         },
         {
-          "match": "\\b(type|contract)\\s+([A-Za-z_][A-Za-z_0-9]*)",
+          "match": "\\b(type|contract|rules)\\s+([A-Za-z_][A-Za-z_0-9]*)",
           "captures": {
             "1": { "name": "storage.type.qwain" },
             "2": { "name": "entity.name.type.qwain" }

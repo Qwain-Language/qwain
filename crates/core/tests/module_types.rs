@@ -313,9 +313,15 @@ fn count_one(x: int) -> int:
 \treturn size([x])";
     let mixed = src.replace("size([x])", "size([1, 'a'])");
     assert_eq!(Script::parse(&mixed).unwrap_err(), "7 type.expected int");
-    for invalid in ["size(7)", "size([1, ['a'][0]])", "size(true)"] {
-        let s = Script::parse(&src.replace("size([x])", invalid)).unwrap();
-        assert!(s.typed("count_one").is_err());
+    for (invalid, expected) in [
+        ("size(7)", "List[T]"),
+        ("size([1, ['a'][0]])", "int"),
+        ("size(true)", "List[T]"),
+    ] {
+        assert_eq!(
+            Script::parse(&src.replace("size([x])", invalid)).unwrap_err(),
+            format!("7 type.expected {expected}")
+        );
     }
     let s = Script::parse(&src.replace("n + 1", "n + item")).unwrap();
     assert!(s.typed("size").unwrap_err().contains("typed.expected Int"));

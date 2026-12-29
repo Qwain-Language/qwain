@@ -190,7 +190,7 @@ fn reducer_must_be_named_pure_and_preserve_its_state_type() {
         (
             "Result[str, IoError]",
             "Result[int, IoError]",
-            "stream.signature",
+            "type.expected Result[int, IoError]",
         ),
         ("line: str", "line: str = 'x'", "stream.signature"),
         (", append)", ", 'append')", "stream.reducer"),

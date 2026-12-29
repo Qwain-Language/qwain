@@ -1,0 +1,35 @@
+type Product:
+	Milk
+	Juice
+	Concentrate
+
+type Order:
+	product: Product
+	bottles: int in 1..
+
+fn order_a() -> Order where (result.product == Milk, result.bottles == 10):
+	examples:
+		() => Order(Milk, 10)
+	return Order(Milk, 10)
+
+fn order_b() -> Order where (result.product == Juice, result.bottles == 10):
+	examples:
+		() => Order(Juice, 10)
+	return Order(Juice, 10)
+
+fn choose(milk: bool) -> Order where (result.product != Concentrate, result.bottles == 10):
+	examples:
+		true => Order(Milk, 10)
+		false => Order(Juice, 10)
+	return if milk: order_a() else: order_b()
+
+fn fill(order: Order) -> int where order.product == Juice:
+	examples:
+		Order(Juice, 3) => 3
+	return order.bottles
+
+## Try order_a() here. The quantity stays the same.
+fn request() -> int:
+	examples:
+		() => 10
+	return fill(order_b())

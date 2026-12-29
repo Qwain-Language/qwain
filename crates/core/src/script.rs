@@ -13,6 +13,7 @@ mod channel;
 pub use channel::{HostError, FRAME_BYTES, SIGNATURE_BYTES};
 mod check;
 mod choices;
+mod contracts;
 mod diagnose;
 mod dictionary;
 pub mod editor;
@@ -42,6 +43,7 @@ pub use behavior::{
     Requirement, MAX_REPAIRS,
 };
 pub use choices::{Alternative, ComparisonChoices, Probe};
+pub use contracts::{compare_contracts, Compatibility, ContractComparison};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
 pub use dictionary::Entries;
 use expr::expr;
@@ -231,6 +233,14 @@ struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
 pub use stream::{FileHost, MemoryFailure, StepFailure, Usage};
 
+/// Select the evaluator before starting main. Neither mode retries a
+/// failed program, since the host may already have observed its effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Source,
+    Typed,
+}
+
 enum PendingSave {
     Text(String),
     Binary(Bytes),
@@ -275,6 +285,8 @@ struct Function {
     result: String,
     effects: Vec<String>,
     contracts: Vec<Expr>,
+    // Keep only the written condition for diagnostics, excluding parameter defaults.
+    contract_text: Option<String>,
     example_where: Option<Box<LocatedExpr>>,
     examples: Vec<Example>,
     body: Block,
@@ -313,6 +325,7 @@ pub struct Script {
     imports: BTreeMap<String, Arc<Script>>,
     functions: BTreeMap<String, Arc<Function>>,
     field_contracts: BTreeMap<String, Vec<Param>>,
+    rules: BTreeMap<String, contracts::Rule>,
     implements: BTreeMap<String, Vec<String>>,
     aliases: BTreeMap<String, String>,
     records: BTreeMap<String, Vec<Param>>,
@@ -565,12 +578,8 @@ impl Script {
         self.run_with_host(args, reader)
     }
 
-    pub fn run_with_host(&self, args: &[String], mut host: impl FileHost + Send) -> Result<String> {
-        with_stack(move || {
-            let mut vm = Vm::new(self, args, Some(&mut host));
-            let result = vm.call("main", vec![], None);
-            vm.finish_run(self, result)
-        })
+    pub fn run_with_host(&self, args: &[String], host: impl FileHost + Send) -> Result<String> {
+        self.run_main(Engine::Source, args, host)
     }
 }
 

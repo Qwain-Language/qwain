@@ -15,6 +15,7 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain test [FILE|DIR] [--entry NAME] [--typed] [--json]
   qwain check FILE --json              Include conflicting example rows and their property.
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
+  qwain contracts FILE PRODUCER CONSUMER [--json]  Compare declarations without running code.
   qwain audit [FILE|DIR] [--entry NAME] [--json]  Look for violations of declared rules.
   qwain audit FILE --ask FUNCTION [--expect REV --answer VALUE] [--out NEW_DIR] [--json]
   qwain gaps FILE FUNCTION [--json]    Find missing examples with one implementation.
@@ -91,6 +92,12 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
         }
         if !found {
             return Err(format!("Unknown command {name:?}. Try qwain --help.").into());
+        }
+        if name == "compare" {
+            println!("{}", super::compare::HELP);
+        }
+        if name == "contracts" {
+            println!("Compare a local function's output with a single input. Bodies are ignored.\nExit 0 for Guaranteed, 1 for Impossible, Conditional or Unknown, 2 for errors.");
         }
         if matches!(name, "check" | "test" | "run" | "why" | "ir" | "project") {
             println!("\nModule names start at the entry file's directory. Use --module-root DIR to change that base.\n\

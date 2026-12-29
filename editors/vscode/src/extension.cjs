@@ -59,7 +59,7 @@ function activate(context) {
       const d = diagnostic(state.doc, problem.line, problem.message, problem.raw);
       if (state.addition && problem.code === 'call.add_required') d.range = asRange(state.addition.range);
       if (d.message !== problem.raw) d.code = problem.code;
-      const related = core.relatedExamples(problem, state.conflict, state.doc.lineCount);
+      const related = core.relatedLocations(problem, state.conflict, state.doc.lineCount);
       if (related.length) d.relatedInformation = related.map(({ line, message }) =>
         new vscode.DiagnosticRelatedInformation(new vscode.Location(state.doc.uri, state.doc.lineAt(line).range), message));
       return d;

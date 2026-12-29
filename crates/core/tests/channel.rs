@@ -1,7 +1,129 @@
-use qwain_core::script::{Bytes, FileHost, HostError, Script, Usage, FRAME_BYTES, SIGNATURE_BYTES};
+use qwain_core::script::{
+    Bytes, Engine, FileHost, HostError, MemoryProfile, Script, Usage, FRAME_BYTES, SIGNATURE_BYTES,
+};
 use std::io::BufRead;
 
 const SAMPLE: &str = include_str!("../../../examples/signed.qw");
+
+#[derive(Default)]
+struct Delivery {
+    events: Vec<&'static str>,
+    timeout: bool,
+    refusals: Vec<usize>,
+    usage: Option<Usage>,
+}
+
+impl FileHost for &mut Delivery {
+    fn open(&mut self, _: &str) -> Result<Box<dyn BufRead>, String> {
+        panic!("no file access")
+    }
+
+    fn memory_profile(&mut self) -> Option<&mut MemoryProfile> {
+        self.events.push("start");
+        None
+    }
+
+    fn receive(&mut self) -> Result<Bytes, HostError> {
+        self.events.push("receive");
+        Ok(Bytes::new(vec![0, 255]).unwrap())
+    }
+
+    fn send(&mut self, data: &[u8]) -> Result<(), HostError> {
+        assert_eq!(data, [0, 255]);
+        self.events.push("send");
+        // The peer may have received the frame before the timeout.
+        if self.timeout {
+            Err(HostError::Timeout)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn report_usage(&mut self, usage: Usage) {
+        self.events.push("finish");
+        assert!(self.usage.replace(usage).is_none());
+    }
+
+    fn report_refusal(&mut self, line: usize) {
+        self.events.push("refusal");
+        self.refusals.push(line);
+    }
+}
+
+const SEND: &str = r#"fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:
+    let data = runtime.channel.receive() else return
+    let receipt = runtime.channel.send(data) else return
+    return Ok(())"#;
+
+#[test]
+fn a_send_is_never_replayed_after_a_timeout_an_err_or_a_trap() {
+    for (tail, timeout, failure, line) in [
+        ("return Ok(())", false, None, None),
+        (
+            "return Ok(())",
+            true,
+            Some("main.error channel.timeout"),
+            Some(3),
+        ),
+        (
+            r#"return Err("late")"#,
+            false,
+            Some("main.error late"),
+            Some(4),
+        ),
+        (
+            "let n = 1 // 0\n    return Ok(())",
+            false,
+            Some("4 runtime."),
+            None,
+        ),
+    ] {
+        let script = Script::parse(&SEND.replace("return Ok(())", tail)).unwrap();
+        let mut previous = None;
+        for engine in [Engine::Source, Engine::Typed] {
+            let mut host = Delivery {
+                timeout,
+                ..Delivery::default()
+            };
+            let result = script.run_main(engine, &[], &mut host);
+            match failure {
+                None => assert_eq!(result, Ok(String::new())),
+                Some(reason) => assert!(
+                    result.as_ref().unwrap_err().starts_with(reason),
+                    "{result:?}"
+                ),
+            }
+            let mut expected = vec!["start", "receive", "send", "finish"];
+            if line.is_some() {
+                expected.push("refusal");
+            }
+            assert_eq!(host.events, expected);
+            assert_eq!(host.refusals, line.into_iter().collect::<Vec<_>>());
+            let usage = host.usage.unwrap();
+            assert_eq!((usage.channel_reads, usage.channel_writes), (1, 1));
+            let current = (result, usage);
+            if let Some(first) = &previous {
+                assert_eq!(first, &current);
+            }
+            previous = Some(current);
+        }
+    }
+}
+
+#[test]
+fn an_unsupported_callee_stops_before_even_opening_the_host() {
+    let src = SEND.replace("return Ok(())", "let x = helper()\n    return Ok(())");
+    let script = Script::parse(&format!(
+        "{src}\nfn helper() -> int:\n    if false:\n        let invalid = {{}}.get('key') else {{}}\n    return 1"
+    ))
+    .unwrap();
+    let mut host = Delivery::default();
+    let err = script.run_main(Engine::Typed, &[], &mut host).unwrap_err();
+    assert!(err.contains("typed.dict_annotation"), "{err}");
+    assert!(host.events.is_empty());
+    assert_eq!(script.run_main(Engine::Source, &[], &mut host).unwrap(), "");
+    assert_eq!(host.events, ["start", "receive", "send", "finish"]);
+}
 
 #[derive(Default)]
 struct Host {

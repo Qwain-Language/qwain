@@ -94,10 +94,68 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
 
     for (body, error) in [
         ("let d = {}\n\t", None),
+        ("let unused = ({}, 1)\n\t", None),
+        (
+            "if false:\n\t\tlet a, b = (1, 2, 3)\n\t",
+            Some("5 pattern.arity"),
+        ),
+        (
+            "let a = if n > 0: [1] else: [false]\n\t",
+            Some("4 type.branch List[int] vs List[bool]"),
+        ),
+        ("let a = (n, 'tea')[n]\n\t", Some("4 type.tuple_index")),
+        ("let a = (n, 'tea')[1]\n\t", None),
+        (
+            "if false:\n\t\tlet values = [n, [false][0]]\n\t",
+            Some("5 type.expected int"),
+        ),
+        (
+            "if false:\n\t\treturn [n]['x']\n\t",
+            Some("5 type.list_index expected int or range got str"),
+        ),
+        (
+            "let rows = [[n], [false]]\n\t",
+            Some("4 type.list_item 2 expected List[int] got List[bool]"),
+        ),
+        (
+            "let a, ..middle, b = (n, 2, 'x', n)\n\t",
+            Some("4 type.rest_type field 3 expected int got str"),
+        ),
+        (
+            "let d, v = ({}, n)\n\tlet x = d.get(7) else return v\n\t",
+            Some("5 type.dict_key d expected str got int"),
+        ),
         ("var d = {}\n\td['x'] = []\n\t", None),
         (
             "var d = {}\n\tif false:\n\t\tlet msg = '{d}'\n\t",
             Some("6 type.expected_scalar"),
+        ),
+        (
+            "if false:\n\t\tfor a, b in 0..0:\n\t\t\treturn a\n\t",
+            Some("5 loop.arity expected 1 got 2"),
+        ),
+        (
+            "if false:\n\t\tlet x: int\n\t\t\tmatch n:\n\t\t\t\t0 => 2\n\t",
+            Some("6 match.else"),
+        ),
+        (
+            "if false:\n\t\tlet invalid = 1 == Some(1)\n\t",
+            Some("5 type.comparison int == Option[int]"),
+        ),
+        ("let reply = Ok(n)\n\tlet ok = reply == Ok(n)\n\t", None),
+        ("let same = {} == {}\n\t", None),
+        ("let same = [] == ['x']\n\t", None),
+        (
+            "if false:\n\t\tlet invalid = n == [n]\n\t",
+            Some("5 type.comparison int == List[int]"),
+        ),
+        (
+            "if false:\n\t\tlet invalid = [n] == n\n\t",
+            Some("5 type.comparison List[int] == int"),
+        ),
+        (
+            "if false:\n\t\tlet invalid = n == (n, n)\n\t",
+            Some("5 type.comparison int == (int, int)"),
         ),
         (
             "var x = 1\n\tif false:\n\t\tx = 'no'\n\t",
@@ -124,7 +182,7 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
     // passing source run after the explicit typed check fails.
     fs::write(
         &file,
-        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tlet unused = ({}, 1)\n\treturn n\n",
+        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif false:\n\t\tlet invalid = {}.get('key') else {}\n\treturn n\n",
     )
     .unwrap();
     assert!(run(&["test", "--json"]).status.success());
@@ -132,7 +190,7 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
     assert_eq!(err.status.code(), Some(2));
     assert!(String::from_utf8(err.stdout)
         .unwrap()
-        .contains("4 typed.dict_annotation"));
+        .contains("5 typed.dict_annotation"));
 }
 
 #[test]
@@ -386,7 +444,7 @@ fn installer_is_idempotent_and_refuses_to_replace_other_files() {
             .unwrap()
     };
     // A similarly named VSIX in the current folder cannot be installed.
-    fs::write(root.join("qwain-vscode-0.16.0.vsix"), b"other").unwrap();
+    fs::write(root.join("qwain-vscode-0.17.0.vsix"), b"other").unwrap();
     for invalid in [&["--vscode"], &["--no-path"], &["--force"]] {
         assert!(!run(invalid).status.success());
         assert!(!profile.exists());

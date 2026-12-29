@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "qwain"
-version = "0.1.0-preview.16"
+version = "0.1.0-preview.17"
 dependencies = [
  "qwain-core",
 ]
 
 [[package]]
 name = "qwain-core"
-version = "0.1.0-preview.16"
+version = "0.1.0-preview.17"

@@ -713,9 +713,65 @@ function explainError(message) {
   const [key, ...details] = message.split(' ');
   const field = details.join(' ');
   switch (key) {
-    case 'type.arithmetic':
-    case 'type.comparison': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
+    case 'contract.incompatible': return 'No output meets both contracts. ' + field + '.';
+    case 'limit.contract_analysis': return 'Too many contract combinations in this module. Split the module or narrow the input ranges.';
+    case 'type.comparison':
+      if (/\b(?:Option|Result)\[/.test(field)) {
+        return 'Cannot compare ' + field + '. Compare matching types or use else to extract the value first.';
+      }
+      if (/^(?:int|str|bool) (?:==|!=) List\[|^List\[.+\] (?:==|!=) (?:int|str|bool)$/.test(field)) {
+        return 'Cannot compare ' + field + '. Use in or not in to look for one item, or compare two lists.';
+      }
+      if (field.includes('(')) {
+        return 'Cannot compare ' + field + '. Tuples need the same number of fields with matching types at each position.';
+      }
+      if (/\b(?:List|Dict)\[|\[\]|\{\}/.test(field)) {
+        return 'Cannot compare ' + field + '. Use the same collection type on both sides. Check the element or value types too.';
+      }
+      return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
+    case 'type.arithmetic': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
+    case 'type.propagation':
+      return 'A bare else return must forward None to an Option or Err to a Result with a compatible error type. Give an explicit return value to handle it here.';
+    case 'type.result_annotation':
+      return 'Declare both types of ' + field + ' before assigning the other variant, for example var ' + field + ': Result[int, str] = Ok(1).';
     case 'type.membership': return field || 'Expected a collection for membership testing.';
+    case 'type.list_index': {
+      const actual = field.match(/^expected int or range got (.+)$/);
+      return 'Use an integer for one list item or a range for a slice.' +
+        (actual ? ' This index has type ' + actual[1] + '.' : '');
+    }
+    case 'type.index_mismatch': return 'Use two integer positions or two ranges in the branches of this index.';
+    case 'loop.arity': {
+      const count = /^expected (\d+(?:\.\.\d+)?) got (\d+)$/.exec(field);
+      const detail = count ? 'Expected ' + count[1] + (count[1] === '1' ? ' name' : ' names') + ' in for, got ' + count[2] + '. ' : '';
+      return detail + 'Use one name per list, range or Bytes input. A dictionary needs two names for its key and value.';
+    }
+    case 'loop.unbounded': return 'Give one range an end or pair it with a finite collection.';
+    case 'type.iterable': return 'A for loop needs a list, a range, Bytes or a dictionary.' + (field ? ' This input has type ' + field + '.' : '');
+    case 'match.else': return 'Add an else arm for values that do not match any pattern. A guard can be false.';
+    case 'match.missing': return 'Cover ' + field + ' without a guard or add an else arm.';
+    case 'match.pattern': return 'Use a pattern that belongs to the type of the matched value.';
+    case 'if.missing_else': return 'This binding needs a value when the condition is false. Add an else branch that gives a value or exits.';
+    case 'block.missing_value': return 'End this branch with a value for the binding or exit the enclosing function.';
+    case 'type.branch': {
+      const types = field.split(' vs ');
+      return types.length === 2 ? 'The if branch gives ' + types[0] + ' and the else branch gives ' +
+        types[1] + '. Both branches must produce the same type.' : message;
+    }
+    case 'type.tuple_index': return 'These tuple fields have different types. Use a literal position such as row[0] or unpack the fields by name.';
+    case 'pattern.arity': return 'The number of fields does not match the pattern. Check the names and use ..rest for extra items of one type.';
+    case 'return.missing': return 'A path through ' + field + ' reaches the end without a return. Add a fallback return or cover the remaining branch.';
+    case 'type.index': return 'Check the value before the brackets. To read a list inside an Option or Result, unwrap it with else first.';
+    case 'type.list_item': {
+      const item = /^(\d+) expected (.+) got (.+)$/.exec(field);
+      return item ? 'List item ' + item[1] + ' has type ' + item[3] + '. Expected ' +
+        item[2] + '. Use a tuple if the fields need different types.' : message;
+    }
+    case 'type.rest_type': {
+      const problem = /^field (\d+) expected (.+) got (.+)$/.exec(field);
+      return problem ? 'Tuple field ' + problem[1] + ' has type ' + problem[3] +
+        '. The rest list expects ' + problem[2] + '. Give this field a separate name.' : message;
+    }
     case 'type.cast':
       if (field === 'Bytes -> str') return 'Cannot convert Bytes -> str directly. Use .to_hex() for hex or .to_utf8() for checked text.';
       return field ? 'Cannot convert ' + field : 'Invalid conversion.';
@@ -745,6 +801,7 @@ function explainError(message) {
     }
     case 'typed.dict_annotation': return 'Give the empty dictionary a value type, for example var prices: Dict[str, int] = {}.';
     case 'edit.immutable':
+      if (field === 'Tuple') return 'Tuple fields are read-only. Build a new tuple to change a field.';
       if (field === 'Bytes') return 'Bytes are immutable. Edit a List[int] first and pass it to Bytes.from_list().';
       return (field ? field + ' is read-only.' : 'This value is read-only.') +
         ' Use var for a local copy you want to change.';
@@ -821,7 +878,17 @@ function diagnostic(message) {
   return { line: Number(line || 1), code, raw, message: location + (fn ? fn + ' · ' : '') + explainError(raw) };
 }
 
-function relatedExamples(problem, conflict, count) {
+function relatedLocations(problem, conflict, count) {
+  if (problem.code === 'contract.incompatible') {
+    const pair = /^contract\.incompatible (\w+!?) \(L(\d+)\) returns .+? but (\w+!?) \(L(\d+)\) requires /.exec(problem.raw);
+    if (!pair) return [];
+    const [, from, output, to, input] = pair;
+    const links = [
+      { line: Number(output) - 1, message: 'Output contract of ' + from },
+      { line: Number(input) - 1, message: 'Input contract of ' + to },
+    ];
+    return links.every(item => Number.isSafeInteger(item.line) && item.line >= 0 && item.line < count) ? links : [];
+  }
   if (problem.code !== 'example.conflict' || !conflict || conflict.lines?.[1] !== problem.line) return [];
   return [
     { line: conflict.lines[0] - 1, message: 'Other example · ' + conflict.examples?.[0] },
@@ -839,5 +906,5 @@ function commandError(message) {
 }
 
 module.exports = { installedPath, request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
-  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, relatedExamples, commandError,
+  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, relatedLocations, commandError,
   fieldEdit, originAt, point, symbols, symbolAt, rename, maxRepairs };

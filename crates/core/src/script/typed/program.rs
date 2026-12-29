@@ -167,38 +167,14 @@ impl Lower<'_> {
         ))
     }
 
-    pub(super) fn constructors(&self, ty: &Type) -> Result<BTreeMap<String, Vec<Type>>> {
-        Ok(match ty {
-            Type::Result(t, e) => [
-                ("Ok".into(), vec![*t.clone()]),
-                ("Err".into(), vec![*e.clone()]),
-            ]
-            .into(),
-            Type::Option(t) => [("Some".into(), vec![*t.clone()]), ("None".into(), vec![])].into(),
-            Type::Enum(owner) => self
-                .script
-                .variants
-                .iter()
-                .filter(|(_, (t, _))| t == owner)
-                .map(|(tag, (_, ps))| {
-                    let fields = ps
-                        .iter()
-                        .map(|p| Type::declared(self.script, &p.ty))
-                        .collect::<Result<_>>()?;
-                    Ok((tag.clone(), fields))
-                })
-                .collect::<Result<_>>()?,
-            _ => return Err("typed.match_pattern".into()),
-        })
-    }
-
     pub(super) fn pattern(&mut self, ty: &Type, pattern: &Pattern) -> Result<Test> {
         match pattern {
+            Pattern::Literal(e) => Ok(Test::Literal(Box::new(self.expr_as(e, ty)?))),
             Pattern::Wild => Ok(Test::Any),
             Pattern::Bind(n) => Ok(Test::Bind(self.bind(n, ty.clone(), None, false)?)),
             Pattern::Variant(tag, ps) => {
-                let tags = self.constructors(ty)?;
-                let fields = tags.get(tag).ok_or("typed.match_pattern")?;
+                let tags = ty.constructors(self.script)?;
+                let fields = tags.get(tag).ok_or("match.pattern")?;
                 if ps.len() != fields.len() {
                     return Err("pattern.arity".into());
                 }
@@ -209,27 +185,97 @@ impl Lower<'_> {
                     .collect::<Result<_>>()?;
                 Ok(Test::Variant(tag.clone(), nested))
             }
-            _ => Err("typed.match_pattern".into()),
+            _ => Err("match.pattern".into()),
+        }
+    }
+}
+
+impl Type {
+    pub(in crate::script) fn constructors(
+        &self,
+        script: &Script,
+    ) -> Result<BTreeMap<String, Vec<Type>>> {
+        Ok(match self {
+            Type::Result(t, e) => [
+                ("Ok".into(), vec![*t.clone()]),
+                ("Err".into(), vec![*e.clone()]),
+            ]
+            .into(),
+            Type::Option(t) => [("Some".into(), vec![*t.clone()]), ("None".into(), vec![])].into(),
+            Type::Enum(owner) => script
+                .variants
+                .iter()
+                .filter(|(_, (t, _))| t == owner)
+                .map(|(tag, (_, ps))| {
+                    let fields = ps
+                        .iter()
+                        .map(|p| Type::declared(script, &p.ty))
+                        .collect::<Result<_>>()?;
+                    Ok((tag.clone(), fields))
+                })
+                .collect::<Result<_>>()?,
+            _ => return Err("match.pattern".into()),
+        })
+    }
+
+    // Coverage depends on source patterns, not on the slots allocated by
+    // lowering. A guard can fail even when the pattern itself always matches.
+    pub(in crate::script) fn check_match(
+        &self,
+        script: &Script,
+        arms: &[(Pattern, Option<crate::script::LocatedExpr>, Block)],
+    ) -> Result<()> {
+        let guaranteed = arms
+            .iter()
+            .filter(|(_, guard, _)| guard.is_none())
+            .map(|(pattern, _, _)| pattern)
+            .collect::<Vec<_>>();
+        let missing = self.missing(script, &guaranteed)?;
+        if missing.is_empty() {
+            Ok(())
+        } else if missing == ["else"] {
+            Err("match.else".into())
+        } else {
+            Err(format!("match.missing {}", missing.join(", ")))
         }
     }
 
     // A catch-all covers every constructor. Otherwise require full coverage
     // of one payload column with every other column unconstrained. This
     // conservative rule avoids expanding a product of enum alternatives.
-    pub(super) fn missing(&self, ty: &Type, tests: &[&Test]) -> Result<Vec<String>> {
+    fn missing(&self, script: &Script, tests: &[&Pattern]) -> Result<Vec<String>> {
         if tests.iter().any(|p| p.unconditional()) {
             return Ok(vec![]);
         }
         let mut missing = Vec::new();
-        for (tag, types) in self.constructors(ty)? {
+        if *self == Type::Bool {
+            for b in [true, false] {
+                if !tests
+                    .iter()
+                    .any(|p| matches!(p, Pattern::Literal(Expr::Bool(v)) if *v == b))
+                {
+                    missing.push(b.to_string());
+                }
+            }
+            return Ok(missing);
+        }
+        if !matches!(self, Type::Enum(_) | Type::Option(_) | Type::Result(..)) {
+            return Ok(vec!["else".into()]);
+        }
+        for (tag, types) in self.constructors(script)? {
             let rows = tests
                 .iter()
                 .filter_map(|p| match p {
-                    Test::Variant(name, parts) if name == &tag => Some(parts),
+                    Pattern::Variant(name, parts) if name == &tag && parts.len() == types.len() => {
+                        Some(parts)
+                    }
                     _ => None,
                 })
                 .collect::<Vec<_>>();
-            if rows.iter().any(|row| row.iter().all(Test::unconditional)) {
+            if rows
+                .iter()
+                .any(|row| row.iter().all(Pattern::unconditional))
+            {
                 continue;
             }
             let mut covered = false;
@@ -243,7 +289,7 @@ impl Lower<'_> {
                     })
                     .map(|row| &row[i])
                     .collect::<Vec<_>>();
-                if !col.is_empty() && self.missing(t, &col)?.is_empty() {
+                if !col.is_empty() && t.missing(script, &col)?.is_empty() {
                     covered = true;
                     break;
                 }
@@ -256,8 +302,8 @@ impl Lower<'_> {
     }
 }
 
-impl Test {
+impl Pattern {
     fn unconditional(&self) -> bool {
-        matches!(self, Test::Any | Test::Bind(_))
+        matches!(self, Pattern::Wild | Pattern::Bind(_))
     }
 }

@@ -8,6 +8,33 @@ const { findGaps, gapEdit } = require('../src/gaps.cjs');
 const cli = process.env.QWAIN_BIN;
 const boundary = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/boundary.qw'), 'utf8');
 
+test('changing a rule updates the diagnosis for a call through a shipment alias', { skip: !cli }, async () => {
+  const file = path.resolve(__dirname, '../../../examples/shop/supply.qw');
+  const source = fs.readFileSync(file, 'utf8').replace('fill_juice(order)', 'fill_milk(order)');
+  await assert.rejects(core.request(cli, source, 'inspect'), e => {
+    const problem = core.diagnostic(e.message);
+    assert.equal(problem.code, 'contract.incompatible');
+    const lines = source.split('\n');
+    const related = core.relatedLocations(problem, null, lines.length);
+    assert.deepEqual(related.map(r => lines[r.line].split('(')[0]), ['fn ambient', 'fn fill_milk']);
+    return true;
+  });
+  await core.request(cli, source.replace('2..=6', '2..=20'), 'inspect');
+});
+
+test('a call diagnostic points to both contract declarations in the same snapshot', { skip: !cli }, async () => {
+  const file = path.resolve(__dirname, '../../../examples/shop/factory.qw');
+  const source = fs.readFileSync(file, 'utf8').replace('fill(order_b())', 'fill(order_a())');
+  await assert.rejects(core.request(cli, source, 'inspect'), e => {
+    const problem = core.diagnostic(e.message);
+    assert.equal(problem.code, 'contract.incompatible');
+    assert.match(problem.message, /No output meets both contracts.*Milk.*Juice/);
+    assert.deepEqual(core.relatedLocations(problem, null, source.split('\n').length).map(r => r.line), [9, 25]);
+    assert.deepEqual(core.relatedLocations(problem, null, 25), []);
+    return true;
+  });
+});
+
 test('check, test, gaps and inspection agree on both conflicting rows without running code', { skip: !cli }, async t => {
   const { spawnSync } = require('node:child_process');
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'qwain-properties-'));
@@ -34,7 +61,7 @@ test('check, test, gaps and inspection agree on both conflicting rows without ru
     assert.deepEqual(e.conflict, expected);
     const problem = core.diagnostic(e.message);
     assert.equal(problem.code, 'example.conflict');
-    assert.deepEqual(core.relatedExamples(problem, e.conflict, 5).map(x => x.line), [2, 1]);
+    assert.deepEqual(core.relatedLocations(problem, e.conflict, 5).map(x => x.line), [2, 1]);
     return true;
   });
   assert.equal(fs.readFileSync(file, 'utf8'), source);
@@ -954,6 +981,15 @@ test('core diagnostics point to the same invalid operation in a file and an unsa
     ['"A".bytes().push!(n)\n\treturn n', 'edit.immutable', 'Bytes.from_list()'],
     ['let bad = n < true\n\treturn n', 'type.comparison', 'int < bool'],
     ['let bad = n in 2\n\treturn n', 'type.membership', 'collection'],
+    ['let a, ..middle, b = (n, 2, "x", n)\n\treturn n', 'type.rest_type', 'Tuple field 3 has type str'],
+    ['let x = {}.get(n) else return n\n\treturn n', 'type.dict_key', 'keys must be strings'],
+    ['return [n]["x"]', 'type.list_index', 'index has type str'],
+    ['let x = [n, [false][0]]\n\treturn n', 'type.expected', 'type int'],
+    ['let x = [[], [n], [false]]\n\treturn n', 'type.list_item', 'List item 3 has type List[bool]'],
+    ['let x = [n][if true: 0 else: 0..1]\n\treturn n', 'type.index_mismatch', 'two ranges'],
+    ['let x = if n > 0: [1] else: [false]\n\treturn n', 'type.branch', 'else branch gives List[bool]'],
+    ['let a, b = (1, 2, 3)\n\treturn n', 'pattern.arity', 'number of fields'],
+    ['let a = (n, "x")[n]\n\treturn n', 'type.tuple_index', 'literal position'],
     ['let x, _ = (n, None)\n\treturn x', 'type.option_annotation', 'Option[int]'],
     ['let x, ..xs = Some([n]) else return\n\treturn x', 'type.pattern_fallback', 'explicit fallback']
   ]) {
@@ -966,6 +1002,73 @@ test('core diagnostics point to the same invalid operation in a file and an unsa
       return true;
     });
   }
+});
+
+test('loop and match errors point to the header inside a skipped branch', { skip: !cli }, async () => {
+  for (const [body, line, code, advice] of [
+    ['for a, b in 0..0:\n\t\t\treturn a', 3, 'loop.arity', 'Expected 1 name in for, got 2'],
+    ['for k in {}:\n\t\t\treturn n', 3, 'loop.arity', 'key and value'],
+    ['let x: int\n\t\t\tmatch n:\n\t\t\t\t0 => 2', 4, 'match.else', 'else arm'],
+    ['match true:\n\t\t\ttrue => return n', 3, 'match.missing', 'false'],
+    ['let x: int\n\t\t\tif true:\n\t\t\t\t1', 4, 'if.missing_else', 'condition is false']
+  ]) {
+    const source = 'fn f(n: int) -> int:\n\tif false:\n\t\t' + body + '\n\treturn n\n';
+    await assert.rejects(core.request(cli, source, 'inspect'), error => {
+      const problem = core.diagnostic(error.message);
+      assert.equal(problem.line, line);
+      assert.equal(problem.code, code);
+      assert.ok(problem.message.includes(advice), problem.message);
+      return true;
+    });
+  }
+});
+
+test('collection comparisons distinguish membership, tuple fields and incompatible items', { skip: !cli }, async () => {
+  for (const [expression, hint] of [
+    ['n == [n]', 'in or not in'],
+    ['[n] != n', 'in or not in'],
+    ['n == (n, n)', 'same number of fields'],
+    ['[n] == [] == [true]', 'List[int] == List[bool]'],
+    ['{} == []', 'same collection type']
+  ]) {
+    const source = 'fn f(n: int) -> bool:\n\treturn ' + expression;
+    await assert.rejects(core.request(cli, source, 'inspect'), error => {
+      const problem = core.diagnostic(error.message);
+      assert.equal(problem.line, 2);
+      assert.equal(problem.code, 'type.comparison');
+      assert.ok(problem.message.includes(hint), problem.message);
+      return true;
+    });
+  }
+});
+
+test('wrapper diagnostics explain the comparison, propagation or missing type', { skip: !cli }, async () => {
+  for (const [body, line, code, advice] of [
+    ['let b = n == Some(n)', 3, 'type.comparison', 'int == Option[int]'],
+    ['let b = Ok(n) == n', 3, 'type.comparison', 'extract the value'],
+    ['let x = Err(n) else return', 3, 'type.propagation', 'compatible error type'],
+    ['var r = Ok(n)\n\t\tr = Err("late")', 4, 'type.result_annotation', 'var r: Result[int, str]']
+  ]) {
+    const source = 'fn f(n: int) -> int:\n\tif false:\n\t\t' + body + '\n\treturn n\n';
+    await assert.rejects(core.request(cli, source, 'inspect'), error => {
+      const problem = core.diagnostic(error.message);
+      assert.equal(problem.line, line);
+      assert.equal(problem.code, code);
+      assert.ok(problem.message.includes(advice), problem.message);
+      return true;
+    });
+  }
+});
+
+test('a missing return points to the function even when its example passes', { skip: !cli }, async () => {
+  const source = 'fn choose(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif n > 0:\n\t\treturn n\n';
+  await assert.rejects(core.request(cli, source, 'inspect'), error => {
+    const problem = core.diagnostic(error.message);
+    assert.equal(problem.line, 1);
+    assert.equal(problem.code, 'return.missing');
+    assert.match(problem.message, /choose.*fallback return/);
+    return true;
+  });
 });
 
 test('record questions preserve field order and never accept expressions as inputs', { skip: !cli }, async () => {

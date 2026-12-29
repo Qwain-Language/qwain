@@ -170,16 +170,7 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 #[test]
 fn a_non_unit_binding_needs_a_value_on_every_path_that_continues() {
     let src = "fn choose(n: int) -> int:\n    let answer: int\n        if n > 0:\n            return n\n    return answer";
-    let script = Script::parse(src).unwrap();
-    assert_eq!(
-        script.call("choose", vec![Value::Int(2)]),
-        Ok(Value::Int(2))
-    );
-    let error = script.typed("choose").err().unwrap();
-    assert_eq!(
-        error,
-        "3 typed.initializer (add an else branch that yields int or exits)"
-    );
+    assert_eq!(Script::parse(src).unwrap_err(), "3 if.missing_else");
 }
 
 #[test]

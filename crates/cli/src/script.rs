@@ -3,7 +3,9 @@
 mod save;
 
 use super::{budget, manifest};
-use qwain_core::script::{FileHost, MemoryFailure, MemoryProfile, Script, Usage, MAX_MODULE_FILES};
+use qwain_core::script::{
+    Engine, FileHost, MemoryFailure, MemoryProfile, Script, Usage, MAX_MODULE_FILES,
+};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::Path;
@@ -185,6 +187,14 @@ fn report(file: &str, rows: Vec<qwain_core::script::ExampleResult>) -> Result<bo
     Ok(passed == rows.len())
 }
 
+pub(super) fn engine(typed: bool) -> Engine {
+    if typed {
+        Engine::Typed
+    } else {
+        Engine::Source
+    }
+}
+
 pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
     let use_manifest = manifest::root(file).is_some();
     let mut typed = options.first().is_some_and(|s| s == "--typed");
@@ -254,11 +264,7 @@ pub(super) fn run(file: &str, options: &[String]) -> Result<bool> {
     if host.profile.is_some() && !host.report {
         host.modules = program.profile_modules();
     }
-    let result = if typed {
-        program.run_typed_with_host(options, host)
-    } else {
-        program.run_with_host(options, host)
-    };
+    let result = program.run_main(engine(typed), options, host);
     match result {
         Ok(out) => {
             // A short answer without a newline can stay in the stdout buffer.

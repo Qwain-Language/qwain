@@ -12,7 +12,90 @@ pub(super) const INTEGER_DIVISION: &str = "operator.unsupported / (use // for in
 pub(super) const MISSING_OPTION: &str =
     "type.option_annotation None needs a type (for example, let missing: Option[int] = None)";
 use bindings::{Inferences, Inferred, Site};
-use dictionaries::Dictionaries;
+use dictionaries::{Dictionaries, Projection};
+
+pub(super) fn dict_key(base: Option<&Expr>, actual: &str) -> Result<()> {
+    if actual == "str" {
+        return Ok(());
+    }
+    let name = match base.map(Expr::ungrouped) {
+        Some(Expr::Name(n)) => n.as_str(),
+        _ => "dictionary",
+    };
+    Err(format!("type.dict_key {name} expected str got {actual}"))
+}
+
+// A literal selects one field even when the tuple is heterogeneous.
+// Never evaluate an expression to discover its position.
+pub(super) fn tuple_position(key: &Expr) -> Option<i64> {
+    match key.ungrouped() {
+        Expr::Int(i) => Some(*i),
+        Expr::Unary(op, inner) if op == "-" => match inner.ungrouped() {
+            Expr::Int(i) => i.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn tuple_element(
+    fields: impl Iterator<Item = typed::Type>,
+) -> Result<Option<typed::Type>> {
+    let mut item: Option<typed::Type> = None;
+    for field in fields {
+        item = Some(match item {
+            None => field,
+            Some(prior) => prior.common(&field).ok_or("type.tuple_index")?,
+        });
+    }
+    Ok(item)
+}
+
+// A tuple cannot borrow an Option type from a different field. A list
+// or conditional can borrow it from a populated sibling.
+pub(super) fn needs_option_context(value: &Expr, absent: &impl Fn(&str) -> bool) -> bool {
+    let needs = |e: &Expr| needs_option_context(e, absent);
+    match value.ungrouped() {
+        Expr::Name(name) => name == "None" && absent(name),
+        Expr::Tuple(fields) => fields.iter().any(needs),
+        Expr::List(items) => !items.is_empty() && items.iter().all(needs),
+        Expr::If(_, yes, no) => needs(yes) && needs(no),
+        _ => false,
+    }
+}
+
+// Loops may run zero times. A return inside a guard or a loop therefore
+// cannot by itself cover the path to the end of the function.
+fn returns(body: &Block) -> bool {
+    body.iter().any(|row| match &row.kind {
+        Stmt::Return(..) => true,
+        Stmt::If(_, yes, no) | Stmt::Edit(_, _, yes, no) => returns(yes) && returns(no),
+        Stmt::Match(_, arms) => !arms.is_empty() && arms.iter().all(|(_, _, arm)| returns(arm)),
+        _ => false,
+    })
+}
+
+// The lexical pass may only know some of the captured fields. Keep
+// their original positions and join them by the same rule as lowering.
+pub(super) fn rest_item(
+    start: usize,
+    fields: impl Iterator<Item = Option<typed::Type>>,
+) -> Result<Option<typed::Type>> {
+    let mut item: Option<typed::Type> = None;
+    for (offset, field) in fields.enumerate() {
+        let Some(field) = field else { continue };
+        item = Some(match item {
+            None => field,
+            Some(prior) => prior.common(&field).ok_or_else(|| {
+                format!(
+                    "type.rest_type field {} expected {prior} got {field}",
+                    start + offset + 1
+                )
+            })?,
+        });
+    }
+    Ok(item)
+}
 
 // A direct "each ... else" can either handle a failed call or a short list.
 // For an aggregate returning T the answer depends on the caller's element type.
@@ -25,13 +108,20 @@ pub(super) enum EachMode {
 
 pub(super) type GuardSites = BTreeMap<usize, EachMode>;
 
-pub(super) fn check(script: &mut Script) -> Result<()> {
+pub(super) fn check(script: &mut Script, mode: parse::Mode) -> Result<()> {
+    let links = RefCell::new(contracts::Checks::default());
     let generic_guards = RefCell::new(BTreeMap::new());
     let inferred = RefCell::new(Inferences::new());
     let dict_types = RefCell::new(dictionaries::Writes::default());
     let json = RefCell::new(json::Schemas::default());
     let mut pending = Vec::new();
+    let mut revisit = Vec::new();
+    let unresolved = RefCell::new(BTreeSet::new());
     let empty = Scope {
+        links: &links,
+        producers: BTreeMap::new(),
+        unresolved: &unresolved,
+        settled: None,
         script,
         generic_guards: &generic_guards,
         inferred: &inferred,
@@ -40,6 +130,7 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
         function: None,
         loop_value: None,
         locals: BTreeMap::new(),
+        shapes: BTreeMap::new(),
         here: BTreeSet::new(),
     };
     for fields in script
@@ -55,36 +146,49 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
             continue;
         }
         let owner = f.name.split_once('.').map(|(owner, _)| owner);
+        if mode == parse::Mode::Signatures {
+            empty
+                .clone()
+                .signature(f, owner)
+                .map_err(|e| format!("{} {e}", f.line))?;
+            continue;
+        }
         for case in &f.examples {
             empty
                 .example(case, owner, &f.params)
                 .map_err(|e| format!("{} {e}", case.line))?;
         }
-        let mut scope = empty.clone();
-        scope
-            .signature(f, owner)
-            .map_err(|e| format!("{} {e}", f.line))?;
-        if f.aggregate {
-            let ty = &f.params[0].ty;
-            let first = if f.empty_none {
-                ty.clone()
-            } else {
-                format!("Option[{ty}]")
-            };
-            scope.bind("first", false, Some(&first))?;
+        empty.check_function(f, owner)?;
+        let sites = unresolved.take();
+        if !sites.is_empty() {
+            revisit.push((f, owner, sites));
         }
-        scope.function = Some(f);
-        scope.block(&f.body)?;
+        if !returns(&f.body) {
+            return Err(format!("{} return.missing {}", f.line, f.name));
+        }
         let guards = generic_guards.take();
         if f.constraint.is_some() || !guards.is_empty() {
             pending.push((Arc::clone(f), guards));
         }
     }
     // Guard discovery, lowering and execution all consume the same facts.
-    let mut inferred = inferred.into_inner();
-    dictionaries::finish(script, dict_types.into_inner(), &mut inferred)?;
-    script.inferred = inferred;
-    script.json = json.into_inner();
+    let mut settled = inferred.take();
+    dictionaries::finish(script, dict_types.take(), &mut settled)?;
+    let schemas = json.take();
+    // A comparison can precede the write that fixes an element type.
+    // Revisit only functions where a read lacked that evidence. Use the
+    // finished declarations without feeding new facts back into them.
+    for (f, owner, sites) in revisit {
+        if sites.iter().any(|site| settled.contains_key(site)) {
+            Scope {
+                settled: Some(&settled),
+                ..empty.clone()
+            }
+            .check_function(f, owner)?;
+        }
+    }
+    script.inferred = settled;
+    script.json = schemas;
     for (f, mut guards) in pending {
         typed::check_body(script, &f, &mut guards, None)?;
         if f.generic_item && !guards.is_empty() {
@@ -101,19 +205,48 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
     Ok(())
 }
 
+// Only the final statement contributes to a binding. A collecting loop can
+// skip a row on paths where a single-value binding would need a fallback.
+#[derive(Clone, Copy)]
+enum Output<T> {
+    Statement,
+    Value(T),
+    Item(T),
+}
+
+impl<'a> Output<&'a str> {
+    fn ty(self) -> Option<&'a str> {
+        match self {
+            Self::Statement => None,
+            Self::Value(ty) | Self::Item(ty) => Some(ty),
+        }
+    }
+
+    fn required(self) -> bool {
+        matches!(self, Self::Value(ty) if ty != "Unit")
+    }
+}
+
 // Keep a receiver hint for declarations and direct record constructors. A loop
 // element or a pattern binding can still require dynamic method dispatch.
 #[derive(Clone)]
 struct Scope<'a> {
     script: &'a Script,
+    links: &'a RefCell<contracts::Checks>,
+    producers: BTreeMap<String, &'a Function>,
     generic_guards: &'a RefCell<GuardSites>,
     inferred: &'a RefCell<Inferences>,
+    unresolved: &'a RefCell<BTreeSet<Site>>,
+    settled: Option<&'a Inferences>,
     dictionaries: Dictionaries<'a>,
     json: &'a RefCell<json::Schemas>,
     // Only the function body can access runtime, never defaults, examples or contracts.
     function: Option<&'a Function>,
-    loop_value: Option<bool>,
+    loop_value: Option<Output<String>>,
     locals: BTreeMap<String, (bool, Option<String>)>,
+    // Partial types such as Ok(1) or a pair containing [] cannot be
+    // written as annotations. Remember them until the name is shadowed.
+    shapes: BTreeMap<String, typed::Type>,
     here: BTreeSet<String>,
 }
 
@@ -203,6 +336,14 @@ fn arguments(
     Ok(())
 }
 
+pub(super) fn loop_arity(names: usize, width: usize) -> Result<()> {
+    if names == width && names != 0 {
+        Ok(())
+    } else {
+        Err(format!("loop.arity expected {width} got {names}"))
+    }
+}
+
 fn variant_arity(tag: &str) -> Option<usize> {
     match tag {
         "Ok" | "Err" | "Some" => Some(1),
@@ -211,25 +352,33 @@ fn variant_arity(tag: &str) -> Option<usize> {
     }
 }
 
-impl Scope<'_> {
-    fn while_loop(&self, spec: &While, value: bool) -> Result<()> {
+impl<'scope> Scope<'scope> {
+    fn while_loop(&self, spec: &While, output: Output<&str>) -> Result<()> {
         if let Some(limit) = &spec.limit {
             self.value(limit)?;
             self.expected(limit, "int")?;
         }
         self.value(&spec.test)?;
         let mut inner = self.nested();
-        inner.loop_value = Some(value);
+        inner.loop_value = Some(match output {
+            Output::Value(ty) => Output::Value(ty.to_owned()),
+            Output::Item(ty) => Output::Item(ty.to_owned()),
+            Output::Statement => Output::Statement,
+        });
         if let Some(pat) = &spec.pattern {
-            inner.pattern(pat, false, None)?;
+            if let Some(ty) = self.item_type(&spec.test)? {
+                inner.match_pattern(pat, &ty)?;
+            } else {
+                inner.pattern(pat, false, None)?;
+            }
         } else {
             self.expected(&spec.test, "bool")?;
         }
         inner.block(&spec.body)?;
-        if value && spec.otherwise.is_empty() {
+        if matches!(output, Output::Value(_)) && spec.otherwise.is_empty() {
             return Err("loop.missing_else".into());
         }
-        self.nested().block(&spec.otherwise)
+        self.nested().block_result(&spec.otherwise, output)
     }
 
     fn nested(&self) -> Self {
@@ -248,6 +397,24 @@ impl Scope<'_> {
             self.bind(&p.name, false, Some(&p.ty))?;
         }
         Ok(())
+    }
+
+    fn check_function(&self, f: &'scope Function, owner: Option<&str>) -> Result<()> {
+        let mut scope = self.clone();
+        scope
+            .signature(f, owner)
+            .map_err(|e| format!("{} {e}", f.line))?;
+        if f.aggregate {
+            let ty = &f.params[0].ty;
+            let first = if f.empty_none {
+                ty.clone()
+            } else {
+                format!("Option[{ty}]")
+            };
+            scope.bind("first", false, Some(&first))?;
+        }
+        scope.function = Some(f);
+        scope.block(&f.body)
     }
 
     fn signature(&mut self, f: &Function, owner: Option<&str>) -> Result<()> {
@@ -317,6 +484,9 @@ impl Scope<'_> {
     }
 
     fn bind(&mut self, name: &str, mutable: bool, ty: Option<&str>) -> Result<()> {
+        if self.script.rules.contains_key(name) {
+            return Err(format!("name.duplicate_rules {name}"));
+        }
         if name == "_" {
             return Ok(());
         }
@@ -324,6 +494,8 @@ impl Scope<'_> {
             return Err(format!("name.duplicate_variable {name}"));
         }
         self.dictionaries.shadow(name);
+        self.shapes.remove(name);
+        self.producers.remove(name);
         self.locals
             .insert(name.into(), (mutable, ty.map(str::to_owned)));
         Ok(())
@@ -362,9 +534,7 @@ impl Scope<'_> {
     fn place(&self, target: &Expr) -> Result<()> {
         self.value(target)?;
         if let Expr::Index(base, _) = target {
-            if self.is_bytes(base) {
-                return Err("edit.immutable Bytes".into());
-            }
+            self.writable_index(base)?;
         }
         self.writable(match target {
             Expr::Field(base, _) | Expr::Index(base, _) => base,
@@ -372,10 +542,25 @@ impl Scope<'_> {
         })
     }
 
+    fn writable_index(&self, base: &Expr) -> Result<()> {
+        if let Some(ty) = self.evidence(base) {
+            let ty = self.canonical(&ty);
+            if ty == "Bytes" {
+                return Err("edit.immutable Bytes".into());
+            }
+            if matches!(types::components(ty), Some(("Tuple", _))) {
+                return Err("edit.immutable Tuple".into());
+            }
+        } else if self.partial_tuple(base).is_some() {
+            return Err("edit.immutable Tuple".into());
+        }
+        Ok(())
+    }
+
     // Infer only facts independent of control flow. A range still needs to
     // check the concrete integer at execution time.
     fn canonical<'a>(&'a self, ty: &'a str) -> &'a str {
-        let ty = self.script.resolve_alias(ty);
+        let ty = self.script.base_type(ty);
         if ty.starts_with("int in ") {
             "int"
         } else if ty == "IoError" {
@@ -399,6 +584,9 @@ impl Scope<'_> {
     }
 
     fn hint<'a>(&'a self, e: &'a Expr) -> Option<&'a str> {
+        if self.script.rule_test(e).is_some() {
+            return Some("bool");
+        }
         use Expr::*;
         let ty = match e {
             Int(_) => "int",
@@ -477,7 +665,16 @@ impl Scope<'_> {
         // A declared collection constrains each literal element, including
         // nested empty locals. An opaque T carries no such information.
         match e {
-            Expr::Name(name) => self.contextual_literal(name, expected),
+            Expr::Name(name) => {
+                self.contextual_literal(name, expected);
+                if matches!(self.shapes.get(name), Some(typed::Type::EmptyList))
+                    && expected.starts_with("List[")
+                    || matches!(self.shapes.get(name), Some(typed::Type::EmptyDict))
+                        && expected.starts_with("Dict[")
+                {
+                    return Ok(());
+                }
+            }
             Expr::List(items) => {
                 if let Some(("List", fields)) = types::components(expected) {
                     if let [item] = fields.as_slice() {
@@ -498,30 +695,38 @@ impl Scope<'_> {
             }
             _ => {}
         }
-        if matches!(expected, "int" | "str" | "bool" | "Bytes")
-            && matches!(
-                e,
-                Expr::List(_) | Expr::Tuple(_) | Expr::Dict | Expr::DictFor(..) | Expr::Range(..)
-            )
-        {
-            return Err(format!("type.expected {ty}"));
+        // Indexing, a successful get and a loop binding carry the same
+        // evidence here as they do in a list literal or binary expression.
+        if expected == "T" {
+            return Ok(());
         }
-        self.check_known_scalar(e, ty)
-    }
-
-    // A neighbouring scalar in an unannotated list is weaker evidence
-    // than a declared item type. It only rules out a different scalar.
-    fn check_known_scalar(&self, e: &Expr, ty: &str) -> Result<()> {
-        if let Expr::If(_, yes, no) = e.ungrouped() {
-            self.check_known_scalar(yes, ty)?;
-            return self.check_known_scalar(no, ty);
+        if let Some(actual) = self.item_type(e)? {
+            if actual.contains_wrapper() {
+                if let Ok(target) = typed::Type::declared(self.script, expected) {
+                    if !actual.fits(&target) {
+                        return Err(format!("type.expected {ty}"));
+                    }
+                    return Ok(());
+                }
+            }
         }
-        let expected = self.canonical(ty);
-        let actual = self.hint(e);
-        if matches!(actual, Some("int" | "str" | "bool" | "Bytes"))
-            && expected != "T"
-            && actual != Some(expected)
-        {
+        let mismatch = if matches!(expected, "int" | "str" | "bool" | "Bytes") {
+            self.scalar_input(e)
+                .is_some_and(|input| input.name() != Some(expected))
+        } else if let Some(actual) = self.evidence(e) {
+            let actual = self.canonical(&actual);
+            if actual == expected {
+                false
+            } else if matches!(actual, "int" | "str" | "bool" | "Bytes") {
+                true
+            } else {
+                let declared = |ty| typed::Type::declared(self.script, ty);
+                matches!((declared(actual), declared(expected)), (Ok(a), Ok(b)) if !a.fits(&b))
+            }
+        } else {
+            false
+        };
+        if mismatch {
             return Err(format!("type.expected {ty}"));
         }
         Ok(())
@@ -544,9 +749,25 @@ impl Scope<'_> {
             .ok_or_else(|| format!("name.unknown_function {name}"))
     }
 
+    fn producer(&self, value: &Expr) -> Option<&'scope Function> {
+        match value.ungrouped() {
+            Expr::Name(n) => self.producers.get(n).copied(),
+            Expr::Call(head, _) => match head.as_ref() {
+                Expr::Name(n) => contracts::local(self.script, n),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn direct(&self, name: &str, args: &[Arg]) -> Result<()> {
+        if self.script.rules.contains_key(name) {
+            return Err(format!("rule.expected_one_record {name}"));
+        }
         if name == "split" {
-            return positional(args, 2);
+            positional(args, 2)?;
+            self.expected(args[0].value(), "str")?;
+            return self.expected(args[1].value(), "str");
         }
         if let Some(n) = variant_arity(name) {
             return positional(args, n);
@@ -555,8 +776,18 @@ impl Scope<'_> {
         if let Some(f) = self.script.functions.get(name).filter(|f| f.aggregate) {
             positional(args, 1)?;
             // Even an empty list with a declared element type carries a bound.
-            if let (Some(key), Some(ty)) = (&f.constraint, self.hint(args[0].value())) {
-                if let Some(("List", items)) = types::components(self.script.resolve_alias(ty)) {
+            let source = args[0].value();
+            if f.generic_item {
+                // A generic aggregate takes its item type from the caller.
+                // Its T cannot supply a type to an empty local.
+                if self.scalar(source).is_some() {
+                    return Err("type.expected List[T]".into());
+                }
+            } else {
+                self.expected(source, &format!("List[{}]", f.params[0].ty))?;
+            }
+            if let (Some(key), Some(ty)) = (&f.constraint, self.evidence(source)) {
+                if let Some(("List", items)) = types::components(self.script.resolve_alias(&ty)) {
                     if let [item] = items.as_slice() {
                         let item = self.script.resolve_alias(item);
                         if item != "T" {
@@ -590,20 +821,7 @@ impl Scope<'_> {
     // shallow checker knows a literal's outer shape even without an item
     // type. Leave genuinely dynamic values for the interpreter to check.
     fn text_argument(&self, value: &Expr) -> Result<()> {
-        match value.ungrouped() {
-            Expr::If(_, yes, no) => {
-                self.text_argument(yes)?;
-                self.text_argument(no)
-            }
-            Expr::Dict | Expr::List(_) | Expr::Tuple(_) | Expr::Range(..) => {
-                Err("type.expected str".into())
-            }
-            e => match self.hint(e) {
-                None if self.is_bytes(e) => Err("type.expected str".into()),
-                Some("str" | "T") | None => Ok(()),
-                Some(_) => Err("type.expected str".into()),
-            },
-        }
+        self.expected(value, "str")
     }
 
     fn method(&self, base: &Expr, method: &str, args: &[Arg]) -> Result<()> {
@@ -681,7 +899,7 @@ impl Scope<'_> {
         if self.is_bytes(base) {
             if method == "get" {
                 positional(args, 1)?;
-                return self.byte_index(args[0].value());
+                return self.sequence_index(args[0].value(), true);
             }
             if method.ends_with('!') {
                 return Err("edit.immutable Bytes".into());
@@ -692,8 +910,8 @@ impl Scope<'_> {
             self.writable(base)?;
         }
         if let Some(owner) = self
-            .hint(base)
-            .filter(|ty| self.script.records.contains_key(*ty))
+            .evidence(base)
+            .filter(|ty| self.script.records.contains_key(ty))
         {
             let name = format!("{owner}.{method}");
             let f = self
@@ -722,8 +940,12 @@ impl Scope<'_> {
         };
         positional(args, arity)?;
         match method {
+            "get" => self.check_index(base, args[0].value()),
             "push!" => self.expect_list_item(base, args[0].value()),
-            "insert!" => self.expect_list_item(base, args[1].value()),
+            "insert!" => {
+                self.expected(args[0].value(), "int")?;
+                self.expect_list_item(base, args[1].value())
+            }
             _ => Ok(()),
         }
     }
@@ -767,7 +989,14 @@ impl Scope<'_> {
             | Expr::DictFor(..)
             | Expr::Each(..)
             | Expr::Range(..) => return Some(Other),
-            Expr::Name(name) if self.empty_collection(name) || self.untyped_absence(value) => {
+            Expr::Call(base, _) if matches!(base.as_ref(), Expr::Name(tag) if matches!(tag.as_str(), "Some" | "Ok" | "Err")) => {
+                return Some(Other)
+            }
+            Expr::Name(name)
+                if self.shapes.contains_key(name)
+                    || self.empty_collection(name)
+                    || self.untyped_absence(value) =>
+            {
                 return Some(Other);
             }
             e if e.is_runtime_args() => return Some(Other),
@@ -791,7 +1020,13 @@ impl Scope<'_> {
         for n in names {
             inner.bind(n, false, None)?;
         }
-        self.loop_evidence(&mut inner, names, sources);
+        self.loop_evidence(&mut inner, names, sources)?;
+        if sources
+            .iter()
+            .all(|e| matches!(e.ungrouped(), Expr::Range(_, None, _)))
+        {
+            return Err("loop.unbounded".into());
+        }
         Ok(inner)
     }
 
@@ -800,13 +1035,30 @@ impl Scope<'_> {
             .is_some_and(|ty| self.canonical(&ty) == "Bytes")
     }
 
-    fn byte_index(&self, key: &Expr) -> Result<()> {
-        if !self.is_range(key)
-            && self
-                .evidence(key)
-                .is_some_and(|ty| self.canonical(&ty) != "int")
-        {
-            return Err("type.expected int or range".into());
+    fn sequence_index(&self, key: &Expr, bytes: bool) -> Result<()> {
+        if let Expr::If(_, yes, no) = key.ungrouped() {
+            self.sequence_index(yes, bytes)?;
+            self.sequence_index(no, bytes)?;
+            if self.is_range(yes) && self.scalar(no) == Some("int")
+                || self.is_range(no) && self.scalar(yes) == Some("int")
+            {
+                return Err("type.index_mismatch".into());
+            }
+            return Ok(());
+        }
+        if self.is_range(key) {
+            return Ok(());
+        }
+        if let Some(input) = self.scalar_input(key) {
+            if input.name() != Some("int") {
+                if bytes {
+                    return Err("type.expected int or range".into());
+                }
+                let actual = self.evidence(key).unwrap_or_else(|| "non-integer".into());
+                return Err(format!(
+                    "type.list_index expected int or range got {actual}"
+                ));
+            }
         }
         Ok(())
     }
@@ -818,7 +1070,11 @@ impl Scope<'_> {
     }
 
     fn arithmetic(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
-        let (Some(left), Some(right)) = (self.scalar(a), self.scalar(b)) else {
+        let operand = |value| match self.scalar_input(value) {
+            Some(eval::ScalarInput::Other) => Err(format!("type.arithmetic {op}")),
+            input => Ok(input.and_then(eval::ScalarInput::name)),
+        };
+        let (Some(left), Some(right)) = (operand(a)?, operand(b)?) else {
             return Ok(());
         };
         match (left, op, right) {
@@ -829,6 +1085,9 @@ impl Scope<'_> {
     }
 
     fn comparison(&self, a: &Expr, op: &str, b: &Expr) -> Result<()> {
+        if matches!(op, "in" | "not in") {
+            self.membership(b, a)?;
+        }
         let side = |operand| match self.scalar_input(operand) {
             Some(eval::ScalarInput::Other) if matches!(op, "<" | "<=" | ">" | ">=") => {
                 Err("type.comparison".to_owned())
@@ -862,6 +1121,10 @@ impl Scope<'_> {
 
     fn value(&self, value: &Expr) -> Result<()> {
         use Expr::*;
+        if let Some((name, arg, _)) = self.script.rule_test(value) {
+            self.value(arg)?;
+            return self.expected(arg, &self.script.rules[name].target);
+        }
         match value {
             Int(_) | Bool(_) | Dict => (),
             Str(s) => self.interpolation(s)?,
@@ -871,7 +1134,7 @@ impl Scope<'_> {
             Field(..) if value.is_runtime_args() => self.effect("")?,
             Field(e, key) => {
                 self.value(e)?;
-                if let Some(fields) = self.hint(e).and_then(|ty| self.script.records.get(ty)) {
+                if let Some(fields) = self.evidence(e).and_then(|ty| self.script.records.get(&ty)) {
                     if !fields.iter().any(|p| p.name == *key) {
                         return Err(format!("name.unknown_field {key}"));
                     }
@@ -913,24 +1176,46 @@ impl Scope<'_> {
             }
             Index(a, b) => {
                 self.value(a)?;
+                self.check_index(a, b)?;
                 self.value(b)?;
-                if self.is_bytes(a) {
-                    self.byte_index(b)?;
-                }
             }
             Compare(first, tail) => {
                 self.value(first)?;
                 let mut left = first.as_ref();
+                let mut common = self.item_type(first)?;
                 for (op, e) in tail {
                     self.value(e)?;
+                    let right = self.item_type(e)?;
+                    if let (Some(a), Some(b)) = (&common, &right) {
+                        if matches!(op.as_str(), "==" | "!=") {
+                            // A middle [] may borrow an element type but
+                            // cannot erase a constraint from an earlier pair.
+                            common = Some(a.comparison(op, b)?);
+                            left = e;
+                            continue;
+                        }
+                    }
+                    if matches!(op.as_str(), "<" | ">" | "<=" | ">=")
+                        && [common.as_ref(), right.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .any(|t| {
+                                t.contains_wrapper() || t.collection() || *t == typed::Type::Range
+                            })
+                    {
+                        return Err("type.comparison".into());
+                    }
                     self.comparison(left, op, e)?;
+                    common = right;
                     left = e;
                 }
             }
             Range(start, end, _) => {
                 self.value(start)?;
+                self.expected(start, "int")?;
                 if let Some(e) = end {
                     self.value(e)?;
+                    self.expected(e, "int")?;
                 }
             }
             If(test, yes, no) => {
@@ -938,18 +1223,14 @@ impl Scope<'_> {
                 self.expected(test, "bool")?;
                 self.value(yes)?;
                 self.value(no)?;
+                self.check_branches(yes, no)?;
             }
             List(items) | Tuple(items) => {
-                let mut scalar = None;
                 for e in items {
                     self.value(e)?;
-                    if matches!(value, List(_)) {
-                        if let Some(ty) = scalar {
-                            self.check_known_scalar(e, ty)?;
-                        } else if let Some(ty @ ("int" | "str" | "bool")) = self.hint(e) {
-                            scalar = Some(ty);
-                        }
-                    }
+                }
+                if matches!(value, List(_)) && items.len() > 1 {
+                    self.check_list_items(items)?;
                 }
             }
             Each(name, source) => {
@@ -957,12 +1238,21 @@ impl Scope<'_> {
                 match variant_arity(name) {
                     Some(1) => (),
                     Some(_) => return Err("call.arity".into()),
-                    None => arity(self.parameters(name)?, 1)?,
+                    None => {
+                        let params = self.parameters(name)?;
+                        arity(params, 1)?;
+                        if let Some(f) = self.script.functions.get(name).filter(|f| !f.generic_item)
+                        {
+                            let item = &f.typed_params()[0].ty;
+                            self.expected(source, &format!("List[{item}]"))?;
+                        }
+                    }
                 }
             }
             DictFor(names, sources, k, v) => {
                 let inner = self.iteration(names, sources)?;
                 inner.value(k)?;
+                inner.check_dictionary_key(None, k)?;
                 inner.value(v)?;
             }
             Call(callee, args) => {
@@ -993,14 +1283,31 @@ impl Scope<'_> {
                 for arg in args {
                     self.value(arg.value()).map_err(|e| arg.located(e))?;
                 }
+                if let (Some(_), Name(n), [arg]) = (self.function, callee.as_ref(), args.as_slice())
+                {
+                    if let (Some(from), Some(to)) =
+                        (self.producer(arg.value()), contracts::local(self.script, n))
+                    {
+                        self.links.borrow_mut().verify(self.script, from, to)?;
+                    }
+                }
             }
         }
         Ok(())
     }
 
     fn block(&mut self, body: &Block) -> Result<()> {
-        for row in body {
-            self.statement(row).map_err(|e| {
+        self.block_result(body, Output::Statement)
+    }
+
+    fn block_result(&mut self, body: &Block, output: Output<&str>) -> Result<()> {
+        for (i, row) in body.iter().enumerate() {
+            let result = if i + 1 == body.len() {
+                output
+            } else {
+                Output::Statement
+            };
+            self.statement(row, result).map_err(|e| {
                 if e.starts_with(|c: char| c.is_ascii_digit()) {
                     e
                 } else {
@@ -1032,7 +1339,11 @@ impl Scope<'_> {
     }
 
     fn site(&self, line: usize) -> Site {
-        (self.function.and_then(|f| f.standard), line)
+        Site {
+            module: self.function.and_then(|f| f.standard),
+            line,
+            index: 0,
+        }
     }
 
     fn collection(&self, ty: &str) -> Option<String> {
@@ -1047,75 +1358,86 @@ impl Scope<'_> {
         &self,
         names: &[Pattern],
         value: &Expr,
-        ty: Option<&str>,
-    ) -> Option<Vec<Option<String>>> {
-        let known = ty.map(|t| self.canonical(t));
-        let mut projected = match known.and_then(types::components) {
-            Some(("List", fields)) if fields.len() == 1 => names
+        guarded: Option<&dictionaries::Evidence>,
+    ) -> Result<Option<Vec<Projection>>> {
+        let ty = match guarded {
+            Some(dictionaries::Evidence::Value(t)) => Some(t.clone()),
+            Some(dictionaries::Evidence::PartialTuple(_)) => None,
+            _ => self.evidence(value),
+        };
+        let known = ty.as_deref().map(|t| self.canonical(t));
+        let mut projected = match (known, known.and_then(types::components)) {
+            (Some(list), Some(("List", fields))) if fields.len() == 1 => names
                 .iter()
                 .map(|pat| match pat {
-                    Pattern::Rest(_) => known.map(str::to_owned),
-                    _ => self.collection(fields[0]),
+                    Pattern::Rest(_) => Projection::Known(list.to_owned()),
+                    _ => Projection::Known(fields[0].to_owned()),
                 })
                 .collect(),
-            Some(("Tuple", fields)) => {
-                self.tuple_slots(names, fields.into_iter().map(Some).collect())?
+            (_, shape) => {
+                let mut fields = match (guarded, shape) {
+                    (Some(dictionaries::Evidence::PartialTuple(fields)), _) => fields.clone(),
+                    (_, Some(("Tuple", fields))) => fields
+                        .into_iter()
+                        .map(|t| Projection::Known(t.to_owned()))
+                        .collect(),
+                    (_, None) => {
+                        let Some(fields) = self.partial_tuple(value) else {
+                            return Ok(None);
+                        };
+                        fields
+                    }
+                    _ => return Ok(None),
+                };
+                self.tuple_slots(names, &mut fields)?;
+                if fields.len() != names.len() {
+                    return Err("pattern.arity".into());
+                }
+                fields
             }
-            None => {
-                let fields = self.partial_tuple(value)?;
-                self.tuple_slots(names, fields.iter().map(Option::as_deref).collect())?
-            }
-            _ => return None,
         };
         for (pat, slot) in names.iter().zip(&mut projected) {
             if matches!(pat, Pattern::Wild) || matches!(pat, Pattern::Rest(n) if n == "_") {
-                *slot = None;
+                *slot = Projection::default();
             }
         }
-        projected.iter().any(Option::is_some).then_some(projected)
-    }
-
-    fn tuple_slots(
-        &self,
-        names: &[Pattern],
-        fields: Vec<Option<&str>>,
-    ) -> Option<Vec<Option<String>>> {
-        let mut slots: Vec<_> = fields
+        Ok(projected
             .iter()
-            .map(|t| t.and_then(|t| self.collection(t)))
-            .collect();
-        if let Some(i) = names.iter().position(|p| matches!(p, Pattern::Rest(_))) {
-            let span = bindings::rest_span(names.len(), i, fields.len())?;
-            let middle = &fields[span.clone()];
-            let rest = middle.first().copied().flatten().and_then(|first| {
-                if !middle.iter().all(|t| {
-                    t.is_some_and(|t| self.script.same_field_type(first, t, &mut BTreeSet::new()))
-                }) {
-                    return None;
-                }
-                let list = format!("List[{first}]");
-                self.script.validate_type(&list).ok()?;
-                Some(list)
-            });
-            slots.splice(span, [rest]);
-        }
-        (slots.len() == names.len()).then_some(slots)
+            .any(|slot| !matches!(slot, Projection::Unknown))
+            .then_some(projected))
     }
 
-    // A tuple does not constrain one field from the type of its neighbour.
-    // A list or conditional can borrow context from a present sibling.
-    fn untyped_absence(&self, value: &Expr) -> bool {
-        match value.ungrouped() {
-            Expr::Name(name) => {
-                name == "None"
-                    && !self.locals.contains_key(name)
-                    && !self.script.variants.contains_key(name)
-            }
-            Expr::Tuple(fields) => fields.iter().any(|e| self.untyped_absence(e)),
-            Expr::List(items) => !items.is_empty() && items.iter().all(|e| self.untyped_absence(e)),
-            Expr::If(_, yes, no) => self.untyped_absence(yes) && self.untyped_absence(no),
-            _ => false,
+    fn tuple_slots(&self, names: &[Pattern], fields: &mut Vec<Projection>) -> Result<()> {
+        if let Some(i) = names.iter().position(|p| matches!(p, Pattern::Rest(_))) {
+            let Some(span) = bindings::rest_span(names.len(), i, fields.len()) else {
+                return Err("pattern.arity".into());
+            };
+            let middle = &fields[span.clone()];
+            rest_item(i, middle.iter().map(|field| field.shape(self.script)))?;
+            let rest = middle
+                .first()
+                .and_then(Projection::declared)
+                .and_then(|first| {
+                    if !middle.iter().all(|t| {
+                        t.declared().is_some_and(|t| {
+                            self.script.same_field_type(first, t, &mut BTreeSet::new())
+                        })
+                    }) {
+                        return None;
+                    }
+                    let list = format!("List[{first}]");
+                    self.script.validate_type(&list).ok()?;
+                    Some(list)
+                });
+            fields.splice(span, [rest.map_or(Projection::Unknown, Projection::Known)]);
         }
+        Ok(())
+    }
+
+    fn untyped_absence(&self, value: &Expr) -> bool {
+        needs_option_context(value, &|name| {
+            !self.locals.contains_key(name) && !self.script.variants.contains_key(name)
+        })
     }
 
     fn list_payload(&self, value: &Expr, guarded: Option<&dictionaries::Evidence>) -> bool {
@@ -1160,11 +1482,7 @@ impl Scope<'_> {
                 ty
             }
             _ => {
-                let Some(ty) = self.evidence(value) else {
-                    return Ok(());
-                };
-                let Ok(source @ (Type::Result(..) | Type::Option(_))) =
-                    Type::declared(self.script, &ty)
+                let Some(source @ (Type::Result(..) | Type::Option(_))) = self.item_type(value)?
                 else {
                     return Ok(());
                 };
@@ -1178,7 +1496,111 @@ impl Scope<'_> {
         Ok(())
     }
 
-    fn statement(&mut self, row: &Statement) -> Result<()> {
+    // A projection keeps the payload evidence of its own field, even
+    // when the other fields do not have a printable type yet.
+    fn keep_shapes(&mut self, names: &[Pattern], ty: &typed::Type) -> Result<()> {
+        use typed::Type;
+        let mut remaining = crate::MAX_SOURCE;
+        ty.charge_shape(&mut remaining)?;
+        for (i, pat) in names.iter().enumerate() {
+            let Pattern::Bind(name) = pat else { continue };
+            let field = match ty {
+                _ if names.len() == 1 => ty,
+                Type::Tuple(fields) if names.len() == fields.len() => &fields[i],
+                Type::List(item) => item,
+                _ => continue,
+            };
+            if field.contains_wrapper() || field.collection() {
+                self.shapes.insert(name.clone(), field.clone());
+            }
+        }
+        Ok(())
+    }
+
+    // A fallback supplies a value only on failure. Its type must agree
+    // with an existing success, even if this input always succeeds.
+    fn binding_type(
+        &self,
+        value: &Expr,
+        fallback: Option<&Fallback>,
+        declared: Option<&str>,
+        mutable: bool,
+    ) -> Result<Option<typed::Type>> {
+        let Some(input) = self.item_type(value)? else {
+            return Ok(None);
+        };
+        let Some(fallback) = fallback else {
+            return Ok(
+                (input.contains_wrapper() || (!mutable && input.collection())).then_some(input),
+            );
+        };
+        let Some(payload) = input.payload() else {
+            return Ok(None);
+        };
+        let mut item = payload.clone();
+        if let Fallback::Value(expr) = fallback {
+            if let Some(other) = self.item_type(expr)? {
+                item = item
+                    .common(&other)
+                    .ok_or_else(|| format!("type.expected {item}"))?;
+            }
+        }
+        if let Some(name) = declared {
+            if let Ok(target) = typed::Type::declared(self.script, name) {
+                if !item.fits(&target) {
+                    return Err(format!("type.expected {name}"));
+                }
+            }
+        }
+        Ok(Some(item))
+    }
+
+    fn match_pattern(&mut self, pat: &Pattern, ty: &typed::Type) -> Result<()> {
+        match pat {
+            Pattern::Literal(expr) => {
+                self.value(expr)?;
+                self.expected(expr, &ty.to_string())
+            }
+            Pattern::Variant(tag, fields) => {
+                let tags = ty.constructors(self.script)?;
+                let types = tags
+                    .get(tag)
+                    .ok_or_else(|| format!("match.pattern {tag}"))?;
+                if fields.len() != types.len() {
+                    return Err(format!("pattern.arity {tag}"));
+                }
+                for (field, t) in fields.iter().zip(types) {
+                    self.match_pattern(field, t)?;
+                }
+                Ok(())
+            }
+            Pattern::Bind(n) => {
+                let name = ty.to_string();
+                // IR record numbers and uninhabited fields are not type names.
+                let known = typed::Type::declared(self.script, &name).ok().as_ref() == Some(ty);
+                self.bind(n, false, known.then_some(&name))?;
+                if !known && ty.contains_wrapper() {
+                    self.shapes.insert(n.clone(), ty.clone());
+                }
+                Ok(())
+            }
+            _ => self.pattern(pat, false, None),
+        }
+    }
+
+    fn statement(&mut self, row: &Statement, output: Output<&str>) -> Result<()> {
+        if output.required()
+            && matches!(
+                row.kind,
+                Stmt::Assign(..)
+                    | Stmt::Let { .. }
+                    | Stmt::BindBlock(..)
+                    | Stmt::Edit(..)
+                    | Stmt::Each(..)
+            )
+        {
+            return Err("block.missing_value".into());
+        }
         match &row.kind {
             Stmt::Let {
                 mutable,
@@ -1216,7 +1638,18 @@ impl Scope<'_> {
                         self.expected(value, ty)?;
                     }
                 }
-                if ty.is_none() && fallback.is_none() && self.untyped_absence(value) {
+                // An unpack annotation applies to each destination.
+                let single = matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]);
+                let inferred = if ty.is_none() || (single && fallback.is_some()) {
+                    self.binding_type(value, fallback.as_ref(), ty.as_deref(), *mutable)?
+                } else {
+                    None
+                };
+                if ty.is_none()
+                    && fallback.is_none()
+                    && self.untyped_absence(value)
+                    && inferred.as_ref().is_none_or(typed::Type::missing_option)
+                {
                     return Err(MISSING_OPTION.into());
                 }
                 let guarded = fallback
@@ -1231,19 +1664,30 @@ impl Scope<'_> {
                 if matches!(fallback, Some(Fallback::Return(None))) {
                     self.propagation(value)?;
                 }
-                if ty.is_none() && !matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]) {
-                    let source = match &guarded {
-                        Some(dictionaries::Evidence::Value(t)) => Some(t.clone()),
-                        _ => self.evidence(value),
-                    };
-                    if let Some(slots) = self.projections(names, value, source.as_deref()) {
-                        for (pat, slot) in names.iter().zip(&slots) {
-                            self.pattern(pat, *mutable, slot.as_deref())?;
+                if !single {
+                    let slots = self.projections(names, value, guarded.as_ref())?;
+                    if let (None, Some(slots)) = (ty, slots) {
+                        for (index, (pat, slot)) in names.iter().zip(slots).enumerate() {
+                            let collection = slot.declared().and_then(|ty| self.collection(ty));
+                            self.pattern(pat, *mutable, collection.as_deref())?;
+                            let site = Site {
+                                index,
+                                ..self.site(row.line)
+                            };
+                            if let Some(ty) = collection {
+                                if *mutable {
+                                    self.inferred
+                                        .borrow_mut()
+                                        .insert(site, Inferred::Collection(ty));
+                                }
+                            } else if let Pattern::Bind(name) = pat {
+                                if let Some(fact) = self.projected_binding(site, slot, *mutable) {
+                                    self.dictionaries.insert(name, fact);
+                                }
+                            }
                         }
-                        if *mutable {
-                            self.inferred
-                                .borrow_mut()
-                                .insert(self.site(row.line), Inferred::Unpack(slots));
+                        if let Some(t) = inferred {
+                            self.keep_shapes(names, &t)?;
                         }
                         return Ok(());
                     }
@@ -1295,11 +1739,33 @@ impl Scope<'_> {
                     ([Pattern::Bind(name)], None, Some(_)) => guarded.map(|fact| (name, fact)),
                     _ => None,
                 };
+                // Capture before binding in case the new let shadows its source.
+                let origin = match (names.as_slice(), fallback) {
+                    ([Pattern::Bind(n)], None) if !mutable => self.producer(value).map(|f| (n, f)),
+                    _ => None,
+                };
                 for pat in names {
                     self.pattern(pat, *mutable, hint.as_deref())?;
                 }
+                if let Some((name, f)) = origin {
+                    self.producers.insert(name.clone(), f);
+                }
                 if let Some((name, fact)) = evidence {
                     self.dictionaries.insert(name, fact);
+                }
+                if let (None, Some(t)) = (ty, inferred) {
+                    if t.contains_wrapper() || (!*mutable && t.collection()) {
+                        self.keep_shapes(names, &t)?;
+                    } else if let ([Pattern::Bind(name)], Some(_)) = (names.as_slice(), fallback) {
+                        if self.evidence(&Expr::Name(name.clone())).is_some() {
+                            return Ok(());
+                        }
+                        let ty = t.to_string();
+                        if typed::Type::declared(self.script, &ty).ok() == Some(t) {
+                            self.dictionaries
+                                .insert(name, dictionaries::Evidence::Value(ty));
+                        }
+                    }
                 }
             }
             Stmt::BindBlock(n, ty, init) => {
@@ -1309,7 +1775,7 @@ impl Scope<'_> {
                     ..
                 }] = init.as_slice()
                 {
-                    let name = self.script.resolve_alias(ty);
+                    let name = self.script.base_type(ty);
                     let params = self
                         .script
                         .records
@@ -1319,14 +1785,9 @@ impl Scope<'_> {
                     for arg in fields {
                         self.value(arg.value()).map_err(|e| arg.located(e))?;
                     }
-                } else if let [Statement {
-                    kind: Stmt::While(spec),
-                    ..
-                }] = init.as_slice()
-                {
-                    self.while_loop(spec, true)?;
                 } else {
-                    self.nested().block(init)?;
+                    self.nested()
+                        .block_result(init, Output::Value(self.canonical(ty)))?;
                 }
                 self.bind(n, false, Some(ty))?;
             }
@@ -1334,10 +1795,14 @@ impl Scope<'_> {
                 match place {
                     Expr::Index(row, column) if matches!(row.as_ref(), Expr::Index(..)) => {
                         self.place(row)?;
-                        if self.is_bytes(row) {
-                            return Err("edit.immutable Bytes".into());
-                        }
+                        self.writable_index(row)?;
                         self.value(column)?;
+                        self.check_index(row, column)?;
+                        if let Expr::Index(_, index) = row.as_ref() {
+                            if self.is_range(index) || self.is_range(column) {
+                                return Err("type.expected int".into());
+                            }
+                        }
                     }
                     _ => self.place(place)?,
                 }
@@ -1348,6 +1813,12 @@ impl Scope<'_> {
                 if let Expr::Index(base, index) = place {
                     if self.evidence(index).as_deref() == Some("int") {
                         self.expect_list_item(base, value)?;
+                    } else if self.is_range(index) {
+                        if let Some(ty) = self.evidence(base) {
+                            if self.canonical(&ty).starts_with("List[") {
+                                self.expected(value, &ty)?;
+                            }
+                        }
                     }
                 }
                 self.dictionary_write(place, value, row.line)?;
@@ -1382,41 +1853,62 @@ impl Scope<'_> {
                 }
             }
             Stmt::Fields(_) => return Err("syntax.fields".into()),
-            Stmt::Expr(e) => self.value(e)?,
+            Stmt::Expr(e) => {
+                self.value(e)?;
+                if let Some(ty) = output.ty() {
+                    self.expected(e, ty)?;
+                }
+            }
             Stmt::If(test, yes, no) => {
                 self.value(test)?;
                 self.expected(test, "bool")?;
-                self.nested().block(yes)?;
-                self.nested().block(no)?;
-            }
-            Stmt::While(spec) => self.while_loop(spec, false)?,
-            Stmt::Break(expr) => {
-                let needs_value = self.loop_value.ok_or("loop.outside")?;
-                if needs_value != expr.is_some() {
-                    return Err("loop.break_value".into());
+                if output.required() && no.is_empty() {
+                    return Err("if.missing_else".into());
                 }
-                if let Some(value) = expr {
+                self.nested().block_result(yes, output)?;
+                self.nested().block_result(no, output)?;
+            }
+            Stmt::While(spec) => self.while_loop(spec, output)?,
+            Stmt::Break(expr) => match (self.loop_value.as_ref().ok_or("loop.outside")?, expr) {
+                (Output::Statement | Output::Item(_), None) => {}
+                (Output::Value(ty) | Output::Item(ty), Some(value)) => {
                     self.value(value)?;
+                    self.expected(value, ty)?;
                 }
-            }
+                _ => return Err("loop.break_value".into()),
+            },
             Stmt::Continue => {
-                self.loop_value.ok_or("loop.outside")?;
+                self.loop_value.as_ref().ok_or("loop.outside")?;
             }
             Stmt::For(names, sources, body) => {
                 let mut inner = self.iteration(names, sources)?;
-                inner.loop_value = Some(false);
-                inner.block(body)?;
+                inner.loop_value = Some(Output::Statement);
+                let item = match output.ty().and_then(types::components) {
+                    Some(("List", parts)) if parts.len() == 1 => {
+                        Output::Item(self.canonical(parts[0]))
+                    }
+                    _ => Output::Statement,
+                };
+                inner.block_result(body, item)?;
             }
             Stmt::Match(value, arms) => {
                 self.value(value)?;
+                let subject = self.item_type(value)?;
                 for (pat, guard, body) in arms {
                     let mut inner = self.nested();
-                    inner.pattern(pat, false, None)?;
+                    if let Some(ty) = &subject {
+                        inner.match_pattern(pat, ty)?;
+                    } else {
+                        inner.pattern(pat, false, None)?;
+                    }
                     if let Some(e) = guard {
                         inner.value(&e.expr)?;
                         inner.expected(&e.expr, "bool")?;
                     }
-                    inner.block(body)?;
+                    inner.block_result(body, output)?;
+                }
+                if let Some(ty) = subject {
+                    ty.check_match(self.script, arms)?;
                 }
             }
             Stmt::Each(body) => {
@@ -1426,7 +1918,7 @@ impl Scope<'_> {
                     .and_then(|f| f.params.first())
                     .ok_or("agg.outside")?;
                 let mut inner = self.nested();
-                inner.loop_value = Some(false);
+                inner.loop_value = Some(Output::Statement);
                 inner.bind(&p.name, false, Some(&p.ty))?;
                 inner.block(body)?;
             }

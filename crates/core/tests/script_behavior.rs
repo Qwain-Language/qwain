@@ -9,6 +9,55 @@ fn checked(source: &str) -> Script {
 }
 
 #[test]
+fn returned_and_stored_predicates_have_the_same_threshold_as_an_if() {
+    for body in [
+        "return x + y >= 33",
+        "return if x + y >= 33: true else: false",
+        "let eligible = (x + y >= 33)\n\treturn eligible",
+        "var ok = false\n\tok = not (x + y < 33)\n\treturn ok",
+        "return (x + y >= 33 and y >= 0) or x > 49",
+    ] {
+        let a = format!("fn eligible(x: int, y: int) -> bool:\n\texamples:\n\t\t(0, 0) => false\n\t\t(50, 50) => true\n\t{body}");
+        let b = a.replace(">= 33", "> 33").replace("< 33", "<= 33");
+        let (left, right) = (checked(&a), checked(&b));
+        let q = left.distinguish(&right, "eligible").unwrap();
+        assert_eq!(q.example(), "(33, 0) => ?");
+        let accepted = left.confirm(&right, &q, true).unwrap();
+        assert_eq!(accepted.candidate.unwrap().0, BehaviorSide::Left);
+    }
+}
+
+#[test]
+fn a_small_joint_domain_includes_interior_points_and_negative_aliases() {
+    let a = "type X = int in -12..4\nfn ok(x: X, y: int in 10..=25) -> bool:\n\texamples:\n\t\t(-12, 10) => false\n\treturn x == 3 and y == 25";
+    let b = a.replace("x == 3 and y == 25", "false");
+    let (left, right) = (checked(a), checked(&b));
+    let q = left.distinguish(&right, "ok").unwrap();
+    assert_eq!(q.example(), "(3, 25) => ?");
+}
+
+#[test]
+fn bounded_sampling_varies_both_inputs_and_is_replayable() {
+    let a = "fn ok(x: int in 0..=50, y: int in 0..=50) -> bool:\n\texamples:\n\t\t(0, 0) => false\n\t\t(50, 50) => false\n\treturn x in 20..30 and y in 10..20";
+    let b = a.replace("x in 20..30 and y in 10..20", "false");
+    let (left, right) = (checked(a), checked(&b));
+    let q = left.distinguish(&right, "ok").unwrap();
+    assert_eq!(q.example(), "(25, 17) => ?");
+    assert_eq!(
+        right.distinguish(&left, "ok").unwrap().example(),
+        q.example()
+    );
+    assert_eq!(
+        left.confirm(&right, &q, false)
+            .unwrap()
+            .candidate
+            .unwrap()
+            .0,
+        BehaviorSide::Right
+    );
+}
+
+#[test]
 fn distant_signed_guard_literals_supply_thresholds_without_adjacent_seeds() {
     for boundary in [50, i64::MIN] {
         let source = format!("fn fee(n: int) -> int:\n\texamples:\n\t\t80 => 1\n\tif n >= {boundary}:\n\t\treturn 1\n\treturn 2");

@@ -619,6 +619,12 @@ impl Vm<'_> {
             e = inner;
         }
         self.expression_step()?;
+        if let Some((name, arg, negate)) = self.program.rule_test(e) {
+            let input = self.expression_frame(false, |vm| vm.eval(arg, env))?;
+            let value = Value::Bool(self.program.rule_matches(name, &input)? ^ negate);
+            self.charge(&value)?;
+            return Ok(value);
+        }
         if let Expr::Name(name) = e {
             if let Some(value) = env.vars.get(name) {
                 self.charge_read(value)?;
@@ -1075,7 +1081,9 @@ impl Vm<'_> {
         }
         let args = self.arguments(args, None, env)?;
         let result = match &mut value {
-            Value::List(_) | Value::Dict(_) | Value::Bytes(_) if method == "get" => {
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Bytes(_)
+                if method == "get" =>
+            {
                 let args = positional(args)?;
                 let [key] = args.as_slice() else {
                     return Err("call.arity".into());
@@ -1162,7 +1170,7 @@ impl Vm<'_> {
         value: &Expr,
         env: &mut Env,
     ) -> Result<Value> {
-        let inputs = self.loop_inputs(sources, env)?;
+        let inputs = self.loop_inputs(names, sources, env)?;
         let rows = self.zip_rows(&inputs)?;
         if rows.len() > MAX_ITEMS {
             return Err("limit.collection".into());

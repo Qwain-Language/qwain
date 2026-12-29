@@ -61,6 +61,97 @@ async function check(temp) {
   }
   assert.equal(emitted, 0);
 
+  // The program would send before reaching the invalid statement. Even a
+  // successful exit in an unvisited branch must not mask a type error.
+  const invalidSource = join(temp, 'invalid.qw');
+  for (const [body, reason, helper = ''] of [
+    ['let a, ..middle, b = (1, 2, "x", 3)', '5 type.rest_type field 3 expected int got str'],
+    ['let d, n = ({}, 1)\n\t\tlet x = d.get(n) else return Ok(())', '6 type.dict_key d expected str got int'],
+    ['let x = [1]["x"]', '5 type.list_index expected int or range got str'],
+    ['let xs = [1, [false][0]]', '5 type.expected int'],
+    ['let rows = [[], [1], [false]]', '5 type.list_item 3 expected List[int] got List[bool]'],
+    ['let x = [1].get([false][0])', '5 type.list_index expected int or range got bool'],
+    ['var m = [[0]]\n\t\tm[0][true] = 3', '6 type.list_index expected int or range got bool'],
+    ['let x = -[true][0]', '5 type.expected int'],
+    ['let xs = if true: [1] else: [false]', '5 type.branch List[int] vs List[bool]'],
+    ['let a, b = (1, 2, 3)', '5 pattern.arity'],
+    ['let a, b = Some((1, 2, 3)) else return Ok(())', '5 pattern.arity'],
+    ['let i = 1\n\t\tlet x = (1, false)[i]', '6 type.tuple_index'],
+    ['for a, b in 0..0:\n\t\t\treturn Ok(())', '5 loop.arity expected 1 got 2'],
+    ['for k in {}:\n\t\t\treturn Ok(())', '5 loop.arity expected 2 got 1'],
+    ["let d = {for i, j in [1]: last 'key' => i}", '5 loop.arity expected 1 got 2'],
+    ['let x: int\n\t\t\tmatch 1:\n\t\t\t\t0 => 2', '6 match.else'],
+    ['let x: int\n\t\t\tmatch true:\n\t\t\t\ttrue => 1\n\t\t\t\tfalse if true => 0', '6 match.missing false'],
+    ['let x: int\n\t\t\tif true:\n\t\t\t\t1', '6 if.missing_else'],
+    ['let x = 1 == Some(1)', '5 type.comparison int == Option[int]'],
+    ['let x = 1 == [1]', '5 type.comparison int == List[int]'],
+    ['let x = [1] == 1', '5 type.comparison List[int] == int'],
+    ['let x = 1 == (1, 1)', '5 type.comparison int == (int, int)'],
+    ['let x = [1] == [] == [false]', '5 type.comparison List[int] == List[bool]'],
+    ['let x = {} == []', '5 type.comparison {} == []'],
+    ['let x = 1 in (1, 2)', '5 type.membership expected a collection, got (int, int)'],
+    ['var data = []\n\t\tlet ok = data == ["x"]\n\t\tdata.push!(1)', '6 type.comparison List[int] == List[str]'],
+    ['let x = Some(1) != 1', '5 type.comparison Option[int] != int'],
+    ['let x = Ok(1) >= Ok(2)', '5 type.comparison'],
+    ['let x = Err(4) else return', '5 type.propagation'],
+    ['let x = Ok(1) else false', '5 type.expected int'],
+    ['var reply = Ok(1)\n\t\treply = Err("late")', '6 type.result_annotation reply'],
+    ['let x: int\n\t\t\twhile false:\n\t\t\t\tbreak true\n\t\t\telse: 1', '7 type.expected int'],
+    ['let x: int\n\t\t\tmatch 1:\n\t\t\t\t1 => 2\n\t\t\t\telse:\n\t\t\t\t\tlet y = 0', '9 block.missing_value'],
+    ['let x = choose(1)', '7 return.missing choose',
+      'fn choose(n: int) -> int:\n\tif n > 0:\n\t\treturn n'],
+    ['let x = fill(pack())',
+      '5 contract.incompatible pack (L7) returns int where result == 10 but fill (L9) requires n: int where n > 10',
+      'fn pack() -> int where result == 10:\n\treturn 10\nfn fill(n: int) -> int where n > 10:\n\treturn n'],
+  ]) {
+    for (const take of ['true', 'false']) {
+      fs.writeFileSync(invalidSource, [
+        'fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:',
+        '\tlet data = runtime.channel.receive() else return',
+        '\tlet sent = runtime.channel.send(data) else return',
+        '\tif ' + take + ':',
+        '\t\t' + body,
+        '\treturn Ok(())',
+        helper,
+      ].join('\n'));
+      for (const mode of [[], ['--typed']]) {
+        const check = spawnSync(cli, ['host', invalidSource, ...mode, '--channel-read', '--channel-write'],
+          { input: Buffer.alloc(0), timeout: 5000 });
+        assert.equal(check.status, 2);
+        assert.equal(check.stdout.length, 0);
+        assert.equal(check.stderr.toString().trim(), reason);
+      }
+    }
+  }
+
+  // A late refusal cannot retract a live send. The comparison adapter
+  // must defer that same send and replay reads without touching the parent.
+  const late = join(temp, 'late.qw');
+  fs.writeFileSync(late, [
+    'fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:',
+    '\tlet data = runtime.channel.receive() else return',
+    '\tlet pair = ({}, data)',
+    '\tlet _, payload = pair',
+    '\tlet sent = runtime.channel.send(payload) else return',
+    '\treturn Err("late")',
+  ].join('\n'));
+  let observed = 0;
+  const input = { cli, source: late, refusalLine: true, receive() { observed++; return message; } };
+  for (const typed of [false, true]) {
+    const sent = [];
+    const result = await run({ ...input, typed, send(frame) { sent.push(frame); } });
+    assert.equal(result.code, 1);
+    assert.equal(result.refusalLine, 6);
+    assert.deepEqual(sent, [message]);
+    assert.equal(observed, 1);
+    observed = 0;
+  }
+  const replay = await compare({ ...input, allowWrite: true });
+  assert.equal(observed, 1);
+  assert.equal(replay.code, 1);
+  assert.deepEqual(replay.output, []);
+  assert.deepEqual(replay.budget, replay.typedBudget);
+
   // Two roles share a pure rule. Only the receiver gets a verifier.
   fs.writeFileSync(join(temp, 'qwain.toml'), [
     '[project]', "entry = 'sender.qw'", "modules = ['shared.qw']",

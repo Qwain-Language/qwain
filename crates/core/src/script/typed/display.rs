@@ -8,6 +8,7 @@ impl Display for Type {
             Self::Unit => "Unit",
             Self::EmptyDict => "{}",
             Self::EmptyList => "[]",
+            Self::Never => "Never",
             Self::Parameter => "T",
             Self::Tuple(ts) => {
                 return write!(
@@ -216,6 +217,11 @@ impl Display for TypedExpr {
             Divide(a, b) => write!(out, "({a} // {b})"),
             Remainder(a, b) => write!(out, "({a} % {b})"),
             Logic(op, a, b) => write!(out, "({a} {} {b})", op.spelling()),
+            Rule(name, arg, negate) => write!(
+                out,
+                "({arg} {}in {name})",
+                if *negate { "not " } else { "" }
+            ),
             Compare(a, tail) => {
                 write!(out, "({a}")?;
                 for (op, b) in tail {
@@ -232,14 +238,6 @@ impl Display for TypedExpr {
                 }
                 out.write_str("}")
             }
-            Match(input, arms, fallback) => {
-                write!(out, "match {input} {{ ")?;
-                for (pattern, value) in arms {
-                    literal(pattern, out)?;
-                    write!(out, " => {value}, ")?;
-                }
-                write!(out, "else => {fallback} }}")
-            }
         }
     }
 }
@@ -247,6 +245,7 @@ impl Display for TypedExpr {
 fn pattern<T>(arm: &super::Arm<T>, out: &mut Formatter<'_>) -> fmt::Result {
     fn print_test(test: &super::Test, out: &mut Formatter<'_>) -> fmt::Result {
         match test {
+            super::Test::Literal(expr) => write!(out, "{expr}"),
             super::Test::Any => out.write_str("_"),
             super::Test::Bind(i) => write!(out, "%{i}"),
             super::Test::Variant(tag, parts) => {

@@ -69,8 +69,18 @@ fn options(args: &[String], mode: Mode) -> Result<Options<'_>> {
     })
 }
 
+pub(super) const HELP: &str =
+    "compare expects predicates with int parameters and a -> bool return type.\n\
+    For scripts with examples, try qwain distinguish A B FUNCTION --out NEW_DIR.";
+
 fn load(file: &str) -> Result<Program> {
-    match analyze(&read_source(file)?).map_err(|e| format!("{file}:{e}"))? {
+    match analyze(&read_source(file)?).map_err(|e| {
+        if e.code == "syntax.expected_bool_return" {
+            format!("{file}:{e}\n{HELP}")
+        } else {
+            format!("{file}:{e}")
+        }
+    })? {
         Analysis::Ready(program) => Ok(program),
         Analysis::Draft(goals) => {
             let at = goals[0].at;

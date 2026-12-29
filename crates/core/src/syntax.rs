@@ -185,7 +185,9 @@ impl<'a> Line<'a> {
             }
         }
         self.require("->")?;
-        self.require("bool")?;
+        if !self.eat("bool") {
+            return Err(self.error("syntax.expected_bool_return"));
+        }
         self.require(":")?;
         self.finish()?;
         Ok((name, params))
