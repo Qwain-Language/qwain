@@ -530,6 +530,114 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
 }
 
 #[test]
+fn tuple_destinations_infer_distinct_writes_without_changing_the_original() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    let original = ({}, [], 7, {}, [])
+    let snapshot = original
+    var counts, words, n, names, ids = snapshot
+    counts["x"] = n
+    words.push!("open")
+    names["x"] = words[0]
+    ids.push!(counts["x"])
+    let old, saved, _, other, empty = original
+    if "x" in old or "x" in other or saved != [] or empty != []:
+        return Err("snapshot changed")
+    let word = names["x"]
+    let number = ids[0]
+    return runtime.out.write("{word} {number}")"#;
+    run(source, "open 7");
+    run(
+        &source.replace(" = snapshot", " = ({}, [], 7, {}, [])"),
+        "open 7",
+    );
+    let conflict = source.replace(
+        "ids.push!",
+        "if false:\n        counts[\"x\"] = \"bad\"\n    ids.push!",
+    );
+    let err = Script::parse(&conflict).err().unwrap();
+    assert!(err.contains("type.dict_conflict counts"), "{err}");
+}
+
+#[test]
+fn unpacked_empty_lists_preserve_zero_trip_reads_and_can_seed_a_copy() {
+    run(
+        r#"import std.stats.count
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let items, label = ([], "still empty")
+    var other = items
+    other.push!("x")
+    for item in items:
+        return Err("loop")
+    if 1 in items or count(items.sort()) != 0:
+        return Err("read")
+    let value = items.get(0) else return runtime.out.write(label)
+    return Err("present")"#,
+        "still empty",
+    );
+}
+
+#[test]
+fn empty_dict_get_keeps_the_key_and_takes_its_type_from_the_caller() {
+    let source = r#"fn key(i: int) -> str:
+    let keys = ["missing"]
+    return keys[i]
+fn main() -> Result[Unit, IoError] uses [console.write]:
+    let d, i = ({}, 0)
+    let option: Option[int] = d.get("a")
+    let n = option else 7
+    let text = d.get(key(i)) else "missing"
+    let value = d.get("b") else return runtime.out.write("{text} {n}")
+    return Err("present")"#;
+    run(source, "missing 7");
+    for pair in [r#"d.get("a"), Some(7)"#, r#"Some(7), d.get("a")"#] {
+        let rows = source.replace(
+            "let n = option",
+            &format!("let rows = [{pair}]\n    let n = rows[0]"),
+        );
+        run(&rows, "missing 7");
+    }
+    let bad_key = source.replace("key(i)", "key(1)");
+    assert!(measured(&bad_key).0.is_err());
+    let direct = source.replace(r#"d.get("a")"#, r#"d["a"]"#);
+    assert!(measured(&direct).0.unwrap_err().contains("bounds.index"));
+    let guarded = source.replace(
+        r#"return Err("present")"#,
+        r#"if value[0] + 1 > 0:
+        return Err("unreachable")
+    return Err("present")"#,
+    );
+    run(&guarded, "missing 7");
+}
+
+#[test]
+fn tuple_rows_take_context_from_both_sides_and_keep_order() {
+    let source = r#"fn main() -> Result[Unit, IoError] uses [console.write]:
+    var values = {}
+    values["key"] = 9
+    let rows = [({}, ["word"]), (values, [])]
+    let a, b = rows[0]
+    let c, d = rows[1]
+    let selected = if "key" in a: (a, b) else: (c, d)
+    let data, labels = selected
+    if labels != []:
+        return Err("bad order")
+    let n = data["key"]
+    let word = b[0]
+    return runtime.out.write("{word} {n}")"#;
+    run(source, "word 9");
+    run(
+        &source
+            .replace(
+                r#"({}, ["word"]), (values, [])"#,
+                r#"(values, []), ({}, ["word"])"#,
+            )
+            .replace("a, b = rows[0]", "a, b = rows[1]")
+            .replace("c, d = rows[1]", "c, d = rows[0]"),
+        "word 9",
+    );
+}
+
+#[test]
 fn tuple_rest_only_requires_the_middle_fields_to_share_a_type() {
     let src = r#"import std.stats.sum
 fn main() -> Result[Unit, IoError] uses [console.write]:
@@ -639,15 +747,9 @@ fn main() -> Result[Unit, IoError] uses [console.write]:
         "let rows = each",
         "let unused = ({}, 1)\n    let rows = each",
     );
-    let program = Script::parse(&dynamic).unwrap();
-    assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
-    assert!(program
-        .run_typed(&[], |_| unreachable!())
-        .unwrap_err()
-        .contains("typed.dict_annotation"));
+    run(&dynamic, "220");
     let explicit = dynamic.replace("let rows = each", "let rows: List[List[Outcome]] = each");
-    let program = Script::parse(&explicit).unwrap();
-    assert_eq!(program.run(&[], |_| unreachable!()).unwrap(), "220");
+    run(&explicit, "220");
 }
 
 #[test]

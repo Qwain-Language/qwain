@@ -231,6 +231,14 @@ struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
 
 pub use stream::{FileHost, MemoryFailure, StepFailure, Usage};
 
+/// Select the evaluator before starting main. Neither mode retries a
+/// failed program, since the host may already have observed its effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Source,
+    Typed,
+}
+
 enum PendingSave {
     Text(String),
     Binary(Bytes),
@@ -565,12 +573,8 @@ impl Script {
         self.run_with_host(args, reader)
     }
 
-    pub fn run_with_host(&self, args: &[String], mut host: impl FileHost + Send) -> Result<String> {
-        with_stack(move || {
-            let mut vm = Vm::new(self, args, Some(&mut host));
-            let result = vm.call("main", vec![], None);
-            vm.finish_run(self, result)
-        })
+    pub fn run_with_host(&self, args: &[String], host: impl FileHost + Send) -> Result<String> {
+        self.run_main(Engine::Source, args, host)
     }
 }
 

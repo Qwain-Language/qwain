@@ -61,6 +61,34 @@ async function check(temp) {
   }
   assert.equal(emitted, 0);
 
+  // A late refusal cannot retract a live send. The comparison adapter
+  // must defer that same send and replay reads without touching the parent.
+  const late = join(temp, 'late.qw');
+  fs.writeFileSync(late, [
+    'fn main() -> Result[Unit, IoError] uses [channel.read, channel.write]:',
+    '\tlet data = runtime.channel.receive() else return',
+    '\tlet pair = ({}, data)',
+    '\tlet _, payload = pair',
+    '\tlet sent = runtime.channel.send(payload) else return',
+    '\treturn Err("late")',
+  ].join('\n'));
+  let observed = 0;
+  const input = { cli, source: late, refusalLine: true, receive() { observed++; return message; } };
+  for (const typed of [false, true]) {
+    const sent = [];
+    const result = await run({ ...input, typed, send(frame) { sent.push(frame); } });
+    assert.equal(result.code, 1);
+    assert.equal(result.refusalLine, 6);
+    assert.deepEqual(sent, [message]);
+    assert.equal(observed, 1);
+    observed = 0;
+  }
+  const replay = await compare({ ...input, allowWrite: true });
+  assert.equal(observed, 1);
+  assert.equal(replay.code, 1);
+  assert.deepEqual(replay.output, []);
+  assert.deepEqual(replay.budget, replay.typedBudget);
+
   // Two roles share a pure rule. Only the receiver gets a verifier.
   fs.writeFileSync(join(temp, 'qwain.toml'), [
     '[project]', "entry = 'sender.qw'", "modules = ['shared.qw']",

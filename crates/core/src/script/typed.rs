@@ -36,6 +36,9 @@ pub enum Type {
     /// either type cannot accept a nonempty value or an element write.
     EmptyDict,
     EmptyList,
+    /// A lookup that can never find a value. Direct indexing fails,
+    /// while get returns None. A write cannot supply this type.
+    Never,
     Result(Box<Type>, Box<Type>),
     Option(Box<Type>),
     Enum(String),
@@ -533,6 +536,8 @@ impl Type {
     // a list, tuple or dictionary must retain its original type.
     pub(super) fn fits(&self, expected: &Self) -> bool {
         match (self, expected) {
+            (Self::Never, _) => true,
+            (Self::Option(a), Self::Option(b)) => a.fits(b),
             (Self::EmptyList, ty) => matches!(ty, Self::EmptyList) || ty.element().is_ok(),
             (Self::EmptyDict, Self::Dict(_)) => true,
             (Self::Dict(a), Self::Dict(b)) | (Self::List(a), Self::List(b)) => a.fits(b),
@@ -544,12 +549,53 @@ impl Type {
         }
     }
 
+    fn has_empty(&self) -> bool {
+        match self {
+            Self::EmptyList | Self::EmptyDict | Self::Never => true,
+            Self::List(item) | Self::Dict(item) | Self::Option(item) => item.has_empty(),
+            Self::Tuple(fields) => fields.iter().any(Self::has_empty),
+            _ => false,
+        }
+    }
+
+    // Two rows can fill different holes, e.g. ({}, [1]) and (prices, []).
+    // Never use an empty field to widen a populated neighbour.
+    pub(super) fn common(&self, other: &Self) -> Option<Self> {
+        if self.fits(other) {
+            return Some(other.clone());
+        }
+        if other.fits(self) {
+            return Some(self.clone());
+        }
+        match (self, other) {
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => Some(Self::Tuple(
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| x.common(y))
+                    .collect::<Option<_>>()?,
+            )),
+            (Self::List(a), Self::List(b)) => a.common(b)?.list().ok(),
+            (Self::Dict(a), Self::Dict(b)) => Some(Self::Dict(Box::new(a.common(b)?))),
+            _ => None,
+        }
+    }
+
     fn list(self) -> Result<Self> {
         match self {
             Type::Int => Ok(Type::IntList),
             Type::IntList => Ok(Type::IntMatrix),
             Type::Record(id) => Ok(Type::RecordList(id)),
             _ => Ok(Type::List(Box::new(self))),
+        }
+    }
+
+    // Unconstrained [] historically selects int for a read (including
+    // a zero-trip loop). Never use that default to authorize a write.
+    fn read_element(&self) -> Result<Self> {
+        if *self == Self::EmptyList {
+            Ok(Self::Int)
+        } else {
+            self.element()
         }
     }
 
@@ -582,7 +628,7 @@ impl TypedExpr {
         let ty = if matches!(&yes.kind, Node::List(items) if items.is_empty()) {
             no.ty.clone()
         } else {
-            yes.ty.clone()
+            yes.ty.common(&no.ty).unwrap_or_else(|| yes.ty.clone())
         };
         Ok(Self {
             ty: ty.clone(),
@@ -907,7 +953,7 @@ impl<'a> Lower<'a> {
                 let declared = bindings.constraint(0);
                 let init = if let Some(t) = declared {
                     self.expr_as(value, &self.annotation(t)?)?
-                } else if let Some(shape) = bindings.vacant() {
+                } else if let Some(shape) = bindings.vacant(0) {
                     self.expr_as(value, &Type::vacant(shape)?)?
                 } else if bindings.encoded() {
                     let item = self.encoded_item_type()?;
@@ -1206,6 +1252,27 @@ impl<'a> Lower<'a> {
             && !self.script.variants.contains_key(n))
     }
 
+    // Give each field only its own context. A literal [] in a tuple
+    // can still become List[str] after unpacking or in a later row.
+    fn tuple(&mut self, fields: &[Expr], context: &[Type]) -> Result<TypedExpr> {
+        let mut values = Vec::with_capacity(fields.len());
+        for (i, field) in fields.iter().enumerate() {
+            let value = match context.get(i) {
+                Some(ty) if !ty.has_empty() => self.expr_as(field, ty)?,
+                _ => match bindings::Vacant::literal(field) {
+                    Some(shape) => self.expr_as(field, &Type::vacant(&shape)?)?,
+                    None => self.expr(field)?,
+                },
+            };
+            values.push(value);
+        }
+        Ok(TypedExpr {
+            ty: Type::Tuple(values.iter().map(|v| v.ty.clone()).collect()),
+            kind: Node::Tuple(values),
+            line: None,
+        })
+    }
+
     fn expr_with(&mut self, e: &Expr, expected: Option<&Type>) -> Result<TypedExpr> {
         use Type::{Bool, Int, Str};
         let (ty, kind) = match e {
@@ -1213,16 +1280,7 @@ impl<'a> Lower<'a> {
             Expr::Int(n) => (Int, Node::Constant(Value::Int(*n))),
             Expr::Tuple(items) if items.is_empty() => (Type::Unit, Node::Constant(Value::Unit)),
             Expr::Bool(b) => (Bool, Node::Constant(Value::Bool(*b))),
-            Expr::Tuple(items) => {
-                let values = items
-                    .iter()
-                    .map(|e| self.expr(e))
-                    .collect::<Result<Vec<_>>>()?;
-                (
-                    Type::Tuple(values.iter().map(|v| v.ty.clone()).collect()),
-                    Node::Tuple(values),
-                )
-            }
+            Expr::Tuple(items) => return self.tuple(items, &[]),
             Expr::Field(..) if e.is_runtime_args() => {
                 (Str.list()?, Node::Runtime("runtime.args", vec![]))
             }
@@ -1272,7 +1330,33 @@ impl<'a> Lower<'a> {
                     }
                     values.push(first);
                     for item in &items[i + 1..] {
-                        values.push(self.expr_as(item, &item_ty)?);
+                        if matches!(item_ty, Type::Tuple(_))
+                            || item_ty.has_empty() && !self.absent(item)
+                        {
+                            let next = match (&item_ty, item.ungrouped()) {
+                                (Type::Tuple(types), Expr::Tuple(fields))
+                                    if fields.len() == types.len() =>
+                                {
+                                    self.tuple(fields, types)?
+                                }
+                                (_, Expr::Dict) => self.expr_as(item, &item_ty)?,
+                                _ if item_ty.has_empty() => self.expr(item)?,
+                                _ => self.expr_as(item, &item_ty)?,
+                            };
+                            if next.ty != item_ty {
+                                item_ty = item_ty.common(&next.ty).ok_or_else(|| {
+                                    format!("typed.expected {item_ty:?} got {:?}", next.ty)
+                                })?;
+                            }
+                            values.push(next);
+                        } else {
+                            values.push(self.expr_as(item, &item_ty)?);
+                        }
+                    }
+                    for item in &mut values {
+                        if item.ty != item_ty {
+                            item.ty = item_ty.clone();
+                        }
                     }
                 }
                 (item_ty.list()?, Node::List(values))
@@ -1324,10 +1408,10 @@ impl<'a> Lower<'a> {
                 }
                 (Expr::Field(base, method), [Arg::Pos(key)]) if method == "get" => {
                     let base = self.expr(base)?;
-                    let (index, ty) = self.index(&base.ty, key)?;
+                    let (index, ty) = self.read_index(&base.ty, key)?;
                     let call = match base.kind {
                         Node::Load(slot)
-                            if matches!(base.ty, Type::Dict(_))
+                            if matches!(base.ty, Type::Dict(_) | Type::EmptyDict)
                                 && super::eval::stable_argument(key) =>
                         {
                             Node::LocalGet(slot, Box::new(index))
@@ -1340,7 +1424,7 @@ impl<'a> Lower<'a> {
                 (Expr::Field(list, method), []) if method == "sort" => {
                     let source = self.expr(list)?;
                     if !matches!(source.ty, Type::Record(_)) {
-                        if !matches!(source.ty.element()?, Int | Str) {
+                        if !matches!(source.ty.read_element()?, Int | Str) {
                             return Err("type.sort".into());
                         }
                         (source.ty.clone(), Node::Sort(Box::new(source)))
@@ -1379,7 +1463,7 @@ impl<'a> Lower<'a> {
             },
             Expr::Index(list, index) => {
                 let list = self.expr(list)?;
-                let (key, ty) = self.index(&list.ty, index)?;
+                let (key, ty) = self.read_index(&list.ty, index)?;
                 let node = match list.kind {
                     Node::Load(slot)
                         if matches!(key.ty, Type::Int | Type::Range | Type::Str)
@@ -1395,9 +1479,13 @@ impl<'a> Lower<'a> {
             Expr::Unary(op, inner) if op == "not" => (Bool, Node::Not(self.checked(inner, Bool)?)),
             Expr::Binary(left, op, right) => {
                 let left = self.expr(left)?;
-                let ty = left.ty.clone();
-                let a = Box::new(left);
-                let b = self.checked(right, ty.clone())?;
+                let b = if left.ty == Type::Never {
+                    Box::new(self.expr(right)?)
+                } else {
+                    self.checked(right, left.ty.clone())?
+                };
+                let ty = b.ty.clone();
+                let a = Box::new(left.expect(ty.clone())?);
                 let kind = match (op.as_str(), &ty) {
                     ("+", Int | Str) => Node::Add(a, b),
                     ("-", Int) => Node::Subtract(a, b),
@@ -1416,9 +1504,9 @@ impl<'a> Lower<'a> {
             {
                 let right = self.expr(&tail[0].1)?;
                 let ty = match &right.ty {
-                    Type::Dict(_) => Str,
+                    Type::Dict(_) | Type::EmptyDict => Str,
                     Type::Range | Type::Bytes => Int,
-                    t => t.element()?,
+                    t => t.read_element()?,
                 };
                 (
                     Bool,
@@ -1430,14 +1518,21 @@ impl<'a> Lower<'a> {
                 )
             }
             Expr::Compare(first, tail) => {
-                let left = self.expr(first)?;
+                let mut left = self.expr(first)?;
                 let mut rest = Vec::with_capacity(tail.len());
                 for (symbol, rhs) in tail {
                     let op = Operator::parse(symbol).ok_or("typed.comparison")?;
+                    let right = if left.ty == Type::Never {
+                        let other = self.expr(rhs)?;
+                        left.ty = other.ty.clone();
+                        other
+                    } else {
+                        self.expr_as(rhs, &left.ty)?
+                    };
                     if !matches!(left.ty, Int | Str) && !matches!(op, Operator::Eq | Operator::Ne) {
                         return Err("typed.comparison".into());
                     }
-                    rest.push((op, self.expr_as(rhs, &left.ty)?));
+                    rest.push((op, right));
                 }
                 (Bool, Node::Compare(Box::new(left), rest))
             }

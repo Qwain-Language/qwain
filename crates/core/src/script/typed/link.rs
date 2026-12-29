@@ -211,14 +211,14 @@ impl Lower<'_> {
             } else {
                 input
             };
-            let item = input.ty.element()?.element()?;
+            let item = input.ty.read_element()?.read_element()?;
             self.check_constraint(&item, function.constraint.as_deref())?;
             Ok((
                 shape(&item)?,
                 Node::Each(self.generic_dependency(name, &item)?, Box::new(input)),
             ))
         } else {
-            let item = input.ty.element()?;
+            let item = input.ty.read_element()?;
             self.check_constraint(&item, function.constraint.as_deref())?;
             Ok((
                 shape(&item)?,

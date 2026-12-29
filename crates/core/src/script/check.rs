@@ -12,7 +12,7 @@ pub(super) const INTEGER_DIVISION: &str = "operator.unsupported / (use // for in
 pub(super) const MISSING_OPTION: &str =
     "type.option_annotation None needs a type (for example, let missing: Option[int] = None)";
 use bindings::{Inferences, Inferred, Site};
-use dictionaries::Dictionaries;
+use dictionaries::{Dictionaries, Projection};
 
 // A direct "each ... else" can either handle a failed call or a short list.
 // For an aggregate returning T the answer depends on the caller's element type.
@@ -951,6 +951,9 @@ impl Scope<'_> {
                         }
                     }
                 }
+                if matches!(value, List(_)) && items.len() > 1 {
+                    self.check_tuple_rows(items)?;
+                }
             }
             Each(name, source) => {
                 self.value(source)?;
@@ -1032,7 +1035,11 @@ impl Scope<'_> {
     }
 
     fn site(&self, line: usize) -> Site {
-        (self.function.and_then(|f| f.standard), line)
+        Site {
+            module: self.function.and_then(|f| f.standard),
+            line,
+            index: 0,
+        }
     }
 
     fn collection(&self, ty: &str) -> Option<String> {
@@ -1048,58 +1055,75 @@ impl Scope<'_> {
         names: &[Pattern],
         value: &Expr,
         ty: Option<&str>,
-    ) -> Option<Vec<Option<String>>> {
+    ) -> Option<Vec<Projection>> {
         let known = ty.map(|t| self.canonical(t));
         let mut projected = match known.and_then(types::components) {
             Some(("List", fields)) if fields.len() == 1 => names
                 .iter()
-                .map(|pat| match pat {
-                    Pattern::Rest(_) => known.map(str::to_owned),
-                    _ => self.collection(fields[0]),
+                .map(|pat| Projection {
+                    ty: match pat {
+                        Pattern::Rest(_) => known.map(str::to_owned),
+                        _ => self.collection(fields[0]),
+                    },
+                    vacant: None,
                 })
                 .collect(),
-            Some(("Tuple", fields)) => {
-                self.tuple_slots(names, fields.into_iter().map(Some).collect())?
-            }
-            None => {
-                let fields = self.partial_tuple(value)?;
-                self.tuple_slots(names, fields.iter().map(Option::as_deref).collect())?
-            }
+            Some(("Tuple", fields)) => self.tuple_slots(
+                names,
+                fields
+                    .into_iter()
+                    .map(|t| Projection {
+                        ty: Some(t.to_owned()),
+                        vacant: None,
+                    })
+                    .collect(),
+            )?,
+            None => self.tuple_slots(names, self.partial_tuple(value)?)?,
             _ => return None,
         };
         for (pat, slot) in names.iter().zip(&mut projected) {
             if matches!(pat, Pattern::Wild) || matches!(pat, Pattern::Rest(n) if n == "_") {
-                *slot = None;
+                *slot = Projection::default();
             }
         }
-        projected.iter().any(Option::is_some).then_some(projected)
+        projected
+            .iter()
+            .any(|slot| slot.ty.is_some() || slot.vacant.is_some())
+            .then_some(projected)
     }
 
     fn tuple_slots(
         &self,
         names: &[Pattern],
-        fields: Vec<Option<&str>>,
-    ) -> Option<Vec<Option<String>>> {
-        let mut slots: Vec<_> = fields
-            .iter()
-            .map(|t| t.and_then(|t| self.collection(t)))
-            .collect();
+        mut fields: Vec<Projection>,
+    ) -> Option<Vec<Projection>> {
         if let Some(i) = names.iter().position(|p| matches!(p, Pattern::Rest(_))) {
             let span = bindings::rest_span(names.len(), i, fields.len())?;
             let middle = &fields[span.clone()];
-            let rest = middle.first().copied().flatten().and_then(|first| {
-                if !middle.iter().all(|t| {
-                    t.is_some_and(|t| self.script.same_field_type(first, t, &mut BTreeSet::new()))
-                }) {
-                    return None;
-                }
-                let list = format!("List[{first}]");
-                self.script.validate_type(&list).ok()?;
-                Some(list)
-            });
-            slots.splice(span, [rest]);
+            let rest = middle
+                .first()
+                .and_then(|p| p.ty.as_deref())
+                .and_then(|first| {
+                    if !middle.iter().all(|t| {
+                        t.ty.as_deref().is_some_and(|t| {
+                            self.script.same_field_type(first, t, &mut BTreeSet::new())
+                        })
+                    }) {
+                        return None;
+                    }
+                    let list = format!("List[{first}]");
+                    self.script.validate_type(&list).ok()?;
+                    Some(list)
+                });
+            fields.splice(
+                span,
+                [Projection {
+                    ty: rest,
+                    vacant: None,
+                }],
+            );
         }
-        (slots.len() == names.len()).then_some(slots)
+        (fields.len() == names.len()).then_some(fields)
     }
 
     // A tuple does not constrain one field from the type of its neighbour.
@@ -1237,13 +1261,24 @@ impl Scope<'_> {
                         _ => self.evidence(value),
                     };
                     if let Some(slots) = self.projections(names, value, source.as_deref()) {
-                        for (pat, slot) in names.iter().zip(&slots) {
-                            self.pattern(pat, *mutable, slot.as_deref())?;
-                        }
-                        if *mutable {
-                            self.inferred
-                                .borrow_mut()
-                                .insert(self.site(row.line), Inferred::Unpack(slots));
+                        for (index, (pat, slot)) in names.iter().zip(slots).enumerate() {
+                            let collection = slot.ty.as_deref().and_then(|ty| self.collection(ty));
+                            self.pattern(pat, *mutable, collection.as_deref())?;
+                            let site = Site {
+                                index,
+                                ..self.site(row.line)
+                            };
+                            if let Some(ty) = collection {
+                                if *mutable {
+                                    self.inferred
+                                        .borrow_mut()
+                                        .insert(site, Inferred::Collection(ty));
+                                }
+                            } else if let (Pattern::Bind(name), None) = (pat, fallback) {
+                                if let Some(fact) = self.projected_binding(site, slot, *mutable) {
+                                    self.dictionaries.insert(name, fact);
+                                }
+                            }
                         }
                         return Ok(());
                     }

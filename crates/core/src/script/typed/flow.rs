@@ -239,7 +239,18 @@ impl Lower<'_> {
         Ok((Type::Str, Node::ToJson(Box::new(value))))
     }
 
-    pub(super) fn index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
+    pub(super) fn read_index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
+        // Even a guaranteed miss must evaluate and charge the key. Keep
+        // writes on index(), which requires a concrete destination.
+        match base {
+            Type::EmptyList => self.index(&Type::IntList, key),
+            Type::EmptyDict => Ok((self.expr_as(key, &Type::Str)?, Type::Never)),
+            Type::Never => Ok((self.expr(key)?, Type::Never)),
+            _ => self.index(base, key),
+        }
+    }
+
+    fn index(&mut self, base: &Type, key: &Expr) -> Result<(TypedExpr, Type)> {
         let key = self.expr(key)?;
         let item = match (base, &key.ty) {
             (Type::Bytes, Type::Range) => Type::Bytes,
@@ -291,7 +302,7 @@ impl Lower<'_> {
             match &source.ty {
                 Type::Range | Type::Bytes => types.push(Type::Int),
                 Type::Dict(t) => types.extend([Type::Str, *t.clone()]),
-                t => types.push(t.element()?),
+                t => types.push(t.read_element()?),
             }
         }
         if types.len() != names.len() || names.is_empty() {
@@ -396,6 +407,19 @@ impl Lower<'_> {
                 Recovery::Propagate
             }
             Fallback::Return(Some(e)) => Recovery::Return(self.expr_as(e, &self.result.clone())?),
+            Fallback::Value(e) if *ty == Type::Never => {
+                let value = match bindings.annotation().filter(|_| !unpack) {
+                    Some(t) => self.expr_as(e, &self.annotation(t)?)?,
+                    None => self.expr(e)?,
+                };
+                let slots = self.pattern_slots(bindings, &value.ty, mutable)?;
+                return Ok(Action::Guard(
+                    slots,
+                    bindings.rest,
+                    init,
+                    Recovery::Value(value),
+                ));
+            }
             Fallback::Value(e) => Recovery::Value(self.expr_as(e, ty)?),
         };
         let slots = self.pattern_slots(bindings, ty, mutable)?;
@@ -412,7 +436,7 @@ impl Lower<'_> {
         let items: Vec<Type> = match (bindings.unpacks(), ty) {
             (true, Type::Tuple(fields)) => tuple_items(bindings, fields)?,
             (true, list) => {
-                let element = list.element()?;
+                let element = list.read_element()?;
                 names
                     .iter()
                     .map(|pattern| match pattern {
@@ -424,16 +448,22 @@ impl Lower<'_> {
             (false, item) => vec![item.clone()],
         };
         let mut slots = Vec::with_capacity(names.len());
-        for (i, (pat, item)) in names.iter().zip(items).enumerate() {
+        for (i, (pat, mut item)) in names.iter().zip(items).enumerate() {
             let declared = bindings.constraint(i);
             let name = match pat {
                 Pattern::Rest(n) => n.as_str(),
                 _ => binding(pat)?,
             };
-            if let Some(annotation) = declared {
-                if self.annotation(annotation)? != item {
+            let target = if let Some(annotation) = declared {
+                Some(self.annotation(annotation)?)
+            } else {
+                bindings.vacant(i).map(Type::vacant).transpose()?
+            };
+            if let Some(ty) = target {
+                if !item.fits(&ty) {
                     return Err("typed.binding".into());
                 }
+                item = ty;
             }
             slots.push(self.bind(name, item, declared, mutable)?);
         }
@@ -449,10 +479,13 @@ fn tuple_items(bindings: Bindings<'_>, fields: &[Type]) -> Result<Vec<Type>> {
         let middle = &fields[span.clone()];
         // Only the captured fields form a list and need a common type.
         // An empty rest uses the same default item type as [].
-        let item = middle.first().cloned().unwrap_or(Type::Int);
-        if middle.iter().any(|field| field != &item) {
-            return Err("typed.rest_type (the captured tuple fields have different types)".into());
-        }
+        let item = middle.iter().skip(1).try_fold(
+            middle.first().cloned().unwrap_or(Type::Int),
+            |ty, field| {
+                ty.common(field)
+                    .ok_or("typed.rest_type (the captured tuple fields have different types)")
+            },
+        )?;
         items.splice(span, [item.list()?]);
     }
     if items.len() != names.len() {

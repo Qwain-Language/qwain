@@ -9,11 +9,17 @@ pub(super) enum Evidence {
     EmptyList(Site),
     // An immutable empty literal has no writes. Its uses can supply a type.
     Literal(Site, &'static str),
-    PartialTuple(Vec<Option<String>>),
+    PartialTuple(Vec<Projection>),
     Value(String),
     Scalar(String, usize),
     Range,
     WrappedRange,
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Projection {
+    pub ty: Option<String>,
+    pub vacant: Option<Vacant>,
 }
 
 // An empty list reveals the outer kind, but guessing its element type
@@ -75,7 +81,7 @@ impl Writes {
 
 pub(super) fn finish(script: &Script, writes: Writes, inferred: &mut Inferences) -> Result<()> {
     use super::typed::Type;
-    if let Some((_, line)) = writes.conflict {
+    if let Some(Site { line, .. }) = writes.conflict {
         return Err(format!(
             "{line} type.collection_shape incompatible empty rows"
         ));
@@ -116,7 +122,7 @@ pub(super) fn finish(script: &Script, writes: Writes, inferred: &mut Inferences)
                 if !Type::vacant(&shape)?.fits(&ty) {
                     return Err(format!(
                         "{} type.collection_shape empty row cannot fit {name}",
-                        site.1
+                        site.line
                     ));
                 }
             }
@@ -181,6 +187,16 @@ impl Scope<'_> {
     // Both xs[i] and xs.get(i) preserve the list type for slices.
     // Only a known integer index identifies a single list element.
     fn indexed_type(&self, base: &Expr, idx: &Expr) -> Option<String> {
+        // A preceding write already tells us the value type even though
+        // the complete dictionary constraint is installed after this pass.
+        if let Expr::Name(name) = base.ungrouped() {
+            if let Some(Evidence::Empty(site)) = self.dictionaries.locals.get(name) {
+                let writes = self.dictionaries.writes.borrow();
+                if let Some((_, Item::Known(item))) = writes.entries.get(site) {
+                    return Some(self.canonical(item).to_owned());
+                }
+            }
+        }
         let ty = self.evidence(base)?;
         if self.canonical(&ty) == "Bytes" {
             return if self.is_range(idx) {
@@ -223,6 +239,47 @@ impl Scope<'_> {
         (self.evidence(default)? == "int").then(integer)
     }
 
+    // Only the destination can change. A copy taken before the first
+    // write must remain free to acquire its own element type.
+    pub(super) fn projected_binding(
+        &self,
+        site: Site,
+        field: Projection,
+        mutable: bool,
+    ) -> Option<Evidence> {
+        if let Some(ty) = field.ty {
+            if matches!(self.canonical(&ty), "int" | "str" | "bool" | "Bytes") {
+                return Some(if mutable {
+                    Evidence::Scalar(ty, site.line)
+                } else {
+                    Evidence::Value(ty)
+                });
+            }
+            return None;
+        }
+        match field.vacant? {
+            shape if mutable => self.mutable_shape(site, shape),
+            Vacant::List => Some(Evidence::Literal(site, "List[")),
+            Vacant::Dict => Some(Evidence::Literal(site, "Dict[")),
+            _ => None,
+        }
+    }
+
+    fn mutable_shape(&self, site: Site, shape: Vacant) -> Option<Evidence> {
+        match shape {
+            Vacant::List => Some(Evidence::EmptyList(site)),
+            Vacant::Dict => Some(Evidence::Empty(site)),
+            rows @ Vacant::Rows(_) => {
+                self.dictionaries
+                    .writes
+                    .borrow_mut()
+                    .record_shape(site, rows);
+                Some(Evidence::EmptyList(site))
+            }
+            _ => None,
+        }
+    }
+
     pub(super) fn dictionary_binding(
         &self,
         value: &Expr,
@@ -244,18 +301,8 @@ impl Scope<'_> {
             return Some(Evidence::Empty(self.site(line)));
         }
         if mutable && !known {
-            let site = self.site(line);
-            match self.vacant_value(value) {
-                Some(Vacant::List) => return Some(Evidence::EmptyList(site)),
-                Some(Vacant::Dict) => return Some(Evidence::Empty(site)),
-                Some(rows @ Vacant::Rows(_)) => {
-                    self.dictionaries
-                        .writes
-                        .borrow_mut()
-                        .record_shape(site, rows);
-                    return Some(Evidence::EmptyList(site));
-                }
-                _ => {}
+            if let Some(shape) = self.vacant_value(value) {
+                return self.mutable_shape(self.site(line), shape);
             }
         }
         // The binding already carries an explicit or inferred type.
@@ -313,15 +360,61 @@ impl Scope<'_> {
     }
 
     // One unknown field (e.g. []) must not erase a sibling's domain.
-    pub(super) fn partial_tuple(&self, value: &Expr) -> Option<Vec<Option<String>>> {
+    pub(super) fn partial_tuple(&self, value: &Expr) -> Option<Vec<Projection>> {
         match value.ungrouped() {
             Expr::Name(name) => match self.dictionaries.locals.get(name)? {
                 Evidence::PartialTuple(fields) => Some(fields.clone()),
                 _ => None,
             },
-            Expr::Tuple(items) if items.len() >= 2 => self.tuple_fields(items),
+            Expr::Tuple(items) if items.len() >= 2 => Some(
+                self.tuple_fields(items)?
+                    .into_iter()
+                    .zip(items)
+                    .map(|(ty, item)| Projection {
+                        ty,
+                        vacant: Vacant::literal(item),
+                    })
+                    .collect(),
+            ),
             _ => None,
         }
+    }
+
+    // Check literal rows column by column. Seeing [] in the first row
+    // must not conceal a conflict between two later populated rows.
+    pub(super) fn check_tuple_rows(&self, rows: &[Expr]) -> Result<()> {
+        use super::typed::Type;
+        let Expr::Tuple(first) = rows[0].ungrouped() else {
+            return Ok(());
+        };
+        let mut columns: Vec<Option<Type>> = vec![None; first.len()];
+        for row in rows {
+            let Expr::Tuple(fields) = row.ungrouped() else {
+                continue;
+            };
+            if fields.len() != columns.len() {
+                return Err("type.collection_shape incompatible tuple widths".into());
+            }
+            for (i, (column, field)) in columns.iter_mut().zip(fields).enumerate() {
+                let ty = if let Some(shape) = Vacant::literal(field) {
+                    Type::vacant(&shape)?
+                } else if let Some(ty) = self
+                    .evidence(field)
+                    .and_then(|name| Type::declared(self.script, &name).ok())
+                {
+                    ty
+                } else {
+                    continue;
+                };
+                *column = Some(match column {
+                    None => ty,
+                    Some(prior) => prior.common(&ty).ok_or_else(|| {
+                        format!("type.collection_shape incompatible tuple field {}", i + 1)
+                    })?,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn tuple_fields(&self, items: &[Expr]) -> Option<Vec<Option<String>>> {
@@ -685,7 +778,7 @@ impl Scope<'_> {
             if !self.script.same_field_type(prior, ty, &mut BTreeSet::new()) {
                 return Err(format!(
                     "type.assignment {name} expected {prior} got {ty} (line {})",
-                    site.1
+                    site.line
                 ));
             }
         } else {
@@ -762,7 +855,7 @@ impl Scope<'_> {
                     ) {
                         return Err(format!(
                             "type.assignment {name} expected {kind} (line {})",
-                            site.1
+                            site.line
                         ));
                     }
                     return Ok(());
@@ -775,7 +868,7 @@ impl Scope<'_> {
                     Some(("List", _)) if !dict => self.record_list(*site, name, ty),
                     _ => Err(format!(
                         "type.assignment {name} expected {kind} got {ty} (line {})",
-                        site.1
+                        site.line
                     )),
                 }
             }

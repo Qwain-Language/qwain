@@ -5,7 +5,7 @@ use super::{
 use crate::script::{
     aggregate_first, eval,
     execute::{truth, Guarded},
-    option_value, with_stack, Fields, Result, Script, Value, Vm, MAX_CALL_DEPTH,
+    option_value, with_stack, Engine, Fields, FileHost, Result, Script, Value, Vm, MAX_CALL_DEPTH,
 };
 use crate::Logic;
 use std::ops::ControlFlow;
@@ -56,13 +56,32 @@ impl Script {
     pub fn run_typed_with_host(
         &self,
         args: &[String],
-        mut host: impl crate::script::FileHost + Send,
+        host: impl FileHost + Send,
+    ) -> Result<String> {
+        self.run_main(Engine::Typed, args, host)
+    }
+
+    /// One host, one VM and one finalization for either evaluator. Preparing
+    /// the typed call graph must finish before even querying the host profile.
+    pub fn run_main(
+        &self,
+        engine: Engine,
+        args: &[String],
+        mut host: impl FileHost + Send,
     ) -> Result<String> {
         with_stack(move || {
-            let plan = super::link::compile(self, "main")?;
+            let plan = match engine {
+                Engine::Source => None,
+                Engine::Typed => Some(super::link::compile(self, "main")?),
+            };
             let mut vm = Vm::new(self, args, Some(&mut host));
-            vm.in_main = true;
-            let value = plan.execute(vec![], &mut vm, None);
+            let value = match plan {
+                Some(plan) => {
+                    vm.in_main = true;
+                    plan.execute(vec![], &mut vm, None)
+                }
+                None => vm.call("main", vec![], None),
+            };
             vm.finish_run(self, value)
         })
     }

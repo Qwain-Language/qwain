@@ -73,7 +73,9 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 
 Both modes check conversions and string templates before running your code. For example, `[true] -> int` now fails at `qwain check`, even in a branch that no example visits. The same check runs before `main` can open a file.
 
-The typed interpreter also builds a plan for every reachable function. It can still reject a script that runs in source mode. One remaining case is `let pair = ({}, 1)`. To supply the missing dictionary type, write `let pair: (Dict[str, int], int) = ({}, 1)`. A `typed.disagreement` means the two interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
+Both `run` and `host` start `main` once. With `--typed`, Qwain builds a plan for every reachable function before the program can read a file or send a message. If the plan fails or the program stops with an error, Qwain never retries it in source mode.
+
+The typed plan still needs a single element type for a list. For example, `let a, ..middle, b = (1, 2, "x", 3)` would put an integer and a string in `middle`. Use separate names for those two fields. If `test --typed` reports `typed.disagreement`, the interpreters produced different outcomes. Keep the smallest example that shows the difference and report the CLI version.
 
 Upgrading? Check the changes since [preview.11](#moving-a-program-from-preview11), [preview.10](#moving-a-program-from-preview10), [preview.9](#moving-a-program-from-preview9) or [preview.8](#moving-a-program-from-preview8).
 
@@ -552,6 +554,23 @@ fn first_label() -> List[str]:
 ```
 
 An empty list and an empty dictionary have different shapes. When another row supplies a type, all the empty rows must fit it. For instance, both `[[], ["oak"]]` and `[["oak"], []]` are lists of string lists.
+
+When you unpack a tuple, each empty collection gets its own type from what you put into it. The original keeps its empty collections.
+
+```qwain
+fn main() -> Result[Unit, IoError] uses [console.write]:
+	let original = ({}, [], 7)
+	var counts, words, n = original
+	counts["x"] = n
+	words.push!("open")
+	let saved, _, _ = original
+	let before = saved.get("x") else 0
+	let after = counts["x"]
+	let word = words[0]
+	return runtime.out.write("{word} {before} {after}")
+```
+
+Both modes print `open 0 7`. Try adding `counts["y"] = "closed"` after the first write. Qwain reports `type.dict_conflict` before it runs the program.
 
 Use `var prices: Dict[str, int] = {}` to specify the value type directly. Typed mode reports `typed.dict_annotation` if it still needs that information. An explicit type also lets you restrict values to a narrower range, such as `Dict[str, Score]` with `type Score = int in 0..=9`. At an aggregate call, each element must satisfy the declared item type, including any integer range.
 

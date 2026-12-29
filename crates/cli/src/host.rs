@@ -155,11 +155,7 @@ pub(super) fn run(args: &[String]) -> Result<bool, Box<dyn std::error::Error>> {
     if io::stdin().is_terminal() || io::stdout().is_terminal() {
         return Err("host.private_pipes_required".into());
     }
-    let result = if typed {
-        script.run_typed_with_host(&[], bridge)
-    } else {
-        script.run_with_host(&[], bridge)
-    };
+    let result = script.run_main(super::script::engine(typed), &[], bridge);
     match result {
         Ok(s) if s.is_empty() => Ok(true),
         // main can construct its own error text using the incoming message.

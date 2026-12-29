@@ -94,6 +94,7 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
 
     for (body, error) in [
         ("let d = {}\n\t", None),
+        ("let unused = ({}, 1)\n\t", None),
         ("var d = {}\n\td['x'] = []\n\t", None),
         (
             "var d = {}\n\tif false:\n\t\tlet msg = '{d}'\n\t",
@@ -124,7 +125,7 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
     // passing source run after the explicit typed check fails.
     fs::write(
         &file,
-        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tlet unused = ({}, 1)\n\treturn n\n",
+        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tlet a, ..middle, b = (n, 2, 'x', n)\n\treturn n\n",
     )
     .unwrap();
     assert!(run(&["test", "--json"]).status.success());
@@ -132,7 +133,7 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
     assert_eq!(err.status.code(), Some(2));
     assert!(String::from_utf8(err.stdout)
         .unwrap()
-        .contains("4 typed.dict_annotation"));
+        .contains("4 typed.rest_type"));
 }
 
 #[test]

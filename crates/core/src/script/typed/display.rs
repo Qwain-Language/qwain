@@ -8,6 +8,7 @@ impl Display for Type {
             Self::Unit => "Unit",
             Self::EmptyDict => "{}",
             Self::EmptyList => "[]",
+            Self::Never => "Never",
             Self::Parameter => "T",
             Self::Tuple(ts) => {
                 return write!(

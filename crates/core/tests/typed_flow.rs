@@ -13,6 +13,37 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn tuple_leaves_can_take_context_without_retyping_their_neighbours() {
+    let source = r#"fn labels(pair: (Dict[str, str], int)) -> int:
+    let d, n = pair
+    return n
+fn prices(pair: (Dict[str, int], int)) -> int:
+    let d, n = pair
+    return n
+fn test(n: int) -> int:
+    let pair = ({}, n)
+    let nested = (pair, ([], true))
+    let saved, _ = nested
+    let result, flag = Some((saved, true)) else return 0
+    return labels(result) + prices(saved)"#;
+    same(source, "test", vec![Int(3)], Int(6));
+    for rows in [
+        r#"[(1, []), (2, [1]), (3, ["text"])]"#,
+        r#"[(1, ["text"]), (2, [1]), (3, [])]"#,
+        r#"[(1, []), (2, {})]"#,
+        r#"[(1, {}), (2, [])]"#,
+    ] {
+        let bad =
+            format!("fn test() -> int:\n    if false:\n        let rows = {rows}\n    return 1");
+        let error = Script::parse(&bad).err().unwrap();
+        assert!(
+            error.contains("3 type.collection_shape incompatible tuple field 2"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn empty_literals_use_the_declared_context_at_their_own_binding() {
     let source = r#"type Labels = Dict[str, List[str]]
 
