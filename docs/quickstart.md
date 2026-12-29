@@ -562,6 +562,25 @@ fn rating(score: int) -> str:
 
 Remove the last arm and both modes report `match.else` on the `match` line. For a boolean, `true` and `false` cover both outcomes. For an option, `Some(let value)` and `None` cover both cases. Add a guard to `Some` and you need another arm for values that fail the guard.
 
+**How does Qwain know the error type of `Ok(7)`?** On its own, `Ok(7)` tells Qwain only that the success value is an integer. Here the other branch supplies the error type. Swapping the branches and reversing the condition gives the same `Result[int, str]`.
+
+```qwain
+fn quote(stock: int) -> Result[int, str]:
+	examples:
+		3 => Ok(9)
+		0 => Err("sold out")
+	let price = Ok(7)
+	let offer = if stock > 0: price else: Err("sold out")
+	let amount = offer else return
+	return Ok(amount + 2)
+```
+
+`else return` passes the original error to the caller. The function must accept that error type. With an `Option`, the same clause forwards `None` to a function that returns an `Option`. To handle the missing value locally, write a fallback such as `let amount = offer else 0`.
+
+Compare values at the same level. Use `offer == Ok(7)` or `amount == 7`. Both `7 == Some(7)` and `Some(7) == 7` fail during checking. The same rule applies inside a list or a nested result.
+
+If a variable starts with `Ok(7)` and a later assignment can store an error, declare both types up front with `var offer: Result[int, str] = Ok(7)`. A standalone `None` also needs a type, as in `let missing: Option[int] = None`.
+
 **Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
 
 | Binding | What happens |

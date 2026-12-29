@@ -340,6 +340,20 @@ impl Scope<'_> {
     // Membership tests the element, never the position. It cannot supply
     // a write constraint for an empty list.
     pub(super) fn membership(&self, base: &Expr, key: &Expr) -> Result<()> {
+        if let Some(ty) = self.item_type(base)? {
+            if ty.payload().is_some() {
+                return Err(format!("type.membership expected a collection, got {ty}"));
+            }
+            if let super::typed::Type::List(item) = ty {
+                if item.contains_wrapper() {
+                    if let Some(key) = self.item_type(key)? {
+                        item.common(&key)
+                            .ok_or_else(|| format!("type.comparison {key} in {item}"))?;
+                        return Ok(());
+                    }
+                }
+            }
+        }
         if self.is_range(base) {
             return self.expected(key, "int");
         }
@@ -701,24 +715,84 @@ impl Scope<'_> {
         if matches!(value.ungrouped(), Expr::Name(_)) && self.untyped_absence(value) {
             return Ok(Some(Type::Option(Box::new(Type::Never))));
         }
+        // Some, Ok and Err may carry a type that cannot be written in
+        // source yet. Keep that structure through local copies and joins.
+        match value.ungrouped() {
+            Expr::Tuple(fields) if fields.is_empty() => return Ok(Some(Type::Unit)),
+            Expr::Name(name) if self.wrapped.contains_key(name) => {
+                return Ok(Some(self.wrapped[name].clone()));
+            }
+            Expr::Call(base, args) if args.len() == 1 => {
+                if let Expr::Field(receiver, method) = base.as_ref() {
+                    if method == "get" {
+                        if let Some(ty) = self.item_type(receiver)? {
+                            let item = match ty {
+                                Type::List(_) if self.is_range(args[0].value()) => Some(ty),
+                                Type::List(t) | Type::Dict(t) => Some(*t),
+                                _ => None,
+                            };
+                            if let Some(t) = item {
+                                return Ok(Some(Type::Option(Box::new(t))));
+                            }
+                        }
+                    }
+                }
+                if let Expr::Name(tag) = base.as_ref() {
+                    if matches!(tag.as_str(), "Ok" | "Err" | "Some") {
+                        return Ok(self
+                            .item_type(args[0].value())?
+                            .map(|t| Type::wrapped(tag, t)));
+                    }
+                }
+            }
+            Expr::If(_, yes, no) => {
+                let (Some(a), Some(b)) = (self.item_type(yes)?, self.item_type(no)?) else {
+                    return Ok(None);
+                };
+                return Ok(a.common(&b));
+            }
+            Expr::List(items) if !items.is_empty() => {
+                let mut ty = None;
+                for (i, item) in items.iter().enumerate() {
+                    self.join_item(&mut ty, item, i + 1)?;
+                }
+                return ty.map(Type::list).transpose();
+            }
+            Expr::Tuple(fields) if fields.len() >= 2 => {
+                let mut types = Vec::with_capacity(fields.len());
+                let mut remaining = crate::MAX_SOURCE;
+                for field in fields {
+                    let Some(t) = self.item_type(field)? else {
+                        return Ok(None);
+                    };
+                    t.charge_shape(&mut remaining)?;
+                    types.push(t);
+                }
+                return Ok(Some(Type::Tuple(types)));
+            }
+            _ => {}
+        }
         if let Some(ty) = self.evidence(value) {
             return Ok(Type::declared(self.script, &ty).ok());
         }
-        // Empty collections and None do not have a source-level type
-        // until another arm fills in their missing element types.
+        if let Expr::Index(base, key) = value.ungrouped() {
+            match self.item_type(base)? {
+                Some(ty @ Type::List(_)) if self.is_range(key) => return Ok(Some(ty)),
+                Some(Type::List(t) | Type::Dict(t)) => return Ok(Some(*t)),
+                Some(Type::Tuple(ts)) => {
+                    if let Some(i) = super::tuple_position(key) {
+                        return Ok(usize::try_from(i).ok().and_then(|i| ts.get(i).cloned()));
+                    }
+                }
+                _ => {}
+            }
+        }
         if let Some(fields) = self.partial_tuple(value) {
             return Ok(fields
                 .iter()
                 .map(|field| field.shape(self.script))
                 .collect::<Option<Vec<_>>>()
                 .map(Type::Tuple));
-        }
-        if let Expr::List(items) = value.ungrouped() {
-            if self.untyped_absence(value) {
-                if let Some(item) = self.item_type(&items[0])? {
-                    return Ok(Some(Type::List(Box::new(item))));
-                }
-            }
         }
         Ok(None)
     }
@@ -1039,11 +1113,19 @@ impl Scope<'_> {
         sources: &[Expr],
     ) -> Result<()> {
         let mut slots = Vec::new();
+        let mut wrapped = Vec::new();
         let mut unknown = 0;
         for src in sources {
             if self.is_range(src) {
                 slots.push(Some(Evidence::Value("int".into())));
                 continue;
+            }
+            if let Some(super::typed::Type::List(item)) = self.item_type(src)? {
+                if item.contains_wrapper() {
+                    wrapped.push((slots.len(), *item));
+                    slots.push(None);
+                    continue;
+                }
             }
             if let Some(ty) = self.evidence(src) {
                 let ty = self.canonical(&ty);
@@ -1083,6 +1165,9 @@ impl Scope<'_> {
             return Ok(());
         }
         super::loop_arity(names.len(), slots.len())?;
+        for (index, item) in wrapped {
+            inner.wrapped.insert(names[index].clone(), item);
+        }
         for (name, ty) in names.iter().zip(slots) {
             if let Some(ty) = ty {
                 inner.dictionaries.insert(name, ty);
@@ -1225,6 +1310,11 @@ impl Scope<'_> {
     }
 
     pub(super) fn expect_list_item(&self, base: &Expr, value: &Expr) -> Result<()> {
+        if let Some(super::typed::Type::List(item)) = self.item_type(base)? {
+            if item.contains_wrapper() && self.item_type(value)?.is_some_and(|v| !v.fits(&item)) {
+                return Err(format!("type.expected {item}"));
+            }
+        }
         if let Some(ty) = self.evidence(base) {
             if let Some(("List", parts)) = types::components(self.canonical(&ty)) {
                 if let [item] = parts.as_slice() {
@@ -1246,6 +1336,20 @@ impl Scope<'_> {
     // A replacement of the whole variable and an indexed write must
     // constrain the same declaration, including across nested scopes.
     pub(super) fn assignment(&self, name: &str, value: &Expr, line: usize) -> Result<()> {
+        if let Some(target) = self.wrapped.get(name) {
+            if let Some(actual) = self.item_type(value)? {
+                if !actual.fits(target) {
+                    if matches!(target, super::typed::Type::Result(..))
+                        && target.has_empty()
+                        && target.common(&actual).is_some()
+                    {
+                        return Err(format!("type.result_annotation {name}"));
+                    }
+                    return Err(format!("type.expected {target}"));
+                }
+                return Ok(());
+            }
+        }
         if let Some((_, Some(ty))) = self.locals.get(name) {
             return self.expected(value, ty);
         }

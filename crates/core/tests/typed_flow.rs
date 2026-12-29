@@ -13,6 +13,130 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn complementary_constructors_preserve_the_taken_value_and_propagate_only_errors() {
+    let src = r#"type Reply = Result[int, str]
+fn choose(n: int) -> Reply:
+    let hit = Ok(n)
+    let miss = Err("missing")
+    let reply = if n > 0: hit else: miss
+    let rows = [miss, reply, hit]
+    let value = rows[1] else return
+    return Ok(value + 1)"#;
+    for program in [
+        src.to_owned(),
+        src.replace("n > 0: hit else: miss", "n <= 0: miss else: hit")
+            .replace("[miss, reply, hit]", "[hit, reply, miss]"),
+    ] {
+        same(
+            &program,
+            "choose",
+            vec![Int(7)],
+            Variant("Ok".into(), vec![Int(8)]),
+        );
+        same(
+            &program,
+            "choose",
+            vec![Int(0)],
+            Variant("Err".into(), vec![Str("missing".into())]),
+        );
+    }
+}
+
+#[test]
+fn nested_wrappers_join_at_each_level_without_implicit_unwrapping() {
+    let src = r#"fn check(n: int) -> bool:
+    let first = Some(Ok(n)) else Err("missing")
+    let second = Ok(Some(n)) else return false
+    let pair = if n > 0: (None, Some(n)) else: (Some(true), None)
+    let value = pair[1] else 0
+    let rows = [Err("bad"), Ok(None), Ok(Some(n))]
+    let last = rows.get(2) else return false
+    return first == Ok(n) and second == Some(n) and last == Ok(Some(n)) and value == n and Ok(n) != Err("bad") and None != Some(n) and Ok(n) in [Err("bad"), first]"#;
+    for n in [0, 7] {
+        same(src, "check", vec![Int(n)], Bool(true));
+    }
+    let src = r#"fn change() -> Result[int, str]:
+    var reply: Result[int, str] = Ok(7)
+    reply = Err("later")
+    return reply"#;
+    same(
+        src,
+        "change",
+        vec![],
+        Variant("Err".into(), vec![Str("later".into())]),
+    );
+}
+
+#[test]
+fn a_missing_payload_never_erases_evidence_or_changes_the_wrapper_kind() {
+    for (body, reason) in [
+        ("let b = n == Some(n)", "type.comparison"),
+        ("let b = Ok(()) == Ok(n)", "type.comparison"),
+        (
+            "let a, b = (Ok(n), Err('x'))\nlet c = a == Some(n)",
+            "type.comparison",
+        ),
+        (
+            "var xs = [Ok(n), Err('x')]\nxs[0] = Ok(false)",
+            "type.expected Result[int, str]",
+        ),
+        (
+            "var xs = [Ok(n), Err('x')]\nxs.push!(Err(n))",
+            "type.expected Result[int, str]",
+        ),
+        (
+            "let xs = [Ok(n), Err('x')]\nlet b = xs.get(0) else Err(n)",
+            "type.expected Result[int, str]",
+        ),
+        (
+            "for x in [Ok(n), Err('x')]:\n\tlet b = x == n",
+            "type.comparison",
+        ),
+        ("let b = Some(n) != n", "type.comparison"),
+        ("let b = Ok(n) >= Ok(2)", "type.comparison"),
+        ("let b = Ok(n) == Err('') == Ok(false)", "type.comparison"),
+        ("let b = None == Some(n) == Some(false)", "type.comparison"),
+        ("let b = Err(n) in [Ok(1), Err('')]", "type.comparison"),
+        (
+            "let b = if true: Some(Ok(n)) else: Some(Ok(false))",
+            "type.branch",
+        ),
+        ("let b = [Err(n), Ok(n), Err(false)]", "type.list_item"),
+        ("let b = Ok(n) else false", "type.expected int"),
+        ("let b = Some(n) else return", "type.propagation"),
+        ("let x = Err(n)\nlet b = x else return", "type.propagation"),
+        ("let x = Ok(false)\nreturn x", "type.expected Reply"),
+        ("var r = Ok(n)\nr = Err('bad')", "type.result_annotation r"),
+    ] {
+        let body = body.replace('\n', "\n\t\t");
+        let src = format!("type Reply = Result[int, str]\nfn f(n: int) -> Reply:\n\tif false:\n\t\t{body}\n\treturn Ok(n)");
+        let err = Script::parse(&src).unwrap_err();
+        assert!(err.contains(reason), "{body}: {err}");
+    }
+}
+
+#[test]
+fn nested_constructor_inference_respects_scope_and_type_limits() {
+    let src = r#"fn check(n: int) -> bool:
+    let a = Ok(n)
+    if true:
+        let a = Some(n)
+        if a != Some(n):
+            return false
+    return a == Ok(n) and a not in []"#;
+    same(src, "check", vec![Int(2)], Bool(true));
+
+    let mut source = String::from("fn f(n: int) -> int:\n\tlet x0 = Ok(n)\n");
+    for i in 1..=42 {
+        source.push_str(&format!("\tlet x{i} = Some(x{})\n", i - 1));
+    }
+    source.push_str("\treturn n");
+    assert!(Script::parse(&source)
+        .unwrap_err()
+        .contains("limit.type_depth"));
+}
+
+#[test]
 fn zip_width_counts_dictionary_fields_even_for_empty_inputs() {
     for (header, expected) in [
         ("a, b in 0..0", "1 got 2"),
@@ -780,10 +904,9 @@ fn get_and_subscript_agree_on_slice_types_in_dictionary_writes() {
         "let part = xs.get(span) else return 0",
         "let saved = Some(span)\n    let i = saved else 0\n    let part = xs[i]",
     );
-    let script = Script::parse(&wrapped).unwrap();
-    assert_eq!(script.call("pick", vec![]).unwrap(), Int(3));
-    // The fallback is an integer, so it cannot replace a range in typed code.
-    assert!(script.typed("pick").is_err());
+    assert!(Script::parse(&wrapped)
+        .unwrap_err()
+        .contains("type.expected Range[int]"));
 }
 
 #[test]
@@ -1330,7 +1453,7 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
         (
             STOCK.replace("return Ok(reserved)", "return Ok(false)"),
             "Stock.reserve!",
-            "typed.expected Int",
+            "type.expected Result[int, Failure]",
         ),
         (
             STOCK.replace("return Ok(reserved)", "return Err(InvalidAmount)"),
@@ -1348,7 +1471,7 @@ fn static_errors_fail_even_for_empty_or_untaken_paths() {
                 "let _ = stock.reserve!(amount) else 'bad'",
             ),
             "reserve",
-            "typed.expected Int",
+            "type.expected int",
         ),
     ] {
         let e = match Script::parse(&src) {

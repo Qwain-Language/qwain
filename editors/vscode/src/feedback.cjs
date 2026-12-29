@@ -113,6 +113,9 @@ async function explain(binary, source, edit, signal) {
     if (msg.startsWith('type.dict_key ')) return 'Use a string key for a Qwain dictionary.';
     if (msg.startsWith('type.list_index ')) return 'Use xs[0] for one item or xs[0..2] for a slice.';
     if (msg.startsWith('type.branch ')) return 'Make both branches of the if expression produce the same type.';
+    if (msg.startsWith('type.comparison ') && /\b(?:Option|Result)\[/.test(msg)) return 'Compare matching types or extract the value with else first.';
+    if (msg === 'type.propagation') return 'Check the return type before forwarding None or Err with else return.';
+    if (msg.startsWith('type.result_annotation ')) return 'Declare both the success and error types of the mutable Result.';
     if (msg.startsWith('loop.arity ')) return 'Count one name per list, range or Bytes input and two per dictionary.';
     if (msg === 'match.else' || msg.startsWith('match.missing ')) return 'Cover the remaining patterns without a guard or add an else arm.';
     if (msg === 'if.missing_else') return 'Supply the value for the false branch or exit that path.';

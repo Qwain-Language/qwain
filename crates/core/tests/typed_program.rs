@@ -100,11 +100,15 @@ fn lowering_is_complete_before_any_effect() {
         .unwrap_err()
         .contains("type.comparison int != bool"));
     let wrong = CUP.replace("if old != place:", "if old != Some(place):");
+    assert!(Script::parse(&wrong)
+        .unwrap_err()
+        .contains("type.comparison int != Option[int]"));
+    let wrong = CUP.replace("if old != place:", "if {} == {}:");
     let source = Script::parse(&wrong).unwrap();
     let error = source
         .run_typed(&[], |_| panic!("executed before validation"))
         .unwrap_err();
-    assert!(error.contains("typed.expected"), "{error}");
+    assert!(error.contains("typed.dict_annotation"), "{error}");
 }
 
 #[test]

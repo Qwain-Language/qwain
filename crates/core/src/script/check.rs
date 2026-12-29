@@ -123,6 +123,7 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
         function: None,
         loop_value: None,
         locals: BTreeMap::new(),
+        wrapped: BTreeMap::new(),
         here: BTreeSet::new(),
     };
     for fields in script
@@ -222,6 +223,9 @@ struct Scope<'a> {
     function: Option<&'a Function>,
     loop_value: Option<Output<String>>,
     locals: BTreeMap<String, (bool, Option<String>)>,
+    // Inferred wrappers may have an uninhabited side (e.g. Ok(1)).
+    // Keep that fact out of declared type names and clear it on shadowing.
+    wrapped: BTreeMap<String, typed::Type>,
     here: BTreeSet<String>,
 }
 
@@ -448,6 +452,7 @@ impl Scope<'_> {
             return Err(format!("name.duplicate_variable {name}"));
         }
         self.dictionaries.shadow(name);
+        self.wrapped.remove(name);
         self.locals
             .insert(name.into(), (mutable, ty.map(str::to_owned)));
         Ok(())
@@ -639,6 +644,16 @@ impl Scope<'_> {
         // evidence here as they do in a list literal or binary expression.
         if expected == "T" {
             return Ok(());
+        }
+        if let Some(actual) = self.item_type(e)? {
+            if actual.contains_wrapper() {
+                if let Ok(target) = typed::Type::declared(self.script, expected) {
+                    if !actual.fits(&target) {
+                        return Err(format!("type.expected {ty}"));
+                    }
+                    return Ok(());
+                }
+            }
         }
         let mismatch = if matches!(expected, "int" | "str" | "bool" | "Bytes") {
             self.scalar_input(e)
@@ -905,7 +920,14 @@ impl Scope<'_> {
             | Expr::DictFor(..)
             | Expr::Each(..)
             | Expr::Range(..) => return Some(Other),
-            Expr::Name(name) if self.empty_collection(name) || self.untyped_absence(value) => {
+            Expr::Call(base, _) if matches!(base.as_ref(), Expr::Name(tag) if matches!(tag.as_str(), "Some" | "Ok" | "Err")) => {
+                return Some(Other)
+            }
+            Expr::Name(name)
+                if self.wrapped.contains_key(name)
+                    || self.empty_collection(name)
+                    || self.untyped_absence(value) =>
+            {
                 return Some(Other);
             }
             e if e.is_runtime_args() => return Some(Other),
@@ -1087,9 +1109,32 @@ impl Scope<'_> {
             Compare(first, tail) => {
                 self.value(first)?;
                 let mut left = first.as_ref();
+                let mut common = self.item_type(first)?;
                 for (op, e) in tail {
                     self.value(e)?;
+                    let right = self.item_type(e)?;
+                    if let (Some(a), Some(b)) = (&common, &right) {
+                        if matches!(op.as_str(), "==" | "!=")
+                            && (a.contains_wrapper() || b.contains_wrapper())
+                        {
+                            common = Some(
+                                a.common(b)
+                                    .ok_or_else(|| format!("type.comparison {a} {op} {b}"))?,
+                            );
+                            left = e;
+                            continue;
+                        }
+                    }
+                    if matches!(op.as_str(), "<" | ">" | "<=" | ">=")
+                        && [common.as_ref(), right.as_ref()]
+                            .into_iter()
+                            .flatten()
+                            .any(typed::Type::contains_wrapper)
+                    {
+                        return Err("type.comparison".into());
+                    }
                     self.comparison(left, op, e)?;
+                    common = right;
                     left = e;
                 }
             }
@@ -1357,11 +1402,7 @@ impl Scope<'_> {
                 ty
             }
             _ => {
-                let Some(ty) = self.evidence(value) else {
-                    return Ok(());
-                };
-                let Ok(source @ (Type::Result(..) | Type::Option(_))) =
-                    Type::declared(self.script, &ty)
+                let Some(source @ (Type::Result(..) | Type::Option(_))) = self.item_type(value)?
                 else {
                     return Ok(());
                 };
@@ -1373,6 +1414,62 @@ impl Scope<'_> {
             source.check_propagation(&result)?;
         }
         Ok(())
+    }
+
+    // A projection keeps the payload evidence of its own field, even
+    // when the other fields do not have a printable type yet.
+    fn keep_wrappers(&mut self, names: &[Pattern], ty: &typed::Type) -> Result<()> {
+        use typed::Type;
+        let mut remaining = crate::MAX_SOURCE;
+        ty.charge_shape(&mut remaining)?;
+        for (i, pat) in names.iter().enumerate() {
+            let Pattern::Bind(name) = pat else { continue };
+            let field = match ty {
+                _ if names.len() == 1 => ty,
+                Type::Tuple(fields) if names.len() == fields.len() => &fields[i],
+                Type::List(item) => item,
+                _ => continue,
+            };
+            if field.contains_wrapper() {
+                self.wrapped.insert(name.clone(), field.clone());
+            }
+        }
+        Ok(())
+    }
+
+    // A fallback supplies a value only on failure. Its type must agree
+    // with an existing success, even if this input always succeeds.
+    fn binding_type(
+        &self,
+        value: &Expr,
+        fallback: Option<&Fallback>,
+        declared: Option<&str>,
+    ) -> Result<Option<typed::Type>> {
+        let Some(input) = self.item_type(value)? else {
+            return Ok(None);
+        };
+        let Some(fallback) = fallback else {
+            return Ok(input.contains_wrapper().then_some(input));
+        };
+        let Some(payload) = input.payload() else {
+            return Ok(None);
+        };
+        let mut item = payload.clone();
+        if let Fallback::Value(expr) = fallback {
+            if let Some(other) = self.item_type(expr)? {
+                item = item
+                    .common(&other)
+                    .ok_or_else(|| format!("type.expected {item}"))?;
+            }
+        }
+        if let Some(name) = declared {
+            if let Ok(target) = typed::Type::declared(self.script, name) {
+                if !item.fits(&target) {
+                    return Err(format!("type.expected {name}"));
+                }
+            }
+        }
+        Ok(Some(item))
     }
 
     fn match_pattern(&mut self, pat: &Pattern, ty: &typed::Type) -> Result<()> {
@@ -1398,7 +1495,11 @@ impl Scope<'_> {
                 let name = ty.to_string();
                 // IR record numbers and uninhabited fields are not type names.
                 let known = typed::Type::declared(self.script, &name).ok().as_ref() == Some(ty);
-                self.bind(n, false, known.then_some(&name))
+                self.bind(n, false, known.then_some(&name))?;
+                if !known && ty.contains_wrapper() {
+                    self.wrapped.insert(n.clone(), ty.clone());
+                }
+                Ok(())
             }
             _ => self.pattern(pat, false, None),
         }
@@ -1454,7 +1555,18 @@ impl Scope<'_> {
                         self.expected(value, ty)?;
                     }
                 }
-                if ty.is_none() && fallback.is_none() && self.untyped_absence(value) {
+                // An unpack annotation applies to each destination.
+                let single = matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]);
+                let inferred = if ty.is_none() || (single && fallback.is_some()) {
+                    self.binding_type(value, fallback.as_ref(), ty.as_deref())?
+                } else {
+                    None
+                };
+                if ty.is_none()
+                    && fallback.is_none()
+                    && self.untyped_absence(value)
+                    && inferred.as_ref().is_none_or(typed::Type::missing_option)
+                {
                     return Err(MISSING_OPTION.into());
                 }
                 let guarded = fallback
@@ -1469,7 +1581,7 @@ impl Scope<'_> {
                 if matches!(fallback, Some(Fallback::Return(None))) {
                     self.propagation(value)?;
                 }
-                if !matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]) {
+                if !single {
                     let slots = self.projections(names, value, guarded.as_ref())?;
                     if let (None, Some(slots)) = (ty, slots) {
                         for (index, (pat, slot)) in names.iter().zip(slots).enumerate() {
@@ -1490,6 +1602,9 @@ impl Scope<'_> {
                                     self.dictionaries.insert(name, fact);
                                 }
                             }
+                        }
+                        if let Some(t) = inferred {
+                            self.keep_wrappers(names, &t)?;
                         }
                         return Ok(());
                     }
@@ -1546,6 +1661,20 @@ impl Scope<'_> {
                 }
                 if let Some((name, fact)) = evidence {
                     self.dictionaries.insert(name, fact);
+                }
+                if let (None, Some(t)) = (ty, inferred) {
+                    if t.contains_wrapper() {
+                        self.keep_wrappers(names, &t)?;
+                    } else if let ([Pattern::Bind(name)], Some(_)) = (names.as_slice(), fallback) {
+                        if self.evidence(&Expr::Name(name.clone())).is_some() {
+                            return Ok(());
+                        }
+                        let ty = t.to_string();
+                        if typed::Type::declared(self.script, &ty).ok() == Some(t) {
+                            self.dictionaries
+                                .insert(name, dictionaries::Evidence::Value(ty));
+                        }
+                    }
                 }
             }
             Stmt::BindBlock(n, ty, init) => {

@@ -127,11 +127,11 @@ fn unused() -> int:
         );
         let invalid = source.replace(
             "return looped()",
-            "let invalid = 1 == Some(1)\n\treturn looped()",
+            "let invalid = {} == {}\n\treturn looped()",
         );
         assert!(rows(&Script::parse(&invalid).unwrap())
             .unwrap_err()
-            .contains("typed.expected Int got Option(Int)"));
+            .contains("typed.dict_annotation"));
     }
 
     #[test]

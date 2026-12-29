@@ -713,8 +713,16 @@ function explainError(message) {
   const [key, ...details] = message.split(' ');
   const field = details.join(' ');
   switch (key) {
-    case 'type.arithmetic':
-    case 'type.comparison': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
+    case 'type.comparison':
+      if (/\b(?:Option|Result)\[/.test(field)) {
+        return 'Cannot compare ' + field + '. Compare matching types or use else to extract the value first.';
+      }
+      return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
+    case 'type.arithmetic': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
+    case 'type.propagation':
+      return 'A bare else return must forward None to an Option or Err to a Result with a compatible error type. Give an explicit return value to handle it here.';
+    case 'type.result_annotation':
+      return 'Declare both types of ' + field + ' before assigning the other variant, for example var ' + field + ': Result[int, str] = Ok(1).';
     case 'type.membership': return field || 'Expected a collection for membership testing.';
     case 'type.list_index': {
       const actual = field.match(/^expected int or range got (.+)$/);

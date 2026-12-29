@@ -443,17 +443,26 @@ impl Type {
         Self::expand(script, name, item, &mut remaining)
     }
 
-    fn charge_shape(&self, remaining: &mut usize) -> Result<()> {
+    pub(super) fn charge_shape(&self, remaining: &mut usize) -> Result<()> {
+        self.charge_at(0, remaining)
+    }
+
+    fn charge_at(&self, depth: usize, remaining: &mut usize) -> Result<()> {
+        // Chained locals can grow a type beyond the depth of any one
+        // expression. Apply the same depth bound as explicit types.
+        if depth > 40 {
+            return Err("limit.type_depth".into());
+        }
         *remaining = remaining.checked_sub(1).ok_or("limit.type_size")?;
         match self {
-            Self::List(t) | Self::Dict(t) | Self::Option(t) => t.charge_shape(remaining)?,
+            Self::List(t) | Self::Dict(t) | Self::Option(t) => t.charge_at(depth + 1, remaining)?,
             Self::Result(ok, err) => {
-                ok.charge_shape(remaining)?;
-                err.charge_shape(remaining)?;
+                ok.charge_at(depth + 1, remaining)?;
+                err.charge_at(depth + 1, remaining)?;
             }
             Self::Tuple(fields) => {
                 for field in fields {
-                    field.charge_shape(remaining)?;
+                    field.charge_at(depth + 1, remaining)?;
                 }
             }
             _ => {}
@@ -511,9 +520,48 @@ impl Type {
         }
     }
 
+    // A lone constructor supplies exactly one payload. Never is internal:
+    // that side cannot occur in this value. A sibling or an annotation
+    // can fill it, but cannot change a payload that is already present.
+    pub(super) fn wrapped(tag: &str, item: Self) -> Self {
+        let item = Box::new(item);
+        match tag {
+            "Some" => Self::Option(item),
+            "Ok" => Self::Result(item, Box::new(Self::Never)),
+            "Err" => Self::Result(Box::new(Self::Never), item),
+            _ => unreachable!("checked constructor"),
+        }
+    }
+
+    pub(super) fn payload(&self) -> Option<&Self> {
+        match self {
+            Self::Result(ok, _) | Self::Option(ok) => Some(ok),
+            _ => None,
+        }
+    }
+
+    pub(super) fn contains_wrapper(&self) -> bool {
+        match self {
+            Self::Option(_) | Self::Result(..) => true,
+            Self::List(t) | Self::Dict(t) => t.contains_wrapper(),
+            Self::Tuple(fields) => fields.iter().any(Self::contains_wrapper),
+            _ => false,
+        }
+    }
+
+    pub(super) fn missing_option(&self) -> bool {
+        match self {
+            Self::Option(t) if **t == Self::Never => true,
+            Self::Option(t) | Self::List(t) | Self::Dict(t) => t.missing_option(),
+            Self::Result(ok, err) => ok.missing_option() || err.missing_option(),
+            Self::Tuple(fields) => fields.iter().any(Self::missing_option),
+            _ => false,
+        }
+    }
+
     pub(super) fn check_propagation(&self, destination: &Type) -> Result<()> {
         match (self, destination) {
-            (Self::Result(_, a), Self::Result(_, b)) if a == b => Ok(()),
+            (Self::Result(_, a), Self::Result(_, b)) if a.fits(b) => Ok(()),
             (Self::Option(_), Self::Option(_)) => Ok(()),
             _ => Err("type.propagation".into()),
         }
@@ -538,6 +586,7 @@ impl Type {
         match (self, expected) {
             (Self::Never, _) => true,
             (Self::Option(a), Self::Option(b)) => a.fits(b),
+            (Self::Result(a, e), Self::Result(b, f)) => a.fits(b) && e.fits(f),
             (Self::EmptyList, ty) => matches!(ty, Self::EmptyList) || ty.element().is_ok(),
             (Self::EmptyDict, Self::Dict(_)) => true,
             (Self::Dict(a), Self::Dict(b)) | (Self::List(a), Self::List(b)) => a.fits(b),
@@ -549,10 +598,11 @@ impl Type {
         }
     }
 
-    fn has_empty(&self) -> bool {
+    pub(super) fn has_empty(&self) -> bool {
         match self {
             Self::EmptyList | Self::EmptyDict | Self::Never => true,
             Self::List(item) | Self::Dict(item) | Self::Option(item) => item.has_empty(),
+            Self::Result(ok, err) => ok.has_empty() || err.has_empty(),
             Self::Tuple(fields) => fields.iter().any(Self::has_empty),
             _ => false,
         }
@@ -574,13 +624,17 @@ impl Type {
                     .map(|(x, y)| x.common(y))
                     .collect::<Option<_>>()?,
             )),
+            (Self::Option(a), Self::Option(b)) => Some(Self::Option(Box::new(a.common(b)?))),
+            (Self::Result(a, e), Self::Result(b, f)) => {
+                Some(Self::Result(Box::new(a.common(b)?), Box::new(e.common(f)?)))
+            }
             (Self::List(a), Self::List(b)) => a.common(b)?.list().ok(),
             (Self::Dict(a), Self::Dict(b)) => Some(Self::Dict(Box::new(a.common(b)?))),
             _ => None,
         }
     }
 
-    fn list(self) -> Result<Self> {
+    pub(super) fn list(self) -> Result<Self> {
         match self {
             Type::Int => Ok(Type::IntList),
             Type::IntList => Ok(Type::IntMatrix),
@@ -1213,12 +1267,6 @@ impl<'a> Lower<'a> {
             && !self.script.variants.contains_key(n))
     }
 
-    fn needs_option_context(&self, e: &Expr) -> bool {
-        super::check::needs_option_context(e, &|name| {
-            self.resolve(name).is_err() && !self.script.variants.contains_key(name)
-        })
-    }
-
     fn expr_or_empty_dict(&mut self, e: &Expr) -> Result<TypedExpr> {
         match e.ungrouped() {
             Expr::Dict => self.expr_as(e, &Type::EmptyDict),
@@ -1274,9 +1322,7 @@ impl<'a> Lower<'a> {
                     Node::DictFor(slots, sources, key, Box::new(value)),
                 )
             }
-            Expr::Name(_) if self.absent(e) => {
-                return Err(super::check::MISSING_OPTION.into());
-            }
+            Expr::Name(_) if self.absent(e) => (Type::Option(Box::new(Type::Never)), Node::Absent),
             Expr::Name(n) => {
                 let slot = self.resolve(n)?;
                 (self.slots[slot].ty.clone(), Node::Load(slot))
@@ -1296,7 +1342,7 @@ impl<'a> Lower<'a> {
                         .iter()
                         .position(|x| !self.absent(x) && bindings::Vacant::literal(x).is_none())
                         .or_else(|| items.iter().position(|x| !self.absent(x)))
-                        .ok_or(super::check::MISSING_OPTION)?;
+                        .unwrap_or(0);
                     let first = self.expr(&items[i])?;
                     item_ty = first.ty.clone();
                     for item in &items[..i] {
@@ -1361,12 +1407,21 @@ impl<'a> Lower<'a> {
             }
             Expr::Each(name, source) => self.each(name, source, expected)?,
             Expr::Call(callee, args) => match (callee.as_ref(), args.as_slice()) {
-                (Expr::Name(name), [Arg::Pos(value)]) if name == "Some" => {
-                    let inner = self.expr(value)?;
-                    (
-                        Type::Option(Box::new(inner.ty.clone())),
-                        Node::Present(Box::new(inner)),
-                    )
+                (Expr::Name(name), [Arg::Pos(value)])
+                    if matches!(name.as_str(), "Some" | "Ok" | "Err") =>
+                {
+                    let inner = match bindings::Vacant::literal(value) {
+                        Some(shape) => self.expr_as(value, &Type::vacant(&shape)?)?,
+                        None => self.expr(value)?,
+                    };
+                    let ty = Type::wrapped(name, inner.ty.clone());
+                    let inner = Box::new(inner);
+                    let node = if name == "Some" {
+                        Node::Present(inner)
+                    } else {
+                        Node::Wrap(name == "Ok", inner)
+                    };
+                    (ty, node)
                 }
                 (Expr::Name(name), [Arg::Pos(raw), Arg::Pos(sep)]) if name == "split" => {
                     let ty =
@@ -1479,9 +1534,23 @@ impl<'a> Lower<'a> {
             {
                 let right = self.expr(&tail[0].1)?;
                 let key = match &right.ty {
+                    _ if matches!(&right.kind, Node::List(items) if items.is_empty())
+                        || right.ty == Type::EmptyList =>
+                    {
+                        Box::new(self.expr(first)?)
+                    }
                     Type::Dict(_) | Type::EmptyDict => Box::new(self.dictionary_key(first)?),
                     Type::Range | Type::Bytes => self.checked(first, Int)?,
-                    t => self.checked(first, t.read_element()?)?,
+                    t => {
+                        let item = t.read_element()?;
+                        if item.has_empty() && item.contains_wrapper() {
+                            let key = self.expr(first)?;
+                            item.common(&key.ty).ok_or("type.comparison")?;
+                            Box::new(key)
+                        } else {
+                            self.checked(first, item)?
+                        }
+                    }
                 };
                 (
                     Bool,
@@ -1493,9 +1562,13 @@ impl<'a> Lower<'a> {
                 let mut rest = Vec::with_capacity(tail.len());
                 for (symbol, rhs) in tail {
                     let op = Operator::parse(symbol).ok_or("typed.comparison")?;
-                    let right = if left.ty == Type::Never {
+                    let right = if left.ty == Type::Never
+                        || left.ty.has_empty() && left.ty.contains_wrapper()
+                    {
                         let other = self.expr(rhs)?;
-                        left.ty = other.ty.clone();
+                        left.ty = left.ty.common(&other.ty).ok_or_else(|| {
+                            format!("type.comparison {} {symbol} {}", left.ty, other.ty)
+                        })?;
                         other
                     } else {
                         self.expr_as(rhs, &left.ty)?
@@ -1509,18 +1582,8 @@ impl<'a> Lower<'a> {
             }
             Expr::If(test, yes, no) => {
                 let test = self.expr(test)?;
-                let (yes, no) = if self.needs_option_context(yes) {
-                    let no = self.expr_or_empty_dict(no)?;
-                    (self.expr_as(yes, &no.ty)?, no)
-                } else {
-                    let yes = self.expr_or_empty_dict(yes)?;
-                    let no = if self.needs_option_context(no) {
-                        self.expr_as(no, &yes.ty)?
-                    } else {
-                        self.expr_or_empty_dict(no)?
-                    };
-                    (yes, no)
-                };
+                let yes = self.expr_or_empty_dict(yes)?;
+                let no = self.expr_or_empty_dict(no)?;
                 return TypedExpr::conditional(test, yes, no);
             }
             Expr::Dict => return Err("typed.dict_annotation".into()),

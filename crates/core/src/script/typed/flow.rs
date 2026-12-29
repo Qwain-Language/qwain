@@ -420,12 +420,15 @@ impl Lower<'_> {
                 Recovery::Propagate
             }
             Fallback::Return(Some(e)) => Recovery::Return(self.expr_as(e, &self.result.clone())?),
-            Fallback::Value(e) if *ty == Type::Never => {
+            Fallback::Value(e) if ty.has_empty() => {
                 let value = match bindings.annotation().filter(|_| !unpack) {
                     Some(t) => self.expr_as(e, &self.annotation(t)?)?,
                     None => self.expr(e)?,
                 };
-                let slots = self.pattern_slots(bindings, &value.ty, mutable)?;
+                let joined = ty
+                    .common(&value.ty)
+                    .ok_or_else(|| format!("type.expected {ty}"))?;
+                let slots = self.pattern_slots(bindings, &joined, mutable)?;
                 return Ok(Action::Guard(
                     slots,
                     bindings.rest,
