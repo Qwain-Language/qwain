@@ -13,6 +13,7 @@ mod channel;
 pub use channel::{HostError, FRAME_BYTES, SIGNATURE_BYTES};
 mod check;
 mod choices;
+mod contracts;
 mod diagnose;
 mod dictionary;
 pub mod editor;
@@ -42,6 +43,7 @@ pub use behavior::{
     Requirement, MAX_REPAIRS,
 };
 pub use choices::{Alternative, ComparisonChoices, Probe};
+pub use contracts::{compare_contracts, Compatibility, ContractComparison};
 pub use diagnose::{Diagnosis, PredicateCases, Preview, TracedCase};
 pub use dictionary::Entries;
 use expr::expr;
@@ -283,6 +285,8 @@ struct Function {
     result: String,
     effects: Vec<String>,
     contracts: Vec<Expr>,
+    // Keep only the written condition for diagnostics, excluding parameter defaults.
+    contract_text: Option<String>,
     example_where: Option<Box<LocatedExpr>>,
     examples: Vec<Example>,
     body: Block,

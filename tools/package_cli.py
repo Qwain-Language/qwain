@@ -22,6 +22,7 @@ BUNDLE_FILES = (
     "examples/packing/order.qw", "examples/packing/packing.qw", "examples/packing/qwain.toml",
     "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
     "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/freight.qw",
+    "examples/shop/factory.qw",
     "examples/shop/gaps.qw", "examples/shop/pair.qw", "examples/signed.qw", "docs/host.md",
     "tools/channel_host.cjs", "tools/check_channel.cjs", "tools/ml-dsa-65-public.json",
     "tools/channel_tls.cjs", "tools/check_tls.cjs", "examples/forward.qw",
@@ -262,6 +263,15 @@ def verify(binary, version):
     run("test", "examples/podium.qw", "--typed", expected="11/11 examples passed")
     run("test", "examples/countdown.qw", "--typed", expected="12/12 examples passed")
     shop = binary.parent / "examples/shop"
+    run("test", "factory.qw", "--typed", cwd=shop, expected="6/6 examples passed")
+    run("contracts", "factory.qw", "order_b", "fill", "--json", cwd=shop,
+        expected='"status":"Guaranteed"')
+    conflict = subprocess.run(
+        [binary, "contracts", "factory.qw", "order_a", "fill", "--json"], cwd=shop,
+        capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+    )
+    if conflict.returncode != 1 or b'"status":"Impossible"' not in conflict.stdout or b'Order(Milk, 10)' not in conflict.stdout:
+        raise SystemExit(f"Unexpected contract report: {conflict}")
     run("check", "properties.qw", "--json", cwd=shop, expected="qwain.check.v1")
     run("test", "properties.qw", "--typed", cwd=shop, expected="5/5 examples passed")
     run("gaps", "properties.qw", "vote", cwd=shop, expected="(3, 7) => ?")

@@ -4,6 +4,7 @@ Start in the root of the archive or the repository with `qwain` on your PATH.
 
 | Program | Try changing one rule |
 | --- | --- |
+| [Ten bottles](shop/factory.qw) | Change `order_b()` to `order_a()` in `request`. [Which contract rules out the shipment?](../docs/repair.md#can-this-factory-fill-the-order) |
 | [Two players](shop/pair.qw) | [Ask about a counterexample](../docs/repair.md#keep-a-counterexample) and save your answer as a test. |
 | [Read a binary journal](chunks.qw) | [Read in chunks](../docs/quickstart.md#read-a-binary-file-in-chunks) and distinguish a short last chunk from a truncated frame. |
 | [Count a block once](block.qw) | [Drop the receipt](../docs/host.md#commit-one-signed-block) and resend the same bytes after a restart. |

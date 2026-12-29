@@ -108,7 +108,8 @@ pub(super) enum EachMode {
 
 pub(super) type GuardSites = BTreeMap<usize, EachMode>;
 
-pub(super) fn check(script: &mut Script) -> Result<()> {
+pub(super) fn check(script: &mut Script, mode: parse::Mode) -> Result<()> {
+    let links = RefCell::new(contracts::Checks::default());
     let generic_guards = RefCell::new(BTreeMap::new());
     let inferred = RefCell::new(Inferences::new());
     let dict_types = RefCell::new(dictionaries::Writes::default());
@@ -117,6 +118,8 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
     let mut revisit = Vec::new();
     let unresolved = RefCell::new(BTreeSet::new());
     let empty = Scope {
+        links: &links,
+        producers: BTreeMap::new(),
         unresolved: &unresolved,
         settled: None,
         script,
@@ -143,6 +146,13 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
             continue;
         }
         let owner = f.name.split_once('.').map(|(owner, _)| owner);
+        if mode == parse::Mode::Signatures {
+            empty
+                .clone()
+                .signature(f, owner)
+                .map_err(|e| format!("{} {e}", f.line))?;
+            continue;
+        }
         for case in &f.examples {
             empty
                 .example(case, owner, &f.params)
@@ -222,6 +232,8 @@ impl<'a> Output<&'a str> {
 #[derive(Clone)]
 struct Scope<'a> {
     script: &'a Script,
+    links: &'a RefCell<contracts::Checks>,
+    producers: BTreeMap<String, &'a Function>,
     generic_guards: &'a RefCell<GuardSites>,
     inferred: &'a RefCell<Inferences>,
     unresolved: &'a RefCell<BTreeSet<Site>>,
@@ -480,6 +492,7 @@ impl<'scope> Scope<'scope> {
         }
         self.dictionaries.shadow(name);
         self.shapes.remove(name);
+        self.producers.remove(name);
         self.locals
             .insert(name.into(), (mutable, ty.map(str::to_owned)));
         Ok(())
@@ -728,6 +741,17 @@ impl<'scope> Scope<'scope> {
             .get(name)
             .map(|f| f.params.as_slice())
             .ok_or_else(|| format!("name.unknown_function {name}"))
+    }
+
+    fn producer(&self, value: &Expr) -> Option<&'scope Function> {
+        match value.ungrouped() {
+            Expr::Name(n) => self.producers.get(n).copied(),
+            Expr::Call(head, _) => match head.as_ref() {
+                Expr::Name(n) => contracts::local(self.script, n),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     fn direct(&self, name: &str, args: &[Arg]) -> Result<()> {
@@ -1246,6 +1270,14 @@ impl<'scope> Scope<'scope> {
                 for arg in args {
                     self.value(arg.value()).map_err(|e| arg.located(e))?;
                 }
+                if let (Some(_), Name(n), [arg]) = (self.function, callee.as_ref(), args.as_slice())
+                {
+                    if let (Some(from), Some(to)) =
+                        (self.producer(arg.value()), contracts::local(self.script, n))
+                    {
+                        self.links.borrow_mut().verify(self.script, from, to)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1694,8 +1726,16 @@ impl<'scope> Scope<'scope> {
                     ([Pattern::Bind(name)], None, Some(_)) => guarded.map(|fact| (name, fact)),
                     _ => None,
                 };
+                // Capture before binding in case the new let shadows its source.
+                let origin = match (names.as_slice(), fallback) {
+                    ([Pattern::Bind(n)], None) if !mutable => self.producer(value).map(|f| (n, f)),
+                    _ => None,
+                };
                 for pat in names {
                     self.pattern(pat, *mutable, hint.as_deref())?;
+                }
+                if let Some((name, f)) = origin {
+                    self.producers.insert(name.clone(), f);
                 }
                 if let Some((name, fact)) = evidence {
                     self.dictionaries.insert(name, fact);

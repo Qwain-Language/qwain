@@ -62,6 +62,7 @@ For everyday work, start with `qwain run` and `qwain test`. Run only code you tr
 | Goal | Command | What it does |
 | --- | --- | --- |
 | Check a file without running its examples or entry point | `qwain check FILE` | Parses declarations and checks names and supported rules. |
+| Can one function accept what another promises? | `qwain contracts FILE PRODUCER CONSUMER` | [Compare their declarations](repair.md#can-this-factory-fill-the-order) even before writing their bodies. |
 | Find conflicting requirements in one script | `qwain check FILE --json` | Checks [example properties](repair.md#can-two-passing-examples-contradict-each-other) without running code. |
 | Find counterexamples | `qwain audit .` | [Probe contracts and example properties](repair.md#find-a-counterexample-to-a-rule) in both interpreters. |
 | Run a program | `qwain run FILE` | Runs `main` in the source interpreter. |

@@ -100,6 +100,9 @@ async function check(temp) {
     ['let x: int\n\t\t\tmatch 1:\n\t\t\t\t1 => 2\n\t\t\t\telse:\n\t\t\t\t\tlet y = 0', '9 block.missing_value'],
     ['let x = choose(1)', '7 return.missing choose',
       'fn choose(n: int) -> int:\n\tif n > 0:\n\t\treturn n'],
+    ['let x = fill(pack())',
+      '5 contract.incompatible pack (L7) returns int where result == 10 but fill (L9) requires n: int where n > 10',
+      'fn pack() -> int where result == 10:\n\treturn 10\nfn fill(n: int) -> int where n > 10:\n\treturn n'],
   ]) {
     for (const take of ['true', 'false']) {
       fs.writeFileSync(invalidSource, [

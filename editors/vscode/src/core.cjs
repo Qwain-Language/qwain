@@ -713,6 +713,8 @@ function explainError(message) {
   const [key, ...details] = message.split(' ');
   const field = details.join(' ');
   switch (key) {
+    case 'contract.incompatible': return 'No output meets both contracts. ' + field + '.';
+    case 'limit.contract_analysis': return 'Too many contract combinations in this module. Split the module or narrow the input ranges.';
     case 'type.comparison':
       if (/\b(?:Option|Result)\[/.test(field)) {
         return 'Cannot compare ' + field + '. Compare matching types or use else to extract the value first.';
@@ -876,7 +878,17 @@ function diagnostic(message) {
   return { line: Number(line || 1), code, raw, message: location + (fn ? fn + ' · ' : '') + explainError(raw) };
 }
 
-function relatedExamples(problem, conflict, count) {
+function relatedLocations(problem, conflict, count) {
+  if (problem.code === 'contract.incompatible') {
+    const pair = /^contract\.incompatible (\w+!?) \(L(\d+)\) returns .+? but (\w+!?) \(L(\d+)\) requires /.exec(problem.raw);
+    if (!pair) return [];
+    const [, from, output, to, input] = pair;
+    const links = [
+      { line: Number(output) - 1, message: 'Output contract of ' + from },
+      { line: Number(input) - 1, message: 'Input contract of ' + to },
+    ];
+    return links.every(item => Number.isSafeInteger(item.line) && item.line >= 0 && item.line < count) ? links : [];
+  }
   if (problem.code !== 'example.conflict' || !conflict || conflict.lines?.[1] !== problem.line) return [];
   return [
     { line: conflict.lines[0] - 1, message: 'Other example · ' + conflict.examples?.[0] },
@@ -894,5 +906,5 @@ function commandError(message) {
 }
 
 module.exports = { installedPath, request, snapshot, change, typeAt, validPath, stale, setup, maxSource, parse, explainError, fieldRange,
-  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, relatedExamples, commandError,
+  projectSession, projectPath, openProject, diskProject, inspectProject, projectRun, symbolHover, diagnostic, relatedLocations, commandError,
   fieldEdit, originAt, point, symbols, symbolAt, rename, maxRepairs };

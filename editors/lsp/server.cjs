@@ -35,7 +35,7 @@ function publish(doc, messages) {
     const line = Math.max(0, Math.min(problem.line - 1, doc.lines.length - 1));
     const text = doc.lines[line];
     const field = problem.code === 'call.add_required' && doc.addition;
-    const related = supportsRelated ? core.relatedExamples(problem, doc.conflict, doc.lines.length) : [];
+    const related = supportsRelated ? core.relatedLocations(problem, doc.conflict, doc.lines.length) : [];
     const relatedInformation = related.length ? related.map(({ line, message }) => ({
       location: { uri: doc.uri, range: range(line, 0, doc.lines[line].length) }, message
     })) : undefined;

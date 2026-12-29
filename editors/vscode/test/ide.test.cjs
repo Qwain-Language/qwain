@@ -8,6 +8,19 @@ const { findGaps, gapEdit } = require('../src/gaps.cjs');
 const cli = process.env.QWAIN_BIN;
 const boundary = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/boundary.qw'), 'utf8');
 
+test('a call diagnostic points to both contract declarations in the same snapshot', { skip: !cli }, async () => {
+  const file = path.resolve(__dirname, '../../../examples/shop/factory.qw');
+  const source = fs.readFileSync(file, 'utf8').replace('fill(order_b())', 'fill(order_a())');
+  await assert.rejects(core.request(cli, source, 'inspect'), e => {
+    const problem = core.diagnostic(e.message);
+    assert.equal(problem.code, 'contract.incompatible');
+    assert.match(problem.message, /No output meets both contracts.*Milk.*Juice/);
+    assert.deepEqual(core.relatedLocations(problem, null, source.split('\n').length).map(r => r.line), [9, 25]);
+    assert.deepEqual(core.relatedLocations(problem, null, 25), []);
+    return true;
+  });
+});
+
 test('check, test, gaps and inspection agree on both conflicting rows without running code', { skip: !cli }, async t => {
   const { spawnSync } = require('node:child_process');
   const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'qwain-properties-'));
@@ -34,7 +47,7 @@ test('check, test, gaps and inspection agree on both conflicting rows without ru
     assert.deepEqual(e.conflict, expected);
     const problem = core.diagnostic(e.message);
     assert.equal(problem.code, 'example.conflict');
-    assert.deepEqual(core.relatedExamples(problem, e.conflict, 5).map(x => x.line), [2, 1]);
+    assert.deepEqual(core.relatedLocations(problem, e.conflict, 5).map(x => x.line), [2, 1]);
     return true;
   });
   assert.equal(fs.readFileSync(file, 'utf8'), source);
