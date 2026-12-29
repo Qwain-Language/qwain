@@ -303,7 +303,10 @@ impl Script {
             // All probes share the same limit and VM budgets.
             guard_literals(&f.body, &mut guards);
             guard_literals(&g.body, &mut guards);
-            for input in probe_inputs(&seeds, &guards) {
+            for input in probe_inputs(self, f, &seeds, &guards) {
+                if seen.len() == PROBE_LIMIT {
+                    break;
+                }
                 if seeds.contains(&input) || seen.contains(&input) {
                     continue;
                 }
@@ -591,6 +594,24 @@ fn guard_literals(block: &Block, out: &mut Vec<i64>) {
             _ => {}
         }
     }
+    // A boolean expression is already a decision, even without an "if".
+    // Keep literal return values and arithmetic-only assignments out of the list.
+    fn decision(value: &Expr, out: &mut Vec<i64>) {
+        match value.ungrouped() {
+            Expr::If(test, yes, no) => {
+                collect(test, out);
+                decision(yes, out);
+                decision(no, out);
+            }
+            Expr::Compare(..) => collect(value, out),
+            Expr::Unary(op, inner) if op == "not" => decision(inner, out),
+            Expr::Binary(x, op, y) if op == "and" || op == "or" => {
+                decision(x, out);
+                decision(y, out);
+            }
+            _ => {}
+        }
+    }
     for statement in block {
         match &statement.kind {
             Stmt::If(test, yes, no) => {
@@ -606,11 +627,17 @@ fn guard_literals(block: &Block, out: &mut Vec<i64>) {
             Stmt::For(_, _, body) | Stmt::BindBlock(_, _, body) | Stmt::Each(body) => {
                 guard_literals(body, out)
             }
-            Stmt::Let {
-                value: Expr::If(test, _, _),
-                ..
+            Stmt::Let { value, .. } | Stmt::Assign(_, value) | Stmt::Return(value, _) => {
+                decision(value, out)
             }
-            | Stmt::Return(Expr::If(test, _, _), _) => collect(test, out),
+            Stmt::Match(_, arms) => {
+                for (_, guard, body) in arms {
+                    if let Some(condition) = guard {
+                        collect(&condition.expr, out);
+                    }
+                    guard_literals(body, out);
+                }
+            }
             _ => {}
         }
     }
@@ -630,7 +657,12 @@ fn at_boundaries(a: i64, b: i64, guards: &[i64]) -> bool {
 // Prioritize a reversed pair at two guard literals. Try other reversals
 // after local neighbors. Never exchange arguments with receiver fields.
 // Budget::run checks each parameter's range and any contracts on both sides.
-fn probe_inputs<'a>(seeds: &'a [Input], guards: &'a [i64]) -> impl Iterator<Item = Input> + 'a {
+fn probe_inputs<'a>(
+    script: &'a Script,
+    f: &'a Function,
+    seeds: &'a [Input],
+    guards: &'a [i64],
+) -> impl Iterator<Item = Input> + 'a {
     let swaps = move |boundary: bool| {
         seeds.iter().filter_map(move |seed| {
             let (a, b) = int_pair(&seed.args)?;
@@ -651,6 +683,73 @@ fn probe_inputs<'a>(seeds: &'a [Input], guards: &'a [i64]) -> impl Iterator<Item
                 .flat_map(move |&n| seeds.iter().flat_map(move |seed| seed.neighbors(Some(n)))),
         )
         .take(PROBE_LIMIT)
+        // A neighbor outside the declared range cannot be a witness. Don't
+        // let it displace the last legal point of a small finite domain.
+        .filter(move |input| {
+            f.params
+                .iter()
+                .zip(&input.args)
+                .all(|(param, value)| script.ensure(&param.ty, value).is_ok())
+        })
+        .chain(interior(script, f))
+}
+
+// Changing just one coordinate of an example can miss an entire decision
+// boundary. Spend the remaining probes on joint inputs, without broadening
+// the search to unbounded integers or inventing a method receiver.
+fn interior(script: &Script, f: &Function) -> impl Iterator<Item = Input> {
+    let ranges = f
+        .params
+        .iter()
+        .map(|p| {
+            let text = script.resolve_alias(&p.ty).strip_prefix("int in ")?;
+            if text.ends_with("..") {
+                return None;
+            }
+            let (lo, end) = super::types::bounds(text).ok()?;
+            Some((lo, end - i128::from(lo)))
+        })
+        .collect::<Option<Vec<_>>>();
+    let ranges = ranges.unwrap_or_default();
+    let size = ranges
+        .iter()
+        .fold(1i128, |n, (_, width)| n.saturating_mul(*width));
+    let small = size <= PROBE_LIMIT as i128;
+    let count = if f.name.contains('.') || ranges.is_empty() || (!small && ranges.len() > 2) {
+        0
+    } else {
+        size.min(PROBE_LIMIT as i128) as usize
+    };
+    (0..count).map(move |index| {
+        let mut cell = index as i128;
+        let args = ranges
+            .iter()
+            .enumerate()
+            .map(|(axis, &(lo, width))| {
+                let offset = if small {
+                    let position = cell % width;
+                    cell /= width;
+                    position
+                } else {
+                    // Halton points in bases 2 and 3. Integer arithmetic also works
+                    // for a range spanning both ends of i64.
+                    let base = 2 + axis as i128;
+                    let (mut n, mut numerator, mut denominator) = (cell + 1, 0, 1);
+                    while n > 0 {
+                        numerator = numerator * base + n % base;
+                        denominator *= base;
+                        n /= base;
+                    }
+                    width * numerator / denominator
+                };
+                Value::Int((i128::from(lo) + offset) as i64)
+            })
+            .collect();
+        Input {
+            args,
+            receiver: None,
+        }
+    })
 }
 
 impl Input {

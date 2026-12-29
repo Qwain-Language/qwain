@@ -243,7 +243,10 @@ fn observe(callers: &[&Script], name: &str, guards: BTreeSet<i64>) -> Result<Vec
     let mut retained = Vm::new(callers[0], &[], None);
     let mut probes: Vec<Probe> = Vec::new();
     let guards: Vec<_> = guards.into_iter().take(WIDTH_LIMIT).collect();
-    for input in probe_inputs(&seeds, &guards) {
+    for input in probe_inputs(callers[0], &callers[0].functions[name], &seeds, &guards) {
+        if probes.len() == PROBE_LIMIT {
+            break;
+        }
         if seeds.contains(&input) || probes.iter().any(|p| p.input == input) {
             continue;
         }

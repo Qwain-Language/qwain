@@ -127,7 +127,7 @@ What if the shipping rule lives in a library? In the [shop project](dependencies
 
 With `shipping`, Qwain can try the literal `50` in the condition. Now imagine the only example is `0 => 0` and the two versions differ inside `if n * n == 49:`. The search tries nearby integers and the literal `49`. It can miss both `7` and `-7`.
 
-The search considers up to 256 probes. `behavior.no_witness` means it found no distinguishing input in that search. The versions can still disagree. Add an example at `7` and test each version directly.
+Qwain also reads comparisons returned directly, such as `return x + y >= 33`. For functions with two bounded integer inputs, it can vary both together. The search considers up to 256 probes. `behavior.no_witness` means it found no distinguishing input in that search. The versions can still disagree. Add an example at `7` and test each version directly.
 
 ## Create a program
 

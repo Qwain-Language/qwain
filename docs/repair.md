@@ -397,7 +397,9 @@ The first question from `qwain gaps examples/shop/gaps.qw vote` is `(3, 7) => ?`
 
 A passing repair can suggest `(3, 7) => ?` in its trace as `missing_swap`. The hint uses two distinct integer arguments from an example when both values occur in conditions and the reverse order is missing. It runs no extra code. You supply the answer. Many functions depend on argument order.
 
-When comparing versions, `distinguish` and the editor's group review try these reversals first, then local neighbors, other reversed integer pairs and guard literals. All share the 256-probe limit. A question requires an actual difference on a valid input. The original receiver stays in place.
+When comparing versions, `distinguish` and the editor's group review try these reversals first, then local neighbors, other reversed integer pairs and guard literals. A comparison in a return value or local binding supplies boundaries just like a condition in an `if`. For example, changing `return x + y >= 33` to `return x + y > 33` can prompt a question at `(33, 0)` even when the only example is `(0, 0)`.
+
+For functions whose inputs all have explicit lower and upper integer bounds, Qwain also tries joint inputs. It enumerates small domains of up to 256 combinations. For larger domains with one or two inputs it samples the interior in a deterministic order. These extra probes share the original 256-probe limit. A question requires an actual difference on a valid input. Methods keep their original receiver and skip the joint search.
 
 ## What if two fixes pass?
 
