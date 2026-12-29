@@ -13,6 +13,153 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn conditional_arms_use_the_same_type_even_when_one_arm_is_unreachable() {
+    for (expr, reason) in [
+        (
+            "if true: [1] else: [false]",
+            "type.branch List[int] vs List[bool]",
+        ),
+        (
+            "if false: [false] else: [1]",
+            "type.branch List[bool] vs List[int]",
+        ),
+        ("if true: [] else: 0", "type.branch [] vs int"),
+        (
+            "if true: (None, 1) else: (Some(1), false)",
+            "type.branch (Option[Never], int) vs (Option[int], bool)",
+        ),
+        (
+            "if true: (1, []) else: ('x', [false])",
+            "type.branch (int, []) vs (str, List[bool])",
+        ),
+        (
+            "if true: [None] else: [1]",
+            "type.branch List[Option[Never]] vs List[int]",
+        ),
+        (
+            "if true: Some(1) else: Some(false)",
+            "type.branch Option[int] vs Option[bool]",
+        ),
+    ] {
+        let src = format!("fn f() -> int:\n\tlet a = {expr}\n\treturn 1");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("2 {reason}"),
+            "{expr}"
+        );
+    }
+    for expr in [
+        "if flag: [] else: [false]",
+        "if flag: [false] else: []",
+        "if flag: [[]] else: [[false]]",
+        "if flag: {} else: {}",
+        "if flag: [None] else: [Some(true)]",
+        "if flag: (None, false) else: (Some(1), true)",
+        "if flag: ([], [1]) else: ([true], [])",
+    ] {
+        let src = format!("fn f(flag: bool) -> int:\n\tlet a = {expr}\n\treturn 1");
+        for flag in [true, false] {
+            same(&src, "f", vec![Bool(flag)], Int(1));
+        }
+    }
+}
+
+#[test]
+fn a_tuple_position_selects_its_own_type_and_bounds_stay_lazy() {
+    let src = r#"type Row = (int, str)
+fn name(row: Row) -> str:
+    return row[(1)]
+fn choose(i: int) -> int:
+    let pair = (5, 9)
+    let x = pair.get(i) else -1
+    return x
+fn first(n: int) -> int:
+    return (n, 2)[0]
+fn lazy(take: bool) -> int:
+    return if take: (1, "x")[2] else: 7
+fn absent() -> str:
+    let text = (1, "x").get(9) else "none"
+    return text"#;
+    same(
+        src,
+        "name",
+        vec![Tuple(vec![Int(7), Str("tea".into())])],
+        Str("tea".into()),
+    );
+    same(src, "first", vec![Int(6)], Int(6));
+    for (i, answer) in [(-1, -1), (0, 5), (1, 9), (2, -1)] {
+        same(src, "choose", vec![Int(i)], Int(answer));
+    }
+    same(src, "absent", vec![], Str("none".into()));
+    same(src, "lazy", vec![Bool(false)], Int(7));
+    let program = Script::parse(src).unwrap();
+    let err = program.call("lazy", vec![Bool(true)]).unwrap_err();
+    assert!(err.contains("bounds.index"), "{err}");
+    assert_eq!(
+        err,
+        program.call_typed("lazy", vec![Bool(true)]).unwrap_err()
+    );
+}
+
+#[test]
+fn tuple_shape_errors_are_shared_but_list_length_is_checked_on_read() {
+    for (body, error) in [
+        ("let a, b = (1, 2, 3)", "pattern.arity"),
+        ("let a, b = Some((1, 2, 3)) else return 0", "pattern.arity"),
+        ("let a, b, ..mid, c = (1, 2)", "pattern.arity"),
+        (
+            "let a, b = if true: (1, [], 2) else: (3, [], 4)",
+            "pattern.arity",
+        ),
+        ("let a, b = (1, 2, 3) else return 0", "pattern.arity"),
+        ("let a, b, c = row", "pattern.arity"),
+        ("let x = row[false]", "type.expected int"),
+        ("let x = row[0..1]", "type.expected int"),
+        ("let x = row[n]", "type.tuple_index"),
+        ("let x = row.get(n)", "type.tuple_index"),
+        ("let x = (1, false)[0 + 1]", "type.tuple_index"),
+        ("let x: int = row[1]", "type.expected int"),
+        ("var copy = row\ncopy[0] = 4", "edit.immutable Tuple"),
+    ] {
+        let body = body.replace('\n', "\n\t\t");
+        let src = format!("type Row = (int, str)\nfn f(n: int, row: Row) -> int:\n\tif false:\n\t\t{body}\n\treturn n");
+        let err = Script::parse(&src).unwrap_err();
+        assert!(err.ends_with(error), "{body}: {err}");
+    }
+    same(
+        "fn f() -> int:\n\tlet a, b = [1] else return 8\n\treturn a + b",
+        "f",
+        vec![],
+        Int(8),
+    );
+}
+
+#[test]
+fn return_coverage_requires_both_paths_and_preserves_a_final_fallback() {
+    for body in [
+        "if n > 0:\n\treturn n",
+        "if n > 0:\n\treturn n\nelse:\n\tif n < 0:\n\t\treturn 0",
+        "for i in 0..n:\n\treturn i",
+        "while n > 0:\n\treturn n",
+        "let x = [n].get(0) else return n",
+        "var xs = [n]\nedit xs[0] as x:\n\treturn n\nelse:\n\tlet x = n",
+    ] {
+        let src = format!("fn f(n: int) -> int:\n\t{}", body.replace('\n', "\n\t"));
+        assert_eq!(Script::parse(&src).unwrap_err(), "1 return.missing f");
+        Script::parse(&format!("{src}\n\treturn 0"))
+            .unwrap()
+            .typed("f")
+            .unwrap();
+    }
+    same(
+        "fn f(n: int) -> int:\n\tif n > 0:\n\t\treturn n\n\telse:\n\t\treturn 0",
+        "f",
+        vec![Int(0)],
+        Int(0),
+    );
+}
+
+#[test]
 fn rest_checks_only_the_captured_fields_before_execution() {
     let prefix =
         "type Row = (bool, int, str, int)\nfn unpack(row: Row) -> int:\n    if false:\n        ";

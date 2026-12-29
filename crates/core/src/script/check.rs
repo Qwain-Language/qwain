@@ -25,6 +25,56 @@ pub(super) fn dict_key(base: Option<&Expr>, actual: &str) -> Result<()> {
     Err(format!("type.dict_key {name} expected str got {actual}"))
 }
 
+// A literal selects one field even when the tuple is heterogeneous.
+// Never evaluate an expression to discover its position.
+pub(super) fn tuple_position(key: &Expr) -> Option<i64> {
+    match key.ungrouped() {
+        Expr::Int(i) => Some(*i),
+        Expr::Unary(op, inner) if op == "-" => match inner.ungrouped() {
+            Expr::Int(i) => i.checked_neg(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(super) fn tuple_element(
+    fields: impl Iterator<Item = typed::Type>,
+) -> Result<Option<typed::Type>> {
+    let mut item: Option<typed::Type> = None;
+    for field in fields {
+        item = Some(match item {
+            None => field,
+            Some(prior) => prior.common(&field).ok_or("type.tuple_index")?,
+        });
+    }
+    Ok(item)
+}
+
+// A tuple cannot borrow an Option type from a different field. A list
+// or conditional can borrow it from a populated sibling.
+pub(super) fn needs_option_context(value: &Expr, absent: &impl Fn(&str) -> bool) -> bool {
+    let needs = |e: &Expr| needs_option_context(e, absent);
+    match value.ungrouped() {
+        Expr::Name(name) => name == "None" && absent(name),
+        Expr::Tuple(fields) => fields.iter().any(needs),
+        Expr::List(items) => !items.is_empty() && items.iter().all(needs),
+        Expr::If(_, yes, no) => needs(yes) && needs(no),
+        _ => false,
+    }
+}
+
+// Loops may run zero times. A return inside a guard or a loop therefore
+// cannot by itself cover the path to the end of the function.
+fn returns(body: &Block) -> bool {
+    body.iter().any(|row| match &row.kind {
+        Stmt::Return(..) => true,
+        Stmt::If(_, yes, no) | Stmt::Edit(_, _, yes, no) => returns(yes) && returns(no),
+        Stmt::Match(_, arms) => !arms.is_empty() && arms.iter().all(|(_, _, arm)| returns(arm)),
+        _ => false,
+    })
+}
+
 // The lexical pass may only know some of the captured fields. Keep
 // their original positions and join them by the same rule as lowering.
 pub(super) fn rest_item(
@@ -108,6 +158,9 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
         }
         scope.function = Some(f);
         scope.block(&f.body)?;
+        if !returns(&f.body) {
+            return Err(format!("{} return.missing {}", f.line, f.name));
+        }
         let guards = generic_guards.take();
         if f.constraint.is_some() || !guards.is_empty() {
             pending.push((Arc::clone(f), guards));
@@ -395,14 +448,27 @@ impl Scope<'_> {
     fn place(&self, target: &Expr) -> Result<()> {
         self.value(target)?;
         if let Expr::Index(base, _) = target {
-            if self.is_bytes(base) {
-                return Err("edit.immutable Bytes".into());
-            }
+            self.writable_index(base)?;
         }
         self.writable(match target {
             Expr::Field(base, _) | Expr::Index(base, _) => base,
             _ => target,
         })
+    }
+
+    fn writable_index(&self, base: &Expr) -> Result<()> {
+        if let Some(ty) = self.evidence(base) {
+            let ty = self.canonical(&ty);
+            if ty == "Bytes" {
+                return Err("edit.immutable Bytes".into());
+            }
+            if matches!(types::components(ty), Some(("Tuple", _))) {
+                return Err("edit.immutable Tuple".into());
+            }
+        } else if self.partial_tuple(base).is_some() {
+            return Err("edit.immutable Tuple".into());
+        }
+        Ok(())
     }
 
     // Infer only facts independent of control flow. A range still needs to
@@ -971,8 +1037,8 @@ impl Scope<'_> {
             }
             Index(a, b) => {
                 self.value(a)?;
-                self.value(b)?;
                 self.check_index(a, b)?;
+                self.value(b)?;
             }
             Compare(first, tail) => {
                 self.value(first)?;
@@ -996,6 +1062,7 @@ impl Scope<'_> {
                 self.expected(test, "bool")?;
                 self.value(yes)?;
                 self.value(no)?;
+                self.check_branches(yes, no)?;
             }
             List(items) | Tuple(items) => {
                 for e in items {
@@ -1146,7 +1213,7 @@ impl Scope<'_> {
                 };
                 self.tuple_slots(names, &mut fields)?;
                 if fields.len() != names.len() {
-                    return Ok(None);
+                    return Err("pattern.arity".into());
                 }
                 fields
             }
@@ -1165,7 +1232,7 @@ impl Scope<'_> {
     fn tuple_slots(&self, names: &[Pattern], fields: &mut Vec<Projection>) -> Result<()> {
         if let Some(i) = names.iter().position(|p| matches!(p, Pattern::Rest(_))) {
             let Some(span) = bindings::rest_span(names.len(), i, fields.len()) else {
-                return Ok(());
+                return Err("pattern.arity".into());
             };
             let middle = &fields[span.clone()];
             rest_item(i, middle.iter().map(|field| field.shape(self.script)))?;
@@ -1189,20 +1256,10 @@ impl Scope<'_> {
         Ok(())
     }
 
-    // A tuple does not constrain one field from the type of its neighbour.
-    // A list or conditional can borrow context from a present sibling.
     fn untyped_absence(&self, value: &Expr) -> bool {
-        match value.ungrouped() {
-            Expr::Name(name) => {
-                name == "None"
-                    && !self.locals.contains_key(name)
-                    && !self.script.variants.contains_key(name)
-            }
-            Expr::Tuple(fields) => fields.iter().any(|e| self.untyped_absence(e)),
-            Expr::List(items) => !items.is_empty() && items.iter().all(|e| self.untyped_absence(e)),
-            Expr::If(_, yes, no) => self.untyped_absence(yes) && self.untyped_absence(no),
-            _ => false,
-        }
+        needs_option_context(value, &|name| {
+            !self.locals.contains_key(name) && !self.script.variants.contains_key(name)
+        })
     }
 
     fn list_payload(&self, value: &Expr, guarded: Option<&dictionaries::Evidence>) -> bool {
@@ -1429,9 +1486,7 @@ impl Scope<'_> {
                 match place {
                     Expr::Index(row, column) if matches!(row.as_ref(), Expr::Index(..)) => {
                         self.place(row)?;
-                        if self.is_bytes(row) {
-                            return Err("edit.immutable Bytes".into());
-                        }
+                        self.writable_index(row)?;
                         self.value(column)?;
                         self.check_index(row, column)?;
                         if let Expr::Index(_, index) = row.as_ref() {

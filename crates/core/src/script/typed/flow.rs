@@ -253,6 +253,17 @@ impl Lower<'_> {
         // Even a guaranteed miss must evaluate and charge the key. Keep
         // writes on index(), which requires a concrete destination.
         match base {
+            Type::Tuple(fields) => {
+                use crate::script::check::{tuple_element, tuple_position};
+                let index = self.expr_as(key, &Type::Int)?;
+                let item = match tuple_position(key) {
+                    Some(i) => usize::try_from(i).ok().and_then(|i| fields.get(i)).cloned(),
+                    None => tuple_element(fields.iter().cloned())?,
+                };
+                // A constant miss is still lazy. The read fails at runtime
+                // and get returns None, just as on an empty dictionary.
+                Ok((index, item.unwrap_or(Type::Never)))
+            }
             Type::EmptyList => self.index(&Type::IntList, key),
             Type::EmptyDict => Ok((self.dictionary_key(key)?, Type::Never)),
             Type::Never => Ok((self.expr(key)?, Type::Never)),

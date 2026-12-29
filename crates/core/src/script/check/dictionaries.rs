@@ -28,6 +28,7 @@ pub(super) enum Projection {
     Unknown,
     Known(String),
     Vacant(Vacant),
+    Absent,
     // Knows the key domain, but cannot promise an empty value.
     Dictionary,
 }
@@ -62,6 +63,7 @@ impl Projection {
         match self {
             Self::Known(ty) => Type::declared(script, ty).ok(),
             Self::Vacant(shape) => Type::vacant(shape).ok(),
+            Self::Absent => Some(Type::Option(Box::new(Type::Never))),
             // Only used to check compatibility, never to authorize writes.
             Self::Dictionary => Some(Type::EmptyDict),
             Self::Unknown => None,
@@ -292,6 +294,31 @@ impl Scope<'_> {
 
     pub(super) fn check_index(&self, base: &Expr, key: &Expr) -> Result<()> {
         let ty = self.evidence(base);
+        if let Some(("Tuple", parts)) = ty
+            .as_deref()
+            .and_then(|ty| types::components(self.canonical(ty)))
+        {
+            self.expected(key, "int")?;
+            if super::tuple_position(key).is_none() {
+                super::tuple_element(
+                    parts
+                        .into_iter()
+                        .filter_map(|ty| super::typed::Type::declared(self.script, ty).ok()),
+                )?;
+            }
+            return Ok(());
+        }
+        if ty.is_none() {
+            if let Some(fields) = self.partial_tuple(base) {
+                self.expected(key, "int")?;
+                if super::tuple_position(key).is_none() {
+                    super::tuple_element(
+                        fields.iter().filter_map(|field| field.shape(self.script)),
+                    )?;
+                }
+                return Ok(());
+            }
+        }
         match ty.as_deref().map(|t| self.canonical(t)) {
             Some("Bytes") => self.sequence_index(key, true),
             Some(t) if t.starts_with("List[") => self.sequence_index(key, false),
@@ -423,7 +450,11 @@ impl Scope<'_> {
                 }
             }
         }
-        let ty = receiver?;
+        let Some(ty) = receiver else {
+            let i = usize::try_from(super::tuple_position(idx)?).ok()?;
+            let fields = self.partial_tuple(base)?;
+            return Some(self.canonical(fields.get(i)?.declared()?).to_owned());
+        };
         if self.canonical(&ty) == "Bytes" {
             return if self.is_range(idx) {
                 Some("Bytes".into())
@@ -431,8 +462,18 @@ impl Scope<'_> {
                 (self.evidence(idx)?.as_str() == "int").then(|| "int".into())
             };
         }
-        let (kind, parts) = types::components(&ty)?;
+        let (kind, parts) = types::components(self.canonical(&ty))?;
         let item = match (kind, parts.as_slice()) {
+            ("Tuple", fields) => match super::tuple_position(idx) {
+                Some(i) => *fields.get(usize::try_from(i).ok()?)?,
+                None => {
+                    let first = *fields.first()?;
+                    fields
+                        .iter()
+                        .all(|ty| self.canonical(ty) == self.canonical(first))
+                        .then_some(first)?
+                }
+            },
             ("List", [_]) if self.is_range(idx) => return Some(ty),
             ("List", [item]) if self.evidence(idx)? == "int" => *item,
             ("Dict", ["str", item]) => *item,
@@ -536,7 +577,12 @@ impl Scope<'_> {
             return Some(Evidence::Range);
         }
         match self.evidence(value) {
-            Some(ty) if !mutable => Some(Evidence::Value(ty)),
+            Some(ty)
+                if !mutable
+                    || matches!(types::components(self.canonical(&ty)), Some(("Tuple", _))) =>
+            {
+                Some(Evidence::Value(ty))
+            }
             Some(ty) if matches!(self.canonical(&ty), "int" | "str" | "bool" | "Bytes") => {
                 Some(Evidence::Scalar(ty, line))
             }
@@ -597,6 +643,17 @@ impl Scope<'_> {
     // One unknown field (e.g. []) must not erase a sibling's domain.
     pub(super) fn partial_tuple(&self, value: &Expr) -> Option<Vec<Projection>> {
         match value.ungrouped() {
+            Expr::If(_, yes, no) => {
+                let mut fields = self.partial_tuple(yes)?;
+                let others = self.partial_tuple(no)?;
+                if fields.len() != others.len() {
+                    return None;
+                }
+                for (field, other) in fields.iter_mut().zip(others) {
+                    field.retain_common(&other, self);
+                }
+                Some(fields)
+            }
             Expr::Index(base, key) => match self.indexed_row(base, key)? {
                 Evidence::PartialTuple(fields) => Some(fields),
                 _ => None,
@@ -612,6 +669,10 @@ impl Scope<'_> {
                     .map(|(ty, item)| {
                         if let Some(ty) = ty {
                             Projection::Known(ty)
+                        } else if matches!(item.ungrouped(), Expr::Name(_))
+                            && self.untyped_absence(item)
+                        {
+                            Projection::Absent
                         } else if let Some(shape) = match item.ungrouped() {
                             Expr::Name(_) => self.vacant_value(item),
                             _ => Vacant::literal(item),
@@ -640,9 +701,39 @@ impl Scope<'_> {
         if matches!(value.ungrouped(), Expr::Name(_)) && self.untyped_absence(value) {
             return Ok(Some(Type::Option(Box::new(Type::Never))));
         }
-        Ok(self
-            .evidence(value)
-            .and_then(|ty| Type::declared(self.script, &ty).ok()))
+        if let Some(ty) = self.evidence(value) {
+            return Ok(Type::declared(self.script, &ty).ok());
+        }
+        // Empty collections and None do not have a source-level type
+        // until another arm fills in their missing element types.
+        if let Some(fields) = self.partial_tuple(value) {
+            return Ok(fields
+                .iter()
+                .map(|field| field.shape(self.script))
+                .collect::<Option<Vec<_>>>()
+                .map(Type::Tuple));
+        }
+        if let Expr::List(items) = value.ungrouped() {
+            if self.untyped_absence(value) {
+                if let Some(item) = self.item_type(&items[0])? {
+                    return Ok(Some(Type::List(Box::new(item))));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn check_branches(&self, yes: &Expr, no: &Expr) -> Result<()> {
+        use super::typed::Type::{Bool, Bytes, Int, Str};
+        if let (Some(a), Some(b)) = (self.item_type(yes)?, self.item_type(no)?) {
+            if a.common(&b).is_none() {
+                if matches!(a, Int | Str | Bool | Bytes) && matches!(b, Int | Str | Bool | Bytes) {
+                    return Err(format!("type.expected {a}"));
+                }
+                return Err(format!("type.branch {a} vs {b}"));
+            }
+        }
+        Ok(())
     }
 
     // An unknown item is not evidence for its neighbours. Keep looking
@@ -1137,6 +1228,9 @@ impl Scope<'_> {
         let Some(fact) = self.dictionaries.locals.get(name) else {
             return Ok(());
         };
+        if let Evidence::Value(ty) = fact {
+            return self.expected(value, ty);
+        }
         match fact {
             Evidence::Scalar(ty, origin) => {
                 let expected = self.canonical(ty);

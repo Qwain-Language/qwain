@@ -1075,7 +1075,9 @@ impl Vm<'_> {
         }
         let args = self.arguments(args, None, env)?;
         let result = match &mut value {
-            Value::List(_) | Value::Dict(_) | Value::Bytes(_) if method == "get" => {
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Bytes(_)
+                if method == "get" =>
+            {
                 let args = positional(args)?;
                 let [key] = args.as_slice() else {
                     return Err("call.arity".into());

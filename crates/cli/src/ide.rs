@@ -58,7 +58,6 @@ pub(super) fn inspect(
                         "typed.expected"
                             | "typed.expected_list"
                             | "typed.comparison"
-                            | "typed.missing_return"
                             | "typed.uninitialized"
                             | "typed.loop_arity"
                             | "typed.match_missing"

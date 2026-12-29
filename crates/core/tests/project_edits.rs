@@ -96,7 +96,7 @@ fn targets_are_scoped_to_the_exact_reachable_path_and_lexical_imports() {
 #[test]
 fn a_local_binding_keeps_its_inferred_type_even_if_unused() {
     let source = "import common.one\nfn f(n: int) -> int:\n\tlet unused = one()\n\treturn n\n\
-fn unrelated() -> int:\n\tif true:\n\t\treturn unrelated()";
+fn unrelated() -> int:\n\tfor i, j in 0..0:\n\t\treturn i\n\treturn unrelated()";
     let snapshot =
         Snapshot::parse("entry.qw", &[("entry.qw", source), ("common.qw", COMMON)]).unwrap();
     assert!(!snapshot.index().complete());

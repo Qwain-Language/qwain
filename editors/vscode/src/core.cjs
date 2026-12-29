@@ -722,6 +722,14 @@ function explainError(message) {
         (actual ? ' This index has type ' + actual[1] + '.' : '');
     }
     case 'type.index_mismatch': return 'Use two integer positions or two ranges in the branches of this index.';
+    case 'type.branch': {
+      const types = field.split(' vs ');
+      return types.length === 2 ? 'The if branch gives ' + types[0] + ' and the else branch gives ' +
+        types[1] + '. Both branches must produce the same type.' : message;
+    }
+    case 'type.tuple_index': return 'These tuple fields have different types. Use a literal position such as row[0] or unpack the fields by name.';
+    case 'pattern.arity': return 'The number of fields does not match the pattern. Check the names and use ..rest for extra items of one type.';
+    case 'return.missing': return 'A path through ' + field + ' reaches the end without a return. Add a fallback return or cover the remaining branch.';
     case 'type.index': return 'Check the value before the brackets. To read a list inside an Option or Result, unwrap it with else first.';
     case 'type.list_item': {
       const item = /^(\d+) expected (.+) got (.+)$/.exec(field);
@@ -762,6 +770,7 @@ function explainError(message) {
     }
     case 'typed.dict_annotation': return 'Give the empty dictionary a value type, for example var prices: Dict[str, int] = {}.';
     case 'edit.immutable':
+      if (field === 'Tuple') return 'Tuple fields are read-only. Build a new tuple to change a field.';
       if (field === 'Bytes') return 'Bytes are immutable. Edit a List[int] first and pass it to Bytes.from_list().';
       return (field ? field + ' is read-only.' : 'This value is read-only.') +
         ' Use var for a local copy you want to change.';

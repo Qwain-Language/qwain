@@ -498,7 +498,22 @@ A method that returns `Err` cannot attach field changes to that return. A succes
 
 **Can the list be too short?** Both interpreters accept `let first, ..middle, last = scores`. With two scores, `middle` is empty. With fewer than two you get `pattern.arity`. Use `else return 0` if a short list should return zero. For `Option[List[int]]` in a function returning an option, `let ..items = input else return` passes `None` through. A present list always matches.
 
-**Which tuple fields need the same type?** Only the fields captured by `..` go into the list.
+**Can I read a tuple by position?** With `let order = (42, "tea")`, `order[0]` gives `42` and `order[1]` gives `"tea"`. A literal index tells Qwain which field type to use. For a computed index such as `pair[i]`, the fields must share a type. Use `let id, drink = order` if you want to name two different types. To change a field, build a new tuple.
+
+```qwain
+fn score(i: int) -> int:
+	examples:
+		0 => 8
+		1 => 5
+		2 => 0
+	let pair = (8, 5)
+	let value = pair.get(i) else 0
+	return value
+```
+
+The third example reads past the end. `get` returns `None`, so the fallback supplies zero. A direct read of `pair[2]` raises `bounds.index` when it runs. The number of fields is fixed, so `let a, b, c = pair` fails during `qwain check`, even inside a skipped branch.
+
+**Which tuple fields need the same type when unpacking?** Only the fields captured by `..` go into the list.
 
 ```qwain
 let label, ..prices, active = ("tea", 2, 4, true)
@@ -507,6 +522,10 @@ let label, ..prices, active = ("tea", 2, 4, true)
 Here `prices` is `[2, 4]`. Change `4` to `"large"` and both modes report `type.rest_type` at field 3 before running the program. If that field describes a size, write `let label, price, size, active = ("tea", 2, "large", true)`.
 
 If you also need a first element, write an explicit fallback such as `let first, ..items = input else return None`. A successful `Some([])` contains no failure to propagate. When the payload is a known list, `qwain check` reports `type.pattern_fallback` on this pattern with a bare `else return`. The same rule applies to `Ok([])`. For a `Result`, you can write `else return Err("empty list")` if the error type is `str`.
+
+**What if my examples cover only one branch?** In `let scores = if ready: [8] else: []`, the first branch supplies the element type for the empty list. Replacing `[]` with `[false]` gives `type.branch`. Only the selected branch runs.
+
+Every function needs a return on every path. A loop can run zero times. If you return from inside the loop, add a fallback after it for the empty input. A missing return points to the function declaration.
 
 **Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
 

@@ -960,6 +960,9 @@ test('core diagnostics point to the same invalid operation in a file and an unsa
     ['let x = [n, [false][0]]\n\treturn n', 'type.expected', 'type int'],
     ['let x = [[], [n], [false]]\n\treturn n', 'type.list_item', 'List item 3 has type List[bool]'],
     ['let x = [n][if true: 0 else: 0..1]\n\treturn n', 'type.index_mismatch', 'two ranges'],
+    ['let x = if n > 0: [1] else: [false]\n\treturn n', 'type.branch', 'else branch gives List[bool]'],
+    ['let a, b = (1, 2, 3)\n\treturn n', 'pattern.arity', 'number of fields'],
+    ['let a = (n, "x")[n]\n\treturn n', 'type.tuple_index', 'literal position'],
     ['let x, _ = (n, None)\n\treturn x', 'type.option_annotation', 'Option[int]'],
     ['let x, ..xs = Some([n]) else return\n\treturn x', 'type.pattern_fallback', 'explicit fallback']
   ]) {
@@ -972,6 +975,17 @@ test('core diagnostics point to the same invalid operation in a file and an unsa
       return true;
     });
   }
+});
+
+test('a missing return points to the function even when its example passes', { skip: !cli }, async () => {
+  const source = 'fn choose(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif n > 0:\n\t\treturn n\n';
+  await assert.rejects(core.request(cli, source, 'inspect'), error => {
+    const problem = core.diagnostic(error.message);
+    assert.equal(problem.line, 1);
+    assert.equal(problem.code, 'return.missing');
+    assert.match(problem.message, /choose.*fallback return/);
+    return true;
+  });
 });
 
 test('record questions preserve field order and never accept expressions as inputs', { skip: !cli }, async () => {

@@ -773,10 +773,7 @@ impl<'a> Lower<'a> {
         } else {
             None
         };
-        let (body, returns) = lower.block(&f.body)?;
-        if !returns {
-            return Err(format!("typed.missing_return {}", f.name));
-        }
+        let body = lower.block(&f.body)?;
         let slots = std::mem::take(&mut lower.slots);
         let constructors = lower.field_defaults()?;
         let plan = Plan {
@@ -849,7 +846,7 @@ impl<'a> Lower<'a> {
             .ok_or_else(|| format!("name.unknown_variable {name}"))
     }
 
-    fn nested(&mut self, body: &Block) -> Result<(Vec<Instruction>, bool)> {
+    fn nested(&mut self, body: &Block) -> Result<Vec<Instruction>> {
         self.scopes.push(BTreeMap::new());
         let result = self.block(body);
         self.scopes.pop();
@@ -876,14 +873,13 @@ impl<'a> Lower<'a> {
         }
     }
 
-    fn block(&mut self, body: &[Statement]) -> Result<(Vec<Instruction>, bool)> {
+    fn block(&mut self, body: &[Statement]) -> Result<Vec<Instruction>> {
         let mut code = Vec::with_capacity(body.len());
-        let mut returns = false;
         for row in body {
             // Always lower both branches and even unreachable statements.
             // Return coverage and static type errors are separate concerns.
             let depth = self.scopes.len();
-            let (kind, exits) = match self.statement(row) {
+            let kind = match self.statement(row) {
                 Ok(instruction) => instruction,
                 Err(error) => {
                     // Executable plans and field contracts remain strict.
@@ -906,13 +902,12 @@ impl<'a> Lower<'a> {
                     };
                 }
             }
-            returns |= exits;
             code.push(Instruction {
                 line: row.line,
                 kind,
             });
         }
-        Ok((code, returns))
+        Ok(code)
     }
 
     fn record_field(&self, ty: &Type, name: &str) -> Result<(usize, Type)> {
@@ -933,7 +928,7 @@ impl<'a> Lower<'a> {
         Ok((index, Type::declared(self.script, &field.ty)?))
     }
 
-    fn statement(&mut self, row: &Statement) -> Result<(Action, bool)> {
+    fn statement(&mut self, row: &Statement) -> Result<Action> {
         let action = match &row.kind {
             Stmt::Let {
                 mutable,
@@ -948,7 +943,7 @@ impl<'a> Lower<'a> {
                 if bindings.unpacks() {
                     let init = self.binding_input(bindings, value)?;
                     let slots = self.pattern_slots(bindings, &init.ty, *mutable)?;
-                    return Ok((Action::Unpack(slots, bindings.rest, init), false));
+                    return Ok(Action::Unpack(slots, bindings.rest, init));
                 }
                 let declared = bindings.constraint(0);
                 let init = if let Some(t) = declared {
@@ -1020,7 +1015,7 @@ impl<'a> Lower<'a> {
                         .bindings((self.standard, row.line), names, ty.as_deref());
                 self.guard(row.line, *mutable, bindings, value, fallback)?
             }
-            Stmt::Return(value, changes) => return Ok((self.returning(value, changes)?, true)),
+            Stmt::Return(value, changes) => self.returning(value, changes)?,
             Stmt::Expr(e) => Action::Eval(self.expr(e)?),
             Stmt::Assign(Expr::Index(base, key), value) => self.write(base, key, value)?,
             Stmt::Assign(Expr::Field(base, name), value) => {
@@ -1037,30 +1032,21 @@ impl<'a> Lower<'a> {
                 let key = self.expr_as(key, &index)?;
                 self.scopes.push(BTreeMap::new());
                 let local = self.bind(name, item, None, true)?;
-                let (body, a) = self.block(body)?;
+                let body = self.block(body)?;
                 self.scopes.pop();
-                let (missing, b) = self.nested(missing)?;
-                return Ok((Action::Edit(slot, key, local, body, missing), a && b));
+                let missing = self.nested(missing)?;
+                Action::Edit(slot, key, local, body, missing)
             }
             Stmt::Match(subject, arms) => {
                 let subject = self.expr(subject)?;
-                let mut returns = true;
-                let cases = self.cases(&subject.ty, arms, |this, body| {
-                    let (code, exits) = this.block(body)?;
-                    returns &= exits;
-                    Ok(code)
-                })?;
-                return Ok((Action::Switch(subject, cases), returns));
+                let cases = self.cases(&subject.ty, arms, |this, body| this.block(body))?;
+                Action::Switch(subject, cases)
             }
             Stmt::If(test, yes, no) => {
                 let test = self.expr(test)?.expect(Type::Bool)?;
-                let (yes, a) = self.nested(yes)?;
-                let (no, b) = self.nested(no)?;
-                return Ok((Action::If(test, yes, no), a && b));
+                Action::If(test, self.nested(yes)?, self.nested(no)?)
             }
-            Stmt::While(spec) => {
-                Action::While(self.while_loop(spec, None, |this, body| Ok(this.nested(body)?.0))?)
-            }
+            Stmt::While(spec) => Action::While(self.while_loop(spec, None, Self::nested)?),
             Stmt::Break(None) => Action::Break(None),
             Stmt::Break(Some(e)) => {
                 let ty = self.break_type.clone().ok_or("loop.break_value")?;
@@ -1074,13 +1060,13 @@ impl<'a> Lower<'a> {
                 let ty = self.slots[input].ty.element()?;
                 self.scopes.push(BTreeMap::new());
                 let slot = self.bind(&item, ty, None, false)?;
-                let (body, _) = self.block(body)?;
+                let body = self.block(body)?;
                 self.scopes.pop();
                 Action::Each(input, slot, body)
             }
             _ => return Err("typed.statement".into()),
         };
-        Ok((action, false))
+        Ok(action)
     }
 
     fn while_loop<T>(
@@ -1105,7 +1091,7 @@ impl<'a> Lower<'a> {
             return Err("type.expected_bool".into());
         }
         let outer = std::mem::replace(&mut self.break_type, break_type);
-        let (body, _) = self.block(&spec.body)?;
+        let body = self.block(&spec.body)?;
         self.break_type = outer;
         self.scopes.pop();
         Ok(Box::new(Loop {
@@ -1119,7 +1105,7 @@ impl<'a> Lower<'a> {
 
     fn for_loop(&mut self, names: &[String], sources: &[Expr], body: &Block) -> Result<Action> {
         let (slots, sources) = self.iteration(names, sources)?;
-        let (body, _) = self.block(body)?;
+        let body = self.block(body)?;
         self.scopes.pop();
         Ok(Action::For(slots, sources, body))
     }
@@ -1140,7 +1126,7 @@ impl<'a> Lower<'a> {
         if statements {
             return Ok(TypedExpr {
                 ty,
-                kind: Node::Statements(self.nested(body)?.0),
+                kind: Node::Statements(self.nested(body)?),
                 line: None,
             });
         }
@@ -1149,7 +1135,7 @@ impl<'a> Lower<'a> {
             None
         } else {
             self.scopes.push(BTreeMap::new());
-            Some(self.block(prefix)?.0)
+            Some(self.block(prefix)?)
         };
         let mut expr = self
             .init_value(&row.kind, ty, collecting)
@@ -1250,6 +1236,19 @@ impl<'a> Lower<'a> {
     fn absent(&self, e: &Expr) -> bool {
         matches!(e.ungrouped(), Expr::Name(n) if n == "None" && self.resolve(n).is_err()
             && !self.script.variants.contains_key(n))
+    }
+
+    fn needs_option_context(&self, e: &Expr) -> bool {
+        super::check::needs_option_context(e, &|name| {
+            self.resolve(name).is_err() && !self.script.variants.contains_key(name)
+        })
+    }
+
+    fn branch(&mut self, e: &Expr) -> Result<TypedExpr> {
+        match e.ungrouped() {
+            Expr::Dict => self.expr_as(e, &Type::EmptyDict),
+            _ => self.expr(e),
+        }
     }
 
     // Give each field only its own context. A literal [] in a tuple
@@ -1466,7 +1465,8 @@ impl<'a> Lower<'a> {
                 let (key, ty) = self.read_index(&list.ty, index)?;
                 let node = match list.kind {
                     Node::Load(slot)
-                        if matches!(key.ty, Type::Int | Type::Range | Type::Str)
+                        if !matches!(list.ty, Type::Tuple(_))
+                            && matches!(key.ty, Type::Int | Type::Range | Type::Str)
                             && super::eval::stable_argument(index) =>
                     {
                         Node::LocalIndex(slot, Box::new(key))
@@ -1534,15 +1534,15 @@ impl<'a> Lower<'a> {
             }
             Expr::If(test, yes, no) => {
                 let test = self.expr(test)?;
-                let (yes, no) = if self.absent(yes) {
-                    let no = self.expr(no)?;
+                let (yes, no) = if self.needs_option_context(yes) {
+                    let no = self.branch(no)?;
                     (self.expr_as(yes, &no.ty)?, no)
                 } else {
-                    let yes = self.expr(yes)?;
-                    let no = if self.absent(no) {
+                    let yes = self.branch(yes)?;
+                    let no = if self.needs_option_context(no) {
                         self.expr_as(no, &yes.ty)?
                     } else {
-                        self.expr(no)?
+                        self.branch(no)?
                     };
                     (yes, no)
                 };
@@ -1615,9 +1615,9 @@ mod tests {
 
     #[test]
     fn rejects_partial_returns_and_inconsistent_arms() {
-        reject(
-            "fn f(n: int) -> int:\n\tif n > 0:\n\t\treturn n",
-            "typed.missing_return",
+        assert_eq!(
+            Script::parse("fn f(n: int) -> int:\n\tif n > 0:\n\t\treturn n").unwrap_err(),
+            "1 return.missing f",
         );
         reject("fn f(n: int) -> str:\n\tlet y: str\n\t\tmatch n:\n\t\t\t0 => 2\n\t\t\telse => 'x'\n\treturn y", "4 typed.expected Str");
         reject(

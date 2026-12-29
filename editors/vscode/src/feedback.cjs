@@ -112,6 +112,10 @@ async function explain(binary, source, edit, signal) {
     if (msg.startsWith('type.dict_conflict ')) return 'Use the same value type as the other writes to this dictionary.';
     if (msg.startsWith('type.dict_key ')) return 'Use a string key for a Qwain dictionary.';
     if (msg.startsWith('type.list_index ')) return 'Use xs[0] for one item or xs[0..2] for a slice.';
+    if (msg.startsWith('type.branch ')) return 'Make both branches of the if expression produce the same type.';
+    if (msg === 'type.tuple_index') return 'Select a tuple field with a literal index or unpack the tuple.';
+    if (msg === 'pattern.arity') return 'Match the number of fields or collect the extra items with ..rest.';
+    if (msg.startsWith('return.missing ')) return 'Check the path where the condition is false or the loop runs zero times.';
     if (msg.startsWith('type.list_item ')) return 'Give the list one element type. A tuple can hold fields of different types.';
     if (msg.startsWith('type.rest_type ')) return 'Give fields of different types separate names. Each item in the rest list must have the same type.';
     if (/^type\.arithmetic(?: |$)/.test(msg)) return 'Use matching numeric types for arithmetic or add two strings. Convert each term explicitly for mixed inputs.';

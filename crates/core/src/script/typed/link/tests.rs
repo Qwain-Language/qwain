@@ -163,9 +163,9 @@ fn empty_lists_receive_context_and_records_support_block_construction() {
 
 #[test]
 fn loop_lowering_checks_even_unvisited_bodies_and_iteration_shapes() {
-    reject(
-        "fn f(n: int) -> int:\n\tfor i in 0..n:\n\t\treturn i",
-        "typed.missing_return",
+    assert_eq!(
+        Script::parse("fn f(n: int) -> int:\n\tfor i in 0..n:\n\t\treturn i").unwrap_err(),
+        "1 return.missing f",
     );
     assert_eq!(
         Script::parse("fn f() -> int:\n\tfor i in 0..0:\n\t\treturn [i]\n\treturn 0").unwrap_err(),

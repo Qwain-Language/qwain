@@ -125,10 +125,13 @@ fn unused() -> int:
             Script::parse(&scalar).err().unwrap(),
             "4 type.arithmetic int + bool"
         );
-        let invalid = source.replace("return looped()", "if true:\n\t\treturn looped()");
+        let invalid = source.replace(
+            "return looped()",
+            "for i, j in 0..0:\n\t\treturn i\n\treturn looped()",
+        );
         assert!(rows(&Script::parse(&invalid).unwrap())
             .unwrap_err()
-            .contains("typed.missing_return"));
+            .contains("typed.loop_arity"));
     }
 
     #[test]

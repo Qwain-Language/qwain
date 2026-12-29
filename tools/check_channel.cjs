@@ -64,7 +64,7 @@ async function check(temp) {
   // The program would send before reaching the invalid statement. Even a
   // successful exit in an unvisited branch must not mask a type error.
   const invalidSource = join(temp, 'invalid.qw');
-  for (const [body, reason] of [
+  for (const [body, reason, helper = ''] of [
     ['let a, ..middle, b = (1, 2, "x", 3)', '5 type.rest_type field 3 expected int got str'],
     ['let d, n = ({}, 1)\n\t\tlet x = d.get(n) else return Ok(())', '6 type.dict_key d expected str got int'],
     ['let x = [1]["x"]', '5 type.list_index expected int or range got str'],
@@ -73,6 +73,12 @@ async function check(temp) {
     ['let x = [1].get([false][0])', '5 type.list_index expected int or range got bool'],
     ['var m = [[0]]\n\t\tm[0][true] = 3', '6 type.list_index expected int or range got bool'],
     ['let x = -[true][0]', '5 type.expected int'],
+    ['let xs = if true: [1] else: [false]', '5 type.branch List[int] vs List[bool]'],
+    ['let a, b = (1, 2, 3)', '5 pattern.arity'],
+    ['let a, b = Some((1, 2, 3)) else return Ok(())', '5 pattern.arity'],
+    ['let i = 1\n\t\tlet x = (1, false)[i]', '6 type.tuple_index'],
+    ['let x = choose(1)', '7 return.missing choose',
+      'fn choose(n: int) -> int:\n\tif n > 0:\n\t\treturn n'],
   ]) {
     for (const take of ['true', 'false']) {
       fs.writeFileSync(invalidSource, [
@@ -82,6 +88,7 @@ async function check(temp) {
         '\tif ' + take + ':',
         '\t\t' + body,
         '\treturn Ok(())',
+        helper,
       ].join('\n'));
       for (const mode of [[], ['--typed']]) {
         const check = spawnSync(cli, ['host', invalidSource, ...mode, '--channel-read', '--channel-write'],
