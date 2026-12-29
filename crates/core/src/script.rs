@@ -325,6 +325,7 @@ pub struct Script {
     imports: BTreeMap<String, Arc<Script>>,
     functions: BTreeMap<String, Arc<Function>>,
     field_contracts: BTreeMap<String, Vec<Param>>,
+    rules: BTreeMap<String, contracts::Rule>,
     implements: BTreeMap<String, Vec<String>>,
     aliases: BTreeMap<String, String>,
     records: BTreeMap<String, Vec<Param>>,

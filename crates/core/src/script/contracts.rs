@@ -4,7 +4,9 @@ use super::*;
 use std::collections::BTreeSet;
 
 mod predicate;
+mod rules;
 use predicate::{Axis, Predicate};
+pub(super) use rules::Rule;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compatibility {
@@ -67,7 +69,9 @@ impl Checks {
         let [input] = b.params.as_slice() else {
             return Ok(());
         };
-        if (b.contracts.is_empty() && !script.resolve_alias(&input.ty).starts_with("int in "))
+        if (b.contracts.is_empty()
+            && !script.resolve_alias(&input.ty).starts_with("int in ")
+            && script.refinement(&input.ty).is_none())
             || !self.seen.insert((a.line, b.line))
         {
             return Ok(());
@@ -130,24 +134,16 @@ fn solve(s: &Script, a: &Function, b: &Function, work: &mut usize) -> Proof<Witn
     if input.name == "result" {
         return Err("result shadows the input");
     }
-    let from = s.resolve_alias(&a.result);
-    let to = s.resolve_alias(&input.ty);
+    let from = s.base_type(&a.result);
+    let to = s.base_type(&input.ty);
     let integer = |ty: &str| ty == "int" || ty.starts_with("int in ");
     if from != to && !(integer(from) && integer(to)) {
         return Err("different declared types");
     }
-    let fields = s.records.get(from);
-    let mut axes = match fields {
-        Some(fields) if fields.len() > 16 => return Err(LIMIT),
-        Some(fields) => fields
-            .iter()
-            .map(|p| Axis::new(s, &p.name, &p.ty))
-            .collect::<Proof<Vec<_>>>()?,
-        None => vec![Axis::new(s, "", from)?],
-    };
+    let mut axes = Axis::domain(s, from)?;
     let mut size = axes.len() + 1;
-    let output = Predicate::compile(&mut axes, a, "result", &mut size)?;
-    let required = Predicate::compile(&mut axes, b, &input.name, &mut size)?;
+    let output = Predicate::compile(s, &mut axes, a, "result", &a.result, &mut size)?;
+    let required = Predicate::compile(s, &mut axes, b, &input.name, &input.ty, &mut size)?;
     let bounds = to
         .strip_prefix("int in ")
         .map(types::bounds)
@@ -198,7 +194,7 @@ fn solve(s: &Script, a: &Function, b: &Function, work: &mut usize) -> Proof<Witn
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            if fields.is_some() {
+            if s.records.contains_key(from) {
                 format!("{from}({values})")
             } else {
                 values

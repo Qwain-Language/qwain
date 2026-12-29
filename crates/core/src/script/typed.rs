@@ -191,6 +191,7 @@ pub enum Node {
     Remainder(Box<TypedExpr>, Box<TypedExpr>),
     Logic(Logic, Box<TypedExpr>, Box<TypedExpr>),
     Compare(Box<TypedExpr>, Vec<(Operator, TypedExpr)>),
+    Rule(String, Box<TypedExpr>, bool),
     If(Box<TypedExpr>, Box<TypedExpr>, Box<TypedExpr>),
 }
 
@@ -476,7 +477,7 @@ impl Type {
         item: Option<&Type>,
         remaining: &mut usize,
     ) -> Result<Self> {
-        let ty = script.resolve_alias(name);
+        let ty = script.base_type(name);
         if ty == "T" {
             let item = item.ok_or("typed.unsupported_type T")?;
             item.charge_shape(remaining)?;
@@ -1041,7 +1042,7 @@ impl<'a> Lower<'a> {
                         line,
                     }] => {
                         let (ty, kind) = self
-                            .call(self.script.resolve_alias(declared), fields, None)
+                            .call(self.script.base_type(declared), fields, None)
                             .map_err(|e| located(*line, e))?;
                         TypedExpr {
                             ty,
@@ -1303,6 +1304,15 @@ impl<'a> Lower<'a> {
 
     fn expr_with(&mut self, e: &Expr, expected: Option<&Type>) -> Result<TypedExpr> {
         use Type::{Bool, Int, Str};
+        if let Some((name, arg, negate)) = self.script.rule_test(e) {
+            let target = Type::declared(self.script, &self.script.rules[name].target)?;
+            let input = self.checked(arg, target)?;
+            return Ok(TypedExpr {
+                ty: Bool,
+                kind: Node::Rule(name.into(), input, negate),
+                line: None,
+            });
+        }
         let (ty, kind) = match e {
             Expr::Group(inner) => return self.expr(inner),
             Expr::Int(n) => (Int, Node::Constant(Value::Int(*n))),

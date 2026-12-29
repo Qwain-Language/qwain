@@ -561,6 +561,7 @@ fn declarations(
     }
     let input = lines(source)?;
     let mut rows = input.as_slice();
+    let mut pending_rules = Vec::new();
     while !rows.is_empty() {
         let group = take_nested(&mut rows);
         let row = &group[0];
@@ -568,6 +569,34 @@ fn declarations(
             return Err(format!("{} syntax.indent", row.no));
         }
         let header = row.text.strip_prefix("pub ").unwrap_or(&row.text);
+        if let Some(header_text) = header.strip_prefix("rules ") {
+            if library || header != row.text {
+                return Err(format!("{} module.unsupported_rules", row.no));
+            }
+            let Some((key, target)) = header_text
+                .strip_suffix(':')
+                .and_then(|s| s.split_once(" for "))
+            else {
+                return Err(format!("{} syntax.rules", row.no));
+            };
+            let (key, target) = (name(key.trim())?, name(target.trim())?);
+            let body = &group[1..];
+            if body.is_empty() || body.iter().any(|r| r.depth != 1) {
+                return Err(format!("{} syntax.rules", row.no));
+            }
+            if body.len() > 64 {
+                return Err(format!("{} limit.rules", row.no));
+            }
+            if script
+                .rules
+                .insert(key.clone(), contracts::Rule::declare(target))
+                .is_some()
+            {
+                return Err(format!("{} name.duplicate_rules {key}", row.no));
+            }
+            pending_rules.push((key, row.no, body));
+            continue;
+        }
         if let Some(c) = header.strip_prefix("contract ") {
             if library || header != row.text {
                 return Err(format!("{} module.unsupported_contract", row.no));
@@ -667,6 +696,37 @@ fn declarations(
     }
     script.validate_imports()?;
     script.validate_types()?;
+    for (key, line, body) in pending_rules {
+        let mut rule = script.rules.remove(&key).unwrap();
+        if type_declared(&script, &key)
+            || script.variants.contains_key(&key)
+            || script.functions.contains_key(&key)
+            || script.field_contracts.contains_key(&key)
+            || matches!(
+                key.as_str(),
+                "Ok" | "Err"
+                    | "Some"
+                    | "None"
+                    | "split"
+                    | "Bytes"
+                    | "Unit"
+                    | "int"
+                    | "str"
+                    | "bool"
+                    | "T"
+                    | "IoError"
+                    | "true"
+                    | "false"
+            )
+        {
+            return Err(format!("{line} name.duplicate_rules {key}"));
+        }
+        if !script.records.contains_key(&rule.target) {
+            return Err(format!("{line} rule.record {}", rule.target));
+        }
+        rule.compile(&script, &key, body)?;
+        script.rules.insert(key, rule);
+    }
     if library {
         script.validate_exports()?;
     }

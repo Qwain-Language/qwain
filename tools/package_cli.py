@@ -22,7 +22,7 @@ BUNDLE_FILES = (
     "examples/packing/order.qw", "examples/packing/packing.qw", "examples/packing/qwain.toml",
     "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
     "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/freight.qw",
-    "examples/shop/factory.qw",
+    "examples/shop/factory.qw", "examples/shop/supply.qw",
     "examples/shop/gaps.qw", "examples/shop/pair.qw", "examples/signed.qw", "docs/host.md",
     "tools/channel_host.cjs", "tools/check_channel.cjs", "tools/ml-dsa-65-public.json",
     "tools/channel_tls.cjs", "tools/check_tls.cjs", "examples/forward.qw",
@@ -264,6 +264,9 @@ def verify(binary, version):
     run("test", "examples/countdown.qw", "--typed", expected="12/12 examples passed")
     shop = binary.parent / "examples/shop"
     run("test", "factory.qw", "--typed", cwd=shop, expected="6/6 examples passed")
+    run("test", "supply.qw", "--typed", cwd=shop, expected="10/10 examples passed")
+    run("contracts", "supply.qw", "ambient", "from_warehouse", "--json", cwd=shop,
+        expected='"status":"Guaranteed"')
     run("contracts", "factory.qw", "order_b", "fill", "--json", cwd=shop,
         expected='"status":"Guaranteed"')
     conflict = subprocess.run(

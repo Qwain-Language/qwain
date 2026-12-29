@@ -16,7 +16,8 @@ list-values.qw modules/main.qwain modules/tournament/score.qw orders/after.qw
 orders/before.qw orders/pick.qw orders/ship.qw packet.qw packing podium.qw
 quasimodo/repairs.qw quasimodo/tournament.qwain receipts/main.qw receipts/receipts.qw
 records.qw shop/boundary.qw shop/cart.qw shop/checkout.qw shop/distance.qw shop/edit.qw
-shop/factory.qw shop/freight.qw shop/gaps.qw shop/pair.qw shop/properties.qw signed.qw stream.qw total.qw
+shop/factory.qw shop/freight.qw shop/gaps.qw shop/pair.qw shop/properties.qw shop/supply.qw
+signed.qw stream.qw total.qw
 warehouse.qw why-xor/xor.qw
 """.split()
 MODULES = {

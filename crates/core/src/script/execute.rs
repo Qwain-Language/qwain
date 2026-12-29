@@ -801,7 +801,7 @@ impl Vm<'_> {
                     self.tick()?;
                     self.expression_step()?;
                     let record = self.expression_frame(true, |vm| {
-                        let target = vm.program.resolve_alias(ty);
+                        let target = vm.program.base_type(ty);
                         let args = vm.arguments(fields, Some(target), env)?;
                         vm.call(target, args, None)
                     })?;

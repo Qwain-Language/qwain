@@ -336,7 +336,48 @@ The checker splits integer ranges at each boundary where a comparison can change
 
 For example, the clause `result.sender != Plant or result.product == Concentrate` says that every shipment from Plant carries concentrate. Add `result.product == Milk` and the sender must differ from Plant. A shipment of concentrate alone leaves the sender open. This describes valid records. Authenticating the sender is a separate step.
 
-In function bodies, `check` rejects proven impossible direct calls, including those through plain immutable `let` bindings and in unvisited branches. It does not track reassignment, reason from branch conditions or follow the value through other functions. A successful `check` alone leaves compatibility open. Runtime `where` checks still run after the body, even for a guaranteed pair.
+In function bodies, `check` rejects proven impossible direct calls, including those through plain immutable `let` bindings and in unvisited branches. It does not track reassignment, reason from branch conditions or follow the value through other functions. A successful `check` alone leaves compatibility open. Runtime checks still run, even for a guaranteed pair.
+
+## Which orders can we ship?
+
+An order for ten bottles can be well formed and still be too warm for milk. In [supply.qw](../examples/shop/supply.qw), `Order` describes what a customer can send. `Supply` names the subset we can ship.
+
+```qwain
+rules Supply for Order:
+	product == Milk => temperature in 2..=6
+	product == Juice => temperature in 4..=25
+	sender == ConcentratePlant => product == Concentrate
+	sender == Dairy => product == Milk
+
+type Shipment = Order in Supply
+```
+
+Every line must hold. Read `=>` as “if the left side holds, require the right side”. The dairy only sends milk. A warehouse can send milk too.
+
+```qwain
+fn receive(order: Order) -> int where Supply(order):
+	return order.bottles
+
+fn accept(order: Order) -> Result[Shipment, str]:
+	if order not in Supply:
+		return Err("Check product, temperature and sender")
+	return Ok(order)
+```
+
+Use `order: Shipment` or `order: Order in Supply` when the caller must provide a valid shipment. The same constraint works on a return type or an annotated local. Assignments and mutating methods must preserve it. For a raw order, `Supply(order)` and `order in Supply` return the same boolean.
+
+A standalone `where Supply(order)`, `where order in Supply` or `where order not in Supply` on a parameter runs before the body. This also applies to a separate entry in a comma-separated list. Other `where` conditions, including `Supply(result)` and compound expressions, run after the body.
+
+```sh
+qwain test examples/shop/supply.qw --typed
+qwain contracts examples/shop/supply.qw chilled fill_juice
+qwain contracts examples/shop/supply.qw ambient fill_milk
+qwain contracts examples/shop/supply.qw ambient from_warehouse
+```
+
+At 5 °C either milk or juice fits. At 20 °C only juice fits **because both declarations exclude concentrate**. The sender field must then say `Warehouse`. Remove the product choice from `ambient` and the conclusion changes. Try changing the final call to `fill_milk(order)` and run `qwain check` to see the conflicting declarations.
+
+Declare rules in the entry file on a concrete flat record of up to 16 fields. Use integer fields, booleans and enums without payloads. Each of up to 64 lines holds a predicate or one implication. Use the same literal comparisons and boolean operators as the contract checker. A definition outside this subset fails at declaration time. Combining valid rules can still exceed the proof budget and yield `Unknown`.
 
 ## What if the inputs trade places?
 

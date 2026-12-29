@@ -1,0 +1,75 @@
+type Product:
+	Milk
+	Juice
+	Concentrate
+
+type Sender:
+	Dairy
+	Warehouse
+	ConcentratePlant
+
+type Order:
+	product: Product
+	bottles: int in 1..
+	temperature: int
+	sender: Sender
+
+rules Supply for Order:
+	product == Milk => temperature in 2..=6
+	product == Juice => temperature in 4..=25
+	sender == ConcentratePlant => product == Concentrate
+	sender == Dairy => product == Milk
+
+type Shipment = Order in Supply
+
+## Keep the raw order so we can explain a refusal.
+fn accept(order: Order) -> Result[Shipment, str]:
+	examples:
+		Order(Milk, 10, 5, Dairy) => Ok(Order(Milk, 10, 5, Dairy))
+		Order(Milk, 10, 20, Warehouse) => Err("Check product, temperature and sender")
+		Order(Juice, 10, 5, Dairy) => Err("Check product, temperature and sender")
+	if order not in Supply:
+		return Err("Check product, temperature and sender")
+	return Ok(order)
+
+## Ten bottles at 5 C could contain either drink.
+fn chilled(milk: bool) -> Order in Supply where (
+	result.product == Milk or result.product == Juice,
+	result.bottles == 10,
+	result.temperature == 5,
+):
+	examples:
+		true => Order(Milk, 10, 5, Dairy)
+		false => Order(Juice, 10, 5, Warehouse)
+	return if milk: Order(Milk, 10, 5, Dairy) else: Order(Juice, 10, 5, Warehouse)
+
+## At 20 C only juice fits. Which sender is still possible?
+fn ambient() -> Shipment where (
+	result.product == Milk or result.product == Juice,
+	result.bottles == 10,
+	result.temperature == 20,
+):
+	examples:
+		() => Order(Juice, 10, 20, Warehouse)
+	return Order(Juice, 10, 20, Warehouse)
+
+fn fill_juice(order: Order in Supply) -> int where order.product == Juice:
+	examples:
+		Order(Juice, 10, 20, Warehouse) => 10
+	return order.bottles
+
+fn fill_milk(order: Order) -> int where (Supply(order), order.product == Milk):
+	examples:
+		Order(Milk, 10, 6, Dairy) => 10
+	return order.bottles
+
+fn from_warehouse(order: Order) -> int where order.sender == Warehouse:
+	examples:
+		Order(Concentrate, 10, 20, Warehouse) => 10
+	return order.bottles
+
+fn request() -> int:
+	examples:
+		() => 10
+	let order: Shipment = ambient()
+	return fill_juice(order)

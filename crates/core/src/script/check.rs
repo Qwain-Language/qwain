@@ -484,6 +484,9 @@ impl<'scope> Scope<'scope> {
     }
 
     fn bind(&mut self, name: &str, mutable: bool, ty: Option<&str>) -> Result<()> {
+        if self.script.rules.contains_key(name) {
+            return Err(format!("name.duplicate_rules {name}"));
+        }
         if name == "_" {
             return Ok(());
         }
@@ -557,7 +560,7 @@ impl<'scope> Scope<'scope> {
     // Infer only facts independent of control flow. A range still needs to
     // check the concrete integer at execution time.
     fn canonical<'a>(&'a self, ty: &'a str) -> &'a str {
-        let ty = self.script.resolve_alias(ty);
+        let ty = self.script.base_type(ty);
         if ty.starts_with("int in ") {
             "int"
         } else if ty == "IoError" {
@@ -581,6 +584,9 @@ impl<'scope> Scope<'scope> {
     }
 
     fn hint<'a>(&'a self, e: &'a Expr) -> Option<&'a str> {
+        if self.script.rule_test(e).is_some() {
+            return Some("bool");
+        }
         use Expr::*;
         let ty = match e {
             Int(_) => "int",
@@ -755,6 +761,9 @@ impl<'scope> Scope<'scope> {
     }
 
     fn direct(&self, name: &str, args: &[Arg]) -> Result<()> {
+        if self.script.rules.contains_key(name) {
+            return Err(format!("rule.expected_one_record {name}"));
+        }
         if name == "split" {
             positional(args, 2)?;
             self.expected(args[0].value(), "str")?;
@@ -1112,6 +1121,10 @@ impl<'scope> Scope<'scope> {
 
     fn value(&self, value: &Expr) -> Result<()> {
         use Expr::*;
+        if let Some((name, arg, _)) = self.script.rule_test(value) {
+            self.value(arg)?;
+            return self.expected(arg, &self.script.rules[name].target);
+        }
         match value {
             Int(_) | Bool(_) | Dict => (),
             Str(s) => self.interpolation(s)?,
@@ -1762,7 +1775,7 @@ impl<'scope> Scope<'scope> {
                     ..
                 }] = init.as_slice()
                 {
-                    let name = self.script.resolve_alias(ty);
+                    let name = self.script.base_type(ty);
                     let params = self
                         .script
                         .records

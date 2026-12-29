@@ -619,6 +619,12 @@ impl Vm<'_> {
             e = inner;
         }
         self.expression_step()?;
+        if let Some((name, arg, negate)) = self.program.rule_test(e) {
+            let input = self.expression_frame(false, |vm| vm.eval(arg, env))?;
+            let value = Value::Bool(self.program.rule_matches(name, &input)? ^ negate);
+            self.charge(&value)?;
+            return Ok(value);
+        }
         if let Expr::Name(name) = e {
             if let Some(value) = env.vars.get(name) {
                 self.charge_read(value)?;

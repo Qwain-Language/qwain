@@ -298,6 +298,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             plan.script
                 .check_items(f, self.slots[..plan.result_slot].iter().flatten())?;
         }
+        self.conditions(f, true)?;
         let result = if skip {
             option_value(None)
         } else {
@@ -323,12 +324,7 @@ impl<'frame, 'script> Frame<'frame, 'script> {
                 .patch_fields(&mut after, std::mem::take(&mut self.changes))?;
             self.store(slots.after, after)?;
         }
-        for condition in &plan.contracts {
-            self.budget.line = plan.line;
-            if !self.condition(condition)? {
-                return Err(format!("contract.failed {}", plan.name));
-            }
-        }
+        self.conditions(f, false)?;
         if let (Some(slots), Some(obj)) = (plan.receiver, receiver) {
             *obj = self.slots[slots.after]
                 .take()
@@ -337,6 +333,19 @@ impl<'frame, 'script> Frame<'frame, 'script> {
         self.slots[plan.result_slot]
             .take()
             .ok_or_else(|| "return.missing".into())
+    }
+
+    fn conditions(&mut self, f: &crate::script::Function, entry: bool) -> Result<()> {
+        let plan = self.plan;
+        for (raw, condition) in f.contracts.iter().zip(&plan.contracts) {
+            if plan.script.entry_rule(f, raw) == entry {
+                self.budget.line = plan.line;
+                if !self.condition(condition)? {
+                    return Err(format!("contract.failed {}", plan.name));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn store(&mut self, index: usize, value: Value) -> Result<()> {
@@ -1416,6 +1425,12 @@ impl<'frame, 'script> Frame<'frame, 'script> {
             }
             Node::Logic(Logic::Or, a, b) => {
                 Ok(Value::Bool(self.condition(a)? || self.condition(b)?))
+            }
+            Node::Rule(name, arg, negate) => {
+                let value = self.eval(arg)?;
+                Ok(Value::Bool(
+                    self.plan.script.rule_matches(name, &value)? ^ negate,
+                ))
             }
             Node::Compare(first, rest) => {
                 let mut left = self.eval(first)?;

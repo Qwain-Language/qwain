@@ -217,6 +217,11 @@ impl Display for TypedExpr {
             Divide(a, b) => write!(out, "({a} // {b})"),
             Remainder(a, b) => write!(out, "({a} % {b})"),
             Logic(op, a, b) => write!(out, "({a} {} {b})", op.spelling()),
+            Rule(name, arg, negate) => write!(
+                out,
+                "({arg} {}in {name})",
+                if *negate { "not " } else { "" }
+            ),
             Compare(a, tail) => {
                 write!(out, "({a}")?;
                 for (op, b) in tail {

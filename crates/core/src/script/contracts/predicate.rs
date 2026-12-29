@@ -11,6 +11,26 @@ pub(super) struct Axis<'a> {
 }
 
 impl<'a> Axis<'a> {
+    pub(super) fn domain(s: &'a Script, ty: &str) -> Proof<Vec<Self>> {
+        match s.records.get(ty) {
+            Some(fields) if fields.len() > 16 => Err(LIMIT),
+            Some(fields) => fields
+                .iter()
+                .map(|p| Self::new(s, &p.name, &p.ty))
+                .collect(),
+            None => Ok(vec![Self::new(s, "", ty)?]),
+        }
+    }
+
+    pub(super) fn partition(self) -> (bool, BTreeSet<i128>) {
+        (self.used, self.cuts)
+    }
+
+    pub(super) fn merge(&mut self, (used, cuts): &(bool, BTreeSet<i128>)) {
+        self.used |= used;
+        self.cuts.extend(cuts);
+    }
+
     pub(super) fn new(s: &Script, name: &'a str, ty: &str) -> Proof<Self> {
         let ty = s.resolve_alias(ty);
         let mut cuts = BTreeSet::new();
@@ -70,7 +90,7 @@ impl<'a> Axis<'a> {
         values.into_iter().map(Value::Int).collect()
     }
 
-    fn literal(&mut self, f: &Function, e: &Expr) -> Proof<Value> {
+    fn literal(&mut self, params: &[Param], e: &Expr) -> Proof<Value> {
         self.used = true;
         if !self.cuts.is_empty() {
             if let Expr::Range(start, end, inclusive) = e.ungrouped() {
@@ -94,7 +114,7 @@ impl<'a> Axis<'a> {
             Expr::Bool(v) if matches!(self.values.first(), Some(Value::Bool(_))) => {
                 Ok(Value::Bool(*v))
             }
-            Expr::Name(tag) if !f.params.iter().any(|p| &p.name == tag) => self
+            Expr::Name(tag) if !params.iter().any(|p| &p.name == tag) => self
                 .values
                 .iter()
                 .find(|v| matches!(v, Value::Variant(t, _) if t == tag))
@@ -105,49 +125,85 @@ impl<'a> Axis<'a> {
     }
 }
 
-pub(super) enum Predicate<'a> {
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum Predicate {
     Constant(bool),
-    Atom(usize, &'a str, Value),
+    Atom(usize, String, Value),
     Not(Box<Self>),
     All(Vec<Self>),
     Any(Vec<Self>),
 }
 
-impl<'a> Predicate<'a> {
+#[derive(Clone, Copy)]
+struct Context<'a> {
+    script: &'a Script,
+    params: &'a [Param],
+    ty: &'a str,
+}
+
+impl Predicate {
     pub(super) fn compile(
+        s: &Script,
         axes: &mut [Axis],
-        f: &'a Function,
+        f: &Function,
         root: &str,
+        ty: &str,
         size: &mut usize,
     ) -> Proof<Self> {
-        let tests = f
+        let ctx = Context {
+            script: s,
+            params: &f.params,
+            ty: s.base_type(ty),
+        };
+        let mut tests = f
             .contracts
             .iter()
-            .map(|e| Self::read(axes, f, root, e, size))
-            .collect::<Proof<_>>()?;
+            .map(|e| Self::read(axes, Some(ctx), root, e, size))
+            .collect::<Proof<Vec<_>>>()?;
+        if let Some((_, rule)) = s.refinement(ty) {
+            tests.push(rule.include(axes, size)?);
+        }
         Ok(Self::All(tests))
+    }
+
+    pub(super) fn clause(axes: &mut [Axis], e: &Expr, size: &mut usize) -> Proof<Self> {
+        Self::read(axes, None, "", e, size)
     }
 
     fn read(
         axes: &mut [Axis],
-        f: &'a Function,
+        ctx: Option<Context>,
         root: &str,
-        e: &'a Expr,
+        e: &Expr,
         size: &mut usize,
     ) -> Proof<Self> {
         *size += 1;
         if *size > 512 {
             return Err(LIMIT);
         }
+        if let Some(c) = ctx {
+            if let Some((name, arg, negate)) = c.script.rule_test(e.ungrouped()) {
+                let rule = &c.script.rules[name];
+                if rule.target != c.ty || !matches!(arg.ungrouped(), Expr::Name(n) if n == root) {
+                    return Err(UNSUPPORTED);
+                }
+                let test = rule.include(axes, size)?;
+                return Ok(if negate {
+                    Self::Not(Box::new(test))
+                } else {
+                    test
+                });
+            }
+        }
         match e.ungrouped() {
             Expr::Bool(v) => Ok(Self::Constant(*v)),
-            Expr::Unary(op, inner) if op == "not" => {
-                Ok(Self::Not(Box::new(Self::read(axes, f, root, inner, size)?)))
-            }
+            Expr::Unary(op, inner) if op == "not" => Ok(Self::Not(Box::new(Self::read(
+                axes, ctx, root, inner, size,
+            )?))),
             Expr::Binary(x, op, y) if op == "and" || op == "or" => {
                 let tests = vec![
-                    Self::read(axes, f, root, x, size)?,
-                    Self::read(axes, f, root, y, size)?,
+                    Self::read(axes, ctx, root, x, size)?,
+                    Self::read(axes, ctx, root, y, size)?,
                 ];
                 Ok(if op == "and" {
                     Self::All(tests)
@@ -168,7 +224,7 @@ impl<'a> Predicate<'a> {
                         (None, Some(i)) => (i, reverse(op)?, left),
                         _ => return Err(UNSUPPORTED),
                     };
-                    let value = axes[i].literal(f, literal)?;
+                    let value = axes[i].literal(ctx.map_or(&[], |c| c.params), literal)?;
                     let valid = match value {
                         Value::Range(..) => matches!(op, "in" | "not in"),
                         Value::Int(_) => matches!(op, "==" | "!=" | "<" | ">" | "<=" | ">="),
@@ -177,7 +233,7 @@ impl<'a> Predicate<'a> {
                     if !valid {
                         return Err(UNSUPPORTED);
                     }
-                    tests.push(Self::Atom(i, op, value));
+                    tests.push(Self::Atom(i, op.into(), value));
                     left = right;
                 }
                 Ok(Self::All(tests))
@@ -188,7 +244,7 @@ impl<'a> Predicate<'a> {
                     return Err(UNSUPPORTED);
                 }
                 axes[i].used = true;
-                Ok(Self::Atom(i, "==", Value::Bool(true)))
+                Ok(Self::Atom(i, "==".into(), Value::Bool(true)))
             }
         }
     }
@@ -213,6 +269,7 @@ impl<'a> Predicate<'a> {
 
 fn slot(axes: &[Axis], root: &str, e: &Expr) -> Option<usize> {
     let field = match e.ungrouped() {
+        Expr::Name(n) if root.is_empty() => n,
         Expr::Name(n) if n == root => "",
         Expr::Field(base, name) if matches!(base.ungrouped(), Expr::Name(n) if n == root) => name,
         _ => return None,

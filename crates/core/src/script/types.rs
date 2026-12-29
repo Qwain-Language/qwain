@@ -44,7 +44,7 @@ impl Script {
     // Validate the name of the source type, not just its shape. An addition
     // asserts absence in the declaration, including defaulted/optional fields.
     pub(super) fn validate_spread(&self, source: &str, target: &str, args: &[Arg]) -> Result<()> {
-        let source = self.resolve_alias(source);
+        let source = self.base_type(source);
         let from = self.records.get(source).ok_or("type.expected_record")?;
         let to = self.records.get(target).ok_or("call.spread_target")?;
         for arg in args {
@@ -138,6 +138,19 @@ impl Script {
         }
         if let Some(range) = ty.strip_prefix("int in ") {
             bounds(range)?;
+            return Ok(());
+        }
+        if let Some((target, name)) = ty
+            .split_once(" in ")
+            .filter(|(t, _)| crate::syntax::is_name(t))
+        {
+            let rule = self
+                .rules
+                .get(name)
+                .ok_or_else(|| format!("rule.unknown {name}"))?;
+            if rule.target != target {
+                return Err(format!("rule.target {name} requires {}", rule.target));
+            }
             return Ok(());
         }
         if let Some((kind, parts)) = components(ty) {
@@ -282,6 +295,13 @@ impl Script {
     }
 
     pub(super) fn ensure(&self, ty: &str, value: &Value) -> Result<()> {
+        if let Some((name, rule)) = self.refinement(ty) {
+            self.ensure(&rule.target, value)?;
+            if let Some(line) = rule.failure(value)? {
+                return Err(format!("rule.failed {name} (L{line})"));
+            }
+            return Ok(());
+        }
         if self.accepts(ty, value, 0) {
             Ok(())
         } else {
@@ -347,6 +367,9 @@ impl Script {
         let fits = |ty: &str, v: &Value| self.accepts(ty, v, depth + 1);
         if let Some(alias) = self.aliases.get(ty) {
             return fits(alias, value);
+        }
+        if let Some((_, rule)) = self.refinement(ty) {
+            return fits(&rule.target, value) && matches!(rule.failure(value), Ok(None));
         }
         if let Some(range) = ty.strip_prefix("int in ") {
             return matches!(value, Value::Int(n) if bounds(range).is_ok_and(|(lo,hi)| *n>=lo && i128::from(*n)<hi));

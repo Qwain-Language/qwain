@@ -581,6 +581,7 @@ impl<'a> Vm<'a> {
         if self.depth == 1 && self.graph().is_some() {
             self.trace_receiver(&mut env);
         }
+        self.check_contracts(f, &mut env, true)?;
         let (value, changes) = if f.empty_none && !env.vars.contains_key("first") {
             let none = option_value(None);
             self.observe(|| WhyAction::Return, &none, None);
@@ -657,15 +658,18 @@ impl<'a> Vm<'a> {
         // the dependency graph's event budget re-evaluating the same helpers.
         if !f.contracts.is_empty() && self.graph().is_some() {
             let recorder = self.trace.take();
-            let checked = self.check_contracts(f, env);
+            let checked = self.check_contracts(f, env, false);
             self.trace = recorder;
             return checked;
         }
-        self.check_contracts(f, env)
+        self.check_contracts(f, env, false)
     }
 
-    fn check_contracts(&mut self, f: &Function, env: &mut Env) -> Result<()> {
+    fn check_contracts(&mut self, f: &Function, env: &mut Env, entry: bool) -> Result<()> {
         for test in &f.contracts {
+            if self.program.entry_rule(f, test) != entry {
+                continue;
+            }
             self.line = f.line;
             if !truth(&self.eval(test, env)?)? {
                 return Err(format!("contract.failed {}", f.name));

@@ -160,6 +160,15 @@ Change `greeting("Qwain")` in `main` to `greeting("Ada")` and run the program ag
 
 `qwain new` only creates a fresh directory. In your current directory, `run`, `check`, `test` and `why` look for `main.qw` or `main.qwain`. If both exist, choose one explicitly, for example `qwain run main.qwain`. Use `qwain --help` for the command list or `qwain help run` for one command.
 
+## Can we ship ten bottles at 20 °C?
+
+```sh
+qwain test examples/shop/supply.qw --typed
+qwain contracts examples/shop/supply.qw ambient from_warehouse
+```
+
+The order allows milk or juice. At this temperature the rules leave one possibility, `Order(Juice, 10, 20, Warehouse)`. [Follow the rules for each sender](repair.md#which-orders-can-we-ship) or try `chilled` in place of `ambient` to see two possible orders.
+
 ## Trace a wrong answer
 
 What happens if checkout still charges $5 after you promised free shipping on a $50 order? [Follow the failed example](why.md) from the comparison to the return value. The CLI archive includes both versions of the rule.

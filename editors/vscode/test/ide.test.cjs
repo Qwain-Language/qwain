@@ -8,6 +8,20 @@ const { findGaps, gapEdit } = require('../src/gaps.cjs');
 const cli = process.env.QWAIN_BIN;
 const boundary = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/boundary.qw'), 'utf8');
 
+test('changing a rule updates the diagnosis for a call through a shipment alias', { skip: !cli }, async () => {
+  const file = path.resolve(__dirname, '../../../examples/shop/supply.qw');
+  const source = fs.readFileSync(file, 'utf8').replace('fill_juice(order)', 'fill_milk(order)');
+  await assert.rejects(core.request(cli, source, 'inspect'), e => {
+    const problem = core.diagnostic(e.message);
+    assert.equal(problem.code, 'contract.incompatible');
+    const lines = source.split('\n');
+    const related = core.relatedLocations(problem, null, lines.length);
+    assert.deepEqual(related.map(r => lines[r.line].split('(')[0]), ['fn ambient', 'fn fill_milk']);
+    return true;
+  });
+  await core.request(cli, source.replace('2..=6', '2..=20'), 'inspect');
+});
+
 test('a call diagnostic points to both contract declarations in the same snapshot', { skip: !cli }, async () => {
   const file = path.resolve(__dirname, '../../../examples/shop/factory.qw');
   const source = fs.readFileSync(file, 'utf8').replace('fill(order_b())', 'fill(order_a())');
