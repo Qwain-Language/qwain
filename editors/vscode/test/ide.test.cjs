@@ -996,6 +996,25 @@ test('loop and match errors point to the header inside a skipped branch', { skip
   }
 });
 
+test('collection comparisons distinguish membership, tuple fields and incompatible items', { skip: !cli }, async () => {
+  for (const [expression, hint] of [
+    ['n == [n]', 'in or not in'],
+    ['[n] != n', 'in or not in'],
+    ['n == (n, n)', 'same number of fields'],
+    ['[n] == [] == [true]', 'List[int] == List[bool]'],
+    ['{} == []', 'same collection type']
+  ]) {
+    const source = 'fn f(n: int) -> bool:\n\treturn ' + expression;
+    await assert.rejects(core.request(cli, source, 'inspect'), error => {
+      const problem = core.diagnostic(error.message);
+      assert.equal(problem.line, 2);
+      assert.equal(problem.code, 'type.comparison');
+      assert.ok(problem.message.includes(hint), problem.message);
+      return true;
+    });
+  }
+});
+
 test('wrapper diagnostics explain the comparison, propagation or missing type', { skip: !cli }, async () => {
   for (const [body, line, code, advice] of [
     ['let b = n == Some(n)', 3, 'type.comparison', 'int == Option[int]'],

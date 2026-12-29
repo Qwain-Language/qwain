@@ -581,6 +581,23 @@ Compare values at the same level. Use `offer == Ok(7)` or `amount == 7`. Both `7
 
 If a variable starts with `Ok(7)` and a later assignment can store an error, declare both types up front with `var offer: Result[int, str] = Ok(7)`. A standalone `None` also needs a type, as in `let missing: Option[int] = None`.
 
+**Does the order of the items matter?** Yes. Two lists match when they have the same length and the same values at each position.
+
+```qwain
+fn matches_order(items: List[str]) -> bool:
+	examples:
+		[] => false
+		["tea", "coffee"] => true
+		["coffee", "tea"] => false
+	return items == ["tea", "coffee"]
+```
+
+For a single item, write `"tea" in items`. Comparing `"tea" == items` fails during checking, even if the list has one element.
+
+An empty list can take its element type from either side. Both `[] == ["tea"]` and `["tea"] == []` are false. In a chain, the type must work for every pair. In `[1] == [] == [false]` the empty list cannot reconcile integers and booleans.
+
+Tuples need the same number of fields and compatible types at each position. Dictionaries compare entries in insertion order. Two empty dictionary literals compare equal, so `{} == {}` is true. An empty list and an empty dictionary have different types. Qwain rejects `[] == {}`.
+
 **Should one error stop the whole mapping?** Suppose `head[T]` returns the first item of a nonempty list and `rows` has type `List[List[Result[int, str]]]`. Choose the behavior you want.
 
 | Binding | What happens |

@@ -143,6 +143,20 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
             Some("5 type.comparison int == Option[int]"),
         ),
         ("let reply = Ok(n)\n\tlet ok = reply == Ok(n)\n\t", None),
+        ("let same = {} == {}\n\t", None),
+        ("let same = [] == ['x']\n\t", None),
+        (
+            "if false:\n\t\tlet invalid = n == [n]\n\t",
+            Some("5 type.comparison int == List[int]"),
+        ),
+        (
+            "if false:\n\t\tlet invalid = [n] == n\n\t",
+            Some("5 type.comparison List[int] == int"),
+        ),
+        (
+            "if false:\n\t\tlet invalid = n == (n, n)\n\t",
+            Some("5 type.comparison int == (int, int)"),
+        ),
         (
             "var x = 1\n\tif false:\n\t\tx = 'no'\n\t",
             Some("6 type.assignment x expected int got str (line 4)"),
@@ -168,7 +182,7 @@ fn json_test_reports_the_same_values_and_conversion_errors() {
     // passing source run after the explicit typed check fails.
     fs::write(
         &file,
-        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif false:\n\t\tlet invalid = {} == {}\n\treturn n\n",
+        "fn f(n: int) -> int:\n\texamples:\n\t\t1 => 1\n\tif false:\n\t\tlet invalid = {}.get('key') else 0\n\treturn n\n",
     )
     .unwrap();
     assert!(run(&["test", "--json"]).status.success());

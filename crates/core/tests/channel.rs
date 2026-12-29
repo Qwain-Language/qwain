@@ -114,7 +114,7 @@ fn a_send_is_never_replayed_after_a_timeout_an_err_or_a_trap() {
 fn an_unsupported_callee_stops_before_even_opening_the_host() {
     let src = SEND.replace("return Ok(())", "let x = helper()\n    return Ok(())");
     let script = Script::parse(&format!(
-        "{src}\nfn helper() -> int:\n    if false:\n        let invalid = {{}} == {{}}\n    return 1"
+        "{src}\nfn helper() -> int:\n    if false:\n        let invalid = {{}}.get('key') else 0\n    return 1"
     ))
     .unwrap();
     let mut host = Delivery::default();

@@ -309,7 +309,7 @@ impl Lower<'_> {
     ) -> Result<(Vec<usize>, Vec<TypedExpr>)> {
         let sources = inputs
             .iter()
-            .map(|e| self.expr_or_empty_dict(e))
+            .map(|e| self.expr_or_vacant(e))
             .collect::<Result<Vec<_>>>()?;
         let mut types = vec![];
         for source in &sources {

@@ -340,17 +340,23 @@ impl Scope<'_> {
     // Membership tests the element, never the position. It cannot supply
     // a write constraint for an empty list.
     pub(super) fn membership(&self, base: &Expr, key: &Expr) -> Result<()> {
+        use super::typed::Type;
         if let Some(ty) = self.item_type(base)? {
-            if ty.payload().is_some() {
+            if matches!(ty, Type::Tuple(_) | Type::Unit) || ty.payload().is_some() {
                 return Err(format!("type.membership expected a collection, got {ty}"));
             }
-            if let super::typed::Type::List(item) = ty {
-                if item.contains_wrapper() {
-                    if let Some(key) = self.item_type(key)? {
-                        item.common(&key)
-                            .ok_or_else(|| format!("type.comparison {key} in {item}"))?;
-                        return Ok(());
+            if ty == Type::Bytes {
+                return self.expected(key, "int");
+            }
+            if let Ok(item) = ty.element() {
+                if let Some(key) = self.item_type(key)? {
+                    if item.common(&key).is_none() {
+                        if item.contains_wrapper() {
+                            return Err(format!("type.comparison {key} in {item}"));
+                        }
+                        return Err(format!("type.expected {item}"));
                     }
+                    return Ok(());
                 }
             }
         }
@@ -719,8 +725,16 @@ impl Scope<'_> {
         // source yet. Keep that structure through local copies and joins.
         match value.ungrouped() {
             Expr::Tuple(fields) if fields.is_empty() => return Ok(Some(Type::Unit)),
-            Expr::Name(name) if self.wrapped.contains_key(name) => {
-                return Ok(Some(self.wrapped[name].clone()));
+            Expr::Name(name) if self.shapes.contains_key(name) => {
+                // Inferred uses, including comparisons, need the empty
+                // literal itself even if another use provided a context.
+                if matches!(
+                    self.dictionaries.locals.get(name),
+                    Some(Evidence::Literal(..))
+                ) {
+                    self.vacant_value(value);
+                }
+                return Ok(Some(self.shapes[name].clone()));
             }
             Expr::Call(base, args) if args.len() == 1 => {
                 if let Expr::Field(receiver, method) = base.as_ref() {
@@ -774,6 +788,35 @@ impl Scope<'_> {
         }
         if let Some(ty) = self.evidence(value) {
             return Ok(Type::declared(self.script, &ty).ok());
+        }
+        if let Expr::Name(name) = value.ungrouped() {
+            if let Some((site, dict)) = self.collection_site(name) {
+                if let Some(types) = self.settled {
+                    match types.get(&site) {
+                        Some(Inferred::Collection(name)) => {
+                            return Ok(Type::declared(self.script, name).ok())
+                        }
+                        Some(Inferred::Vacant(shape)) => return Type::vacant(shape).map(Some),
+                        _ => {}
+                    }
+                }
+                if dict {
+                    let writes = self.dictionaries.writes.borrow();
+                    if let Some((_, Item::Known(item))) = writes.entries.get(&site) {
+                        return Ok(Type::declared(self.script, item)
+                            .ok()
+                            .map(|t| Type::Dict(Box::new(t))));
+                    }
+                }
+                if self.settled.is_none() {
+                    self.unresolved.borrow_mut().insert(site);
+                }
+                return Ok(Some(if dict {
+                    Type::EmptyDict
+                } else {
+                    Type::EmptyList
+                }));
+            }
         }
         if let Expr::Index(base, key) = value.ungrouped() {
             match self.item_type(base)? {
@@ -1166,7 +1209,7 @@ impl Scope<'_> {
         }
         super::loop_arity(names.len(), slots.len())?;
         for (index, item) in wrapped {
-            inner.wrapped.insert(names[index].clone(), item);
+            inner.shapes.insert(names[index].clone(), item);
         }
         for (name, ty) in names.iter().zip(slots) {
             if let Some(ty) = ty {
@@ -1336,7 +1379,7 @@ impl Scope<'_> {
     // A replacement of the whole variable and an indexed write must
     // constrain the same declaration, including across nested scopes.
     pub(super) fn assignment(&self, name: &str, value: &Expr, line: usize) -> Result<()> {
-        if let Some(target) = self.wrapped.get(name) {
+        if let Some(target) = self.shapes.get(name) {
             if let Some(actual) = self.item_type(value)? {
                 if !actual.fits(target) {
                     if matches!(target, super::typed::Type::Result(..))

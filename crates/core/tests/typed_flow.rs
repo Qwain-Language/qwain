@@ -13,6 +13,126 @@ fn same(source: &str, name: &str, args: Vec<Value>, expected: Value) {
 }
 
 #[test]
+fn collection_equality_infers_both_operands_without_reordering_evaluation() {
+    let src = r#"fn compare(n: int) -> bool:
+    let empty = []
+    let numbers: List[int] = empty
+    let blank = {}
+    let copy = blank
+    var labels: Dict[str, List[str]] = {}
+    labels["item"] = ["tea"]
+    let rows = [[], [n]]
+    return EXPR"#;
+    for (expr, expected) in [
+        ("{} == {}", true),
+        ("{} != {}", false),
+        ("{} == copy != labels", true),
+        ("labels == {}", false),
+        ("[] == ['tea']", false),
+        ("['tea'] != empty", true),
+        ("numbers == []", true),
+        ("[] == [] != [true]", true),
+        ("[{}] == [copy]", true),
+        ("[{}] == [labels]", false),
+        ("([], labels) == (['tea'], {})", false),
+        ("(Some([]), Ok({})) != (Some(['tea']), Ok(labels))", true),
+        ("[[], [n]] == rows", true),
+        ("[n] == [] == [rows[20][0]]", false),
+        ("'item' not in {}", true),
+        ("{} in [blank, labels]", true),
+        ("[n] in rows", true),
+        ("[n] in [[]]", false),
+        ("[] in [['tea']]", false),
+    ] {
+        same(
+            &src.replace("EXPR", expr),
+            "compare",
+            vec![Int(7)],
+            Bool(expected),
+        );
+    }
+}
+
+#[test]
+fn dictionary_equality_preserves_key_order_and_value_types() {
+    let src = r#"fn compare() -> bool:
+    var left = {}
+    left["a"] = 1
+    left["b"] = 2
+    var right = {}
+    right["b"] = 2
+    right["a"] = 1
+    return left == right"#;
+    same(src, "compare", vec![], Bool(false));
+    same(
+        &src.replace("return left == right", "return left == left"),
+        "compare",
+        vec![],
+        Bool(true),
+    );
+}
+
+#[test]
+fn collection_comparisons_reject_conflicts_on_skipped_paths_in_either_order() {
+    let src = "fn pair() -> bool:\n\treturn 1 in (1, 2)";
+    assert_eq!(
+        Script::parse(src).unwrap_err(),
+        "2 type.membership expected a collection, got (int, int)"
+    );
+    for (expr, reason) in [
+        ("n == [n]", "int == List[int]"),
+        ("[n] == n", "List[int] == int"),
+        ("n == (n, n)", "int == (int, int)"),
+        ("[n] != (n, n)", "List[int] != (int, int)"),
+        ("(n, n) == (n, true)", "(int, int) == (int, bool)"),
+        ("(n, n, n) == (n, n)", "(int, int, int) == (int, int)"),
+        ("{} == []", "{} == []"),
+        ("[n] == [] == [false]", "List[int] == List[bool]"),
+        (
+            "[([], n)] == [([n], 'x')]",
+            "List[([], int)] == List[(List[int], str)]",
+        ),
+        ("saved == n", "{} == int"),
+        ("[{}] == [[]]", "List[{}] == List[[]]"),
+        ("n == 0 == [n]", "int == List[int]"),
+    ] {
+        let src = format!("fn compare(n: int) -> bool:\n\tlet blank = {{}}\n\tlet saved = blank\n\tif false:\n\t\treturn {expr}\n\treturn true");
+        assert_eq!(
+            Script::parse(&src).unwrap_err(),
+            format!("5 type.comparison {reason}"),
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn later_writes_resolve_the_original_comparison_in_its_own_scope() {
+    for (init, other, write, reason) in [
+        ("[]", "['a']", "items.push!(1)", "List[int] == List[str]"),
+        (
+            "{}",
+            "words",
+            "items['x'] = 1",
+            "Dict[str, int] == Dict[str, str]",
+        ),
+    ] {
+        let src = format!("fn f() -> bool:\n\tlet words: Dict[str, str] = {{}}\n\tvar items = {init}\n\tlet saved = items\n\tlet ok = saved == {other}\n\tif false:\n\t\t{write}\n\treturn ok");
+        for case in [src.clone(), src.replace("saved ==", "items ==")] {
+            assert_eq!(
+                Script::parse(&case).unwrap_err(),
+                format!("5 type.comparison {reason}")
+            );
+        }
+        same(
+            &src.replace(write, &format!("let items = {init}")),
+            "f",
+            vec![],
+            Bool(init == "{}"),
+        );
+    }
+}
+
+#[test]
 fn complementary_constructors_preserve_the_taken_value_and_propagate_only_errors() {
     let src = r#"type Reply = Result[int, str]
 fn choose(n: int) -> Reply:

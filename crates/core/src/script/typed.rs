@@ -540,6 +540,20 @@ impl Type {
         }
     }
 
+    pub(super) fn collection(&self) -> bool {
+        matches!(
+            self,
+            Self::IntList
+                | Self::IntMatrix
+                | Self::RecordList(_)
+                | Self::List(_)
+                | Self::Dict(_)
+                | Self::Tuple(_)
+                | Self::EmptyList
+                | Self::EmptyDict
+        )
+    }
+
     pub(super) fn contains_wrapper(&self) -> bool {
         match self {
             Self::Option(_) | Self::Result(..) => true,
@@ -608,6 +622,11 @@ impl Type {
         }
     }
 
+    pub(super) fn comparison(&self, op: &str, other: &Self) -> Result<Self> {
+        self.common(other)
+            .ok_or_else(|| format!("type.comparison {self} {op} {other}"))
+    }
+
     // Two rows can fill different holes, e.g. ({}, [1]) and (prices, []).
     // Never use an empty field to widen a populated neighbour.
     pub(super) fn common(&self, other: &Self) -> Option<Self> {
@@ -653,7 +672,7 @@ impl Type {
         }
     }
 
-    fn element(&self) -> Result<Self> {
+    pub(super) fn element(&self) -> Result<Self> {
         match self {
             Type::IntList => Ok(Type::Int),
             Type::IntMatrix => Ok(Type::IntList),
@@ -1007,23 +1026,8 @@ impl<'a> Lower<'a> {
                 } else if bindings.encoded() {
                     let item = self.encoded_item_type()?;
                     self.expr_as(value, &Type::Dict(Box::new(item)))?
-                } else if matches!(value.ungrouped(), Expr::Dict) {
-                    TypedExpr {
-                        ty: Type::EmptyDict,
-                        kind: Node::Constant(Value::Dict(Default::default())),
-                        line: None,
-                    }
-                } else if !mutable
-                    && bindings.ambiguous()
-                    && matches!(value.ungrouped(), Expr::List(xs) if xs.is_empty())
-                {
-                    TypedExpr {
-                        ty: Type::EmptyList,
-                        kind: Node::List(vec![]),
-                        line: None,
-                    }
                 } else {
-                    self.expr(value)?
+                    self.expr_or_vacant(value)?
                 };
                 let name = binding(names.first().ok_or("typed.binding")?)?;
                 let slot = self.bind(name, init.ty.clone(), declared, *mutable)?;
@@ -1267,10 +1271,12 @@ impl<'a> Lower<'a> {
             && !self.script.variants.contains_key(n))
     }
 
-    fn expr_or_empty_dict(&mut self, e: &Expr) -> Result<TypedExpr> {
-        match e.ungrouped() {
-            Expr::Dict => self.expr_as(e, &Type::EmptyDict),
-            _ => self.expr(e),
+    // No operand supplies context yet. Keep empty leaves open until
+    // both sides of a comparison or conditional have been checked.
+    fn expr_or_vacant(&mut self, e: &Expr) -> Result<TypedExpr> {
+        match bindings::Vacant::literal(e) {
+            Some(shape) => self.expr_as(e, &Type::vacant(&shape)?),
+            None => self.expr(e),
         }
     }
 
@@ -1410,10 +1416,7 @@ impl<'a> Lower<'a> {
                 (Expr::Name(name), [Arg::Pos(value)])
                     if matches!(name.as_str(), "Some" | "Ok" | "Err") =>
                 {
-                    let inner = match bindings::Vacant::literal(value) {
-                        Some(shape) => self.expr_as(value, &Type::vacant(&shape)?)?,
-                        None => self.expr(value)?,
-                    };
+                    let inner = self.expr_or_vacant(value)?;
                     let ty = Type::wrapped(name, inner.ty.clone());
                     let inner = Box::new(inner);
                     let node = if name == "Some" {
@@ -1532,20 +1535,17 @@ impl<'a> Lower<'a> {
             Expr::Compare(first, tail)
                 if tail.len() == 1 && matches!(tail[0].0.as_str(), "in" | "not in") =>
             {
-                let right = self.expr(&tail[0].1)?;
+                let right = self.expr_or_vacant(&tail[0].1)?;
                 let key = match &right.ty {
-                    _ if matches!(&right.kind, Node::List(items) if items.is_empty())
-                        || right.ty == Type::EmptyList =>
-                    {
-                        Box::new(self.expr(first)?)
-                    }
+                    Type::EmptyList => Box::new(self.expr_or_vacant(first)?),
                     Type::Dict(_) | Type::EmptyDict => Box::new(self.dictionary_key(first)?),
                     Type::Range | Type::Bytes => self.checked(first, Int)?,
                     t => {
                         let item = t.read_element()?;
-                        if item.has_empty() && item.contains_wrapper() {
-                            let key = self.expr(first)?;
-                            item.common(&key.ty).ok_or("type.comparison")?;
+                        if item.has_empty() {
+                            let key = self.expr_or_vacant(first)?;
+                            item.common(&key.ty)
+                                .ok_or_else(|| format!("type.expected {item}"))?;
                             Box::new(key)
                         } else {
                             self.checked(first, item)?
@@ -1558,22 +1558,19 @@ impl<'a> Lower<'a> {
                 )
             }
             Expr::Compare(first, tail) => {
-                let mut left = self.expr(first)?;
+                let left = self.expr_or_vacant(first)?;
+                let mut common = left.ty.clone();
                 let mut rest = Vec::with_capacity(tail.len());
                 for (symbol, rhs) in tail {
                     let op = Operator::parse(symbol).ok_or("typed.comparison")?;
-                    let right = if left.ty == Type::Never
-                        || left.ty.has_empty() && left.ty.contains_wrapper()
-                    {
-                        let other = self.expr(rhs)?;
-                        left.ty = left.ty.common(&other.ty).ok_or_else(|| {
-                            format!("type.comparison {} {symbol} {}", left.ty, other.ty)
-                        })?;
+                    let right = if common.has_empty() {
+                        let other = self.expr_or_vacant(rhs)?;
+                        common = common.comparison(symbol, &other.ty)?;
                         other
                     } else {
-                        self.expr_as(rhs, &left.ty)?
+                        self.expr_as(rhs, &common)?
                     };
-                    if !matches!(left.ty, Int | Str) && !matches!(op, Operator::Eq | Operator::Ne) {
+                    if !matches!(common, Int | Str) && !matches!(op, Operator::Eq | Operator::Ne) {
                         return Err("typed.comparison".into());
                     }
                     rest.push((op, right));
@@ -1582,8 +1579,8 @@ impl<'a> Lower<'a> {
             }
             Expr::If(test, yes, no) => {
                 let test = self.expr(test)?;
-                let yes = self.expr_or_empty_dict(yes)?;
-                let no = self.expr_or_empty_dict(no)?;
+                let yes = self.expr_or_vacant(yes)?;
+                let no = self.expr_or_vacant(no)?;
                 return TypedExpr::conditional(test, yes, no);
             }
             Expr::Dict => return Err("typed.dict_annotation".into()),

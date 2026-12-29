@@ -717,6 +717,15 @@ function explainError(message) {
       if (/\b(?:Option|Result)\[/.test(field)) {
         return 'Cannot compare ' + field + '. Compare matching types or use else to extract the value first.';
       }
+      if (/^(?:int|str|bool) (?:==|!=) List\[|^List\[.+\] (?:==|!=) (?:int|str|bool)$/.test(field)) {
+        return 'Cannot compare ' + field + '. Use in or not in to look for one item, or compare two lists.';
+      }
+      if (field.includes('(')) {
+        return 'Cannot compare ' + field + '. Tuples need the same number of fields with matching types at each position.';
+      }
+      if (/\b(?:List|Dict)\[|\[\]|\{\}/.test(field)) {
+        return 'Cannot compare ' + field + '. Use the same collection type on both sides. Check the element or value types too.';
+      }
       return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
     case 'type.arithmetic': return field ? 'Invalid operands for ' + field : 'Incompatible operands.';
     case 'type.propagation':

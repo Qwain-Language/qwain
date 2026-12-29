@@ -114,7 +114,11 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
     let dict_types = RefCell::new(dictionaries::Writes::default());
     let json = RefCell::new(json::Schemas::default());
     let mut pending = Vec::new();
+    let mut revisit = Vec::new();
+    let unresolved = RefCell::new(BTreeSet::new());
     let empty = Scope {
+        unresolved: &unresolved,
+        settled: None,
         script,
         generic_guards: &generic_guards,
         inferred: &inferred,
@@ -123,7 +127,7 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
         function: None,
         loop_value: None,
         locals: BTreeMap::new(),
-        wrapped: BTreeMap::new(),
+        shapes: BTreeMap::new(),
         here: BTreeSet::new(),
     };
     for fields in script
@@ -144,21 +148,11 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
                 .example(case, owner, &f.params)
                 .map_err(|e| format!("{} {e}", case.line))?;
         }
-        let mut scope = empty.clone();
-        scope
-            .signature(f, owner)
-            .map_err(|e| format!("{} {e}", f.line))?;
-        if f.aggregate {
-            let ty = &f.params[0].ty;
-            let first = if f.empty_none {
-                ty.clone()
-            } else {
-                format!("Option[{ty}]")
-            };
-            scope.bind("first", false, Some(&first))?;
+        empty.check_function(f, owner)?;
+        let sites = unresolved.take();
+        if !sites.is_empty() {
+            revisit.push((f, owner, sites));
         }
-        scope.function = Some(f);
-        scope.block(&f.body)?;
         if !returns(&f.body) {
             return Err(format!("{} return.missing {}", f.line, f.name));
         }
@@ -168,10 +162,23 @@ pub(super) fn check(script: &mut Script) -> Result<()> {
         }
     }
     // Guard discovery, lowering and execution all consume the same facts.
-    let mut inferred = inferred.into_inner();
-    dictionaries::finish(script, dict_types.into_inner(), &mut inferred)?;
-    script.inferred = inferred;
-    script.json = json.into_inner();
+    let mut settled = inferred.take();
+    dictionaries::finish(script, dict_types.take(), &mut settled)?;
+    let schemas = json.take();
+    // A comparison can precede the write that fixes an element type.
+    // Revisit only functions where a read lacked that evidence. Use the
+    // finished declarations without feeding new facts back into them.
+    for (f, owner, sites) in revisit {
+        if sites.iter().any(|site| settled.contains_key(site)) {
+            Scope {
+                settled: Some(&settled),
+                ..empty.clone()
+            }
+            .check_function(f, owner)?;
+        }
+    }
+    script.inferred = settled;
+    script.json = schemas;
     for (f, mut guards) in pending {
         typed::check_body(script, &f, &mut guards, None)?;
         if f.generic_item && !guards.is_empty() {
@@ -217,15 +224,17 @@ struct Scope<'a> {
     script: &'a Script,
     generic_guards: &'a RefCell<GuardSites>,
     inferred: &'a RefCell<Inferences>,
+    unresolved: &'a RefCell<BTreeSet<Site>>,
+    settled: Option<&'a Inferences>,
     dictionaries: Dictionaries<'a>,
     json: &'a RefCell<json::Schemas>,
     // Only the function body can access runtime, never defaults, examples or contracts.
     function: Option<&'a Function>,
     loop_value: Option<Output<String>>,
     locals: BTreeMap<String, (bool, Option<String>)>,
-    // Inferred wrappers may have an uninhabited side (e.g. Ok(1)).
-    // Keep that fact out of declared type names and clear it on shadowing.
-    wrapped: BTreeMap<String, typed::Type>,
+    // Partial types such as Ok(1) or a pair containing [] cannot be
+    // written as annotations. Remember them until the name is shadowed.
+    shapes: BTreeMap<String, typed::Type>,
     here: BTreeSet<String>,
 }
 
@@ -331,7 +340,7 @@ fn variant_arity(tag: &str) -> Option<usize> {
     }
 }
 
-impl Scope<'_> {
+impl<'scope> Scope<'scope> {
     fn while_loop(&self, spec: &While, output: Output<&str>) -> Result<()> {
         if let Some(limit) = &spec.limit {
             self.value(limit)?;
@@ -376,6 +385,24 @@ impl Scope<'_> {
             self.bind(&p.name, false, Some(&p.ty))?;
         }
         Ok(())
+    }
+
+    fn check_function(&self, f: &'scope Function, owner: Option<&str>) -> Result<()> {
+        let mut scope = self.clone();
+        scope
+            .signature(f, owner)
+            .map_err(|e| format!("{} {e}", f.line))?;
+        if f.aggregate {
+            let ty = &f.params[0].ty;
+            let first = if f.empty_none {
+                ty.clone()
+            } else {
+                format!("Option[{ty}]")
+            };
+            scope.bind("first", false, Some(&first))?;
+        }
+        scope.function = Some(f);
+        scope.block(&f.body)
     }
 
     fn signature(&mut self, f: &Function, owner: Option<&str>) -> Result<()> {
@@ -452,7 +479,7 @@ impl Scope<'_> {
             return Err(format!("name.duplicate_variable {name}"));
         }
         self.dictionaries.shadow(name);
-        self.wrapped.remove(name);
+        self.shapes.remove(name);
         self.locals
             .insert(name.into(), (mutable, ty.map(str::to_owned)));
         Ok(())
@@ -619,7 +646,16 @@ impl Scope<'_> {
         // A declared collection constrains each literal element, including
         // nested empty locals. An opaque T carries no such information.
         match e {
-            Expr::Name(name) => self.contextual_literal(name, expected),
+            Expr::Name(name) => {
+                self.contextual_literal(name, expected);
+                if matches!(self.shapes.get(name), Some(typed::Type::EmptyList))
+                    && expected.starts_with("List[")
+                    || matches!(self.shapes.get(name), Some(typed::Type::EmptyDict))
+                        && expected.starts_with("Dict[")
+                {
+                    return Ok(());
+                }
+            }
             Expr::List(items) => {
                 if let Some(("List", fields)) = types::components(expected) {
                     if let [item] = fields.as_slice() {
@@ -924,7 +960,7 @@ impl Scope<'_> {
                 return Some(Other)
             }
             Expr::Name(name)
-                if self.wrapped.contains_key(name)
+                if self.shapes.contains_key(name)
                     || self.empty_collection(name)
                     || self.untyped_absence(value) =>
             {
@@ -1114,13 +1150,10 @@ impl Scope<'_> {
                     self.value(e)?;
                     let right = self.item_type(e)?;
                     if let (Some(a), Some(b)) = (&common, &right) {
-                        if matches!(op.as_str(), "==" | "!=")
-                            && (a.contains_wrapper() || b.contains_wrapper())
-                        {
-                            common = Some(
-                                a.common(b)
-                                    .ok_or_else(|| format!("type.comparison {a} {op} {b}"))?,
-                            );
+                        if matches!(op.as_str(), "==" | "!=") {
+                            // A middle [] may borrow an element type but
+                            // cannot erase a constraint from an earlier pair.
+                            common = Some(a.comparison(op, b)?);
                             left = e;
                             continue;
                         }
@@ -1129,7 +1162,9 @@ impl Scope<'_> {
                         && [common.as_ref(), right.as_ref()]
                             .into_iter()
                             .flatten()
-                            .any(typed::Type::contains_wrapper)
+                            .any(|t| {
+                                t.contains_wrapper() || t.collection() || *t == typed::Type::Range
+                            })
                     {
                         return Err("type.comparison".into());
                     }
@@ -1418,7 +1453,7 @@ impl Scope<'_> {
 
     // A projection keeps the payload evidence of its own field, even
     // when the other fields do not have a printable type yet.
-    fn keep_wrappers(&mut self, names: &[Pattern], ty: &typed::Type) -> Result<()> {
+    fn keep_shapes(&mut self, names: &[Pattern], ty: &typed::Type) -> Result<()> {
         use typed::Type;
         let mut remaining = crate::MAX_SOURCE;
         ty.charge_shape(&mut remaining)?;
@@ -1430,8 +1465,8 @@ impl Scope<'_> {
                 Type::List(item) => item,
                 _ => continue,
             };
-            if field.contains_wrapper() {
-                self.wrapped.insert(name.clone(), field.clone());
+            if field.contains_wrapper() || field.collection() {
+                self.shapes.insert(name.clone(), field.clone());
             }
         }
         Ok(())
@@ -1444,12 +1479,15 @@ impl Scope<'_> {
         value: &Expr,
         fallback: Option<&Fallback>,
         declared: Option<&str>,
+        mutable: bool,
     ) -> Result<Option<typed::Type>> {
         let Some(input) = self.item_type(value)? else {
             return Ok(None);
         };
         let Some(fallback) = fallback else {
-            return Ok(input.contains_wrapper().then_some(input));
+            return Ok(
+                (input.contains_wrapper() || (!mutable && input.collection())).then_some(input),
+            );
         };
         let Some(payload) = input.payload() else {
             return Ok(None);
@@ -1497,7 +1535,7 @@ impl Scope<'_> {
                 let known = typed::Type::declared(self.script, &name).ok().as_ref() == Some(ty);
                 self.bind(n, false, known.then_some(&name))?;
                 if !known && ty.contains_wrapper() {
-                    self.wrapped.insert(n.clone(), ty.clone());
+                    self.shapes.insert(n.clone(), ty.clone());
                 }
                 Ok(())
             }
@@ -1558,7 +1596,7 @@ impl Scope<'_> {
                 // An unpack annotation applies to each destination.
                 let single = matches!(names.as_slice(), [Pattern::Bind(_) | Pattern::Wild]);
                 let inferred = if ty.is_none() || (single && fallback.is_some()) {
-                    self.binding_type(value, fallback.as_ref(), ty.as_deref())?
+                    self.binding_type(value, fallback.as_ref(), ty.as_deref(), *mutable)?
                 } else {
                     None
                 };
@@ -1604,7 +1642,7 @@ impl Scope<'_> {
                             }
                         }
                         if let Some(t) = inferred {
-                            self.keep_wrappers(names, &t)?;
+                            self.keep_shapes(names, &t)?;
                         }
                         return Ok(());
                     }
@@ -1663,8 +1701,8 @@ impl Scope<'_> {
                     self.dictionaries.insert(name, fact);
                 }
                 if let (None, Some(t)) = (ty, inferred) {
-                    if t.contains_wrapper() {
-                        self.keep_wrappers(names, &t)?;
+                    if t.contains_wrapper() || (!*mutable && t.collection()) {
+                        self.keep_shapes(names, &t)?;
                     } else if let ([Pattern::Bind(name)], Some(_)) = (names.as_slice(), fallback) {
                         if self.evidence(&Expr::Name(name.clone())).is_some() {
                             return Ok(());

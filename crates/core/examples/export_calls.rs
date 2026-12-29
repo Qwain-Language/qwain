@@ -127,7 +127,7 @@ fn unused() -> int:
         );
         let invalid = source.replace(
             "return looped()",
-            "let invalid = {} == {}\n\treturn looped()",
+            "let invalid = {}.get('key') else 0\n\treturn looped()",
         );
         assert!(rows(&Script::parse(&invalid).unwrap())
             .unwrap_err()
