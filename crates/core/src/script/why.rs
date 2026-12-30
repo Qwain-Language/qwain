@@ -26,6 +26,13 @@ enum Recording {
     Plain,
     Graph,
     Views,
+    Auto,
+}
+
+impl Recording {
+    fn extended(self) -> bool {
+        matches!(self, Self::Views | Self::Auto)
+    }
 }
 
 #[derive(Debug)]
@@ -223,7 +230,7 @@ impl Vm<'_> {
         let Some((function, standard)) = trace.frames.last() else {
             return;
         };
-        let views = trace.mode == Recording::Views;
+        let views = trace.mode.extended();
         let limit = if views { VIEW_STEP_LIMIT } else { STEP_LIMIT };
         if trace.truncated || trace.steps.len() >= limit {
             trace.truncated = true;
@@ -289,7 +296,7 @@ impl Vm<'_> {
                     // The original Compute event paid for its function and
                     // module only. Folding it into a binding adds the name.
                     let replacement = action();
-                    if trace.mode == Recording::Views {
+                    if trace.mode.extended() {
                         trace.text_bytes += replacement.name_bytes();
                         if trace.text_bytes > VIEW_TEXT_LIMIT {
                             trace.truncated = true;
@@ -394,6 +401,13 @@ impl Script {
         self.explain(query, Recording::Views)
     }
 
+    /// Record dependencies from the first event, even when a short answer
+    /// will suffice. Never replay a call to get a longer trace. Only small
+    /// failed calls qualify for the same checked edits as plain Why.
+    pub fn why_auto(&self, query: &str) -> Result<Explanation> {
+        self.explain(query, Recording::Auto)
+    }
+
     fn explain(&self, query: &str, mode: Recording) -> Result<Explanation> {
         if query.len() > 4096 || query.contains(['\n', '\r', '\0']) {
             return Err("why.query".into());
@@ -402,10 +416,17 @@ impl Script {
         if self.module_name().is_empty() {
             if let Ok(targets) = self.expression_targets() {
                 report.locate(&targets, mode)?;
-                if mode == Recording::Plain && report.receiver.is_none() {
+                if matches!(mode, Recording::Plain | Recording::Auto)
+                    && report.receiver.is_none()
+                    && !report.is_long()
+                {
                     report.check_edits(self, &targets);
                 }
             }
+        }
+        if mode == Recording::Auto && report.truncated {
+            // Keep the outcome, never a partial explanation or a guessed edit.
+            report.steps.clear();
         }
         Ok(report)
     }
@@ -517,6 +538,11 @@ impl Script {
 }
 
 impl Explanation {
+    /// The recording crossed the short report's event threshold.
+    pub fn is_long(&self) -> bool {
+        self.steps.len() > STEP_LIMIT
+    }
+
     pub fn failed(&self) -> bool {
         self.expectation
             .as_ref()
@@ -528,7 +554,11 @@ impl Explanation {
         for step in &mut self.steps {
             if let Some(t) = step.target(targets) {
                 bytes += t.id.len() + t.expression.len();
-                if mode == Recording::Views && bytes > VIEW_TEXT_LIMIT {
+                if mode.extended() && bytes > VIEW_TEXT_LIMIT {
+                    if mode == Recording::Auto {
+                        self.truncated = true;
+                        break;
+                    }
                     return Err("why.incomplete_trace".into());
                 }
                 step.site = Some((t.id.clone(), t.expression.clone()));

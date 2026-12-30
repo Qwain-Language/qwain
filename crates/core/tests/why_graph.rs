@@ -312,6 +312,63 @@ fn folded_assignments_pay_the_same_name_budget_as_plain_ones() {
 }
 
 #[test]
+fn automatic_reports_keep_early_guards_and_only_check_short_repairs() {
+    let src = "fn fee(n: int) -> int:
+    examples:
+        0 => 0
+        200 => 200
+    var total = 0
+    if n > 0:
+        for i in 0..n:
+            total = total + 1
+    else:
+        return 5
+    return total";
+    let script = Script::parse(src).unwrap();
+    let short = script.why_auto("fee(0)").unwrap();
+    assert!(short.failed() && !short.is_long() && !short.suggestions.is_empty());
+    let long = script.why_auto("fee(200)").unwrap();
+    assert!(long.is_long() && !long.failed());
+    let views = long.views(None).unwrap();
+    let ids = views.overview();
+    assert!(ids.len() <= 7 && ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(ids.last(), Some(&long.steps.len()));
+    assert!(ids.iter().all(|i| views.selected.contains(i)));
+    assert!(ids.contains(&views.decisions[0]));
+    assert!(views.decisions[0] < 128);
+    let late = script.why_auto("fee(8188)").unwrap();
+    assert_eq!(late.steps.len(), 8192);
+    assert!(!late.truncated);
+    check_edges(&late, None);
+    let limited = script.why_auto("fee(8189)").unwrap();
+    assert!(limited.truncated && limited.steps.is_empty() && limited.suggestions.is_empty());
+    assert_eq!(limited.views(None).unwrap_err(), "why.incomplete_trace");
+}
+
+#[test]
+fn automatic_reports_drop_oversize_labels_and_skip_long_boundary_fixes() {
+    let code = format!(
+        "fn work(n: int) -> int:\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x +{}1\n\treturn x\n",
+        " ".repeat(300)
+    );
+    let script = Script::parse(&code).unwrap();
+    let limited = script.why_auto("work(3800)").unwrap();
+    assert_eq!(limited.actual, Value::Int(3800));
+    assert!(limited.truncated && limited.steps.is_empty());
+    assert_eq!(
+        script.why_view("work(3800)").unwrap_err(),
+        "why.incomplete_trace"
+    );
+
+    let boundary = Script::parse(
+        "fn late(n: int) -> int:\n\texamples:\n\t\t160 => 1\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\tif x > 160:\n\t\treturn 1\n\treturn 0",
+    ).unwrap();
+    let failed = boundary.why_auto("late(160)").unwrap();
+    assert!(failed.failed() && failed.is_long() && !failed.truncated);
+    assert!(failed.suggestions.is_empty());
+}
+
+#[test]
 fn views_retain_long_loops_and_fail_closed_on_overflow() {
     let code = Script::parse(
         "fn total(n: int) -> int:\n\texamples:\n\t\t4200 => 4200\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\treturn x\n",

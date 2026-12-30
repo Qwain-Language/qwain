@@ -118,6 +118,19 @@ test('one recording serves all Why views and keeps the selected path distinct', 
   assert.ok(html.includes('id="s0-' + report.decisions[0] + '"'));
 });
 
+test('a long loop opens at the result and links straight to its last update', { skip: !cli }, async () => {
+  const source = 'fn total(n: int) -> int:\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\treturn x';
+  const report = await core.request(cli, source, 'views', 'total(400)');
+  assert.equal(report.recorded, 403);
+  assert.deepEqual(report.overview, [398, 399, 400, 401, 402, 403]);
+  const { page } = why.render(report);
+  const summary = page({ side: 0, tab: 'Summary' }).page.html;
+  assert.match(summary, /data-jump="0-403"[\s\S]+data-jump="0-402"/);
+  assert.match(page({ side: 0, tab: 'Trace', focus: 402 }).page.html, /id="s0-402"/);
+  const { overview, ...older } = report;
+  assert.match(why.render(older).html, /data-jump="0-403"/);
+});
+
 test('long traces link late decisions and reject incomplete recordings', { skip: !cli }, async () => {
   const source = 'fn last(n: int) -> int:\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\tif x >= 160:\n\t\treturn 1\n\treturn 0';
   const pair = await core.request(cli, source, 'compare', ['last(150)', 'last(180)']);

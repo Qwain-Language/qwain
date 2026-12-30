@@ -159,7 +159,7 @@ Open `examples/why-xor/xor.qw` from the editor kit. Click **Why?** above the fir
 
 Select **Try only a**, then **Try only b**. Each button runs the first call with one input from the second. Changing just `a` leaves the class at 1. Changing just `b` flips it to 0. Trials are available for pure functions with fully supplied integer or Boolean arguments and at least two changed inputs. Methods, strings, collections and omitted defaults stay available for comparison without trials.
 
-**Summary** links the result to the decisions behind it. **Layers** groups named values by dependency. **Trace** shows all recorded events. Long views show 100 events or values per page. Choose **Last** to see how a loop ended. A numbered link opens the page containing that event. **Only show the result path** filters the whole trace.
+**Summary** links the result to the decisions behind it. For long calls, the result and the last few steps that led to it appear first. Select an event number to jump straight to that step in **Trace**. **Layers** groups named values by dependency. **Trace** shows all recorded events. Long views show 100 events or values per page. Choose **Last** to see how a loop ended. A numbered link opens the page containing that event. **Only show the result path** filters the whole trace.
 
 Switching pages and tabs reuses the recording. **Qwain: Compare Two Calls…** starts a fresh comparison from the current buffers. Editing a source closes the old panel.
 

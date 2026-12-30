@@ -68,6 +68,9 @@ pub(crate) fn views_json(report: &Explanation, focus: Option<&str>, view: &str) 
     );
     if view == "trace" {
         extra.push_str(&format!(r#","selected":{}"#, ids(&views.selected)));
+        if report.is_long() {
+            extra.push_str(&format!(r#","overview":{}"#, ids(&views.overview())));
+        }
     }
     if view != "layers" {
         extra.push_str(&format!(r#","decisions":{}"#, ids(&views.decisions)));
@@ -136,8 +139,7 @@ pub(crate) fn comparison_json(
     ))
 }
 
-fn show_view(report: &Explanation, focus: Option<&str>, view: &str) -> Result<()> {
-    let views = report.views(focus)?;
+fn show_header(report: &Explanation, focus: Option<&str>) {
     println!("{}  [{}]", headline(report), status(report));
     if let Some(name) = focus {
         println!("  Focus on {}", short(name));
@@ -147,6 +149,28 @@ fn show_view(report: &Explanation, focus: Option<&str>, view: &str) -> Result<()
             println!("  Expected {} (example line {line})", display(value));
         }
     }
+}
+
+// Keep the answer visible even when hundreds of iterations contribute
+// independent guards. Full edges and all events remain available by ID.
+fn overview(report: &Explanation) -> Result<()> {
+    let views = report.views(None)?;
+    show_header(report, None);
+    println!(
+        "  Summary of {} events ({} on the result path). Use --view trace for all events.",
+        report.steps.len(),
+        views.selected.len()
+    );
+    for id in views.overview() {
+        render_step(&report.steps[id - 1], false);
+    }
+    show_state(report);
+    Ok(())
+}
+
+fn show_view(report: &Explanation, focus: Option<&str>, view: &str) -> Result<()> {
+    let views = report.views(focus)?;
+    show_header(report, focus);
     let step = |id: &usize| &report.steps[id - 1];
     match view {
         "summary" => {
@@ -211,15 +235,7 @@ fn show_view(report: &Explanation, focus: Option<&str>, view: &str) -> Result<()
 
 fn show_graph(report: &Explanation, focus: Option<&str>) -> Result<()> {
     let steps = report.slice(focus)?;
-    println!("{}  [{}]", headline(report), status(report));
-    if let Some(name) = focus {
-        println!("  Focus on {}", short(name));
-    }
-    if let Some((line, value)) = &report.expectation {
-        if report.actual != *value {
-            println!("  Expected {} (example line {line})", display(value));
-        }
-    }
+    show_header(report, focus);
     for step in steps {
         print_step(step);
     }
@@ -374,20 +390,15 @@ pub(super) fn run(file: &str, query: &str, mut options: &[String], machine: bool
     };
     let query = left.as_ref();
     if let Some(right) = right.as_deref() {
-        let pair = if view.is_some() || query.starts_with('@') || right.starts_with('@') {
-            program.why_compare_views(query, right, focus)?
-        } else {
-            program.why_compare(query, right, focus)?
-        };
+        let pair = program.why_compare_views(query, right, focus)?;
         return compare(pair, focus, machine, view);
     }
     let extended = graph || focus.is_some() || view.is_some();
-    let report = if view.is_some() || query.starts_with('@') {
+    let selected = query.starts_with('@');
+    let mut report = if extended || selected {
         program.why_selection(query)
-    } else if extended {
-        program.why_graph(query)
     } else {
-        program.why(query)
+        program.why_auto(query)
     }
     .map_err(|e| format!("{file}:{e}"))?;
     if let Some(kind) = view {
@@ -396,16 +407,27 @@ pub(super) fn run(file: &str, query: &str, mut options: &[String], machine: bool
         } else {
             show_view(&report, focus, kind)?;
         }
+    } else if !extended && !machine && report.is_long() && !report.truncated {
+        overview(&report)?;
     } else if extended || report.receiver.is_some() {
         if machine {
             println!("{}", graph_json(&report, focus)?)
         } else {
             show_graph(&report, focus)?
         }
-    } else if machine {
-        println!("{}", report_json(&report))
     } else {
-        human(&report)
+        if !selected && !report.is_long() {
+            // Keep the familiar short listing and its plain JSON shape.
+            report.steps.retain_mut(|step| {
+                step.node = None;
+                !matches!(step.action, WhyAction::Input(_))
+            });
+        }
+        if machine {
+            println!("{}", report_json(&report))
+        } else {
+            human(&report)
+        }
     }
     Ok(!report.failed())
 }
