@@ -5,6 +5,11 @@ Start in the root of the archive or the repository with `qwain` on your PATH.
 | Program | Try changing one rule |
 | --- | --- |
 | [Ten bottles](shop/factory.qw) | Change `order_b()` to `order_a()` in `request`. [Which contract rules out the shipment?](../docs/repair.md#can-this-factory-fill-the-order) |
+| [Checkout](shop/checkout.qw) | Three orders pass. Would they catch a shipping fee on an order of 101? [Find the order that changes](../docs/repair.md#which-helpers-did-an-example-exercise). |
+| [Packing trays](shop/trays.qw) | Sixteen parts fill the tray. Where does the tag go? [Check the same edit twice](../docs/repair.md#does-the-tag-fit). |
+| [Restoring tabs](tabs.qw) | Should private sessions reopen tabs? [Review a proposed contract](../docs/repair.md#should-private-sessions-restore-tabs). |
+| [Job queues](shop/queue.qw) | Two answers support the edit. [Why do both versions fail?](../docs/repair.md#when-both-versions-return-nine) |
+| [Studio rental](shop/rental.qw) | Does changing `<=` to `<` change the bill at exactly one hour? [Check every booking](../docs/repair.md#when-do-two-versions-agree). |
 | [Two players](shop/pair.qw) | [Ask about a counterexample](../docs/repair.md#keep-a-counterexample) and save your answer as a test. |
 | [Read a binary journal](chunks.qw) | [Read in chunks](../docs/quickstart.md#read-a-binary-file-in-chunks) and distinguish a short last chunk from a truncated frame. |
 | [Count a block once](block.qw) | [Drop the receipt](../docs/host.md#commit-one-signed-block) and resend the same bytes after a restart. |

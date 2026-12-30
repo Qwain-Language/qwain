@@ -22,7 +22,8 @@ BUNDLE_FILES = (
     "examples/packing/order.qw", "examples/packing/packing.qw", "examples/packing/qwain.toml",
     "examples/shop/boundary.qw", "examples/shop/cart.qw", "examples/shop/checkout.qw",
     "examples/shop/distance.qw", "examples/shop/edit.qw", "examples/shop/freight.qw",
-    "examples/shop/factory.qw", "examples/shop/supply.qw",
+    "examples/shop/factory.qw", "examples/shop/supply.qw", "examples/shop/rental.qw",
+    "examples/shop/trays.qw", "examples/shop/queue.qw", "examples/tabs.qw",
     "examples/shop/gaps.qw", "examples/shop/pair.qw", "examples/signed.qw", "docs/host.md",
     "tools/channel_host.cjs", "tools/check_channel.cjs", "tools/ml-dsa-65-public.json",
     "tools/channel_tls.cjs", "tools/check_tls.cjs", "examples/forward.qw",
@@ -230,6 +231,7 @@ def verify(binary, version):
         ).decode("utf-8").strip()
         if expected not in output:
             raise SystemExit(f"Unexpected output for {args!r}: {output}")
+        return output
 
     with TemporaryDirectory(prefix="qwain home ") as folder:
         home = Path(folder)
@@ -254,9 +256,23 @@ def verify(binary, version):
     run("check", "examples/signed.qw", expected="checked: 1 functions")
     run("check", "examples/forward.qw", expected="checked: 1 functions")
     run("test", "examples/chunks.qw", "--typed", expected="9/9 examples passed")
+    run("audit", "examples/shop/rental.qw", "--mutations", "--json",
+        expected='"status":"equivalent","probes":24,"compared":24,"domain_size":24,"exhaustive":true')
     run("test", "examples/shop/pair.qw", "--typed", expected="2/2 examples passed")
     run("audit", "examples/shop/pair.qw", "--ask", "qualify", "--json",
         expected="(Player(3, true), Player(7, true)) => ?")
+    run("test", "examples/tabs.qw", "--typed", expected="4/4 examples passed")
+    suggest = ("audit", "examples/tabs.qw", "--suggest", "restore")
+    rules = json.loads(run(*suggest, "--json", expected='"schema":"qwain.suggestions.v1"'))
+    if rules["rules"][0] != {"id": 1, "rule": "not private_session or result == 0"}:
+        raise SystemExit(f"Unexpected tabs rule: {rules}")
+    guard = ("--expect", rules["revision"])
+    run(*suggest, *guard, "--probe", "1", "--json", expected='"status":"no_counterexample"')
+    run(*suggest, *guard, "--accept", "1", "--out", "tabs-review", "--json",
+        expected='"status":"exported"')
+    run("test", "tabs-review/requirements.qw", "--typed", expected="4/4 examples passed")
+    if (binary.parent / "examples/tabs.qw").read_bytes() != (ROOT / "examples/tabs.qw").read_bytes():
+        raise SystemExit("Accepting a rule changed the original example")
     run("test", "examples/packet.qw", "--typed", expected="4/4 examples passed")
     run("test", "examples/bytes.qw", "--typed", expected="8/8 examples passed")
     run("run", "examples/bytes.qw", expected="ff41 (2 bytes, sum 320)")
@@ -280,6 +296,77 @@ def verify(binary, version):
     run("gaps", "properties.qw", "vote", cwd=shop, expected="(3, 7) => ?")
     run("gaps", "freight.qw", "freight", "--ask", "(5, 9)", cwd=shop, data=b"11\n",
         expected="The current code returns 10.")
+    helpers = subprocess.run(
+        [binary, "audit", "checkout.qw", "--mutations", "--json"], cwd=shop,
+        capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+    )
+    report = json.loads(helpers.stdout)
+    if (helpers.returncode != 1 or report["status"] != "uncovered" or report["uncovered"] != 2
+            or [(c["function"], c["via"]["function"], c["suggestion"]["example"])
+                for c in report["changes"]] != [("shipping", "checkout", "101 => 0"),
+                                                ("discount", "checkout", "149 => 0")]):
+        raise SystemExit(f"Unexpected helper report: {helpers}")
+    rows = [c["callers"][0] for c in report["changes"]]
+    if (not all(row["function"] == "checkout" and row["same_input"] for row in rows)
+            or [row["suggestion"] for row in rows] != [
+                {"example": "(101, 1) => 101", "changed_result": "106"},
+                {"example": "(149, 1) => 149", "changed_result": "139"},
+            ]):
+        raise SystemExit(f"Unexpected checkout examples: {rows}")
+    trays = subprocess.run(
+        [binary, "audit", "trays.qw", "--mutations", "--function", "tray_setup", "--json"],
+        cwd=shop, capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+    )
+    report = json.loads(trays.stdout)
+    caller = report["changes"][0]["callers"][0]
+    other = caller["contrast"]
+    if (trays.returncode != 1 or report["uncovered"] != 1 or caller["function"] != "packing_minutes"
+            or caller["suggestion"] != {"example": "(16, 0, 0) => 21", "changed_result": "25"}
+            or other["varied"] != "tag"
+            or other["suggestion"] != {"example": "(16, 0, 1) => 22", "changed_result": "26"}):
+        raise SystemExit(f"Unexpected tray examples: {trays}")
+    pair = subprocess.run(
+        [binary, "audit", "trays.qw", "--mutations", "--function", "tray_setup",
+         "--ask-pair", "--out", "tray-review"],
+        cwd=shop, input=b"21\n26\n", capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+    )
+    review = shop / "tray-review"
+    decision = json.loads((review / "decision.json").read_bytes())
+    if (pair.returncode != 1 or decision["schema"] != "qwain.mutation-pair.v1"
+            or decision["status"] != "neither" or (review / "candidate.qw").exists()
+            or decision["proposal"]["status"] != "verified"
+            or decision["proposal"]["replacement"] != "(3 * wide + 2 * narrow) + tag"
+            or (shop / "trays.qw").read_bytes() != (ROOT / "examples/shop/trays.qw").read_bytes()):
+        raise SystemExit(f"Unexpected decision for tag requirements: {decision}")
+    run("test", "tray-review/proposal.qw", "--typed", cwd=shop, expected="5/5 examples passed")
+    # Both answers favor a stricter threshold. The independent contract
+    # still rejects both implementations for a different order.
+    run("test", "queue.qw", "--typed", cwd=shop, expected="3/3 examples passed")
+    queue = (shop / "queue.qw").read_bytes()
+    (shop / "threshold.qw").write_bytes(queue.replace(b"x <= 7", b"x < 7"))
+    shared = subprocess.run(
+        [binary, "audit", "queue.qw", "--shared", "threshold.qw", "batch_seconds", "--json"],
+        cwd=shop, capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+    )
+    common = json.loads(shared.stdout)
+    if (shared.returncode != 1 or common["status"] != "shared_failure"
+            or common["left"] != common["right"] or common["left"]["inputs"] != [1, 3, 2]
+            or common["left"]["actual"] != 9 or common["left"]["expected"] != 10):
+        raise SystemExit(f"Unexpected shared contract result: {common}")
+    votes = subprocess.run(
+        [binary, "audit", "queue.qw", "--mutations", "--function", "setup_time",
+         "--ask-pair", "--out", "queue-review"],
+        cwd=shop, input=b"25\n32\n", capture_output=True, timeout=30, env=dict(os.environ, PATH="")
+    )
+    review = shop / "queue-review"
+    decision = json.loads((review / "decision.json").read_bytes())
+    if (votes.returncode != 1 or decision["status"] != "neither"
+            or [r["changed_pass"] for r in decision["rows"]] != [True, True]
+            or decision["contracts"]["left"] != common["left"]
+            or decision["contracts"]["status"] != "shared_failure"
+            or (review / "candidate.qw").exists() or (review / "proposal.qw").exists()
+            or (shop / "queue.qw").read_bytes() != queue):
+        raise SystemExit(f"Unexpected contract decision: {decision}")
     run("gaps", "cart.qw", "shipping", cwd=shop, expected="50 => ?")
     run("gaps", "gaps.qw", "discount", cwd=shop, expected="(69, true) => ?")
     run("gaps", "gaps.qw", "vote", cwd=shop, expected="(3, 7) => ?")
