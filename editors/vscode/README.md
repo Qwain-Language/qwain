@@ -23,9 +23,29 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 **Qwain: Why?** in the Command Palette follows the example under the cursor. Elsewhere you can choose an example or type a call such as `shipping(51)`. A call without an example shows what happened without declaring the result correct.
 
+## Which example broke the contract?
+
+```qwain
+fn restore(n: int) -> int where (result >= 0, result <= 8):
+	examples:
+		4 => 4
+		9 => 8
+	return n
+```
+
+Run all examples. The second row gets a diagnostic, **Result 9 violates
+where condition 2.** Expand the problem to jump to the contract. The first
+condition allows 9, but the second caps the result at 8. Try
+`return if n > 8: 8 else: n` and rerun the examples.
+
+This detail comes from an explicit test run. The matching CLI can report a
+rejected integer or Boolean from the function under test. If a helper
+fails, the diagnostic names the helper. Older CLIs may only report the
+declaration line.
+
 ## Find a missing example
 
-Remove the `50 => 0` row from the example above. Run **Qwain: Find Missing Examples…** and choose `shipping`. The remaining orders pass, but the fee changes between 50 and 51. What should the shop charge at 50?
+Remove the `50 => 0` row from the shipping example at the top. Run **Qwain: Find Missing Examples…** and choose `shipping`. The remaining orders pass, but the fee changes between 50 and 51. What should the shop charge at 50?
 
 Select `50 => ?` and enter the fee. Qwain checks your answer against the other examples and shows what the code does. Choose **Add Example** to insert just that row in the current buffer. Undo removes it. If the example fails, use **Qwain: Explain Fixes…** to review possible changes. You can keep the example even if you reject every fix.
 

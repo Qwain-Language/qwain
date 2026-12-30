@@ -221,7 +221,7 @@ fn baseline<'a>(base: &'a Snapshot, targets: &mut Targets<'_>) -> Result<Vec<cal
                 let mut vm = Vm::new(script, &[], None);
                 vm.call_observer = Some(&mut calls);
                 let (row, _) = script
-                    .check_case_in(f, case, Some(&plan), vm)
+                    .check_case_in(f, case, Some(&plan), &mut vm)
                     .map_err(|e| format!("{path} {e}"))?;
                 if !row.passed() {
                     return Err(format!("mutations.baseline_failed {path}:{}", row.line));

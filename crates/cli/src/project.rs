@@ -156,8 +156,9 @@ fn result(res: Result<bool>, json: bool) -> Result<bool> {
     if let Err(e) = &res {
         if json {
             println!(
-                r#"{{"schema":"qwain.project.v1","error":{}}}"#,
-                quoted(&e.to_string())
+                r#"{{"schema":"qwain.project.v1","error":{}{}}}"#,
+                quoted(&e.to_string()),
+                ide::example_context(e.as_ref())
             );
         }
     }

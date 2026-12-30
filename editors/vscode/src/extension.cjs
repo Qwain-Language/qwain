@@ -53,9 +53,10 @@ function activate(context) {
   function publish(state) {
     if (!state.current() || states.get(key(state.doc)) !== state) return;
     const problems = new Set(state.problems);
-    if (state.runProblem) problems.add(state.runProblem);
+    if (state.runProblem) problems.add(state.runProblem.message);
     const items = [...problems].map(message => {
-      const problem = core.diagnostic(message);
+      const example = state.runProblem?.message === message ? state.runProblem.example : undefined;
+      const problem = core.diagnostic(message, example, state.doc.lineCount);
       const d = diagnostic(state.doc, problem.line, problem.message, problem.raw);
       if (state.addition && problem.code === 'call.add_required') d.range = asRange(state.addition.range);
       if (d.message !== problem.raw) d.code = problem.code;
@@ -781,7 +782,7 @@ function activate(context) {
     if (total) return retest(state, edit, total, binary);
   }
   function recordResults(state, report, line) {
-    state.runProblem = undefined;
+    if (!line || !state.runProblem?.example || state.runProblem.example.line === line) state.runProblem = undefined;
     if (!line) state.results.clear();
     for (const n of report.passed) state.results.set(n, null);
     for (const row of report.failures) state.results.set(row.line, row);
@@ -1117,7 +1118,8 @@ function activate(context) {
         window.setStatusBarMessage(total ? `Qwain · ${n}/${total} examples passed` : 'Qwain · No examples', 5000);
       } catch (e) {
         if (name !== 'test' || !e.core) throw e;
-        state.runProblem = e.message;
+        assertCurrent(state);
+        state.runProblem = e;
         publish(state);
       } finally { actions.delete(action); }
     });
