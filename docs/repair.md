@@ -313,7 +313,25 @@ which functions Qwain edits. Examples in callers still count.
   one change at a time, starting with functions that have examples of their
   own, then helpers those examples called. It shifts a strict integer bound
   by one, excludes an inclusive endpoint, or drops a simple right operand
-  of `+`. Only selected single-line expressions qualify.
+  of `+`. For a single-line integer `if` that selects between two distinct
+  local names, it also tries replacing each result with zero, one at a time.
+
+## Would the session reopen any tabs?
+
+[The tab example](../examples/tabs.qw) has six saved tabs and eight free
+slots. An empty session would also fit. Why bother testing both?
+
+```sh
+qwain audit examples/tabs.qw --mutations --function restore
+```
+
+The example `(6, 8, false) => 6` catches a change from
+`if saved < slots: saved else: slots` to `if saved < slots: 0 else: slots`.
+In a copy, replace that example with `(0, 1, false) => 0` and run the audit
+on the copy. Both versions now pass the four examples. The audit can still
+find a nonempty session where the edited version reopens nothing. Its
+suggestion records what the original returned. Check that answer against
+the session policy before keeping it.
 
 ## Which helpers did an example exercise?
 
