@@ -319,11 +319,16 @@ impl Script {
         if ty == "T" {
             return Ok(());
         }
-        if let Some(("Dict", parts)) = components(ty) {
-            if let ["str", item] = parts.as_slice() {
-                if self.accepts(item, value, depth) {
-                    return Ok(());
-                }
+        // validate_type already checked arity. The only supported key is
+        // str, so the first comma separates it from the entire value type,
+        // including any nested commas. Avoid allocating a Vec on every write.
+        if let Some((key, item)) = ty
+            .strip_prefix("Dict[")
+            .and_then(|args| args.strip_suffix(']'))
+            .and_then(|args| args.split_once(','))
+        {
+            if key.trim() == "str" && self.accepts(item.trim(), value, depth) {
+                return Ok(());
             }
         }
         Err(format!("type.expected {declared}"))

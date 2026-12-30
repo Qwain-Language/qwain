@@ -74,7 +74,15 @@ qwain confirm cart.qw edit.qw ask 3 --out reduced
 
 ### What if you only have one version?
 
-From `examples/shop`, run `qwain gaps cart.qw shipping`. Qwain tries nearby orders and asks about $50. You can [look for missing examples](docs/repair.md#which-examples-are-missing) before anyone proposes a change.
+From `examples/shop`, ask Qwain to [try the edit itself](docs/repair.md#which-changes-would-the-examples-miss).
+
+```sh
+qwain audit cart.qw --mutations
+```
+
+Qwain changes `>=` to `>` in memory and reruns the examples. Neither catches the edit. The report shows the missing order, `50 => 0`, and the changed fee, `5`. Exit code 1 means there's a gap to review. The file stays untouched.
+
+What if both versions give the same wrong answer? [Two schedulers agree on nine seconds](docs/repair.md#when-both-versions-return-nine). A rule about idle workers shows why the job takes ten.
 
 In [properties.qw](examples/shop/properties.qw), two players qualify as a team. Does it matter who goes first?
 
@@ -86,7 +94,7 @@ examples where symmetric(x, y):
 
 Run `qwain gaps properties.qw vote`. The first question is `(3, 7) => ?`. Add `(3, 7) => 0` and both orders match the code, but [the examples contradict each other](docs/repair.md#can-two-passing-examples-contradict-each-other). Change the answer to `1` and the examples agree. Now the test catches the bug.
 
-On the `next` branch, try `qwain gaps properties.qw vote --ask "(3, 7)" --out team`. You can [keep the failing example and review several fixes](docs/repair.md#keep-the-example-while-you-review-a-fix) without editing the original.
+Try `qwain gaps properties.qw vote --ask "(3, 7)" --out team`. You can [keep the failing example and review several fixes](docs/repair.md#keep-the-example-while-you-review-a-fix) without editing the original.
 
 ## Where the agent fits
 

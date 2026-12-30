@@ -49,7 +49,7 @@ Choose a passing row to check the expression again and open its diff. Closing th
 
 ## Ask models for a fix
 
-Use extension 0.17.0 with the preview.17 CLI. After an upgrade or rollback, run `code --list-extensions --show-versions` and check the version beside `qwain-language.qwain`. Reload the window after switching versions. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
+Use extension 0.18.0 with the preview.18 CLI. After an upgrade or rollback, run `code --list-extensions --show-versions` and check the version beside `qwain-language.qwain`. Reload the window after switching versions. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
 
 Undo the change above, save the file, and run the examples. Click **Ask models…** above the failing order or run **Qwain: Ask Models for Fixes…**. Pick `e1`, the expression `total > 50`.
 
@@ -219,7 +219,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.17.0.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.18.0.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -248,7 +248,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.17.0.vsix
+npm run package -- --out qwain-vscode-0.18.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

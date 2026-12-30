@@ -39,8 +39,11 @@ mod types;
 mod why;
 pub use behavior::{
     AuditReport, AuditedFunction, BehaviorAnswer, BehaviorDecision, BehaviorQuestion, BehaviorSide,
-    ExampleQuestion, Finding, Gap, GapReport, ObservedCall, ProjectQuestion, RepairSelection,
-    Requirement, MAX_REPAIRS,
+    ContractSuggestions, ContractWitness, ExampleQuestion, Finding, Gap, GapReport, Mutation,
+    MutationCaller, MutationCounts, MutationDecision, MutationImpact, MutationOutcome,
+    MutationPair, MutationReport, MutationSearch, MutationWitness, ObservedCall, PairPrompt,
+    PairRepair, ProjectQuestion, RejectedResult, RepairSelection, Requirement, SharedAudit,
+    MAX_REPAIRS,
 };
 pub use choices::{Alternative, ComparisonChoices, Probe};
 pub use contracts::{compare_contracts, Compatibility, ContractComparison};
@@ -246,6 +249,12 @@ enum PendingSave {
     Binary(Bytes),
 }
 
+// Optional source-VM hook for calls made by an example's implementation.
+// Parameters have already been bound in the defining module.
+trait CallObserver {
+    fn observe(&mut self, module: &str, function: &Function, env: &Env);
+}
+
 struct Vm<'a> {
     program: &'a Script,
     steps: usize,
@@ -266,6 +275,9 @@ struct Vm<'a> {
     main_return_line: Option<usize>,
     trace: Option<Box<why::Recorder>>,
     dependencies: Option<project::Dependencies>,
+    call_observer: Option<&'a mut dyn CallObserver>,
+    // Diagnostic only. A failed postcondition must still abort execution.
+    rejected: Option<(usize, BehaviorAnswer)>,
     // Per-run specialization, keyed by module, declaration and record.
     guards: BTreeMap<(&'a str, usize, usize), Arc<check::GuardSites>>,
 }
@@ -516,8 +528,18 @@ impl Script {
         track: bool,
     ) -> Result<(ExampleResult, Option<project::Dependencies>)> {
         let mut vm = Vm::new(self, &[], None);
-        vm.line = case.line;
         vm.dependencies = track.then(project::Dependencies::default);
+        self.check_case_in(f, case, plan, vm)
+    }
+
+    fn check_case_in(
+        &self,
+        f: &Function,
+        case: &Example,
+        plan: Option<&ExamplePlan<'_>>,
+        mut vm: Vm<'_>,
+    ) -> Result<(ExampleResult, Option<project::Dependencies>)> {
+        vm.line = case.line;
         let row = vm
             .example(f, case)
             .map_err(|e| format!("{} {} {e}", vm.location(self), f.name))?;

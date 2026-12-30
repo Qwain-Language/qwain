@@ -182,6 +182,31 @@ fn main() -> Result<(), String> {
 
 For the source interpreter use `script.with_caller("next", |call| ...)`. The callback controls how many inputs it processes and which results it keeps. A host handling untrusted requests should bound the whole batch as well. Calls between Qwain functions already share a worker and a single budget.
 
+## Switch between rules on one worker
+
+An event loop may need a count for one event and a yes or no for the next. Pass the names to `Script::with_typed_functions` once. The worker links the rules and their shared helpers before the first event. The callback can call only the names you selected.
+
+```rust
+use qwain_core::script::{Script, Value::{Bool, Int}};
+
+fn main() -> Result<(), String> {
+    let rules = Script::parse(concat!(
+        "fn restore(saved: int in 0..=32, slots: int in 0..=16) -> int:\n",
+        "    return if saved < slots: saved else: slots\n",
+        "fn load_now(index: int in 0..=31, opening: int) -> bool:\n",
+        "    return index < opening",
+    ))?;
+    rules.with_typed_functions(&["restore", "load_now"], |call| {
+        let opening = call("restore", vec![Int(9), Int(3)])?;
+        assert!(call("load_now", vec![Int(-1), opening.clone()]).is_err());
+        assert_eq!(call("load_now", vec![Int(2), opening])?, Bool(true));
+        Ok(())
+    })
+}
+```
+
+Each call starts with fresh limits and no host permissions. Here the host handles an invalid index and continues. Use `?` to stop the loop on an error. The calling thread waits until the callback returns, so keep a long-running loop off the UI thread and bound the queue in the host.
+
 ## Measure the cost of profiling
 
 Use the benchmark script and a [CLI built from the same checkout](quickstart.md#build-from-source).

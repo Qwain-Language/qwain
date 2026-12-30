@@ -11,6 +11,44 @@ pub(super) fn compile<'a>(script: &'a Script, root: &str) -> Result<TypedFunctio
     compile_bound(script, root, None)
 }
 
+// Resolve every entry before handing control to the host. A helper can be
+// reachable from several roots without becoming a selectable entry itself.
+pub(super) fn compile_roots<'a>(
+    script: &'a Script,
+    names: &[&str],
+) -> Result<BTreeMap<&'a str, TypedFunction<'a>>> {
+    if names.is_empty() {
+        return Err("typed.no_functions".into());
+    }
+    let mut linker = Linker::default();
+    let mut entries = BTreeMap::new();
+    for &name in names {
+        // Unlike the main program linker, never admit an entry point with
+        // host capabilities. Dispatch has no method receiver either.
+        let f = script.local_function(name)?;
+        if name.contains('.') {
+            return Err(format!("{} typed.signature {name}", f.line));
+        }
+        let index = linker.function(script.owner(name), name, None, 0)?;
+        if entries.insert(f.name.as_str(), index).is_some() {
+            return Err(format!("typed.duplicate_function {name}"));
+        }
+    }
+    let graph: std::sync::Arc<[_]> = linker.plans.into();
+    Ok(entries
+        .into_iter()
+        .map(|(name, index)| {
+            (
+                name,
+                TypedFunction {
+                    graph: graph.clone(),
+                    index,
+                },
+            )
+        })
+        .collect())
+}
+
 pub(super) fn compile_bound<'a>(
     script: &'a Script,
     root: &str,

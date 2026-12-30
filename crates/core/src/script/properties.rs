@@ -147,12 +147,16 @@ pub(super) fn input_width(s: &Script, ty: &str) -> Option<usize> {
 }
 
 pub(super) fn supported(s: &Script, f: &Function) -> bool {
+    !f.params.is_empty() && scalar(s, &f.result) && enumerable_inputs(s, f)
+}
+
+pub(super) fn enumerable_inputs(s: &Script, f: &Function) -> bool {
     !f.aggregate
         && !f.name.contains('.')
         && f.name != "main"
         && f.effects.is_empty()
-        && scalar(s, &f.result)
-        && (1..=MAX_PARAMS).contains(&f.params.len())
+        && !f.generic_item
+        && f.params.len() <= MAX_PARAMS
         && f.params.iter().all(|p| p.default.is_none())
         && f.params
             .iter()

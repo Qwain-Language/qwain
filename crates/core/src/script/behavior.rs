@@ -112,8 +112,16 @@ pub struct ProjectQuestion {
 }
 
 mod audit;
-pub use audit::{AuditReport, AuditedFunction, Finding, ObservedCall};
+pub use audit::{
+    AuditReport, AuditedFunction, ContractSuggestions, ContractWitness, Finding, ObservedCall,
+    RejectedResult, SharedAudit,
+};
 mod gaps;
+mod mutations;
+pub use mutations::{
+    Mutation, MutationCaller, MutationCounts, MutationDecision, MutationImpact, MutationOutcome,
+    MutationPair, MutationReport, MutationSearch, MutationWitness, PairPrompt, PairRepair,
+};
 mod requirement;
 mod selection;
 pub use gaps::{Gap, GapReport};

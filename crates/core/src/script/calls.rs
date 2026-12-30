@@ -108,6 +108,15 @@ pub(super) struct Expectation {
     expected_receiver: Option<Value>,
 }
 
+impl Expectation {
+    pub(super) fn matches(&self, row: &ExampleResult) -> bool {
+        self.inputs == row.inputs
+            && self.receiver == row.receiver
+            && self.expected == row.expected
+            && self.expected_receiver == row.expected_receiver
+    }
+}
+
 impl<'a> Vm<'a> {
     pub(super) fn new(
         program: &'a Script,
@@ -132,6 +141,8 @@ impl<'a> Vm<'a> {
             main_return_line: None,
             trace: None,
             dependencies: None,
+            call_observer: None,
+            rejected: None,
             guards: BTreeMap::new(),
             steps: stream::VM_STEPS,
             bytes_left: stream::VM_BYTES,
@@ -581,6 +592,9 @@ impl<'a> Vm<'a> {
         if self.depth == 1 && self.graph().is_some() {
             self.trace_receiver(&mut env);
         }
+        if let Some(observer) = &mut self.call_observer {
+            observer.observe(self.program.module_name(), f, &env);
+        }
         self.check_contracts(f, &mut env, true)?;
         let (value, changes) = if f.empty_none && !env.vars.contains_key("first") {
             let none = option_value(None);
@@ -666,16 +680,30 @@ impl<'a> Vm<'a> {
     }
 
     fn check_contracts(&mut self, f: &Function, env: &mut Env, entry: bool) -> Result<()> {
-        for test in &f.contracts {
+        for (index, test) in f.contracts.iter().enumerate() {
             if self.program.entry_rule(f, test) != entry {
                 continue;
             }
             self.line = f.line;
             if !truth(&self.eval(test, env)?)? {
+                if !entry {
+                    self.reject_result(index, env.vars.get("result"));
+                }
                 return Err(format!("contract.failed {}", f.name));
             }
         }
         Ok(())
+    }
+
+    // Do not attribute a nested failure or an entry check to the caller's result.
+    pub(super) fn reject_result(&mut self, index: usize, value: Option<&Value>) {
+        if self.depth == 1 {
+            self.rejected = match value {
+                Some(Value::Int(n)) => Some((index, (*n).into())),
+                Some(Value::Bool(b)) => Some((index, (*b).into())),
+                _ => None,
+            };
+        }
     }
 
     pub(super) fn patch_fields(&self, target: &mut Value, changes: Fields) -> Result<()> {
@@ -732,6 +760,7 @@ impl<'a> Vm<'a> {
     pub(super) fn example(&mut self, f: &Function, ex: &Example) -> Result<ExampleResult> {
         // Setup and expected values are requirements, not part of the call's graph.
         let trace = self.trace.take();
+        let observer = self.call_observer.take();
         let Expectation {
             inputs,
             mut receiver,
@@ -741,6 +770,7 @@ impl<'a> Vm<'a> {
         let before = receiver.clone();
         let args = inputs.iter().cloned().map(|v| (None, v)).collect();
         self.trace = trace;
+        self.call_observer = observer;
         let actual = self.call(&f.name, args, receiver.as_mut())?;
         Ok(ExampleResult {
             line: ex.line,

@@ -182,3 +182,44 @@ fn loop_lowering_checks_even_unvisited_bodies_and_iteration_shapes() {
         assert_eq!(Script::parse(&source).unwrap_err(), expected);
     }
 }
+
+#[test]
+fn multiple_roots_share_one_graph_and_resolve_imports_in_their_own_modules() {
+    let tabs = concat!(
+        "import saved.restore\n",
+        "fn close(n: int) -> int:\n\treturn helper(n)\n",
+        "fn next(n: int) -> int:\n\treturn helper(n) + 1\n",
+        "fn helper(n: int) -> int:\n\treturn n - 1",
+    );
+    let saved = concat!(
+        "pub fn restore(n: int) -> int:\n\treturn helper(n)\n",
+        "fn helper(n: int) -> int:\n\treturn n + 4",
+    );
+    let source =
+        Script::parse_project("tabs.qw", &[("tabs.qw", tabs), ("saved.qw", saved)]).unwrap();
+    let entries = compile_roots(&source, &["restore", "next", "close"]).unwrap();
+    assert_eq!(entries.len(), 3);
+    let next = &entries["next"];
+    let close = &entries["close"];
+    let restore = &entries["restore"];
+    assert_eq!(next.graph.len(), 5);
+    assert!(std::sync::Arc::ptr_eq(&next.graph, &restore.graph));
+    let helper = |p: &TypedFunction<'_>| p.plan().callees["helper"];
+    assert_eq!(helper(next), helper(close));
+    assert_ne!(helper(next), helper(restore));
+    let weak = std::sync::Arc::downgrade(&next.graph);
+    drop(entries);
+    assert!(weak.upgrade().is_none());
+    source
+        .with_typed_functions(&["restore", "next", "close"], |call| {
+            assert_eq!(call("restore", vec![Value::Int(3)])?, Value::Int(7));
+            assert_eq!(call("close", vec![Value::Int(3)])?, Value::Int(2));
+            assert_eq!(call("next", vec![Value::Int(3)])?, Value::Int(3));
+            assert_eq!(
+                call("helper", vec![Value::Int(3)]).unwrap_err(),
+                "typed.not_selected"
+            );
+            Ok(())
+        })
+        .unwrap();
+}

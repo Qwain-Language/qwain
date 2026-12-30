@@ -2,7 +2,7 @@
 
 The shop promises free shipping at $50. An order for exactly $50 still costs $5 to ship. Which expression would you change, and what else would you check before accepting the edit?
 
-Use the preview.17 CLI with version 0.17.0 of the VS Code extension. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
+Use the preview.18 CLI with version 0.18.0 of the VS Code extension. If you have an older CLI selected, run **Qwain: Select CLI…** and pick the executable from the new kit. Run the commands from the root of the repository or the unpacked kit. Use `.\qwain.exe` in PowerShell or `./qwain` on Linux if the executable is in the current directory.
 
 ## Follow the $5
 
@@ -197,6 +197,52 @@ Repeat the exact input text. The revision covers the CLI version, source bytes, 
 
 If a model also predicted a value, you can pass `--prediction VALUE` on the first JSON call. A disagreement returns `question`. A match returns `agrees` with the same unanswered example and revision. The model and the code may share a mistake. Keep the input available for review. A conflicting prediction raises `example.conflict`. Omit the prediction to ask about that input independently. Predictions cannot be exported or combined with an answer.
 
+## Should private sessions restore tabs?
+
+[Four examples](../examples/tabs.qw) describe what happens when a browser reopens. Two start a private session. Both expect zero tabs. Does that rule hold even when there is room for every saved tab?
+
+```sh
+qwain audit examples/tabs.qw --suggest restore
+```
+
+```text
+1  where not private_session or result == 0
+2  where result <= saved
+3  where result <= slots
+4  where result >= 0
+```
+
+Each line is a separate hypothesis. Qwain reads the literal inputs and expected answers without running the function. It uses no model or network service. Three distinct examples with varying outputs are enough to start looking. Repeated inputs count once. The search looks for a fixed answer under a Boolean flag, equality with an input, tight bounds including small unit prices and a zero lower bound. It returns up to eight proposals. `no_suggestion` means these patterns found nothing.
+
+You can also give an agent the requirements, signature and examples. Ask it for one condition involving `result`, the requirement that justifies it and a case that might disprove it. Supply the condition as a single argument, without `where`. This also works with one example. A conflict with an expected answer points to the example line.
+
+```sh
+qwain audit examples/tabs.qw --suggest restore --rule "not private_session or result == 0" --json
+```
+
+The `qwain.suggestions.v1` reply names the origin (`examples` or `supplied`), distinct example count, numbered rules and a revision. The revision covers the source, function, origin and ordered list. Repeat the same options, including `--rule` if used, and replace `REV` with that revision. Put `--json` last.
+
+```sh
+qwain audit examples/tabs.qw --suggest restore --json
+qwain audit examples/tabs.qw --suggest restore --expect REV --probe 1 --json
+```
+
+Only `--probe` runs the implementation. Use trusted code. It checks the selected condition in memory with both interpreters and the usual audit limits. Look at `probe.finding` and `probe.exhaustive`. A disagreement (exit 1) gives you a call to review. Either the rule or the implementation could be wrong. Exit 0 means the search found no disagreement. Incomplete checks and invalid requests exit with 2.
+
+After review, choose one action. Rejection writes nothing and leaves no persistent preference. Acceptance saves a copy with one new `where` clause. It never replaces the source or an existing directory. Verify the copy before adopting it.
+
+```sh
+qwain audit examples/tabs.qw --suggest restore --expect REV --reject 1
+```
+
+```sh
+qwain audit examples/tabs.qw --suggest restore --expect REV --accept 1 --out review
+qwain test review/requirements.qw --typed
+qwain audit review/requirements.qw
+```
+
+This first version handles a standalone pure function with a one-line signature, no existing function contract and 1–64 literal examples. Use required integer or Boolean parameters and an integer or Boolean result. Supplied conditions may use those parameters, `result`, scalar literals, arithmetic, comparisons and Boolean operators. Calls, extra clauses and comments are rejected. Keep the condition on one line within 512 UTF-8 bytes.
+
 ## Find a counterexample to a rule
 
 The five examples in [properties.qw](../examples/shop/properties.qw) pass. The author also says that swapping the two players cannot change the vote. What happens when the second player has the higher score?
@@ -220,7 +266,7 @@ Use `qwain audit . --json` in a project with a `qwain.toml` manifest. To select 
 
 - A function contract such as `where result >= 0` applies to every call, even without examples.
 - An `examples where` block checks the literal rows first. The search also compares observed answers on new inputs. For an ordering rule, all arguments except the named coordinate must match. Run `qwain test` separately to check ordinary examples.
-- The search covers pure functions with required inputs. Use integers, bounded integers, booleans or flat records of these types. Count one slot per scalar input or record field, up to 32 slots. Return an integer or a boolean. It tries every combination when there are at most 256. Larger domains get a deterministic sample including nearby inputs, swapped pairs and boundaries from the code. It can miss a violation.
+- The search covers pure functions with required inputs. Use integers, bounded integers, booleans or flat records of these types. Count one slot per scalar input or record field, up to 32 slots. Return an integer or a boolean. It tries every combination when there are at most 256. Larger domains get a deterministic sample including nearby inputs, swapped pairs and boundaries from the code. For contracts with a larger finite product that fits the platform size, remaining probes sample combinations across the product. A search can miss a violation.
 - Each function stops at its first finding. A project can have up to 64 annotated functions and 4,096 probes. Both interpreters share their respective execution limits across the project. Every probe uses fresh local state.
 
 The JSON report uses `qwain.audit.v1`. Look at each function's `probes`, `exhaustive` and `finding`. The top-level `unannotated` count shows how many functions had no rules to check.
@@ -230,6 +276,414 @@ The JSON report uses `qwain.audit.v1`. Look at each function's `probes`, `exhaus
 | 0 | `no_counterexample` | All probes passed. Only `exhaustive: true` covers the entire input domain. |
 | 1 | `counterexample` | The report includes an observed violation of a property, a literal row or a contract. |
 | 2 | `incomplete`, `no_rules` or `error` | A signature was unsupported, evaluation stopped, the interpreters disagreed, no rules were declared or the request failed. Check for findings even when another function was incomplete. |
+
+## Which changes would the examples miss?
+
+The [cart](../examples/shop/cart.qw) has examples for $35 and $80. Both pass.
+Would either catch a change to the free shipping threshold?
+
+From the root of the unpacked kit, run
+
+```sh
+qwain audit examples/shop/cart.qw --mutations
+```
+
+```text
+examples/shop/cart.qw  shipping
+  L6  total >= 50  ->  total > 50
+    Uncovered  Review example 1 from the original
+      50 => 0
+    Changed result  5
+2 examples | 0 detected | 0 equivalent | 1 uncovered | 0 unknown | 0 incomplete
+```
+
+The command exits with code 1. The original charges $0 at exactly $50.
+The edited function charges $5. Check the store's promise before accepting
+either value. If $50 qualifies, add `50 => 0` under `examples:` and repeat
+the command. The new row catches the change.
+
+Use `qwain audit . --entry shop --mutations --function shipping --json` for
+a project with an entry named `shop`. Omit `--entry shop` for the default
+entry. The function name must be unique among reachable modules. It limits
+which functions Qwain edits. Examples in callers still count.
+
+- Run only trusted projects. This mode executes examples, with no host access
+  or invocation of `main`. It keeps all edits in memory.
+- Qwain first checks the original examples with both interpreters. It tries
+  one change at a time, starting with functions that have examples of their
+  own, then helpers those examples called. It shifts a strict integer bound
+  by one, excludes an inclusive endpoint, or drops a simple right operand
+  of `+`. Only selected single-line expressions qualify.
+
+## Which helpers did an example exercise?
+
+[Checkout](../examples/shop/checkout.qw) has examples for subtotals of 100,
+125 and 150. It calls `shipping` and `discount`. Neither helper has examples.
+Would the tests catch a change to the first order that ships for free?
+
+```sh
+qwain audit examples/shop/checkout.qw --mutations --function shipping
+```
+
+```text
+examples/shop/checkout.qw  shipping
+  Reached by an example of checkout at examples/shop/checkout.qw:13
+  L2  total > 100  ->  total > 101
+    Uncovered  Caller examples pass. Review example 1 for shipping
+      101 => 0
+    Changed result  5
+    Caller  checkout in examples/shop/checkout.qw
+      (101, 1) => 101
+      Changed result  106
+3 examples | 0 detected | 0 equivalent | 1 uncovered | 0 unknown | 0 incomplete
+```
+
+The customer pays 106 for a single item priced at 101. If shipping should
+be free, add `(101, 1) => 101` to the examples in `checkout`. Run the command
+again. It now exits with code 0 and points to the order that caught the edit.
+
+If the shipping fee itself is part of the promise, you can test it directly
+by giving `shipping` its first example.
+
+```qwain
+fn shipping(total: int) -> int:
+	examples:
+		101 => 0
+
+	if total > 100:
+		return 0
+	return 5
+```
+
+Drop `--function shipping` to see the second boundary. At 149, the edited
+`discount` takes 10 off the bill a unit early. To cover both rules at
+checkout, add these two orders to the original `examples:` block.
+
+```qwain
+(101, 1) => 101
+(149, 1) => 149
+```
+
+Qwain follows actual calls across modules while running the original examples.
+A skipped branch or a call used only to build an input or expected value
+doesn't qualify. The report names the first example that reached the helper
+and, separately, any example that caught the edit. If the edit changed the
+failing example's input or expectation, the check is incomplete.
+
+For a helper, `Uncovered` describes a difference in the helper's return value.
+A caller can round it away or ignore it entirely. Decide whether that value
+belongs in the helper's contract before adding the suggested row. For large
+domains Qwain first tries arguments observed in calls, including bound defaults.
+It inspects up to 32 calls per helper and keeps up to eight distinct printable
+inputs per helper, 512 across the project. Without a usable sample or a complete
+enumeration the search reports `Unknown`.
+
+### Can a customer see the difference?
+
+Once a proposed example catches an edit, Qwain looks for an example at the
+caller too. It follows calls made by existing examples, even across several
+modules. It tries up to four functions per edit, preferring exported functions,
+then functions in the entry module. It selects the first caller with a
+verified example for a second check.
+Methods, aggregates, generic functions and functions with effects do not get
+direct caller probes.
+
+For small domains Qwain checks all inputs unless it finds a difference or
+hits a limit. For larger domains it tries the helper's input, substitutes
+values into existing orders, varies flags and tries simple offsets and
+products. Every suggested order must pass on the original and fail on the
+edit with both interpreters. Qwain prints the order for review and leaves
+the source untouched.
+
+A loyalty program might waive delivery for every member. A change to the
+shipping fee can then leave a member's bill unchanged. If all declared
+inputs for a caller give the same answer, Qwain reports that agreement
+for this caller. A sample alone leaves the question open. Caller searches
+use the budget left over after the local checks.
+
+### Does the tag fit?
+
+Sixteen wide parts fill a 48-slot tray. Adding a tag takes one more slot.
+In [trays.qw](../examples/shop/trays.qw), all three examples still pass
+if you change `x <= 48` to `x < 48`. Should you make that edit?
+
+```sh
+qwain audit examples/shop/trays.qw --mutations --function tray_setup
+```
+
+The command exits with code 1. Look at the two calls under `Caller`.
+
+```text
+      (16, 0, 0) => 21
+      Changed result  25
+      Change only tag
+      (16, 0, 1) => 22
+      Changed result  26
+      Both rows show the original. What should each call return?
+```
+
+Without a tag, setup takes five minutes. With a tag, the order needs a
+larger tray and setup takes nine minutes. The original gets the first order
+right. The proposed edit gets the second one right.
+
+Ask for both answers before seeing either prediction. Use a fresh directory
+if you want to keep the review.
+
+```sh
+qwain audit examples/shop/trays.qw --mutations --function tray_setup --ask-pair --out tray-review
+```
+
+Enter `21` and `26` on separate lines. A blank answer cancels the whole
+review. Qwain adds both rows to a copy and runs every reachable example
+against each version in both interpreters.
+
+```text
+  (16, 0, 0) => 21  [original]
+    Original 21   Changed 25
+  (16, 0, 1) => 26  [changed]
+    Original 22   Changed 26
+Neither version meets both requirements.
+```
+
+Both orders reach `tray_setup(48)`. Changing that comparison cannot
+make the two orders choose different trays. Keep `<=` and count the tag
+when choosing the tray. Qwain suggests this line in `tray-review/proposal.qw`.
+
+```qwain
+	let occupied = (3 * wide + 2 * narrow) + tag
+```
+
+Run `qwain test tray-review/proposal.qw --typed`. All five examples pass.
+The audit still exits with code 1. Neither of the two versions you asked
+about passed. Review the proposal separately. Other inputs can still fail.
+
+### When both versions return nine
+
+[The job scheduler](../examples/shop/queue.qw) balances work across nodes.
+A cluster takes eleven seconds to start when the longest queue holds seven
+jobs or more. At seven, the code still charges six. Change `x <= 7` to
+`x < 7` and all three existing examples pass. Two more answers back the edit.
+
+```sh
+qwain audit examples/shop/queue.qw --mutations --function setup_time --ask-pair
+```
+
+Enter `25` and `32`. Both questions put seven jobs on a single node.
+Now put one two-second job on three nodes. How long should that take?
+
+Startup takes six seconds. The job takes two. The coordinator spends one
+second on each of the two idle nodes. This gives us a small rule we can
+write without knowing how the scheduler balances longer queues.
+
+```qwain
+jobs >= nodes or result == 6 + seconds + (nodes - jobs)
+```
+
+This line in the function's `where` clause applies when jobs are scarce.
+A second clause accounts for longer queues one round at a time. Qwain
+checks the caller's contracts before choosing either implementation.
+
+```text
+Both versions computed 9 for batch_seconds(1, 3, 2).
+  Contract 1 rejected 9, expected 10
+```
+
+The scheduler charged for the node that got the job. The coordinator
+actually visits the two that missed the last round. In a copy, fix the
+threshold and replace `return finish + jobs % nodes` with these lines.
+
+```qwain
+	let short = peak * nodes - jobs
+	return finish + short
+```
+
+Use `qwain audit examples/shop/queue.qw` to check the original alone.
+If you have two files, compare their contracts directly, even when the
+two functions always agree.
+
+```sh
+qwain audit before.qw --shared after.qw batch_seconds --json
+```
+
+Use trusted, self-contained files with the same parameter names, types
+and `where` conditions. The command accepts integer and Boolean inputs,
+flat records of these types, and integer or Boolean results. It skips
+example bodies. Both interpreters run each input. A search covers at most
+256 inputs, including boundaries from both functions. Check `exhaustive`
+before drawing conclusions about the whole domain.
+
+The `qwain.shared.v1` report has one of four outcomes.
+
+- `shared_failure` means both versions computed the same value on the
+  same input and failed the same direct result comparison or unchanged
+  local Boolean check. The latter must take the result or a part extracted
+  with `//` and `%` by positive integer literals. Other arguments must be
+  plain inputs. The check cannot call another function. For an equality with input-only
+  arithmetic, `expected` gives the value that
+  clause requires. For an inequality it stays `null`.
+- `contract_failure` identifies at least one rejection. Inspect `left`
+  and `right` separately. The calls may differ. A rule that invokes a
+  helper can have a different meaning in each file. When both versions
+  reject the same value at the same clause on the same input but the rule
+  comparison is inconclusive, `matching_rejection` records the first such
+  observation. The search continues in case a later call establishes a
+  `shared_failure`. In that case the stronger finding takes precedence.
+- `no_counterexample` means all checked calls passed their contracts.
+- `error` covers missing or mismatched contracts, unsupported signatures
+  and unfinished checks, including a failure inside a nested call.
+
+The first two outcomes exit with code 1. A clean search exits with code 0
+and an error exits with code 2. The command leaves both files untouched.
+
+### Review a pair from a tool
+
+Append `--ask-pair 1 --json` to a mutation audit for a
+`qwain.mutation-pair.v1` question. Pairs start at 1 in audit order. Omit
+the number for the first pair. Read `inputs` in order. Only `varied` changes.
+Keep the same command and insert `--expect REV --answers FIRST SECOND`
+before `--json`, using the returned `revision`. The revision binds the selected
+sources, edit, inputs and observed results. Fetch a new question after edits.
+
+Use decimal integers, `true` or `false`, or plain text according to `kind`.
+For an empty string, type `""` at the interactive prompt or pass an empty
+argument to `--answers`. For `choice`, consult the ordinary mutation report
+and pick `original` or `changed` for each structured result. The CLI accepts
+up to 2,048 bytes per answer. Each value must fit in a Qwain literal.
+
+The command writes files only with `--out NEW_DIR`. The directory contains
+`decision.json` and `requirements.qw`, the original module at `path` with
+both examples added.
+
+- `original` or `changed` exits with code 0. Review `candidate.qw`. If the
+  change won in a different module, use it for `edit_path` and keep
+  `requirements.qw` for `path` in a copy of the project.
+- When the observed function has a `where` clause, `contracts` reports
+  the separate checks of the original (left) and change (right). A failing
+  version cannot win even if it matches both answers. If it matched both,
+  there is no failing example to trace, so `proposal.status` is `not_attempted`.
+- `neither` exits with code 1. No candidate survives. For a varying integer
+  argument or record field, Qwain tries adding or subtracting it at up to
+  four integer expressions in the failing calculation. It starts with the
+  original and keeps the first proposal that passes the examples and
+  the sampled contracts, including known failures. Only
+  `proposal.status = verified` produces `proposal.qw`. A bounded search can
+  return `not_found` or `incomplete` without changing the verdict.
+- A missing pair, stale revision, invalid answer or failed check exits with
+  code 2. A question alone or an interactive cancellation exits with code 0.
+
+### How Qwain picks the second call
+
+After the first searches finish, Qwain can vary one argument of a verified
+example. It prefers a caller that exposes the edit. For a function tested
+directly with no caller to check, it tries the function itself. A second
+example must distinguish the versions again and show a different pair of
+return values. Both examples show what the original returned. Check each
+against the requirement before saving either one.
+
+On large finite domains the caller search can sweep short ranges while
+holding other inputs near zero or the middle of their ranges. For the second
+call it can vary a number, flip a flag, reuse a sample value or exchange
+equal-width words at the ends of two lines. It can change one field of a
+record. It avoids independent increments of unrestricted integer fields.
+When the original returns a record directly or inside `Ok` or `Some`,
+Qwain can supply that whole record to both versions as the next input.
+This compares the same starting state. Each example runs independently.
+
+The second search uses at most 16 of the remaining probes for that function
+and edit. It shares the project budget. A miss leaves the first example
+intact. Even a verified pair can miss a bug or include inputs that the
+type permits but the application never produces.
+
+## When do two versions agree?
+
+In the [rental example](../examples/shop/rental.qw), each slot lasts five
+minutes. A booking of up to twelve slots costs 900. Swapping `<=` for `<`
+takes a different branch at exactly one hour. Does the customer pay more?
+
+```sh
+qwain audit examples/shop/rental.qw --mutations
+```
+
+```text
+examples/shop/rental.qw  rental_fee
+  L13  extra_slots <= 0  ->  extra_slots < 0
+    Equivalent  Both versions agree on all 24 declared inputs.
+4 examples | 1 detected | 1 equivalent | 0 uncovered | 0 unknown | 0 incomplete
+```
+
+At twelve slots the original returns 900 immediately. The other version adds
+`350 * ((0 + 5) // 6)`, which is zero. The type `Slots = int in 1..=24`
+lets Qwain check every booking. Change the alias to `type Slots = int` in a
+copy and repeat the command. Qwain now reports `Unknown`. Matching a sample
+of integers leaves other inputs unchecked.
+
+For each edit that passes the existing examples, Qwain looks at the edited
+function's declared inputs. It enumerates up to 256 combinations of booleans,
+bounded integers, aliases and flat records of those types. Each scalar field
+counts toward the limit of 32 coordinates. A function without parameters has
+one combination. Methods, aggregates, generic functions and functions with
+optional parameters are outside the proof.
+
+- **Equivalent** means both versions returned equal values for every declared
+  input and the two interpreters agreed. The claim covers return values of
+  this function. Timing, memory use and the correctness of the original
+  requirements are separate questions.
+- **Uncovered** gives a concrete example. Qwain checked the exact row against
+  both versions with both interpreters. It passed on the original and failed
+  on the edit. Review the expected value before keeping it.
+- **Unknown** means the search could neither prove agreement nor supply a
+  verified example. Check the reason and the number of inputs compared.
+  A failed evaluation leaves a gap even if both versions failed.
+
+For larger or unsupported domains Qwain tries up to 64 samples based on
+existing examples, nearby inputs and guard constants. It can vary numeric
+rows, drop or repeat a leading line, or make two record fields equal.
+Sampling alone can never establish equivalence.
+
+The audit accepts up to 512 original examples. It stops at 64 edits or 4,096
+example replays across edits. Searches share a budget of 4,096 input pairs
+and the interpreters' execution limits across the project.
+
+### Read the mutation report
+
+Use `--json` for `qwain.mutations.v2`. Each change identifies the file,
+function, one-based line, zero-based UTF-8 byte offset and both fragments.
+For a helper without its own examples, `via` names the first example that
+reached it by file, function and line. A detected change names the example
+that caught it in `caught_by`. These can be different rows. For searches,
+`probes` counts attempted pairs and `compared` counts pairs with two returned
+values. `domain_size` is null for unsupported inputs or a product too large
+to count. `exhaustive` records complete coverage. Read `status` for the
+outcome, `suggestion` for a verified example or `reason` for an unknown result.
+
+The optional `callers` array reports each attempted caller separately. Its
+`line` identifies an existing example that reached the edited function.
+For an `uncovered` caller, the nested `suggestion` belongs in that caller's
+`examples:`. The flag `same_input` says whether the new example called the
+helper on the direct witness arguments in both runs. A false value means the
+same edit is visible on a different input. A caller may invoke a helper
+several times. The flag alone cannot tell which call changed the final answer.
+Counts and exit codes refer to the edits. A caller result never erases a
+verified local difference or counts the edit twice.
+
+An optional `contrast` on a caller or a directly tested change describes
+the second search. Read its own `status`, `probes` and `compared`.
+For `uncovered`, `varied` names the argument or field and `suggestion`
+contains the second example and changed result. `from_result: true`
+means the argument came from the first call's original result.
+`unknown` with `no_contrast` means the sampled alternatives did not
+produce a new pair. `probe_limit` means the first search spent its
+allowance. A second search never establishes equivalence.
+
+| Exit | Report status | Meaning |
+| --- | --- | --- |
+| 0 | `detected`, `equivalent`, `resolved` | All edits failed existing examples, all were equivalent, or both outcomes occurred. |
+| 1 | `uncovered` | At least one example distinguishes a change. Check the count of unknown changes too. |
+| 2 | `unknown` | Some edits remain unresolved and there are no verified counterexamples. |
+| 2 | `incomplete`, `no_changes`, `error` | The run was truncated, a check failed, there were no supported edits or the original suite failed. |
+
+An incomplete run takes precedence over any individual finding. The report
+keeps the findings from the checks that finished.
 
 ## Keep a counterexample
 

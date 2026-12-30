@@ -1,0 +1,16 @@
+## Up to two hours, booked in five-minute slots.
+type Slots = int in 1..=24
+
+## The first hour costs 900. Each extra half hour, even a partial one, costs 350.
+fn rental_fee(slots: Slots) -> int:
+	examples:
+		1 => 900
+		12 => 900
+		13 => 1250
+		19 => 1600
+
+	let extra_slots = slots - 12
+	if extra_slots <= 0:
+		return 900
+	let periods = (extra_slots + 5) // 6
+	return 900 + 350 * periods

@@ -1,0 +1,10 @@
+## Only ordinary sessions can reopen tabs. Each tab needs a free slot.
+pub fn restore(saved: int in 0..=32, slots: int in 0..=16, private_session: bool) -> int:
+	examples:
+		(6, 8, false) => 6
+		(9, 3, false) => 3
+		(4, 8, true) => 0
+		(8, 3, true) => 0
+	if private_session:
+		return 0
+	return if saved < slots: saved else: slots

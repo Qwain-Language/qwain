@@ -17,6 +17,10 @@ pub(super) const USAGE: &str = r#"Getting started
   qwain check [FILE|DIR] [--entry NAME]  Check without running examples.
   qwain contracts FILE PRODUCER CONSUMER [--json]  Compare declarations without running code.
   qwain audit [FILE|DIR] [--entry NAME] [--json]  Look for violations of declared rules.
+  qwain audit FILE --suggest FUNCTION [--rule CONDITION] [--expect REV --accept N --out NEW_DIR | --expect REV --reject N | --expect REV --probe N] [--json]
+  qwain audit LEFT --shared RIGHT FUNCTION [--json]  Check both versions against the same contract.
+  qwain audit [FILE|DIR] [--entry NAME] --mutations [--function NAME] [--json]
+  qwain audit [FILE|DIR] [--entry NAME] --mutations [--function NAME] --ask-pair [N] [--expect REV --answers FIRST SECOND] [--out NEW_DIR] [--json]
   qwain audit FILE --ask FUNCTION [--expect REV --answer VALUE] [--out NEW_DIR] [--json]
   qwain gaps FILE FUNCTION [--json]    Find missing examples with one implementation.
   qwain gaps FILE FUNCTION --ask INPUT --prediction VALUE --json
@@ -132,7 +136,27 @@ pub(super) fn help(command: Option<&str>) -> Result<bool> {
                 --ask asks about a property violation. --out saves a confirmed example to a new directory.\n\
                 Up to 256 calls per function, 4096 per audit. Only small domains can be exhaustive.\n\
                 Exit 0 means no counterexample found, 1 means a violation, 2 means incomplete or no rules.\n\
-                Try qwain audit examples/shop/properties.qw");
+                Try qwain audit examples/shop/properties.qw\n\n\
+                --suggest proposes a first contract from literal examples without running the function.\n\
+                --rule checks a proposal against expected answers. Only --probe runs the implementation.\n\
+                Try qwain audit examples/tabs.qw --suggest restore\n\n\
+                --shared checks matching function signatures and where clauses in two files.\n\
+                Both interpreters must agree on each rejected result. Check up to 256 inputs.\n\
+                Exit 0 means no violation found, 1 means either version failed, 2 means incomplete or invalid.\n\n\
+                --mutations changes one expression at a time in memory and reruns the reachable examples.\n\
+                This includes helpers called by examples. --function limits the edits only.\n\
+                If a helper changes, look for a second example showing the effect on its caller.\n\
+                Review the expected result before adding an example.\n\
+                For small domains Qwain compares up to 256 inputs with both interpreters.\n\
+                Exit 0 means detected or equivalent, 1 means uncovered, 2 means unknown, incomplete or no changes.\n\
+                Try qwain audit examples/shop/rental.qw --mutations\n\n\
+                --ask-pair asks about two inputs for one edit. N starts at 1 among verified pairs.\n\
+                Answer both, or leave either blank to cancel. --json returns the questions and revision.\n\
+                Pass --expect REV --answers FIRST SECOND to replay them. --out requires a new directory.\n\
+                Qwain also checks the observed function's where clause before naming a winner.\n\
+                Exit 0 means one version passes, 1 means neither, 2 means no pair or an error.\n\
+                A separate proposal can pass the examples while the verdict stays neither.\n\
+                Try qwain audit examples/shop/trays.qw --mutations --function tray_setup --ask-pair");
         }
         if name == "gaps" {
             println!(
