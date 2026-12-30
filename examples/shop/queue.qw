@@ -1,0 +1,32 @@
+## A cluster needs eleven seconds to start if a queue holds seven jobs or more.
+fn setup_time(x: int) -> int:
+	if x <= 7:
+		return 6
+	return 11
+
+## Replay one round at a time. After paying for work and for every node
+## that sat out the last round, only a valid setup cost may remain.
+fn accounts_for_nodes(jobs: int in 1..=26, nodes: int in 1..=5, seconds: int, elapsed: int) -> bool:
+	var remaining = jobs
+	var time = elapsed
+	while remaining > nodes:
+		remaining = remaining - nodes
+		time = time - seconds
+	let idle = nodes - remaining
+	let setup = time - seconds - idle
+	return setup == 6 or setup == 11
+
+## Balance jobs across nodes. Once the busiest node finishes, allow one
+## second for each node that had fewer jobs, including idle nodes.
+## With fewer jobs than nodes there is only one round of work.
+pub fn batch_seconds(jobs: int in 1..=26, nodes: int in 1..=5, seconds: int in 2..=6) -> int where (
+	jobs >= nodes or result == 6 + seconds + (nodes - jobs),
+	accounts_for_nodes(jobs, nodes, seconds, result),
+):
+	examples:
+		(9, 2, 4) => 27
+		(12, 3, 5) => 26
+		(24, 3, 2) => 27
+	let peak = (jobs + nodes - 1) // nodes
+	let finish = setup_time(peak) + peak * seconds
+	return finish + jobs % nodes

@@ -91,6 +91,10 @@ pub(super) fn validate_replacement(text: &str) -> Result<()> {
 }
 
 impl ExpressionTargets<'_> {
+    pub(super) fn roots(&self) -> impl Iterator<Item = &ExpressionTarget> {
+        self.items.iter().filter(|item| !item.address.index)
+    }
+
     /// Resolve a statement root, never its independently editable index.
     pub fn root_at(&self, function: &str, line: usize) -> Option<&ExpressionTarget> {
         self.items

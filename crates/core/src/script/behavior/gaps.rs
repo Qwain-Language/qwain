@@ -149,7 +149,7 @@ impl Slot {
         }
     }
 
-    fn label(self, f: &Function, seed: &[Value]) -> String {
+    pub(super) fn label(self, f: &Function, seed: &[Value]) -> String {
         let name = &f.params[self.index].name;
         match (&seed[self.index], self.field) {
             (Value::Record(_, fields), Some(i)) => format!("{name}.{}", fields[i].0),

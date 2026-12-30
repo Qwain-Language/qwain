@@ -412,3 +412,93 @@ fn mutation_requires_a_variable_and_bounds_are_checked() {
     };
     assert!(error.contains("edit.immutable"), "{error}");
 }
+
+#[test]
+fn a_host_can_switch_functions_without_sharing_invocation_state() {
+    let program = Script::parse(concat!(
+        "fn at(xs: List[int], i: int = 0) -> int:\n\treturn xs[i]\n",
+        "fn check(n: int in 0..=4) -> int where result > 0:\n\treturn n\n",
+        "fn sum(n: int) -> int:\n\treturn if n == 0: 0 else: n + sum(n - 1)",
+    ))
+    .unwrap();
+    let expected_error = program.call_typed("sum", vec![Int(100)]).unwrap_err();
+    assert!(
+        expected_error.contains("limit.expression_depth"),
+        "{expected_error}"
+    );
+    let thread = std::thread::current().id();
+    let result = program
+        .with_typed_functions(&["at", "sum", "check"], |call| {
+            assert_ne!(std::thread::current().id(), thread);
+            assert!(call("check", vec![Int(0)])
+                .unwrap_err()
+                .contains("contract.failed"));
+            assert!(call("check", vec![Int(5)]).is_err());
+            assert!(call("at", vec![]).unwrap_err().ends_with("call.arity"));
+            assert!(call("at", vec![List([Int(1)].into()), Int(2)])
+                .unwrap_err()
+                .ends_with("bounds.index"));
+            let failure = call("sum", vec![Int(100)]).unwrap_err();
+            assert_eq!(failure, expected_error);
+            assert_eq!(call("sum", vec![Int(5)])?, Int(15));
+            let input = List(vec![Int(7); 4096].into());
+            for _ in 0..400 {
+                assert_eq!(call("at", vec![input.clone()])?, Int(7));
+                assert_eq!(call("check", vec![Int(3)])?, Int(3));
+            }
+            call("at", vec![List([Int(42)].into())])
+        })
+        .unwrap();
+    assert_eq!(result, Int(42));
+}
+
+#[test]
+fn invalid_entries_stop_before_the_event_loop_and_dispatch_has_no_fallback() {
+    let program = Script::parse(concat!(
+        "fn main() -> Result[Unit, IoError] uses [files.read]:\n",
+        "\tlet lines = runtime.files.read_lines(\"private.txt\") else return\n",
+        "\treturn Ok(())\n",
+        "fn id(n: int) -> int:\n\treturn n",
+    ))
+    .unwrap();
+    for names in [&[][..], &["id", "main"], &["id", "missing"], &["id", "id"]] {
+        assert!(program
+            .with_typed_functions::<()>(names, |_| panic!("unexpected callback"))
+            .is_err());
+    }
+    program
+        .with_typed_functions(&["id"], |call| {
+            for name in ["main", "missing", ""] {
+                assert_eq!(call(name, vec![]).unwrap_err(), "typed.not_selected");
+            }
+            assert_eq!(call("id", vec![Int(9)])?, Int(9));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn restore_and_focus_can_alternate_across_an_invalid_event() {
+    let source = concat!(
+        include_str!("../../../examples/tabs.qw"),
+        "\nfn after_close(left: int in 0..=31, right: int in 0..=31) -> int where result < left + right:\n",
+        "\treturn if right > 0: left else: left - 1"
+    );
+    let script = Script::parse(source).unwrap();
+    let wrong = script
+        .call_typed("after_close", vec![Int(1), Int(-1)])
+        .unwrap_err();
+    script
+        .with_typed_functions(&["restore", "after_close"], |call| {
+            assert_eq!(call("restore", vec![Int(9), Int(3), Bool(false)])?, Int(3));
+            assert_eq!(call("after_close", vec![Int(1), Int(1)])?, Int(1));
+            assert_eq!(
+                call("after_close", vec![Int(1), Int(-1)]).unwrap_err(),
+                wrong
+            );
+            assert_eq!(call("restore", vec![Int(4), Int(8), Bool(true)])?, Int(0));
+            assert_eq!(call("after_close", vec![Int(0), Int(0)])?, Int(-1));
+            Ok(())
+        })
+        .unwrap();
+}

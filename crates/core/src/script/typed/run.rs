@@ -17,6 +17,27 @@ impl Script {
         with_stack(|| self.compile_input(name, &args)?.invoke_bound(args, None))
     }
 
+    /// Host a sequence of calls to named pure functions on one stack worker.
+    /// All selected functions are linked before the callback starts. Only
+    /// those names can be called from Rust, even if they share helpers.
+    /// Each invocation has fresh locals and limits, and no host access.
+    /// The callback runs on the worker and the dispatch function cannot escape.
+    pub fn with_typed_functions<T: Send>(
+        &self,
+        names: &[&str],
+        work: impl FnOnce(&dyn Fn(&str, Vec<Value>) -> Result<Value>) -> Result<T> + Send,
+    ) -> Result<T> {
+        with_stack(|| {
+            let entries = super::link::compile_roots(self, names)?;
+            work(&|name, args| {
+                entries
+                    .get(name)
+                    .ok_or("typed.not_selected")?
+                    .invoke(args, None)
+            })
+        })
+    }
+
     pub(in crate::script) fn compile_input(
         &self,
         name: &str,
@@ -337,10 +358,14 @@ impl<'frame, 'script> Frame<'frame, 'script> {
 
     fn conditions(&mut self, f: &crate::script::Function, entry: bool) -> Result<()> {
         let plan = self.plan;
-        for (raw, condition) in f.contracts.iter().zip(&plan.contracts) {
+        for (index, (raw, condition)) in f.contracts.iter().zip(&plan.contracts).enumerate() {
             if plan.script.entry_rule(f, raw) == entry {
                 self.budget.line = plan.line;
                 if !self.condition(condition)? {
+                    if !entry {
+                        self.budget
+                            .reject_result(index, self.slots[plan.result_slot].as_ref());
+                    }
                     return Err(format!("contract.failed {}", plan.name));
                 }
             }

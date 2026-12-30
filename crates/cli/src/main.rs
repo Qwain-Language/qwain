@@ -14,6 +14,7 @@ mod host;
 mod ide;
 mod install;
 mod manifest;
+mod mutations;
 mod project;
 mod question;
 mod repair;

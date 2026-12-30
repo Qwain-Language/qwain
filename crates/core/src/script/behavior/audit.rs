@@ -7,6 +7,10 @@ use crate::script::{
     stream, types,
 };
 
+pub(super) mod shared;
+mod suggest;
+pub use shared::{ContractWitness, RejectedResult, SharedAudit};
+pub use suggest::ContractSuggestions;
 const MAX_TARGETS: usize = 64;
 const MAX_CALLS: usize = 4096;
 
@@ -51,6 +55,7 @@ pub enum Finding {
     Contract {
         args: Vec<Value>,
         error: String,
+        rejected: Option<RejectedResult>,
     },
     Incomplete {
         args: Option<Vec<Value>>,
@@ -122,29 +127,45 @@ fn audit<'a>(files: impl IntoIterator<Item = (&'a str, &'a Script)>) -> Result<A
     let mut budget = Allowance::default();
     for (path, script, f) in targets {
         let rules = properties::rules(script, f)?;
-        let mut item = AuditedFunction {
-            path: path.into(),
-            name: f.name.clone(),
-            line: f.line,
-            property_line: f.example_where.as_ref().map(|h| h.line),
-            rules: rules.iter().map(|r| r.label(f)).collect(),
-            contracts: f.contracts.len(),
-            probes: 0,
-            exhaustive: false,
-            finding: None,
-        };
-        item.finding = match search(script, f, &rules, &mut budget, &mut item) {
-            Ok(finding) => finding,
-            Err(error) => Some(Finding::Incomplete { args: None, error }),
-        };
-        report.functions.push(item);
+        report
+            .functions
+            .push(audit_one(path, script, f, &rules, &mut budget));
     }
     Ok(report)
 }
 
+fn audit_one(
+    path: &str,
+    script: &Script,
+    f: &Function,
+    rules: &[Rule],
+    budget: &mut Allowance,
+) -> AuditedFunction {
+    let mut item = AuditedFunction {
+        path: path.into(),
+        name: f.name.clone(),
+        line: f.line,
+        property_line: f
+            .example_where
+            .as_ref()
+            .filter(|_| !rules.is_empty())
+            .map(|h| h.line),
+        rules: rules.iter().map(|r| r.label(f)).collect(),
+        contracts: f.contracts.len(),
+        probes: 0,
+        exhaustive: false,
+        finding: None,
+    };
+    item.finding = match search(script, f, rules, budget, &mut item) {
+        Ok(finding) => finding,
+        Err(error) => Some(Finding::Incomplete { args: None, error }),
+    };
+    item
+}
+
 // Fresh frames for every call, even on a failed contract. Neither a new
 // function nor crossing a module boundary replenishes the project budget.
-struct Fuel {
+pub(super) struct Fuel {
     steps: usize,
     bytes: usize,
 }
@@ -157,11 +178,11 @@ impl Default for Fuel {
     }
 }
 impl Fuel {
-    fn run<'a>(
+    pub(super) fn run<'a, T>(
         &mut self,
         script: &'a Script,
-        invoke: impl FnOnce(&mut Vm<'a>) -> Result<Value>,
-    ) -> Result<Value> {
+        invoke: impl FnOnce(&mut Vm<'a>) -> T,
+    ) -> T {
         let mut vm = Vm::new(script, &[], None);
         vm.steps = self.steps;
         vm.bytes_left = self.bytes;
@@ -191,7 +212,7 @@ fn search(
     let typed = script.compile_local(&f.name)?;
     // 'examples where' is already checked for literal inputs and outputs.
     // Other examples can contain expressions. Never execute one to obtain a seed.
-    let rows = if f.example_where.is_some() {
+    let rows = if !rules.is_empty() {
         f.examples
             .iter()
             .map(|case| Row::read(script, f, case))
@@ -207,30 +228,16 @@ fn search(
         }
         report.probes += 1;
         budget.calls += 1;
-        let a = budget
-            .source
-            .run(script, |vm| vm.invoke_pure(script, &f.name, args.clone()));
-        let b = budget
-            .typed
-            .run(script, |vm| typed.invoke_in(args.clone(), None, vm));
-        let actual = match (a, b) {
-            (Ok(x), Ok(y)) if x == y => x,
-            (Err(x), Err(y)) if x == y => {
-                if x.split_whitespace().nth(1) == Some("contract.failed") {
-                    return Ok(Some(Finding::Contract { args, error: x }));
+        let actual = match budget.observe(script, f, &typed, &args) {
+            Ok(actual) => actual,
+            Err((error, rejected)) => {
+                if error.split_whitespace().nth(1) == Some("contract.failed") {
+                    return Ok(Some(Finding::Contract {
+                        args,
+                        error,
+                        rejected,
+                    }));
                 }
-                return Ok(Some(Finding::Incomplete {
-                    args: Some(args),
-                    error: x,
-                }));
-            }
-            (a, b) => {
-                let error = [&a, &b]
-                    .into_iter()
-                    .filter_map(|r| r.as_ref().err())
-                    .find(|e| e.split_whitespace().any(|key| key.starts_with("limit.")))
-                    .cloned()
-                    .unwrap_or_else(|| "typed.disagreement".into());
                 return Ok(Some(Finding::Incomplete {
                     args: Some(args),
                     error,
@@ -284,18 +291,16 @@ impl Domain {
             }
         }
     }
-    fn len(self) -> usize {
+    fn len(self) -> Option<usize> {
         match self {
-            Self::Flag => 2,
-            Self::Int(lo, hi) => {
-                (i128::from(hi) - i128::from(lo) + 1).min(PROBE_LIMIT as i128 + 1) as usize
-            }
+            Self::Flag => Some(2),
+            Self::Int(lo, hi) => usize::try_from(i128::from(hi) - i128::from(lo) + 1).ok(),
         }
     }
     fn at(self, k: usize) -> Value {
         match self {
             Self::Flag => Value::Bool(k != 0),
-            Self::Int(lo, _) => Value::Int(lo + k as i64),
+            Self::Int(lo, _) => Value::Int((i128::from(lo) + k as i128) as i64),
         }
     }
     fn center(self) -> Value {
@@ -306,12 +311,81 @@ impl Domain {
     }
 }
 
-fn candidates(
-    script: &Script,
-    f: &Function,
-    rules: &[Rule],
-    rows: &[Row],
-) -> Result<(Vec<Vec<Value>>, bool)> {
+/// Shared by property and mutation checks. A width or product that does
+/// not fit in usize must never wrap into a small, apparently complete set.
+pub(super) struct Product {
+    base: Vec<Value>,
+    domains: Vec<(Slot, Domain)>,
+    pub size: Option<usize>,
+}
+
+impl Product {
+    // When enumeration is too large, sweep short axes with the other
+    // coordinates held at simple values. These slices never prove coverage.
+    pub fn slices(&self, mut offer: impl FnMut(Vec<Value>) -> bool) {
+        if self.size.is_none() {
+            return;
+        }
+        let mut middle = self.base.clone();
+        for (slot, domain) in &self.domains {
+            if let Some(width @ 2..=64) = domain.len() {
+                slot.set(&mut middle, &domain.at((width - 1) / 2));
+            }
+        }
+        for anchor in [&self.base, &middle] {
+            for (slot, domain) in &self.domains {
+                let Some(width @ 2..=64) = domain.len() else {
+                    continue;
+                };
+                for i in 0..width {
+                    let mut args = anchor.clone();
+                    slot.set(&mut args, &domain.at(i));
+                    if offer(args) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    fn point(&self, mut k: usize) -> Vec<Value> {
+        let mut args = self.base.clone();
+        for (slot, domain) in &self.domains {
+            // A checked product of nonempty domains fits every factor.
+            let width = domain.len().expect("checked domain size");
+            slot.set(&mut args, &domain.at(k % width));
+            k /= width;
+        }
+        args
+    }
+
+    pub fn all(&self) -> Option<impl ExactSizeIterator<Item = Vec<Value>> + '_> {
+        let size = self.size.filter(|&n| n <= PROBE_LIMIT)?;
+        Some((0..size).map(|k| self.point(k)))
+    }
+
+    // One point per stratum of the flattened product. Bit reversal
+    // spreads even a short prefix across the domain. Vary the offset
+    // to avoid always fixing the low digits on power-of-two widths.
+    fn spread(&self, mut offer: impl FnMut(Vec<Value>) -> bool) {
+        let Some(size) = self.size else { return };
+        debug_assert!(PROBE_LIMIT.is_power_of_two() && size > PROBE_LIMIT);
+        let edge = |i: usize| (i as u128 * size as u128 / PROBE_LIMIT as u128) as usize;
+        let mut state = 1u64;
+        for i in 0..PROBE_LIMIT {
+            let bin = i.reverse_bits() >> (usize::BITS - PROBE_LIMIT.ilog2());
+            let start = edge(bin);
+            let width = edge(bin + 1) - start;
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let offset = ((state as u128 * width as u128) >> 64) as usize;
+            if offer(self.point(start + offset)) {
+                break;
+            }
+        }
+    }
+}
+
+pub(super) fn product(script: &Script, f: &Function) -> Result<Product> {
     // Enumerate scalar coordinates, but always invoke the function on
     // complete values. Swapping two records moves all their fields together.
     let mut domains = vec![];
@@ -340,7 +414,21 @@ fn candidates(
     }
     let size = domains
         .iter()
-        .fold(1usize, |n, (_, d)| n.saturating_mul(d.len()));
+        .try_fold(1usize, |n, (_, d)| n.checked_mul(d.len()?));
+    Ok(Product {
+        base,
+        domains,
+        size,
+    })
+}
+
+fn candidates(
+    script: &Script,
+    f: &Function,
+    rules: &[Rule],
+    rows: &[Row],
+) -> Result<(Vec<Vec<Value>>, bool)> {
+    let space = product(script, f)?;
     let mut out = vec![];
     let add = |out: &mut Vec<Vec<Value>>, args: Vec<Value>| {
         if out.len() < PROBE_LIMIT
@@ -356,13 +444,9 @@ fn candidates(
     for row in rows {
         add(&mut out, row.args.clone());
     }
-    if size <= PROBE_LIMIT {
-        for mut k in 0..size {
-            let mut args = base.clone();
-            for (slot, d) in &domains {
-                slot.set(&mut args, &d.at(k % d.len()));
-                k /= d.len();
-            }
+    if let Some(inputs) = space.all() {
+        let size = inputs.len();
+        for args in inputs {
             add(&mut out, args);
         }
         if out.len() != size {
@@ -370,11 +454,20 @@ fn candidates(
         }
         return Ok((out, true));
     }
-    let boundary = gaps::boundary_inputs(script, f);
     let mut seeds = out.clone();
+    // Sweep short axes on larger finite contracts too. A single step
+    // around the lower bound can miss the first asymmetric partition.
+    if !f.contracts.is_empty() && rules.is_empty() {
+        space.slices(|args| {
+            add(&mut out, args);
+            out.len() >= PROBE_LIMIT / 2
+        });
+    }
+    let Product { base, domains, .. } = &space;
+    let boundary = gaps::boundary_inputs(script, f);
     seeds.push(base.clone());
     // A numeric boundary may only matter with a flag enabled.
-    for (slot, domain) in &domains {
+    for (slot, domain) in domains {
         if matches!(domain, Domain::Flag) {
             let mut other = base.clone();
             slot.set(&mut other, &Value::Bool(true));
@@ -407,7 +500,7 @@ fn candidates(
         }
     }
     for seed in &seeds {
-        for (slot, _) in &domains {
+        for (slot, _) in domains {
             let value = slot.get(seed);
             let mut change = |v| {
                 let mut args = seed.clone();
@@ -443,7 +536,7 @@ fn candidates(
     // Sample interior values before the extrema. A checked overflow at
     // either extreme ends this function's search with an incomplete result.
     for x in [2, -2, 7, -7, 16, -16, 64, -64, 256, -256] {
-        for (slot, domain) in &domains {
+        for (slot, domain) in domains {
             if let Domain::Int(lo, hi) = *domain {
                 let mut args = base.clone();
                 slot.set(&mut args, &Value::Int(x.clamp(lo, hi)));
@@ -453,7 +546,7 @@ fn candidates(
             }
         }
     }
-    for (slot, domain) in &domains {
+    for (slot, domain) in domains {
         if let Domain::Int(lo, hi) = *domain {
             let mid = (i128::from(lo) + i128::from(hi)).div_euclid(2) as i64;
             for x in [mid, lo, hi] {
@@ -464,6 +557,10 @@ fn candidates(
                 }
             }
         }
+    }
+    // Keep previous seeds and boundary coverage ahead of the extra work.
+    if !f.contracts.is_empty() {
+        space.spread(propose);
     }
     Ok((out, false))
 }

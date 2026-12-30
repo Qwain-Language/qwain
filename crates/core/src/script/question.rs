@@ -34,6 +34,9 @@ pub(super) fn scalar_literal(v: &Value) -> String {
                     '\\' => s.push_str("\\\\"),
                     '"' => s.push_str("\\\""),
                     '\t' => s.push_str("\\t"),
+                    '\n' => s.push_str("\\n"),
+                    '\r' => s.push_str("\\r"),
+                    '\0' => s.push_str("\\0"),
                     _ => s.push(c),
                 }
             }

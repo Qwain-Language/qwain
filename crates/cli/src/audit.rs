@@ -7,6 +7,9 @@ use qwain_core::script::{AuditReport, AuditedFunction, Finding, ObservedCall, Sc
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const SCHEMA: &str = "qwain.audit.v1";
 
+pub(super) mod shared;
+mod suggest;
+
 fn collect(args: &[String]) -> Result<AuditReport> {
     let (path, options) = match args {
         [file, rest @ ..] if !file.starts_with('-') => (file.as_str(), rest),
@@ -87,8 +90,22 @@ fn finding_json(name: &str, finding: &Finding) -> String {
             json(expected),
             observed(call)
         ),
-        Finding::Contract { args, error }
-        | Finding::Incomplete {
+        Finding::Contract {
+            args,
+            error,
+            rejected,
+        } => {
+            let detail = rejected
+                .as_ref()
+                .map_or_else(String::new, |r| format!(",{}", shared::rejection_json(r)));
+            format!(
+                r#""call":{},"inputs":[{}],"error":{}{detail}"#,
+                quoted(&call(name, args)),
+                join(args, json),
+                quoted(error)
+            )
+        }
+        Finding::Incomplete {
             args: Some(args),
             error,
         } => format!(
@@ -153,7 +170,16 @@ fn show(f: &AuditedFunction) {
         Some(Finding::Example { expected, call, .. }) => {
             println!("{}  expected {}", observed(call), json(expected))
         }
-        Some(Finding::Contract { args, error }) => println!("{}  {error}", call(name, args)),
+        Some(Finding::Contract {
+            args,
+            error,
+            rejected,
+        }) => {
+            println!("{}  {error}", call(name, args));
+            if let Some(r) = rejected {
+                println!("    {}", shared::rejection(r));
+            }
+        }
         Some(Finding::Incomplete { args, error }) => {
             if let Some(args) = args {
                 print!("{}  ", call(name, args));
@@ -175,6 +201,15 @@ fn show(f: &AuditedFunction) {
 }
 
 pub(super) fn run(args: &[String]) -> Result<bool> {
+    if args.get(1).is_some_and(|s| s == "--suggest") {
+        return suggest::run(args);
+    }
+    if args.get(1).is_some_and(|s| s == "--shared") {
+        return shared::run(args);
+    }
+    if args.iter().any(|a| a == "--mutations") {
+        return super::mutations::run(args);
+    }
     if let [file, flag, name, rest @ ..] = args {
         if flag == "--ask" && !file.starts_with('-') {
             return super::gaps::decide(file, name, rest, true);
