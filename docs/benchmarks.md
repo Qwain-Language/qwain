@@ -31,6 +31,13 @@ printing timings.
   in a local variable first. Both return `12487500`.
 - `sum` and `sum_local` build the same list and add the positions directly.
   If these slow down too, look beyond indexing.
+- `literal` adds `i + 1`. In `lookup`, the same loop reads the 1 from an
+  outer variable named `step`. In `shadow`, `let step = i + step` must read
+  the outer value on every iteration.
+- `discard`, `unused` and `local` add a declaration to the literal case.
+  The first discards 1, the second names it and the third reads that name
+  in the sum. Compare these with `branch` and `branch_local` to see what
+  changes when the declaration lives inside an always-taken branch.
 - `convert` formats the integers from 0 to 31,999. `dictionary` also stores
   each key and looks up the last one.
 

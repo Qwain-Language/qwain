@@ -85,6 +85,25 @@ fn main() -> Result<(), String> {
         let source = READ.replace("total = total + xs[i + 1]", line);
         measure(case, "read", &source, Value::Int(expected), check)?;
     }
+    // Keep an outer name live in every control. The shadow initializer
+    // must read it afresh, even after the preceding iteration wrote a local.
+    let locals = READ.replace("\tvar total", "\tlet step = 1\n\tvar total");
+    for (case, line) in [
+        ("literal", "total = total + (i + 1)"),
+        ("lookup", "total = total + (i + step)"),
+        ("discard", "let _ = 1\n\t\t\ttotal = total + (i + 1)"),
+        ("unused", "let pos = 1\n\t\t\ttotal = total + (i + 1)"),
+        ("local", "let pos = 1\n\t\t\ttotal = total + (i + pos)"),
+        ("shadow", "let step = i + step\n\t\t\ttotal = total + step"),
+        ("branch", "if i >= 0:\n\t\t\t\ttotal = total + (i + 1)"),
+        (
+            "branch_local",
+            "if i >= 0:\n\t\t\t\tlet pos = i + 1\n\t\t\t\ttotal = total + pos",
+        ),
+    ] {
+        let source = locals.replace("total = total + xs[i + 1]", line);
+        measure(case, "read", &source, Value::Int(expected), check)?;
+    }
     measure(
         "convert",
         "convert",

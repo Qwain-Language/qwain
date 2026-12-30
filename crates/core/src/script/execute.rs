@@ -94,17 +94,18 @@ impl Env {
     }
 
     fn push(&mut self) {
-        self.scopes.push(BTreeMap::new());
+        self.scopes.push(None);
     }
     fn define(&mut self, key: &str, v: Value, mutable: bool, ty: Option<&str>) -> Result<()> {
         if key == "_" {
             return Ok(());
         }
         if let Some(scope) = self.scopes.last_mut() {
-            if scope.contains_key(key) {
+            let scope = scope.get_or_insert_default();
+            if scope.fresh.as_deref() == Some(key) || scope.others.contains_key(key) {
                 return Err(format!("name.duplicate_variable {key}"));
             }
-            let prior = self.vars.remove(key).map(|v| {
+            let prior = self.vars.insert(key.into(), v).map(|v| {
                 Binding(
                     v,
                     self.mutable.remove(key),
@@ -112,9 +113,16 @@ impl Env {
                     self.origins.remove(key),
                 )
             });
-            scope.insert(key.into(), prior);
-        } else if self.vars.contains_key(key) {
-            return Err(format!("name.duplicate_variable {key}"));
+            if prior.is_none() && scope.fresh.is_none() {
+                scope.fresh = Some(key.into());
+            } else {
+                scope.others.insert(key.into(), prior);
+            }
+        } else {
+            if self.vars.contains_key(key) {
+                return Err(format!("name.duplicate_variable {key}"));
+            }
+            self.vars.insert(key.into(), v);
         }
         if mutable {
             self.mutable.insert(key.into());
@@ -122,14 +130,20 @@ impl Env {
         if let Some(t) = ty {
             self.types.insert(key.into(), t.into());
         }
-        self.vars.insert(key.into(), v);
         Ok(())
     }
     fn pop(&mut self) {
-        for (key, prior) in self.scopes.pop().expect("paired lexical scope") {
+        let Some(scope) = self.scopes.pop().expect("paired lexical scope") else {
+            return;
+        };
+        for (key, prior) in scope
+            .fresh
+            .map(|key| (key, None))
+            .into_iter()
+            .chain(scope.others)
+        {
             self.mutable.remove(&key);
             self.types.remove(&key);
-            self.vars.remove(&key);
             self.origins.remove(&key);
             if let Some(Binding(v, m, t, origin)) = prior {
                 if let Some(source) = origin {
@@ -142,6 +156,8 @@ impl Env {
                     self.types.insert(key.clone(), t);
                 }
                 self.vars.insert(key, v);
+            } else {
+                self.vars.remove(&key);
             }
         }
     }
@@ -657,6 +673,35 @@ impl Vm<'_> {
         }
     }
 
+    fn bind_values(
+        &mut self,
+        env: &mut Env,
+        plan: bindings::Bindings<'_>,
+        mutable: bool,
+        parts: impl IntoIterator<Item = Value>,
+        source: Option<why::graph::Origin>,
+    ) -> Result<()> {
+        for (i, (name, v)) in plan.names.iter().zip(parts).enumerate() {
+            let ty = plan.constraint(i);
+            if let Some(t) = ty {
+                self.program.ensure(t, &v)?;
+            }
+            match name {
+                Pattern::Bind(k) | Pattern::Rest(k) => {
+                    if let (Some(src), Some(g)) = (&source, self.graph()) {
+                        g.replace(src.clone());
+                        self.observe(|| WhyAction::Bind(k.clone()), &v, None);
+                    }
+                    env.define(k, v, mutable, ty)?;
+                    self.remember(env, k);
+                }
+                Pattern::Wild => (),
+                _ => return Err("pattern.binding".into()),
+            }
+        }
+        Ok(())
+    }
+
     fn statement(&mut self, stmt: &Statement, env: &mut Env, needs_value: bool) -> Result<Flow> {
         match &stmt.kind {
             Stmt::Expr(e) => {
@@ -729,8 +774,13 @@ impl Vm<'_> {
                     }
                     _ => self.eval(value, env)?,
                 };
-                if let ([Pattern::Bind(k)], None) = (names.as_slice(), fallback) {
-                    self.observe_root(|| WhyAction::Bind(k.clone()), value, &raw);
+                if fallback.is_none() && !plan.unpacks() {
+                    if let Pattern::Bind(k) = &names[0] {
+                        self.observe_root(|| WhyAction::Bind(k.clone()), value, &raw);
+                    }
+                    // Ordinary let/var needs no one-element vector.
+                    self.bind_values(env, plan, *mutable, [raw], None)?;
+                    return Ok(Flow::Next(None));
                 }
                 let parts = if let Some(recovery) = fallback {
                     let result = self.guard_values(
@@ -767,26 +817,7 @@ impl Vm<'_> {
                         .ok_or("pattern.arity")?
                 };
                 let source = self.graph().map(|g| g.current());
-                for (i, (name, v)) in names.iter().zip(parts).enumerate() {
-                    let ty = plan.constraint(i);
-                    if let Some(t) = ty {
-                        self.program.ensure(t, &v)?;
-                    }
-                    match name {
-                        Pattern::Bind(k) | Pattern::Rest(k) => {
-                            if self.graph().is_some() && (fallback.is_some() || plan.unpacks()) {
-                                if let (Some(g), Some(src)) = (self.graph(), &source) {
-                                    g.replace(src.clone());
-                                }
-                                self.observe(|| WhyAction::Bind(k.clone()), &v, None);
-                            }
-                            env.define(k, v, *mutable, ty)?;
-                            self.remember(env, k);
-                        }
-                        Pattern::Wild => (),
-                        _ => return Err("pattern.binding".into()),
-                    }
-                }
+                self.bind_values(env, plan, *mutable, parts, source)?;
             }
             Stmt::BindBlock(name, ty, block) => {
                 let line = self.line;
@@ -930,18 +961,22 @@ impl Vm<'_> {
                 }
                 let origin = self.graph().map(|g| g.current());
                 let control = self.graph().map(|g| g.push_control());
-                // Branches own their nested scopes. If the body introduces
-                // no other locals, keep the loop bindings until the last
-                // row and restore outer names once. A trace still opens
-                // a fresh scope per row to track each binding's origin.
-                let reuse = rows.len() > 1
-                    && origin.is_none()
+                // Loop variables live across rows, but declarations in the
+                // body must expire even on continue. Traces still bind each
+                // row separately so every value has its own origin.
+                let reuse = rows.len() > 1 && origin.is_none();
+                let locals = reuse
                     && body
                         .iter()
-                        .all(|s| matches!(s.kind, Stmt::Assign(..) | Stmt::Expr(_) | Stmt::If(..)));
+                        .any(|s| matches!(s.kind, Stmt::Let { .. } | Stmt::BindBlock(..)));
                 while let Some(row) = rows.next() {
                     let flow = env.with_row(names, row, origin.as_ref(), |scope| loop {
-                        match self.run_block(body, scope, needs_value)? {
+                        let flow = if locals {
+                            self.nested(body, scope, needs_value)?
+                        } else {
+                            self.run_block(body, scope, needs_value)?
+                        };
+                        match flow {
                             Flow::Next(Some(v)) => out.push(v),
                             Flow::Next(None) | Flow::Continue => (),
                             exit => return Ok(exit),

@@ -227,9 +227,18 @@ struct Env {
     vars: BTreeMap<String, Value>,
     mutable: std::collections::BTreeSet<String>,
     types: BTreeMap<String, String>,
-    scopes: Vec<BTreeMap<String, Option<Binding>>>,
+    // A branch that only assigns to outer variables needs no undo records.
+    scopes: Vec<Option<LocalScope>>,
     aggregate: Option<(String, Items)>,
     bound_guards: Option<Arc<check::GuardSites>>,
+}
+
+// A single fresh name needs no tree or saved value. Keep the scope
+// stack small even for deeply nested blocks without declarations.
+#[derive(Default)]
+struct LocalScope {
+    fresh: Option<String>,
+    others: BTreeMap<String, Option<Binding>>,
 }
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
