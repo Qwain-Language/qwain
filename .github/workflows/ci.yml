@@ -35,6 +35,8 @@ jobs:
         run: node tools/benchmark_verify.cjs --check
       - name: Check audit outcomes and probe counts
         run: cargo run --release --frozen -p qwain-core --example measure_audit -- --check
+      - name: Check in-process loop results in both engines
+        run: cargo run --release --frozen -p qwain-core --example measure_loops -- --check
       - name: Compare both engines on generated Qwain programs
         run: cargo run --release --frozen -p qwain-core --example audit_programs -- --seed ${{ github.run_id }} --cases 1600 --out target/generated
       - name: Save generated counterexamples

@@ -1,6 +1,7 @@
 use qwain_core::script::{
     Script,
     Value::{self, *},
+    WhyAction,
 };
 
 const PODIUM: &str = include_str!("../../../examples/podium.qw");
@@ -48,6 +49,98 @@ fn flat_for_keeps_each_result_in_order_and_skips_empty_sources() {
         let expected = List((1..=len).map(Int).collect());
         same(src, "collect", vec![xs], expected);
     }
+}
+
+#[test]
+fn loop_locals_expire_on_continue_and_break_and_restore_outer_names() {
+    let source = "fn sum() -> int:
+    var i = 30
+    var base: int in 0..=8 = 5
+    var total = 0
+    for i in 0..6:
+        let base = base + i
+        if i == 1:
+            continue
+        var item = base
+        item = item + 10
+        if i == 4:
+            break
+        total = total + item
+    base = base + 1
+    i = i + 1
+    return total + base + i";
+    same(source, "sum", vec![], Int(87));
+    let graph = Script::parse(source).unwrap().why_graph("sum()").unwrap();
+    assert_eq!(graph.actual, Int(87));
+    let captured: Vec<_> = graph
+        .steps
+        .iter()
+        .filter(|s| s.line == 6 && matches!(&s.action, WhyAction::Bind(k) if k == "base"))
+        .map(|s| s.value.clone().unwrap())
+        .collect();
+    assert_eq!(captured, [Int(5), Int(6), Int(7), Int(8), Int(9)]);
+}
+
+#[test]
+fn a_zip_recreates_block_bindings_and_mutable_snapshots_for_each_result() {
+    let source = "fn collect() -> List[int]:
+    let values = [10]
+    let result: List[int]
+        for i, x in 0.., [2, 4, 8]:
+            var values = values
+            values.push!(x)
+            let pos: int
+                if i == 1:
+                    0
+                else:
+                    1
+            values[pos]
+    return result";
+    same(
+        source,
+        "collect",
+        vec![],
+        List(vec![Int(2), Int(10), Int(8)].into()),
+    );
+    reject(
+        &source.replace(
+            "var values = values",
+            "let i = 0\n            var values = values",
+        ),
+        "name.duplicate_variable i",
+    );
+}
+
+#[test]
+fn a_block_binding_alone_requires_a_new_scope_on_every_row() {
+    let source = "fn first(xs: List[int]) -> int:
+    var n: int in 0..=3 = 2
+    for x in xs:
+        let n: int
+            x + n
+        if n > 3:
+            return n
+    n = n + 1
+    return n";
+    same(
+        source,
+        "first",
+        vec![List(vec![Int(1), Int(1)].into())],
+        Int(3),
+    );
+    same(
+        source,
+        "first",
+        vec![List(vec![Int(0), Int(4)].into())],
+        Int(6),
+    );
+    let invalid = source.replace("n = n + 1", "n = n + 2");
+    both_reject(
+        &invalid,
+        "first",
+        vec![List(vec![Int(1), Int(1)].into())],
+        "type.expected int in 0..=3",
+    );
 }
 
 #[test]

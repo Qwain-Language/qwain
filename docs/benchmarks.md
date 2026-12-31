@@ -9,6 +9,41 @@ total = total + xs[i + 1]
 
 Try one line at a time, with `j = i + 1`. The preview.6 CLI exhausted its cumulative memory budget on both versions. Preview.7 shares the list storage on reads. Saving a copy still gives you a value you can rely on, even if the original changes later.
 
+## Measure loops without starting the CLI
+
+From a source checkout, run the result check first. The second command writes
+one JSON object per sample to standard output.
+
+```sh
+cargo run --release --frozen -p qwain-core --example measure_loops -- --check
+cargo run --release --frozen -p qwain-core --example measure_loops
+```
+
+[The Rust driver](../crates/core/examples/measure_loops.rs) parses each
+function and prepares its typed plan before timing begins. Each engine runs
+one warm-up and three timed calls on the same worker. Every call starts with
+fresh locals and budgets. The timer includes VM setup and the function body.
+The answer check and JSON output happen after the timer stops. With
+`--check`, the driver checks one call per function and engine without
+printing timings.
+
+- `index` reads `xs[i + 1]` 24,975 times. `index_local` saves the position
+  in a local variable first. Both return `12487500`.
+- `sum` and `sum_local` build the same list and add the positions directly.
+  If these slow down too, look beyond indexing.
+- `literal` adds `i + 1`. In `lookup`, the same loop reads the 1 from an
+  outer variable named `step`. In `shadow`, `let step = i + step` must read
+  the outer value on every iteration.
+- `discard`, `unused` and `local` add a declaration to the literal case.
+  The first discards 1, the second names it and the third reads that name
+  in the sum. Compare these with `branch` and `branch_local` to see what
+  changes when the declaration lives inside an always-taken branch.
+- `convert` formats the integers from 0 to 31,999. `dictionary` also stores
+  each key and looks up the last one.
+
+Each `ns` value covers one call. Alternate builds and compare several runs
+on an idle machine before attributing a difference to a code change.
+
 ## Replay a generated pair
 
 Does sorting a list change which values you can put in it? In a reduced test case, `xs` has type `List[Score]` and `Score` covers 0 through 4. Try the two declarations separately. Both should leave you with a list that rejects 5.

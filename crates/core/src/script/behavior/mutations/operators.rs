@@ -1,6 +1,7 @@
 //! Edit tokens of a single typed target. String contents are never tokens.
 //! The caller reparses the entire module and checks the replacement's type.
 use super::{expr, ExpressionTarget, Result, MAX_MUTATIONS};
+use crate::script::typed::Type;
 
 pub(super) struct Edit {
     pub offset: usize,
@@ -15,6 +16,17 @@ pub(super) fn changes(site: &ExpressionTarget) -> Result<Vec<Edit>> {
     let tokens = expr::lex(source, site.line)?;
     let mut edits = Vec::new();
     let offset = |token: &str| token.as_ptr() as usize - source.as_ptr() as usize;
+    let edit = |from: usize, to: usize, after: String, boundary| {
+        let mut replacement = source.clone();
+        replacement.replace_range(from..to, &after);
+        Edit {
+            offset: site.offset + from,
+            before: source[from..to].into(),
+            after,
+            boundary,
+            replacement,
+        }
+    };
     for (i, &op) in tokens.iter().enumerate() {
         if i == 0 || !matches!(op, "<" | ">" | "<=" | ">=" | "+") {
             continue;
@@ -94,17 +106,28 @@ pub(super) fn changes(site: &ExpressionTarget) -> Result<Vec<Edit>> {
             let Some(bound) = bound else { continue };
             (format!("{lhs} {sign} {bound}"), Some(bound))
         };
-        let mut replacement = source.clone();
-        replacement.replace_range(from..to, &after);
-        edits.push(Edit {
-            offset: site.offset + from,
-            before: source[from..to].into(),
-            after,
-            boundary,
-            replacement,
-        });
+        edits.push(edit(from, to, after, boundary));
         if edits.len() > MAX_MUTATIONS {
             break;
+        }
+    }
+    // Both arms must be whole local names. Never interpret the tail
+    // of a nested conditional as the two results of the outer one.
+    if let ["if", condition @ .., ":", yes, "else", ":", no] = tokens.as_slice() {
+        let local = |name: &str| site.variables.iter().any(|v| v == name);
+        if site.expected == Type::Int
+            && yes != no
+            && local(yes)
+            && local(no)
+            && !condition.iter().any(|t| matches!(*t, "if" | "else"))
+        {
+            for name in [*yes, *no] {
+                if edits.len() > MAX_MUTATIONS {
+                    break;
+                }
+                let from = offset(name);
+                edits.push(edit(from, from + name.len(), "0".into(), None));
+            }
         }
     }
     Ok(edits)

@@ -548,11 +548,11 @@ fn added_case(
             matched: false,
         };
         vm.call_observer = Some(&mut watch);
-        let row = script.check_case_in(revised, case, Some(&plan), vm)?.0;
+        let row = script.check_case_in(revised, case, Some(&plan), &mut vm)?.0;
         return Ok((row, watch.matched));
     }
     Ok((
-        script.check_case_in(revised, case, Some(&plan), vm)?.0,
+        script.check_case_in(revised, case, Some(&plan), &mut vm)?.0,
         false,
     ))
 }

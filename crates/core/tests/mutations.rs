@@ -5,6 +5,51 @@ fn snapshot(source: &str) -> Snapshot {
 }
 
 #[test]
+fn an_empty_input_can_hide_a_dropped_branch_value() {
+    let text = "## Копии\nfn copies(items: int in 0..=4, limit: int in 0..=4) -> int:
+\texamples:
+\t\t(0, 1) => 0
+\t\t(4, 2) => 2
+\treturn if items < limit: items else: limit"
+        .replace('\n', "\r\n");
+    let base = snapshot(&text);
+    let report = base.mutation_audit(None).unwrap();
+    assert_eq!(report.changes.len(), 2);
+    let lost = &report.changes[0];
+    assert_eq!(lost.offset, text.find("items else:").unwrap());
+    assert_eq!((&*lost.before, &*lost.after), ("items", "0"));
+    let MutationOutcome::Uncovered { witness, .. } = &lost.outcome else {
+        panic!("{lost:?}")
+    };
+    assert_eq!(witness.changed_result, "0");
+    let other = &report.changes[1];
+    assert_eq!(other.offset, text.rfind("limit").unwrap());
+    assert!(matches!(
+        other.outcome,
+        MutationOutcome::Detected { line: 5, .. }
+    ));
+    let with_example = text.replace("\treturn", &format!("\t\t{}\r\n\treturn", witness.example));
+    let checked = snapshot(&with_example).mutation_audit(None).unwrap();
+    assert_eq!(checked.counts().detected, 2);
+    assert_eq!(base.file("entry.qw").unwrap().source(), text);
+}
+
+#[test]
+fn dropping_a_branch_requires_two_distinct_integer_bindings() {
+    for (ty, expr, arg) in [
+        ("str", "if ok: x else: y", "\"x\""),
+        ("int", "if ok: x else: x", "1"),
+        ("int", "if ok: x else: 0", "1"),
+        ("int", "if ok: x else: y * 2", "1"),
+        ("int", "if ok: x else: if ok: y else: x", "1"),
+    ] {
+        let src = format!("fn pick(ok: bool, x: {ty}, y: {ty}) -> {ty}:\n\texamples:\n\t\t(true, {arg}, {arg}) => {arg}\n\treturn {expr}");
+        let report = snapshot(&src).mutation_audit(None).unwrap();
+        assert_eq!(report.status(), "no_changes", "{expr}");
+    }
+}
+
+#[test]
 fn each_suggestion_replays_as_written_even_in_a_nested_call() {
     // A numeric row and a nested record. The shorter input returns before
     // either boundary. Only one seed has a usable delimiter.

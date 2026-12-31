@@ -10,7 +10,7 @@ use super::{
 use qwain_core::{
     script::{
         editor::{field_fix, FieldFix},
-        ExampleConflict, Script,
+        ExampleConflict, ExampleError, Script,
     },
     MAX_SOURCE,
 };
@@ -317,10 +317,10 @@ pub(super) fn execute(
     let fields = match mode {
         "inspect" => inspect(script, &script.function_info(), false),
         "test" | "verify" => {
-            let rows = match (mode, line) {
-                ("verify", _) => script.test_typed_all()?,
-                (_, Some(n)) => vec![script.test_example(n)?],
-                _ => script.test()?,
+            let rows = if mode == "verify" {
+                script.test_typed_all()?
+            } else {
+                script.test_with_context(line)?
             };
             let passed = rows.iter().filter(|r| r.passed());
             let failed = rows.iter().filter(|r| !r.passed());
@@ -345,6 +345,22 @@ pub(super) fn execute(
     Ok(format!(r#"{{"schema":"qwain.ide.v1",{fields}}}"#))
 }
 
+pub(super) fn example_context(error: &(dyn std::error::Error + 'static)) -> String {
+    let Some(failure) = error.downcast_ref::<ExampleError>() else {
+        return String::new();
+    };
+    let Some(line) = failure.example_line else {
+        return String::new();
+    };
+    // Decimal strings preserve all 64 bits in JavaScript clients.
+    let rejected = failure
+        .rejected
+        .map_or_else(String::new, |(clause, actual)| {
+            format!(r#","clause":{clause},"actual":"{actual}""#)
+        });
+    format!(r#","example":{{"line":{line}{rejected}}}"#)
+}
+
 pub(super) fn run(args: &[String]) -> Result<bool> {
     if let [cmd, rest @ ..] = args {
         if cmd == "project" {
@@ -360,8 +376,9 @@ pub(super) fn run(args: &[String]) -> Result<bool> {
         }
         Err(e) => {
             println!(
-                r#"{{"schema":"qwain.ide.v1","error":{}{}{}}}"#,
+                r#"{{"schema":"qwain.ide.v1","error":{}{}{}{}}}"#,
                 quoted(&e.to_string()),
+                example_context(e.as_ref()),
                 super::examples::conflict(conflict.as_ref()),
                 correction.as_ref().map_or_else(String::new, fix_json)
             );

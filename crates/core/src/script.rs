@@ -227,9 +227,18 @@ struct Env {
     vars: BTreeMap<String, Value>,
     mutable: std::collections::BTreeSet<String>,
     types: BTreeMap<String, String>,
-    scopes: Vec<BTreeMap<String, Option<Binding>>>,
+    // A branch that only assigns to outer variables needs no undo records.
+    scopes: Vec<Option<LocalScope>>,
     aggregate: Option<(String, Items)>,
     bound_guards: Option<Arc<check::GuardSites>>,
+}
+
+// A single fresh name needs no tree or saved value. Keep the scope
+// stack small even for deeply nested blocks without declarations.
+#[derive(Default)]
+struct LocalScope {
+    fresh: Option<String>,
+    others: BTreeMap<String, Option<Binding>>,
 }
 
 struct Binding(Value, bool, Option<String>, Option<why::graph::Origin>);
@@ -360,6 +369,25 @@ struct ExamplePlan<'a> {
     shared: Option<typed::TypedFunction<'a>>,
 }
 
+/// A runtime error may point to a declaration or a helper. Keep the
+/// triggering example separately, in the module selected by the caller.
+#[derive(Debug)]
+pub struct ExampleError {
+    pub message: String,
+    pub example_line: Option<usize>,
+    /// One-based condition and the rejected integer or Boolean. Only the
+    /// outer call's postconditions can supply this evidence.
+    pub rejected: Option<(usize, BehaviorAnswer)>,
+}
+
+impl std::fmt::Display for ExampleError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExampleError {}
+
 /// Script examples compare both the return value and the entire receiver.
 #[derive(Debug)]
 pub struct ExampleResult {
@@ -433,21 +461,31 @@ impl Script {
     /// Run all local examples, with no external resources. Imported examples
     /// are checked when testing the corresponding module separately.
     pub fn test(&self) -> Result<Vec<ExampleResult>> {
-        self.test_selected(None, None)
+        self.test_with_context(None).map_err(|e| e.message)
     }
 
     /// Run exactly one inline example in this snapshot, including its receiver.
     pub fn test_example(&self, line: usize) -> Result<ExampleResult> {
-        self.test_selected(None, Some(line))?
+        self.test_with_context(Some(line))
+            .map_err(|e| e.message)?
             .pop()
             .ok_or_else(|| format!("{line} example.unknown"))
+    }
+
+    /// Like test or test_example, retaining the location of an interrupted
+    /// example without running it again or exposing its inputs.
+    pub fn test_with_context(
+        &self,
+        line: Option<usize>,
+    ) -> std::result::Result<Vec<ExampleResult>, ExampleError> {
+        self.test_selected(None, line)
     }
 
     /// Execute the selected function or method's examples through both paths.
     /// A disagreement between interpreters is distinct from a wrong example.
     pub fn test_typed(&self, name: &str) -> Result<Vec<ExampleResult>> {
         let plan = with_stack(|| self.example_plan(name))?;
-        self.test_selected(Some(&plan), None)
+        self.test_selected(Some(&plan), None).map_err(|e| e.message)
     }
 
     /// Check every local example with both engines. An unsupported function
@@ -500,7 +538,9 @@ impl Script {
         &self,
         plan: Option<&ExamplePlan<'_>>,
         line: Option<usize>,
-    ) -> Result<Vec<ExampleResult>> {
+    ) -> std::result::Result<Vec<ExampleResult>, ExampleError> {
+        let mut example_line = None;
+        let mut rejected = None;
         with_stack(|| {
             let mut rows = vec![];
             for f in self.local_functions() {
@@ -511,12 +551,26 @@ impl Script {
                     if line.is_some_and(|n| n != case.line) {
                         continue;
                     }
-                    let (row, _) = self.check_case(f, case, plan, false)?;
+                    let mut vm = Vm::new(self, &[], None);
+                    let (row, _) =
+                        self.check_case_in(f, case, plan, &mut vm)
+                            .inspect_err(|_| {
+                                example_line = Some(case.line);
+                                rejected = vm.rejected.map(|(i, value)| (i + 1, value));
+                            })?;
                     rows.push(row);
                 }
             }
+            if let Some(n) = line.filter(|_| rows.is_empty()) {
+                return Err(format!("{n} example.unknown"));
+            }
             rows.sort_by_key(|r| r.line);
             Ok(rows)
+        })
+        .map_err(|message| ExampleError {
+            message,
+            example_line,
+            rejected,
         })
     }
 
@@ -529,7 +583,7 @@ impl Script {
     ) -> Result<(ExampleResult, Option<project::Dependencies>)> {
         let mut vm = Vm::new(self, &[], None);
         vm.dependencies = track.then(project::Dependencies::default);
-        self.check_case_in(f, case, plan, vm)
+        self.check_case_in(f, case, plan, &mut vm)
     }
 
     fn check_case_in(
@@ -537,7 +591,7 @@ impl Script {
         f: &Function,
         case: &Example,
         plan: Option<&ExamplePlan<'_>>,
-        mut vm: Vm<'_>,
+        vm: &mut Vm<'_>,
     ) -> Result<(ExampleResult, Option<project::Dependencies>)> {
         vm.line = case.line;
         let row = vm
@@ -566,7 +620,7 @@ impl Script {
                 return Err(format!("{} typed.disagreement {}", case.line, f.name));
             }
         }
-        Ok((row, vm.dependencies))
+        Ok((row, vm.dependencies.take()))
     }
 
     /// Invoke a function without granting filesystem or console access.

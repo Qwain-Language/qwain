@@ -54,6 +54,39 @@ fn ide(args: &[&str], source: &str, code: i32) -> String {
 }
 
 #[test]
+fn failed_contract_keeps_the_triggering_row_and_exact_scalar_in_both_protocols() {
+    let source = "fn size(x: int) -> int where (result >= 0, result <= 3):\n\texamples:\n\t\t0 => 0\n\t\t9007199254740993 => 1\n\treturn x";
+    let frame = format!("main.qw {}\n{source}", source.len());
+    for reply in [
+        ide(&["test"], source, 2),
+        ide(&["test", "4"], source, 2),
+        ide(&["project", "test", "main.qw"], &frame, 2),
+    ] {
+        assert!(
+            reply.contains(r#""error":"1 size contract.failed size""#),
+            "{reply}"
+        );
+        assert!(
+            reply.contains(r#""example":{"line":4,"clause":2,"actual":"9007199254740993"}"#),
+            "{reply}"
+        );
+    }
+    assert!(ide(&["test", "3"], source, 0).contains(r#""passed":[3]"#));
+    let unknown = ide(&["test", "5"], source, 2);
+    assert!(unknown.contains("example.unknown") && !unknown.contains("\"example\":"));
+}
+
+#[test]
+fn helper_and_setup_errors_do_not_report_a_rejected_outer_result() {
+    for (arg, body) in [("1", "helper(x)"), ("helper(1)", "x")] {
+        let source = format!("fn helper(x: int) -> int where (result == 0):\n\treturn x\n\nfn outer(x: int) -> int:\n\texamples:\n\t\t{arg} => 0\n\treturn {body}");
+        let reply = ide(&["test"], &source, 2);
+        assert!(reply.contains("contract.failed helper"), "{reply}");
+        assert!(reply.contains(r#""example":{"line":6}"#), "{reply}");
+    }
+}
+
+#[test]
 fn narrow_balances_questions_without_exposing_predictions() {
     let source = include_str!("../../../examples/shop/boundary.qw");
     let ask = |fixes: &[i32], history: &str, count: usize, code| {

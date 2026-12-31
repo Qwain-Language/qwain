@@ -23,9 +23,29 @@ Paste this into a `.qw` or `.qwain` file. Once you've [connected the CLI](#conne
 
 **Qwain: Why?** in the Command Palette follows the example under the cursor. Elsewhere you can choose an example or type a call such as `shipping(51)`. A call without an example shows what happened without declaring the result correct.
 
+## Which example broke the contract?
+
+```qwain
+fn restore(n: int) -> int where (result >= 0, result <= 8):
+	examples:
+		4 => 4
+		9 => 8
+	return n
+```
+
+Run all examples. The second row gets a diagnostic, **Result 9 violates
+where condition 2.** Expand the problem to jump to the contract. The first
+condition allows 9, but the second caps the result at 8. Try
+`return if n > 8: 8 else: n` and rerun the examples.
+
+This detail comes from an explicit test run. The matching CLI can report a
+rejected integer or Boolean from the function under test. If a helper
+fails, the diagnostic names the helper. Older CLIs may only report the
+declaration line.
+
 ## Find a missing example
 
-Remove the `50 => 0` row from the example above. Run **Qwain: Find Missing Examples…** and choose `shipping`. The remaining orders pass, but the fee changes between 50 and 51. What should the shop charge at 50?
+Remove the `50 => 0` row from the shipping example at the top. Run **Qwain: Find Missing Examples…** and choose `shipping`. The remaining orders pass, but the fee changes between 50 and 51. What should the shop charge at 50?
 
 Select `50 => ?` and enter the fee. Qwain checks your answer against the other examples and shows what the code does. Choose **Add Example** to insert just that row in the current buffer. Undo removes it. If the example fails, use **Qwain: Explain Fixes…** to review possible changes. You can keep the example even if you reject every fix.
 
@@ -49,7 +69,7 @@ Choose a passing row to check the expression again and open its diff. Closing th
 
 ## Ask models for a fix
 
-Use extension 0.18.0 with the preview.18 CLI. After an upgrade or rollback, run `code --list-extensions --show-versions` and check the version beside `qwain-language.qwain`. Reload the window after switching versions. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
+Use extension 0.19.0 with the preview.19 CLI. After an upgrade or rollback, run `code --list-extensions --show-versions` and check the version beside `qwain-language.qwain`. Reload the window after switching versions. If VS Code still points to an earlier download, run **Qwain: Select CLI…** and choose the executable from the new kit.
 
 Undo the change above, save the file, and run the examples. Click **Ask models…** above the failing order or run **Qwain: Ask Models for Fixes…**. Pick `e1`, the expression `total > 50`.
 
@@ -139,7 +159,7 @@ Open `examples/why-xor/xor.qw` from the editor kit. Click **Why?** above the fir
 
 Select **Try only a**, then **Try only b**. Each button runs the first call with one input from the second. Changing just `a` leaves the class at 1. Changing just `b` flips it to 0. Trials are available for pure functions with fully supplied integer or Boolean arguments and at least two changed inputs. Methods, strings, collections and omitted defaults stay available for comparison without trials.
 
-**Summary** links the result to the decisions behind it. **Layers** groups named values by dependency. **Trace** shows all recorded events. Long views show 100 events or values per page. Choose **Last** to see how a loop ended. A numbered link opens the page containing that event. **Only show the result path** filters the whole trace.
+**Summary** links the result to the decisions behind it. For long calls, the result and the last few steps that led to it appear first. Select an event number to jump straight to that step in **Trace**. **Layers** groups named values by dependency. **Trace** shows all recorded events. Long views show 100 events or values per page. Choose **Last** to see how a loop ended. A numbered link opens the page containing that event. **Only show the result path** filters the whole trace.
 
 Switching pages and tabs reuses the recording. **Qwain: Compare Two Calls…** starts a fresh comparison from the current buffers. Editing a source closes the old panel.
 
@@ -219,7 +239,7 @@ Editor kits include a matching CLI. From the unpacked folder run `.\qwain.exe in
 
 **For a standalone VSIX**, choose the executable yourself.
 
-1. Install the local `qwain-vscode-0.18.0.vsix` through **Extensions: Install from VSIX…**.
+1. Install the local `qwain-vscode-0.19.0.vsix` through **Extensions: Install from VSIX…**.
 2. Use the Qwain executable from the same editor kit. If building from source, run `cargo build --release --frozen --bin qwain` at the repository root. The executable is `target/release/qwain` (`qwain.exe` on Windows).
 3. In a trusted workspace, run **Qwain: Select CLI…** and select that executable. Selecting a file runs it to check compatibility. Choose only a binary you trust. To disconnect, clear `qwain.cliPath` in user settings.
 
@@ -248,7 +268,7 @@ Use Node.js 22 or later and the `vsce` command from `@vscode/vsce`. Run these co
 ```sh
 npm ci --ignore-scripts
 npm test
-npm run package -- --out qwain-vscode-0.18.0.vsix
+npm run package -- --out qwain-vscode-0.19.0.vsix
 ```
 
 Set `QWAIN_BIN` to the absolute path of a matching executable to run the CLI integration tests. The two npm packages in the lockfile are test dependencies. The VSIX contains the extension's JavaScript and no bundled compiler.

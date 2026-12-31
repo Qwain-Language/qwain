@@ -766,7 +766,11 @@ impl<'a> Vm<'a> {
             mut receiver,
             expected,
             expected_receiver,
-        } = self.expectation(ex)?;
+        } = self.expectation(ex).inspect_err(|_| {
+            // A call used to construct an argument or expectation can
+            // fail before the function under test is ever entered.
+            self.rejected = None;
+        })?;
         let before = receiver.clone();
         let args = inputs.iter().cloned().map(|v| (None, v)).collect();
         self.trace = trace;

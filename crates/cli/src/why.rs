@@ -194,7 +194,11 @@ fn human(report: &Explanation) {
         print_step(step);
     }
     if report.truncated {
-        println!("  Trace truncated. No edits checked.")
+        if report.steps.is_empty() {
+            println!("  Recording limit reached. Try a smaller input or a helper function.");
+        } else {
+            println!("  Trace truncated. No edits checked.");
+        }
     }
     for edit in &report.suggestions {
         println!(
@@ -210,6 +214,10 @@ fn human(report: &Explanation) {
 }
 
 fn print_step(step: &WhyStep) {
+    render_step(step, true);
+}
+
+fn render_step(step: &WhyStep, links: bool) {
     let (id, expr) = step.site.as_ref().map_or_else(
         || (String::new(), String::new()),
         |(id, expr)| (format!("{id} "), short(expr)),
@@ -280,7 +288,7 @@ fn print_step(step: &WhyStep) {
         step.line,
         desc.trim_end()
     );
-    if let Some(node) = &step.node {
+    if let Some(node) = step.node.as_ref().filter(|_| links) {
         let show = |n: &usize| format!("#{n}");
         if !node.data.is_empty() {
             print!("  <- {}", join(&node.data, show));

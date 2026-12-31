@@ -118,6 +118,19 @@ test('one recording serves all Why views and keeps the selected path distinct', 
   assert.ok(html.includes('id="s0-' + report.decisions[0] + '"'));
 });
 
+test('a long loop opens at the result and links straight to its last update', { skip: !cli }, async () => {
+  const source = 'fn total(n: int) -> int:\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\treturn x';
+  const report = await core.request(cli, source, 'views', 'total(400)');
+  assert.equal(report.recorded, 403);
+  assert.deepEqual(report.overview, [398, 399, 400, 401, 402, 403]);
+  const { page } = why.render(report);
+  const summary = page({ side: 0, tab: 'Summary' }).page.html;
+  assert.match(summary, /data-jump="0-403"[\s\S]+data-jump="0-402"/);
+  assert.match(page({ side: 0, tab: 'Trace', focus: 402 }).page.html, /id="s0-402"/);
+  const { overview, ...older } = report;
+  assert.match(why.render(older).html, /data-jump="0-403"/);
+});
+
 test('long traces link late decisions and reject incomplete recordings', { skip: !cli }, async () => {
   const source = 'fn last(n: int) -> int:\n\tvar x = 0\n\tfor i in 0..n:\n\t\tx = x + 1\n\tif x >= 160:\n\t\treturn 1\n\treturn 0';
   const pair = await core.request(cli, source, 'compare', ['last(150)', 'last(180)']);
@@ -596,6 +609,45 @@ test('a dictionary conflict points to both writes, including the unvisited branc
   });
   assert.match(core.explainError('typed.dict_annotation'), /Dict\[str, int\]/);
   assert.match(core.explainError('type.dict_key d expected str got int'), /keys must be strings/);
+});
+
+test('a rejected example points back to its contract and preserves the exact result', { skip: !cli }, async () => {
+  const source = 'fn restore(n: int) -> int where (result >= 0, result <= 8):\n' +
+    '\texamples:\n\t\t4 => 4\n\t\t9007199254740993 => 8\n\treturn n';
+  await assert.rejects(core.request(cli, source, 'test'), e => {
+    const problem = core.diagnostic(e.message, e.example, 5);
+    assert.equal(problem.line, 4);
+    assert.equal(problem.code, 'contract.failed');
+    assert.equal(problem.message, 'restore · Result 9007199254740993 violates where condition 2.');
+    assert.deepEqual(core.relatedLocations(problem, null, 5), [{ line: 0, message: 'Contract checked here' }]);
+    return true;
+  });
+  const invalid = source.replace('n: int', 'n: int in 0..=32');
+  await assert.rejects(core.request(cli, invalid, 'test', 4), e => {
+    const problem = core.diagnostic(e.message, e.example, 5);
+    assert.equal(problem.line, 4);
+    assert.equal(problem.code, 'type.expected');
+    assert.equal(problem.message, 'restore · Expected an integer in 0..=32.');
+    return true;
+  });
+});
+
+test('failed examples tolerate older CLIs and never link imported lines to the current file', () => {
+  const raw = '17 restore contract.failed restore';
+  const old = core.diagnostic(raw);
+  assert.equal(old.line, 17);
+  assert.equal(old.code, 'contract.failed');
+  assert.match(old.message, /where conditions/);
+  assert.deepEqual(core.diagnostic(raw, { line: 26 }, 25), old);
+  const example = { line: 24, clause: 2, actual: 'false' };
+  assert.match(core.diagnostic(raw, example, 25).message, /Result false violates where condition 2/);
+  const imported = core.diagnostic('session.rules:3 restore contract.failed cap', example, 25);
+  assert.equal(imported.line, 24);
+  assert.match(imported.message, /^session.rules:3 · restore · Check the where conditions on cap/);
+  assert.deepEqual(core.relatedLocations(imported, null, 25), []);
+  for (const actual of ['Hello', 'false\n1', 42, null, '1'.repeat(100)]) {
+    assert.equal(core.diagnostic(raw, { ...example, actual }, 25).message, old.message);
+  }
 });
 
 test('budget errors keep the source line, function and diagnostic code', { skip: !cli }, async () => {

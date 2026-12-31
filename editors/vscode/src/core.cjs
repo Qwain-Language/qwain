@@ -173,7 +173,10 @@ function request(file, source, mode, argument, signal, project) {
         if (['answer-gap', 'repair', 'verify'].includes(mode) && /^(Getting started|Usage:)/.test(reply.error)) {
           return reject(new Error('This CLI does not support example repairs. Use Qwain: Select CLI… to choose the executable from the same build as the extension.'));
         }
-        return reject(Object.assign(new Error(reply.error), { core: true, fieldFix: reply.fieldFix, conflict: reply.conflict }));
+        return reject(Object.assign(new Error(reply.error), {
+          core: true, fieldFix: reply.fieldFix, conflict: reply.conflict,
+          example: mode === 'test' ? reply.example : undefined
+        }));
       }
       if (agent && (error || reply?.error || reply?.schema !== schema)) {
         return reject(new Error('Cannot read agent.read. Check the saved manifest and the selected CLI.'));
@@ -714,6 +717,7 @@ function explainError(message) {
   const field = details.join(' ');
   switch (key) {
     case 'contract.incompatible': return 'No output meets both contracts. ' + field + '.';
+    case 'contract.failed': return field ? 'Check the where conditions on ' + field + '.' : 'A contract failed.';
     case 'limit.contract_analysis': return 'Too many contract combinations in this module. Split the module or narrow the input ranges.';
     case 'type.comparison':
       if (/\b(?:Option|Result)\[/.test(field)) {
@@ -787,7 +791,9 @@ function explainError(message) {
     case 'example.property_signature': return 'Use a pure function with 1–32 required int or bool parameters and an int or bool result.';
     case 'example.property_limit': return 'Use up to eight properties and 64 examples in this block.';
     case 'example.property_duplicate': return 'This property already appears in the same header.';
-    case 'type.expected': return 'Expected a value of type ' + field + '.';
+    case 'type.expected':
+      if (field.startsWith('int in ')) return 'Expected an integer in ' + field.slice(7) + '.';
+      return 'Expected a value of type ' + field + '.';
     case 'type.dict_conflict': {
       const conflict = /^(\w+) got (.+) \(line (\d+) wrote (.+)\)$/.exec(field);
       if (!conflict) return message;
@@ -871,14 +877,31 @@ function explainError(message) {
 
 // A runtime diagnostic can include a function between the line and code.
 // Keep it in the message while exposing the same code in both editors.
-function diagnostic(message) {
-  const [, owner, line, fn, raw] = /^(?:(?:([\w.]+):)?(\d+):? )?(?:([\w.]+!?) (?=(?:limit|runtime|json)\.))?(.*)$/s.exec(message);
+function diagnostic(message, example, lineCount) {
+  const [, owner, line, fn, raw] = /^(?:(?:([\w.]+):)?(\d+):? )?(?:([\w.]+!?) (?=(?:limit|runtime|json)\.|contract\.failed\b|type\.expected\b))?(.*)$/s.exec(message);
   const location = owner ? owner + ':' + line + ' · ' : '';
   const code = raw.split(' ', 1)[0];
-  return { line: Number(line || 1), code, raw, message: location + (fn ? fn + ' · ' : '') + explainError(raw) };
+  const prefix = location + (fn ? fn + ' · ' : '');
+  const problem = { line: Number(line || 1), code, raw, message: prefix + explainError(raw) };
+  if (!Number.isSafeInteger(example?.line) || !(example.line >= 1 && example.line <= lineCount)) return problem;
+
+  // The example belongs to this editor. An imported helper's line does not.
+  if (!owner && line && problem.line !== example.line && problem.line > 0 && problem.line <= lineCount) {
+    problem.origin = problem.line;
+  }
+  problem.line = example.line;
+  if (fn && !owner && raw === 'contract.failed ' + fn &&
+      Number.isSafeInteger(example.clause) && example.clause > 0 &&
+      typeof example.actual === 'string' && /^(?:true|false|-?\d{1,19})$/.test(example.actual)) {
+    problem.message = prefix + 'Result ' + example.actual + ' violates where condition ' + example.clause + '.';
+  }
+  return problem;
 }
 
 function relatedLocations(problem, conflict, count) {
+  if (problem.origin) {
+    return [{ line: problem.origin - 1, message: problem.code === 'contract.failed' ? 'Contract checked here' : 'Error reported here' }];
+  }
   if (problem.code === 'contract.incompatible') {
     const pair = /^contract\.incompatible (\w+!?) \(L(\d+)\) returns .+? but (\w+!?) \(L(\d+)\) requires /.exec(problem.raw);
     if (!pair) return [];

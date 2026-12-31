@@ -64,6 +64,82 @@ fn run(args: &[&str], code: i32) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+const LOOP: &str = "fn total(n: int) -> int:
+    examples:
+        126 => 126
+        160 => -1
+    var x = 0
+    for i in 0..n:
+        x = x + 1
+    return x
+
+fn late(n: int) -> int:
+    var x = 0
+    for i in 0..n:
+        x = x + 1
+    if x >= 160:
+        return 1
+    return 0";
+
+#[test]
+fn long_calls_and_examples_show_the_result_with_original_event_numbers() {
+    let dir = common::temp_dir("why-auto");
+    let file = dir.join("loop.qw");
+    fs::write(&file, LOOP).unwrap();
+    let path = file.to_str().unwrap();
+    let short = run(&[path, "total(125)"], 0);
+    assert!(!short.contains("Summary of") && short.contains("return x => 125"));
+    let long = run(&[path, "total(126)"], 0);
+    assert!(long.contains("Summary of 129 events") && long.contains("--view trace"));
+    assert!(long.lines().count() <= 9 && long.contains("#129") && long.contains("#128"));
+    assert_eq!(long, run(&[path, "@3"], 0));
+    let failed = run(&[path, "total(160)"], 1);
+    assert!(failed.contains("Expected -1 (example line 4)") && failed.contains("#163"));
+    let raw = run(&[path, "total(126)", "--json"], 0);
+    assert!(raw.contains(r#""schema":"qwain.why.v1""#));
+    assert!(raw.contains(r#""truncated":false,"suggestions":[]"#));
+    assert_eq!(raw.matches(r#""id":"#).count(), 129);
+    let full = run(&[path, "total(126)", "--view", "trace", "--json"], 0);
+    assert!(full.contains(r#""overview":[124,125,126,127,128,129]"#));
+    let summary = run(&[path, "total(126)", "--view", "summary", "--json"], 0);
+    assert_eq!(summary.matches(r#""id":"#).count(), 1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), LOOP);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn late_graph_focus_and_comparison_keep_their_schemas_and_bounds() {
+    let dir = common::temp_dir("why-edges");
+    let file = dir.join("loop.qw");
+    fs::write(&file, LOOP).unwrap();
+    let path = file.to_str().unwrap();
+    let graph = run(&[path, "total(126)", "--graph", "--json"], 0);
+    assert!(graph.contains(r#""schema":"qwain.why.graph.v1""#));
+    assert!(graph.contains(r#""id":129,"call":1,"data":[128]"#));
+    assert_eq!(graph, run(&[path, "@3", "--graph", "--json"], 0));
+    let focus = run(&[path, "total(160)", "--focus", "#150", "--json"], 1);
+    assert!(focus.contains(r#""id":150,"call":1,"data":[149]"#));
+    assert!(!focus.contains(r#""id":151,"#));
+    let pair = run(&[path, "late(150)", "vs", "late(180)", "--json"], 0);
+    assert!(pair.contains(r#""schema":"qwain.why.compare.v1","changed":true"#));
+    let decision = pair.split_once(r#","left":{"schema""#).unwrap().0;
+    assert!(decision.contains(r#""id":153,"#) && decision.contains(r#""id":183,"#));
+    for args in [
+        vec![path, "total(8190)", "--graph", "--json"],
+        vec![path, "total(10)", "vs", "total(8190)", "--json"],
+        vec![path, "total(8190)", "--focus", "#1", "--json"],
+    ] {
+        let reply = run(&args, 2);
+        assert!(reply.contains("why.incomplete_trace") && !reply.contains("\"steps\""));
+    }
+    let result = run(&[path, "total(8190)"], 0);
+    assert!(result.contains("=> 8190") && result.contains("Recording limit reached"));
+    let plain = run(&[path, "total(8190)", "--json"], 0);
+    assert!(plain.contains(r#""actual":8190"#));
+    assert!(plain.contains(r#""steps":[],"truncated":true,"suggestions":[]"#));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn mismatch_has_a_checked_suggestion_and_does_not_change_the_source() {
     let original = fs::read(BOUNDARY).unwrap();

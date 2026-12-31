@@ -25,7 +25,15 @@ Use `qwain why examples/shop/boundary.qw '@4' --view summary` to select the exac
 
 ## How much of the run do I need?
 
-Start with the answer and follow a numbered event when you need more detail. All three views use the same event numbers for a given execution. Each CLI command starts a new run. Switching views in VS Code uses the recording already open.
+Start with a call. You can leave out the view even for a long loop.
+
+```sh
+qwain why examples/why-xor/xor.qw 'train(6)'
+```
+
+Training takes 701 events. The first line gives the final weights and bias, `[1,-2,0]`. Below it, Why shows the last steps that contributed to that answer. Use `--focus '#696'` to investigate the last threshold decision or `--view trace` to see every iteration.
+
+Why lists short calls step by step. Above 128 recorded events it shows the outputs, up to five recent steps on their dependency paths and the last relevant decision, if any. This choice uses one recording. Event numbers stay the same across views of that run. Each CLI command starts a new run. Switching views in VS Code uses the recording already open.
 
 | View | What you see |
 | --- | --- |
@@ -141,8 +149,8 @@ Read stdout even on exit 1. The `qwain.why.v1` report includes `function`, `inpu
 
 - Each step records an event in execution order. Lines and `match` arm numbers start at 1. The outer call has depth 0. `skip_right` means the right operand was never evaluated.
 - For supported statement roots, `target` refers to the same expression as `qwain targets` on **this exact source**. Regenerate the map after any change. An ID alone cannot authorize an edit.
-- The plain report keeps at most 128 events. A missing intermediate `value` means its preview was omitted. A present `null` means `Unit`. Full arguments, results, short strings and source expressions can contain private information. Review a trace before sharing it.
-- A failed call with a complete trace can trigger up to eight trials. Each trial toggles equality in an executed integer comparison whose operands were equal. An edit must type-check and pass every local example in both engines, preserving each example's inputs, expected answer and expected state. No suggestions means this search found no verified candidate.
+- For long calls, plain `--json` includes the full recording with event numbers and dependencies. The terminal prints a shorter selection. The `--view trace --json` report lists those event numbers in `overview` for long calls. A missing intermediate `value` means its preview was omitted. A present `null` means `Unit`. Full arguments, results, short strings and source expressions can contain private information. Review a trace before sharing it.
+- A failed direct call with a complete recording of at most 128 events can trigger up to eight trials. Each trial toggles equality in an executed integer comparison whose operands were equal. An edit must type-check and pass every local example in both engines, preserving each example's inputs, expected answer and expected state. Long calls skip this search. An empty list of suggestions does not rule out a fix.
 - A request takes a pure local function and positional literals, including lists and tuples. Qwain compares inputs as supplied, before applying defaults. The function runs without file or console access. A runtime error ends the report. Use trusted code locally.
 
 ## Where did the extra $5 come from?
@@ -210,7 +218,11 @@ Some decisions have no counterpart when execution paths differ. Graphs show reco
 
 `why.incomplete_trace` means Why ran out of room for evidence. Run `qwain test` to check the example itself. Even a small input can produce hundreds of steps when a loop examines every possible match.
 
-Try `--view summary` for a long loop. Both `--view` and the editor's Why panel can record up to 8,192 events and 65,536 dependency edges per call. Event names and source labels each have a separate 1 MiB budget. A comparison records each side independently. Plain reports, `--graph` and fix searches retain the 128-event limit.
+The CLI and the editor's Why panel can record up to 8,192 events and 65,536 dependency edges per call. Event names and source labels each have a separate 1 MiB budget. A comparison records each side independently. The same budgets apply to `--graph`, `--focus` and all three views.
+
+If a direct function call exceeds a recording budget, plain `why` still reports the outcome. Its JSON has `"truncated":true`, empty steps and no suggestions. A graph, explicit view, comparison, method or example selector needs complete evidence and reports `why.incomplete_trace` instead.
+
+Fix searches and `--review` retain the 128-event budget. Rust callers can use `Script::why_auto` for automatic reports and `Script::why_selection` for an extended graph. The original `Script::why` and `Script::why_graph` keep their short budgets.
 
 The VS Code extension pages long recordings. A single-file reply can be up to 4 MiB for one call or 8 MiB for a comparison. If a reply is too large for the editor, rerun the call with the CLI.
 

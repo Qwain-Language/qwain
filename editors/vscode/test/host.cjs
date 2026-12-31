@@ -29,6 +29,31 @@ exports.run = async function () {
     await extension.activate();
     log('Activated in VS Code ' + vscode.version);
     {
+      const source = 'fn restore(n: int) -> int where (result >= 0, result <= 8):\n' +
+        '\texamples:\n\t\t4 => 4\n\t\t9 => 8\n\treturn n';
+      const sample = await workspace.openTextDocument({ language: 'qwain', content: source });
+      await window.showTextDocument(sample);
+      const problems = () => languages.getDiagnostics(sample.uri).filter(d => d.source === 'Qwain');
+      const lens = await until(async () => (await commands.executeCommand('vscode.executeCodeLensProvider', sample.uri))?.
+        find(b => b.range.start.line === 2 && b.command.command === 'qwain.test'), 'valid example');
+      assert.equal(problems().length, 0);
+      await commands.executeCommand('qwain.test');
+      const failure = await until(() => problems().find(d => d.code === 'contract.failed'), 'contract example');
+      assert.equal(failure.range.start.line, 3);
+      assert.match(failure.message, /Result 9 violates where condition 2/);
+      assert.equal(failure.relatedInformation[0].location.range.start.line, 0);
+      await commands.executeCommand(lens.command.command, ...lens.command.arguments);
+      assert.equal(problems().length, 1);
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(sample.uri, sample.lineAt(4).range, '\treturn if n > 8: 8 else: n');
+      assert.ok(await workspace.applyEdit(edit));
+      await until(() => problems().length === 0, 'retire stale contract error');
+      await commands.executeCommand('qwain.test');
+      assert.equal(problems().length, 0);
+      await window.showTextDocument(doc);
+      log('Rejected result, example location, contract link and invalidation OK');
+    }
+    {
       const core = require(path.join(extension.extensionPath, 'src/core.cjs'));
       const { findGaps } = require(path.join(extension.extensionPath, 'src/gaps.cjs'));
       const file = fs.readFileSync(path.resolve(__dirname, '../../../examples/shop/freight.qw'), 'utf8');

@@ -64,7 +64,11 @@ function view(r, side, offset, modules, paired) {
   const all = [...events.keys()];
   const selected = new Set(r.selected || all);
   const path = all.filter(n => selected.has(n));
-  const evidence = [...new Set([...(r.decisions || []), ...(r.roots || [])])].filter(n => events.has(n));
+  // Long recordings link straight to the result and its latest dependencies.
+  // Keep the remaining decisions on the same pageable list, including on older CLIs.
+  const overview = Array.isArray(r.overview) ? [...r.overview].reverse() : [];
+  const evidence = [...new Set([...overview, ...(r.decisions || []), ...(r.roots || [])])]
+    .filter(n => events.has(n));
   const layers = (r.layers || []).flatMap((row, i) => row.map(n => ({ n, layer: i + 1 })));
   const links = (ids, label) => ids.length ? label + ' ' + ids.map(n => jump(side, n, '#' + id(n))).join(' ') : '';
   function traceRow(n) {
@@ -120,7 +124,7 @@ function view(r, side, offset, modules, paired) {
   const html = `<article data-side="${side}">
     <strong class="${escape(r.status)}">${escape(r.status)}</strong>
     <h1>${call(r)} → ${code(r.actual)}</h1>${expected}${state}${fix}
-    <section data-page="Summary"><h2>Selected result</h2>${content('Summary')}</section>
+    <section data-page="Summary"><h2>${overview.length ? 'Result and recent steps' : 'Selected result'}</h2>${content('Summary')}</section>
     <section data-page="Layers" hidden><h2>Named values by dependency</h2>${content('Layers')}</section>
     <section data-page="Trace" hidden><h2>${events.size} events · ${selected.size} on the result path</h2>
       ${selected.size < events.size ? '<label><input type="checkbox"> Only show the result path</label>' : ''}

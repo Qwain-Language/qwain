@@ -422,6 +422,27 @@ pub struct WhyViews {
     pub layers: Vec<Vec<usize>>,
 }
 
+impl WhyViews {
+    /// A short route into a long recording. Include the outputs, the last
+    /// events on their dependency paths, and the most recent decision even
+    /// when it happened earlier. Omitted events keep their original IDs.
+    pub fn overview(&self) -> Vec<usize> {
+        let mut ids = self.roots.clone();
+        ids.extend(
+            self.selected
+                .iter()
+                .rev()
+                .filter(|id| self.roots.binary_search(id).is_err())
+                .take(5)
+                .copied(),
+        );
+        ids.extend(self.decisions.last());
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}
+
 impl Explanation {
     fn focus_step(&self, focus: &str) -> Result<&WhyStep> {
         if self.truncated {
